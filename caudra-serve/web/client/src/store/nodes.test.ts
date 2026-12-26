@@ -3,7 +3,7 @@ import { expect, test } from "bun:test"
 import { linkedNode } from "@/chat/machine/fixtures"
 import { SELF_NODE } from "@/lib/node"
 import { HUB_PATH, NODES_PATH, type LinkedNode } from "@/nodes/api"
-import { createAppStore, followsSpaces, hubName, listedNodes, THIS_SERVER, type AppStore, type ServerInfo, type StoreDeps } from "@/store"
+import { createAppStore, followsSpaces, hubName, listedNodes, newSessionRefusal, OFFLINE, THIS_SERVER, type AppStore, type ServerInfo, type StoreDeps } from "@/store"
 import type { NodeListing } from "@/store/nodes"
 import { TEST_PAGE } from "@/test/page"
 import { testMachine } from "@/test/spaces"
@@ -100,6 +100,15 @@ test("a name the hub refuses is named in nodesError and changes nothing", async 
 })
 
 const APPLIED = { confirmed: 12, blocked: null }
+const BLOCKED = "Update Caudra on gpu to open sessions there."
+
+test.each<[string, Partial<LinkedNode>, string | null]>([
+  ["a machine that applies the spaces", { spaces: APPLIED }, null],
+  ["a machine that does not", { spaces: { confirmed: null, blocked: BLOCKED } }, BLOCKED],
+  ["a machine that is offline", { online: false, spaces: APPLIED }, OFFLINE],
+])("why %s starts no session", (_, machine, refusal) => {
+  expect(newSessionRefusal(testMachine(["ask"], machine))).toBe(refusal)
+})
 
 test.each<[string, Partial<LinkedNode>, boolean]>([
   ["a process of this machine", { kind: "local", spaces: null }, true],

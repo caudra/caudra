@@ -10,6 +10,7 @@ pub(crate) mod sync;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
+use std::ops::Not;
 use std::path::PathBuf;
 #[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -30,6 +31,8 @@ use caudra_computer::registry::transfer::{
 use caudra_config::limits;
 use caudra_storage::atomic_write;
 use caudra_storage::id::ComputerId;
+use caudra_storage::sessions::SessionDatabase;
+use caudra_storage::spaces::ItemKind;
 use http::header::CONTENT_TYPE;
 use http::{Method, Request as HttpRequest, StatusCode};
 use serde::de::DeserializeOwned;
@@ -126,6 +129,9 @@ struct Item {
     proposed_name: String,
     /// A template mirror that computers later in the job need first.
     dependency: bool,
+    /// The item is a template and not a computer.
+    #[serde(default, skip_serializing_if = "Not::not")]
+    template: bool,
     #[serde(flatten)]
     phase: Phase,
     result: Option<Outcome>,
@@ -312,6 +318,7 @@ async fn begin(
         name: name.into(),
         proposed_name: proposed_name.into(),
         dependency,
+        template: false,
         phase: Phase::Preparing,
         result: None,
         cancel: cancel.child_token(),
@@ -329,11 +336,10 @@ async fn begin(
             )
         })
         .collect();
-    items.extend(
-        plan.mirrors
-            .iter()
-            .map(|m| row(&m.home, m.template, &m.name, &m.name, !m.explicit)),
-    );
+    items.extend(plan.mirrors.iter().map(|m| Item {
+        template: true,
+        ..row(&m.home, m.template, &m.name, &m.name, !m.explicit)
+    }));
     items.extend(plan.skipped.iter().map(|skip| Item {
         result: Some(Outcome::Skipped {
             reason: skip.reason.clone(),
@@ -617,9 +623,27 @@ fn settled(pending: &Pending, cancelled: bool, error: Option<String>) -> Outcome
     }
 }
 
+/// Gives the copy the space that has the source now, and a moved one its shares too.
+async fn hand_on(state: &AppState, pending: &Pending) -> Result<(), String> {
+    let state_dir = state.state_dir.clone();
+    let source = pending.claim.source.id.to_string();
+    let copy = pending.import.to_string();
+    let moved = pending.claim.moving;
+    spawn_blocking(move || {
+        let database = SessionDatabase::open_state(&state_dir)?;
+        database
+            .spaces()
+            .hand_on(ItemKind::Computer, &source, &copy, moved)
+    })
+    .await
+    .map_err(text)?
+    .map_err(text)
+}
+
 /// Commits or discards the target's copy, deletes the source's export, which stops a capture
 /// still under way, then releases the source. Every step repeats safely, and none runs for a
-/// step the journal shows never started.
+/// step the journal shows never started. The copy gets its space before the source goes, whose
+/// space nothing tells afterwards.
 async fn finish(
     state: &AppState,
     caller: &Caller,
@@ -627,10 +651,6 @@ async fn finish(
     from: &str,
     pending: &Pending,
 ) -> Result<(), String> {
-    #[cfg(test)]
-    if state.transfers.refuse_settle.load(Ordering::Relaxed) {
-        return Err(REFUSED_SETTLE.into());
-    }
     if pending.manifest.is_some() {
         let target = Remote::connect(state, caller, to).await?;
         let path = format!("{IMPORTS}/{}", pending.import);
@@ -642,9 +662,14 @@ async fn finish(
                     json!({"start":start,"job":pending.claim.job}),
                 )
                 .await?;
+            hand_on(state, pending).await?;
         } else {
             target.delete(&path).await?;
         }
+    }
+    #[cfg(test)]
+    if state.transfers.refuse_settle.load(Ordering::Relaxed) {
+        return Err(REFUSED_SETTLE.into());
     }
     if pending.stop_sent {
         let source = Remote::connect(state, caller, from).await?;

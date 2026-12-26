@@ -6,7 +6,7 @@ import { testNodeId } from "@/test/ids"
 import type { LinkedNode } from "@/nodes/api"
 import { sessionOn, targetKey } from "@/nodes/routing"
 import { MachineChip, MachineName, REACH_TEXT } from "#web/nodes/machine"
-import { createAppStore, machineOf, StoreContext, type AppStore, type Reach } from "@/store"
+import { createAppStore, machineOf, machineReachable, StoreContext, type AppStore, type Reach } from "@/store"
 
 const SESSION = "s1"
 const LABEL = "build box"
@@ -27,9 +27,11 @@ const LISTED: LinkedNode = {
   revoked_at: null,
 }
 
+const BLOCKED = { spaces: { confirmed: null, blocked: `Update Caudra on ${LABEL}.` } }
+
 interface Seen {
   ended?: "refused" | "version"
-  connection?: "open" | "reconnecting"
+  connection?: "open" | "reconnecting" | "idle"
   offline?: boolean
   listed?: Partial<LinkedNode> | null
 }
@@ -65,6 +67,8 @@ test.each([
   ["a version the hub does not speak", { ended: "version" }, "version"],
   ["a holder that went offline", { offline: true, connection: "reconnecting" }, "offline"],
   ["a node the hub lists offline", { listed: { online: false } }, "offline"],
+  ["a node that does not apply the spaces", { connection: "idle", listed: BLOCKED }, "blocked"],
+  ["a chat the node still holds while it applies newer spaces", { listed: BLOCKED }, "online"],
   ["a chat socket reconnecting", { connection: "reconnecting", listed: { instances: paused() } }, "reconnecting"],
   ["a node whose owner paused control", { listed: { instances: paused() } }, "paused"],
   ["an open link", {}, "online"],
@@ -75,6 +79,10 @@ test.each([
 function paused(): LinkedNode["instances"] {
   return [{ instance: "i-node", process_kind: "headless", pid: 1, app_version: "0.2.0", linked_at: 0, policy: { revision: 1, paused: true, allow_new_sessions: true, max_permission_mode: "ask", services: [], roots: [] } }]
 }
+
+test("a node that does not apply the spaces stays in reach for its files and terminals", () => {
+  expect(machineReachable(store({ connection: "idle", listed: BLOCKED }).getState(), NODE)).toBe(true)
+})
 
 test("the server's own node names no machine while no other is paired", () => {
   expect(machineOf(store({ listed: null }).getState(), SELF_NODE, SESSION)).toBeNull()

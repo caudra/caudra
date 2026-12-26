@@ -9,12 +9,12 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread;
 
-use caudra_link::control::{Counter, Hello, NodeLabel, ProcessKind};
+use caudra_link::control::{Counter, Hello, ProcessKind};
 use caudra_link::identity::random_id;
 use caudra_link::invitation::INVITATION_TTL;
 use caudra_link::transport::memory_pair;
 use caudra_link::{
-    CloseCode, HubAuthenticator, HubTrust, Invitation, Link, LinkOptions, Management, NodeIdentity,
+    CloseCode, HubAuthenticator, HubTrust, Invitation, Link, LinkOptions, NodeIdentity,
     PublicIdentity, Session,
 };
 use test_case::test_case;
@@ -40,7 +40,8 @@ const RENAMED: &str = "Build box";
 const HUB_ADDRESS: &str = "127.0.0.1:1";
 const HELD_THE_RUNTIME: &str = "a stalled registry call held the hub's only worker";
 const NEVER_ADMITTED: &str = "the hub never finished admitting the link";
-const LINKED_REVOKED: &str = "the hub linked a node it revoked";
+const LINKED_REFUSED: &str = "the hub added a link it should refuse";
+const LATER_EPOCH: u64 = FIRST_EPOCH + 1;
 const PINS_ON_THE_WORKER: &str = "a node read or wrote its pins on its runtime's only worker";
 
 /// Every read of the registry's file waits here until the test releases
@@ -117,16 +118,7 @@ impl Call {
                 .await
                 .unwrap(),
             Self::Admit => {
-                assert!(
-                    hub.admit(
-                        &id,
-                        SELF_NAMED.parse::<NodeLabel>().ok(),
-                        Management::Operational,
-                        None,
-                    )
-                    .await
-                    .is_ok()
-                );
+                assert!(hub.admit(&id, Some(named(&node))).await.is_ok());
                 assert_eq!(registry.list().unwrap()[0].label(), SELF_NAMED);
             }
             Self::LinkEnded => {
@@ -346,6 +338,14 @@ impl Woken {
     }
 }
 
+/// The hello of a process of `node`, which names it.
+fn named(node: &PublicIdentity) -> Hello {
+    Hello {
+        label: SELF_NAMED.parse().ok(),
+        ..hello(node, random_id().unwrap(), ProcessKind::Headless)
+    }
+}
+
 /// The hub's end of a link that `node` opened by pairing with `hub`, over
 /// memory, pinned in `pins`.
 async fn paired_link(hub: &LinkHub, node: &NodeIdentity, pins: &HubTrust) -> HubLink {
@@ -370,11 +370,13 @@ async fn paired_link(hub: &LinkHub, node: &NodeIdentity, pins: &HubTrust) -> Hub
     HubLink::new(Link::start(session, options).unwrap().0, loopback())
 }
 
-/// A revoke that lands after the hub admitted a node's link, and saved the
-/// name the node gave itself, but before the hub adds the link, refuses
-/// it: the test polls the link's attach by hand, so the revoke lands there.
-#[test]
-fn a_revoke_while_a_link_is_admitted_refuses_it() {
+/// Runs `meanwhile` once the hub admitted a node's link, which carries
+/// `carries`, but before the hub adds the link, which it then refuses: the
+/// link's attach is polled by hand. Answers the hub and the node's id.
+fn refused_after(
+    carries: Carries,
+    meanwhile: impl AsyncFnOnce(&Arc<LinkHub>, &str, &Hello, &HubLink),
+) -> (Arc<LinkHub>, String) {
     let (hub_state, node_state) = (private_dir(), private_dir());
     let hub = Arc::new(link_hub(&hub_state.path().canonicalize().unwrap()));
     let node = NodeIdentity::generate().unwrap();
@@ -382,10 +384,7 @@ fn a_revoke_while_a_link_is_admitted_refuses_it() {
     let runtime = Builder::new_current_thread().enable_all().build().unwrap();
     let link = runtime.block_on(paired_link(&hub, &node, &pins));
     let id = node.public().node_id().to_string();
-    let hello = Hello {
-        label: SELF_NAMED.parse().ok(),
-        ..hello(node.public(), random_id().unwrap(), ProcessKind::Headless)
-    };
+    let hello = named(node.public());
     let disk = Arc::new(StalledDisk::default());
     let stalled = Arc::clone(&disk);
     assert!(
@@ -399,22 +398,45 @@ fn a_revoke_while_a_link_is_admitted_refuses_it() {
     let waker = Waker::from(Arc::clone(&woken));
     let mut context = Context::from_waker(&waker);
     let _entered = runtime.enter();
-    let mut attaching = pin!(hub.attach(
-        &id,
-        NodeKind::Remote,
-        FIRST_EPOCH,
-        &hello,
-        &link,
-        Carries::Channels
-    ));
+    let mut attaching =
+        pin!(hub.attach(&id, NodeKind::Remote, FIRST_EPOCH, &hello, &link, carries));
 
     assert!(attaching.as_mut().poll(&mut context).is_pending());
     disk.release();
     assert!(woken.waited(), "{NEVER_ADMITTED}");
-    assert!(runtime.block_on(hub.revoke(&id)).unwrap());
+    runtime.block_on(meanwhile(&hub, &id, &hello, &link));
     let attached = attaching.as_mut().poll(&mut context);
 
-    assert_eq!(attached, Poll::Ready(false), "{LINKED_REVOKED}");
-    assert!(!hub.linked().contains_key(&id), "{LINKED_REVOKED}");
+    assert_eq!(attached, Poll::Ready(false), "{LINKED_REFUSED}");
+    (Arc::clone(&hub), id.clone())
+}
+
+#[test]
+fn a_revoke_while_a_link_is_admitted_refuses_it() {
+    let (hub, id) = refused_after(Carries::Channels, async |hub, id, _, _| {
+        assert!(hub.revoke(id).await.unwrap());
+    });
+
+    assert!(!hub.linked().contains_key(&id), "{LINKED_REFUSED}");
     assert!(hub.presences()[&id].revoked);
+}
+
+/// The node uses the later link by then, and would lose it.
+#[test_case(Carries::Channels, true ; "of_a_node_that_started_again")]
+#[test_case(Carries::Mail, false ; "of_a_process_that_links_for_mail_alone")]
+fn a_link_admitted_late_never_takes_the_place_of_a_later_one(carries: Carries, restarted: bool) {
+    let (hub, id) = refused_after(carries, async |hub, id, hello, link| {
+        let mut later = hello.clone();
+        if restarted {
+            later.instance = random_id().unwrap();
+        }
+        let attached = hub.attach(id, NodeKind::Remote, LATER_EPOCH, &later, link, carries);
+        assert!(attached.await);
+    });
+
+    let linked = hub.linked();
+    let epochs: Vec<_> = (linked[&id].instances.iter())
+        .map(|attached| attached.epoch)
+        .collect();
+    assert_eq!(epochs, [LATER_EPOCH]);
 }

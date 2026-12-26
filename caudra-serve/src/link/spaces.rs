@@ -3,13 +3,14 @@
 //! What opens a session on a machine asks its [`MachineGate`], and so does
 //! mail for a conversation that is open there.
 
+use std::collections::BTreeSet;
 use std::mem;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use caudra_agent::projects::sync::{SpacesReport, TreeRefusal, tell_changed};
 use caudra_config::spaces::SpaceContext;
-use caudra_link::control::SPACES_FEATURE;
 use caudra_link::{CloseCode, Management};
 use caudra_storage::StateDir;
 use caudra_storage::spaces::GENERAL;
@@ -23,6 +24,7 @@ use super::{LinkHub, Linked, NodeKind, blocking};
 
 /// How often the hub looks for spaces that another process changed.
 const LOOK_INTERVAL: Duration = Duration::from_secs(1);
+pub(super) const UNREAD: &str = "could not read whether the spaces of this hub are in use";
 
 /// The spaces of this hub, as far as its machines follow them.
 pub(crate) struct HubSpaces {
@@ -31,6 +33,8 @@ pub(crate) struct HubSpaces {
     general: Mutex<Option<SpaceContext>>,
     /// Whether the last look found the spaces in use.
     used: watch::Sender<bool>,
+    /// Whether the last look could not read them, which the log then says.
+    unread: AtomicBool,
 }
 
 impl HubSpaces {
@@ -39,6 +43,7 @@ impl HubSpaces {
             state,
             general: Mutex::default(),
             used: watch::Sender::default(),
+            unread: AtomicBool::default(),
         }
     }
 
@@ -58,10 +63,13 @@ impl HubSpaces {
         let view = match view {
             Ok(view) => view,
             Err(error) => {
-                tracing::warn!(%error, "could not read whether the spaces of this hub are in use");
+                if !self.unread.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(%error, "{UNREAD}");
+                }
                 return true;
             }
         };
+        self.unread.store(false, Ordering::Relaxed);
         let used = view.tree().is_used();
         if seen != Some(view.tree().revision()) {
             self.used
@@ -69,6 +77,12 @@ impl HubSpaces {
             tell_changed();
         }
         used
+    }
+
+    /// [`Self::look`], off the async runtime.
+    pub(crate) async fn in_use(self: &Arc<Self>) -> bool {
+        let spaces = Arc::clone(self);
+        blocking(move || spaces.look()).await.unwrap_or(true)
     }
 }
 
@@ -171,6 +185,15 @@ impl MachineSpaces {
     }
 }
 
+/// A linked machine that may hold no session while the hub's spaces are in
+/// use.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub(crate) struct Unfit {
+    node: String,
+    /// Why, as the page is told.
+    blocked: String,
+}
+
 /// Where a machine stands with the hub's spaces, as the page is told.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct SpacesView {
@@ -180,22 +203,24 @@ pub(crate) struct SpacesView {
     pub blocked: Option<String>,
 }
 
+impl Linked {
+    /// Why it may hold no session while the hub's spaces are in use, as long
+    /// as it is linked.
+    fn unfit(&self) -> Option<String> {
+        self.serving().next()?;
+        self.spaces.state.borrow().blocked(&self.label)
+    }
+}
+
 impl LinkHub {
     pub(crate) fn spaces(&self) -> &Arc<HubSpaces> {
         &self.spaces
     }
 
-    /// Whether this hub tells machines of its spaces, and so holds them to
-    /// them.
-    fn shares_spaces(&self) -> bool {
-        self.hello().features.contains(SPACES_FEATURE)
-    }
-
     /// What guards `machine`. Nothing guards a process of this machine, which
     /// reads the hub's own spaces.
     pub(super) fn gate(&self, machine: &Linked) -> MachineGate {
-        let guarded = machine.kind == NodeKind::Remote && self.shares_spaces();
-        MachineGate(guarded.then(|| Guarded {
+        MachineGate((machine.kind == NodeKind::Remote).then(|| Guarded {
             name: machine.label.clone(),
             spaces: Arc::clone(&self.spaces),
             used: self.spaces.used.subscribe(),
@@ -207,21 +232,33 @@ impl LinkHub {
     /// stands with the hub's spaces. `None` while they are not in use, and for
     /// a process of this machine.
     pub(super) fn spaces_on(&self, machine: Option<&Linked>) -> Option<SpacesView> {
-        if !self.shares_spaces() || !*self.spaces.used.borrow() {
+        if !*self.spaces.used.borrow() {
             return None;
         }
         let Some(machine) = machine else {
             return Some(SpacesView::default());
         };
-        if machine.kind == NodeKind::Local {
-            return None;
-        }
-        let state = *machine.spaces.state.borrow();
-        let online = machine.serving().next().is_some();
-        Some(SpacesView {
+        (machine.kind == NodeKind::Remote).then(|| SpacesView {
             confirmed: machine.spaces.confirmed,
-            blocked: online.then(|| state.blocked(&machine.label)).flatten(),
+            blocked: machine.unfit(),
         })
+    }
+
+    /// The linked machines that hold no more sessions once the spaces are in
+    /// use.
+    pub(crate) fn unfit(&self) -> BTreeSet<Unfit> {
+        let linked = self.linked();
+        let remote = linked
+            .iter()
+            .filter(|(_, machine)| machine.kind == NodeKind::Remote);
+        remote
+            .filter_map(|(node, machine)| {
+                Some(Unfit {
+                    blocked: machine.unfit()?,
+                    node: node.clone(),
+                })
+            })
+            .collect()
     }
 
     /// Tells the linked machines of spaces that another process changed, and
@@ -235,9 +272,8 @@ impl LinkHub {
             tokio::select! {
                 () = self.stop.cancelled() => return,
                 _ = looks.tick() => {
-                    if self.shares_spaces() && !self.linked_machines().is_empty() {
-                        let spaces = Arc::clone(&self.spaces);
-                        let _ = blocking(move || spaces.look()).await;
+                    if !self.linked_machines().is_empty() {
+                        self.spaces.in_use().await;
                     }
                 }
                 Ok(()) = used.changed() => {
@@ -260,6 +296,14 @@ impl LinkHub {
             })
             .map(|(id, _)| id.clone())
             .collect()
+    }
+
+    /// Fails with why machine `id` does not apply the hub's spaces while they
+    /// are in use, as [`MachineGate::ready`] does.
+    #[cfg(caudra_computers)]
+    pub(crate) async fn ready(&self, id: &str) -> Result<(), String> {
+        let gate = self.linked().get(id).map(|machine| self.gate(machine));
+        gate.unwrap_or_default().ready().await
     }
 
     /// Why machine `id` may hold no session now.
@@ -316,8 +360,7 @@ impl MachineGate {
         let Some(guarded) = &self.0 else {
             return Ok(());
         };
-        let spaces = Arc::clone(&guarded.spaces);
-        if !blocking(move || spaces.look()).await.unwrap_or(true) {
+        if !guarded.spaces.in_use().await {
             return Ok(());
         }
         let mut state = guarded.state.clone();

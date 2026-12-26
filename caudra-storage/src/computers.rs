@@ -368,6 +368,8 @@ impl ComputerStore {
     }
 }
 
+/// Records a computer that belongs to `space`, or to the one that took over what a deleted `space`
+/// held.
 fn insert_record(
     transaction: &Transaction<'_>,
     record: &ComputerRecord,
@@ -392,11 +394,12 @@ fn insert_record(
             record.settings,
         ],
     )?;
+    let home = spaces::resolve(transaction, space)?.unwrap_or(space);
     Ok(spaces::place(
         transaction,
         ItemKind::Computer,
         &record.id.to_string(),
-        space,
+        home,
         SPACE_ACTOR,
     )?)
 }
@@ -614,6 +617,19 @@ mod tests {
         assert_eq!(store.get(NAME).unwrap(), None);
         store.insert(&recorded, release).unwrap();
         assert_eq!(store.space(recorded.id).unwrap(), release);
+    }
+
+    #[test]
+    fn a_computer_of_a_deleted_space_belongs_to_the_one_that_took_over() {
+        let (_temp, mut store) = fixture();
+        let recorded = record(NAME);
+        let (release, client) = (space(&store, "Release"), space(&store, "Client"));
+        let spaces = store.database.spaces();
+        spaces.delete(release, client, OWNER).unwrap();
+
+        store.insert(&recorded, release).unwrap();
+
+        assert_eq!(store.space(recorded.id).unwrap(), client);
     }
 
     #[test]

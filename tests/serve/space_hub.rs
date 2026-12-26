@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::env;
 use std::fs;
-use std::io::Write;
+use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::Command;
@@ -47,6 +47,8 @@ const CALL_PREFIX: &str = "call-";
 pub(super) enum Step {
     /// It makes these calls at once, each of a tool with its input.
     Calls(Vec<(String, Value)>),
+    /// It never answers.
+    Silence,
     /// The user runs this first.
     User(Command),
 }
@@ -68,14 +70,16 @@ struct Script {
     /// What is still to come, before every later answer says it is done.
     steps: VecDeque<Step>,
     requests: Vec<String>,
+    /// Those of the requests that it never answers.
+    unanswered: Vec<TcpStream>,
 }
 
 impl Script {
-    fn next_calls(&mut self) -> Option<Vec<(String, Value)>> {
+    fn next(&mut self) -> Option<Step> {
         loop {
             match self.steps.pop_front()? {
-                Step::Calls(calls) => return Some(calls),
                 Step::User(mut command) => run(&mut command),
+                step => return Some(step),
             }
         }
     }
@@ -99,14 +103,12 @@ impl ScriptedModel {
         let Some(request) = completion(&mut stream) else {
             return;
         };
-        let (calls, asked) = {
-            let mut script = script.lock().expect("script");
-            script.requests.push(request);
-            (script.next_calls(), script.requests.len())
-        };
-        let (delta, reason) = match calls {
-            None => (json!({"role": "assistant", "content": DONE}), STOP),
-            Some(calls) => {
+        let mut script = script.lock().expect("script");
+        script.requests.push(request);
+        let (step, asked) = (script.next(), script.requests.len());
+        let (delta, reason) = match step {
+            Some(Step::Silence) => return script.unanswered.push(stream),
+            Some(Step::Calls(calls)) => {
                 let calls: Vec<Value> = (0..)
                     .zip(calls)
                     .map(|(index, (tool, input))| {
@@ -120,7 +122,9 @@ impl ScriptedModel {
                     .collect();
                 (json!({"role": "assistant", TOOL_CALLS: calls}), TOOL_CALLS)
             }
+            None | Some(Step::User(_)) => (json!({"role": "assistant", "content": DONE}), STOP),
         };
+        drop(script);
         chunk(&mut stream, delta, None);
         let used = json!({"choices": [], "usage": {
             "prompt_tokens": PROMPT_TOKENS,
@@ -136,8 +140,18 @@ impl ScriptedModel {
         let mut script = self.script.lock().expect("script");
         *script = Script {
             steps: steps.into_iter().collect(),
-            requests: Vec::new(),
+            ..Script::default()
         };
+    }
+
+    /// Waits until whoever asked gave up each request that the model never answers.
+    pub(super) fn until_given_up(&self) {
+        for stream in &mut self.script.lock().expect("script").unanswered {
+            let read = stream.read(&mut [0]);
+            let ended = matches!(read, Ok(0))
+                || read.is_err_and(|error| error.kind() == ErrorKind::ConnectionReset);
+            assert!(ended, "a request still waits for its answer");
+        }
     }
 
     pub(super) fn requests(&self) -> Vec<String> {
@@ -161,7 +175,7 @@ impl ScriptedModel {
 
 pub(super) struct Hub {
     pub(super) model: ScriptedModel,
-    runtime: Runtime,
+    pub(super) runtime: Runtime,
     pub(super) browser: Browser,
     _server: Server,
     pub(super) home: Home,
@@ -177,8 +191,8 @@ impl Hub {
         Self::started(true)
     }
 
-    fn started(titles: bool) -> Self {
-        let home = Home::in_short_dir();
+    /// Has the sessions on `home` talk to a scripted model.
+    pub(super) fn scripted(home: &Home, titles: bool) -> ScriptedModel {
         let model = ScriptedModel::start();
         let config = home.0.path().join(CONFIG_HOME).join(NAMESPACE);
         let (version, address) = (PROVIDERS_FORMAT.latest, model.address);
@@ -233,13 +247,14 @@ continual_learning = false
             ),
         )
         .expect("config");
+        model
+    }
+
+    fn started(titles: bool) -> Self {
+        let home = Home::in_short_dir();
+        let model = Self::scripted(&home, titles);
         for space in [OUTER, OWNER, INNER, SIBLING, GENERAL] {
-            let (name, folder) = (project_of(space), folder_of(&home, space));
-            run(Command::new("git").args(["init", "-q"]).arg(&folder));
-            run(home.caudra(&["project", "--path"]).arg(&folder));
-            run(home
-                .caudra(&["project", "bind", &name, "--path"])
-                .arg(folder));
+            add_project(&home, space);
         }
         for (space, parent) in [(OUTER, None), (OWNER, Some(OUTER)), (INNER, Some(OWNER))]
             .into_iter()
@@ -303,6 +318,17 @@ pub(super) fn project_of(space: &str) -> String {
 
 fn folder_of(home: &Home, space: &str) -> PathBuf {
     home.0.path().join(PROJECTS).join(project_of(space))
+}
+
+/// Adds [`project_of`] `space` to `home` with a repository of its own, whose folder it answers.
+pub(super) fn add_project(home: &Home, space: &str) -> PathBuf {
+    let (name, folder) = (project_of(space), folder_of(home, space));
+    run(Command::new("git").args(["init", "-q"]).arg(&folder));
+    run(home.caudra(&["project", "--path"]).arg(&folder));
+    run(home
+        .caudra(&["project", "bind", &name, "--path"])
+        .arg(&folder));
+    folder
 }
 
 pub(super) fn run(command: &mut Command) {

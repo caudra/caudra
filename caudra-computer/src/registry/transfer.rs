@@ -622,11 +622,12 @@ impl Computers {
         let firewall = self.stored_firewall(computer).await?;
         let source = self.firewall_mapping(&settings, firewall.clone()).await?;
         source.check()?;
+        let space = self.with_store(move |store| store.space(computer)).await?;
         drop(removal);
         drop(lifecycle);
         let record = json!({
             "computer": record, "lifecycle": state, "firewall": firewall,
-            "firewall_source": source.source, "version": version,
+            "firewall_source": source.source, "version": version, "space": space,
         });
         let capture = if linked {
             None

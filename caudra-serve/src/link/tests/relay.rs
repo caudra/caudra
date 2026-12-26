@@ -33,6 +33,8 @@ use url::Url;
 use super::native::{Echo, Shown};
 use super::{FIRST_EPOCH, POLL, WAIT, WEBSOCKET_SCHEME, link_hub};
 use crate::link::channels::open_native;
+use crate::link::dial::LinkStore;
+use crate::link::mail_client::mail_only_options;
 use crate::link::registry::Grant;
 use crate::link::{LINK_PATH, LinkHub, hello, now_ms};
 use crate::route::tests::loopback;
@@ -158,6 +160,15 @@ impl Process {
         )
         .unwrap();
         Self::started(hub, &identity, node_session, hub_session, None, says).await
+    }
+
+    /// [`Self::relinked`] for a process that links for mail alone.
+    pub(super) async fn relinked_for_mail(&self, hub: &Arc<LinkHub>) -> Self {
+        let store = LinkStore::open(self.state.as_ref().unwrap().path()).unwrap();
+        self.relinked_saying(hub, |hello| {
+            *hello = mail_only_options(&store, hello.instance.clone(), FIRST_EPOCH).hello;
+        })
+        .await
     }
 
     /// Links a process that shares the hub's state `state`, and so its key, as a TUI on

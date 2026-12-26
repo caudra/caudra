@@ -599,6 +599,8 @@ With a link cap of `ask`, an ACP permission answer that would save a project or 
 
 A session on a node that is offline, has paused control, or that the server revoked says so above its chat. Its machine chip below the prompt, or the `Session menu` on a phone, shows the same state. Sending, approvals, forking, and the session's menu actions stay greyed out until the node can take them again, and the prompt box keeps your draft.
 
+While the hub uses spaces, limits or pauses, it opens no sessions on a node that [does not apply them](/docs/spaces/#spaces-on-linked-machines), and open chats there end. Files, terminals and computers stay available.
+
 ### Terminals on a node
 
 The [center tabs](/docs/serve/web-ui/#center-tabs) also hold the terminals of every linked node that serves `terminal`, each tab marked with the node's label.

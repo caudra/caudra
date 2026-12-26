@@ -12,10 +12,11 @@ A computer belongs to one space, together with its terminals, screenshots and do
 - A computer that an agent creates belongs to the space of that agent.
 - A computer that you create belongs to `General`. `caudra space move computer devbox Acme` moves it to `Acme`.
 - A clone belongs to the space of the computer it was made from, and is shared with nobody.
+- A computer that [moves to another machine](/docs/computers/#move-and-copy-computers) keeps its space and the spaces it is shared with. A copy on another machine belongs to the space of the original, and is shared with nobody.
 
 Agents of a space you share a computer with can use it like one of their own. If you share it for reading, they can see its screen and read its files and terminals. They cannot run commands in it or change it.
 
-Every space can start computers from your [templates](/docs/computers/#publish-a-template). As soon as you have a second space, agents can no longer copy or update a template. Agents outside `General` cannot [move or copy](/docs/computers/#move-and-copy-computers) computers to another machine.
+Every space can start computers from your [templates](/docs/computers/#publish-a-template). As soon as you have a second space, agents can no longer update a template or copy its draft as a new template.
 
 ## Websites a computer can reach
 

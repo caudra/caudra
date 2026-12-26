@@ -1191,6 +1191,12 @@ mod tests {
         (temp, state, registry)
     }
 
+    /// The space `agent` belongs to, and its name.
+    fn placed(registry: &AgentRegistry, agent: &AgentId) -> (SpaceId, String) {
+        let binding = registry.alias_of(agent).unwrap().unwrap();
+        (registry.home(agent).unwrap(), binding.alias)
+    }
+
     fn newest_batch(registry: &AgentRegistry) -> u64 {
         registry.spaces().history(None, None, 1).unwrap()[0].batch
     }
@@ -1215,6 +1221,18 @@ mod tests {
             .id
     }
 
+    /// Records that `session` held the alias of `agent`.
+    fn hold(registry: &AgentRegistry, agent: &AgentId, session: SessionId) {
+        registry
+            .database
+            .connection()
+            .execute(
+                "UPDATE agents SET holder_session = ?2 WHERE agent_id = ?1",
+                params![agent.to_string(), session.to_string()],
+            )
+            .unwrap();
+    }
+
     #[test]
     fn move_preserves_pins_and_rolls_back_clashes() {
         let (_temp, _, mut registry) = fixture();
@@ -1232,14 +1250,7 @@ mod tests {
         let pin = new_agent();
         registry.register(&pin).unwrap();
         registry.bind_alias(OTHER_ALIAS, &pin.id, NOW).unwrap();
-        registry
-            .database
-            .connection()
-            .execute(
-                "UPDATE agents SET holder_session = ?2 WHERE agent_id = ?1",
-                params![pin.id.to_string(), session.id.to_string()],
-            )
-            .unwrap();
+        hold(&registry, &pin.id, session.id);
         registry
             .database
             .spaces()
@@ -1270,10 +1281,15 @@ mod tests {
                 .unwrap(),
             Some(space)
         );
-        assert_eq!(registry.home(&agent.id).unwrap(), space);
+        assert_eq!(placed(&registry, &agent.id), (space, scoped(space, ALIAS)));
+
+        registry
+            .spaces()
+            .move_sessions(&[session.id], GENERAL, HUB)
+            .unwrap();
         assert_eq!(
-            registry.alias_of(&agent.id).unwrap().unwrap().alias,
-            scoped(space, ALIAS)
+            placed(&registry, &agent.id),
+            (GENERAL, format!("{ALIAS}-2"))
         );
     }
 
@@ -1385,19 +1401,20 @@ mod tests {
     fn the_move_of_an_agent_alone_has_no_undo_against_its_conversation(followed: bool) {
         let (_temp, _, mut registry) = fixture();
         let space = private_space(&registry);
-        let agent = if followed {
-            let (agent, session) = with_conversation(&mut registry, NODE, ALIAS);
+        let (agent, session) = if followed {
+            let (agent, session) = with_conversation(&mut registry, GENERAL, NODE, ALIAS);
             let reported = [(session, space)].into();
             registry.spaces().follow_sessions(NODE, &reported).unwrap();
-            agent
+            (agent, session)
         } else {
-            let agent = persistent(&mut registry, ALIAS);
+            let (agent, session) = (persistent(&mut registry, ALIAS), SessionId::generate());
             registry.spaces().move_agent(agent, space, USER).unwrap();
             registry
-                .bind_conversation(&agent, &SessionId::generate(), None, NOW)
+                .bind_conversation(&agent, &session, None, NOW)
                 .unwrap();
-            agent
+            (agent, session)
         };
+        hold(&registry, &agent, session);
 
         let undone = registry
             .spaces()
@@ -1463,9 +1480,8 @@ mod tests {
         }
     }
 
-    #[test_case(USER, None; "refused_for_the_user")]
-    #[test_case(HUB, Some("ci-watcher-2"); "aside_in_a_tree_from_the_hub")]
-    fn two_persistent_agents_of_one_name_meet(actor: &str, aside: Option<&str>) {
+    #[test]
+    fn a_user_cannot_move_an_agent_to_another_of_its_name() {
         let (_temp, _, mut registry) = fixture();
         let private = private_space(&registry);
         let [kept, moved] = [GENERAL, private].map(|space| {
@@ -1476,26 +1492,42 @@ mod tests {
             agent.id
         });
 
-        let result = registry.spaces().move_agent(moved, GENERAL, actor);
+        let result = registry.spaces().move_agent(moved, GENERAL, USER);
 
-        let alias = |id| registry.alias_of(&id).unwrap().unwrap().alias;
-        assert_eq!(alias(kept), ALIAS);
-        match aside {
-            Some(name) => {
-                result.unwrap();
-                assert_eq!(alias(moved), name);
-                assert_eq!(registry.home(&moved).unwrap(), GENERAL);
-            }
-            None => {
-                let Err(SpaceError::AliasConflict { first, second, .. }) = result else {
-                    panic!("{result:?}");
-                };
-                let tree = registry.spaces().tree().unwrap();
-                let full = [private, GENERAL].map(|space| format!("{}/{ALIAS}", tree.path(space)));
-                assert_eq!([first, second], full);
-                assert_eq!(alias(moved), scoped(private, ALIAS));
-            }
-        }
+        let Err(SpaceError::AliasConflict { first, second, .. }) = result else {
+            panic!("{result:?}");
+        };
+        let tree = registry.spaces().tree().unwrap();
+        let full = [private, GENERAL].map(|space| format!("{}/{ALIAS}", tree.path(space)));
+        assert_eq!([first, second], full);
+        assert_eq!(placed(&registry, &kept), (GENERAL, ALIAS.to_owned()));
+        assert_eq!(placed(&registry, &moved), (private, scoped(private, ALIAS)));
+    }
+
+    /// A machine may refuse to open the conversation that the hub bound.
+    #[test_case(|_, _, _| {}, true ; "that_no_machine_opened")]
+    #[test_case(|registry, agent, session| hold(registry, agent, session), false ; "that_a_machine_opened")]
+    #[test_case(|registry, _, session| {
+        let mut stored = Session::<Value, Value, Value>::new("test/model", CWD);
+        stored.id = session;
+        registry.database.save(&stored, None).unwrap();
+    }, false ; "that_is_stored_here")]
+    fn a_conversation_keeps_its_agent_in_its_space(
+        open: fn(&mut AgentRegistry, &AgentId, SessionId),
+        moves: bool,
+    ) {
+        let (_temp, _, mut registry) = fixture();
+        let private = private_space(&registry);
+        let (agent, session) = with_conversation(&mut registry, GENERAL, NODE, ALIAS);
+        open(&mut registry, &agent, session);
+
+        let moved = registry.spaces().move_agent(agent, private, USER);
+
+        assert!(
+            matches!(moved, Err(SpaceError::Bound)) != moves,
+            "{moved:?}"
+        );
+        assert_eq!(registry.home(&agent).unwrap() == private, moves);
     }
 
     #[test]
@@ -1527,9 +1559,10 @@ mod tests {
         );
     }
 
-    /// An agent of General on the machine `node` with a conversation there.
+    /// An agent of `space` on the machine `node` with a conversation there.
     fn with_conversation(
         registry: &mut AgentRegistry,
+        space: SpaceId,
         node: &str,
         alias: &str,
     ) -> (AgentId, SessionId) {
@@ -1538,7 +1571,7 @@ mod tests {
             ..new_agent()
         };
         registry
-            .create(&agent, Some(alias), &definition(), NOW)
+            .create_in(space, &agent, Some(alias), &definition(), NOW)
             .unwrap();
         let session = SessionId::generate();
         registry
@@ -1548,35 +1581,45 @@ mod tests {
     }
 
     #[test]
-    fn a_taken_alias_leaves_the_agent_and_heals() {
+    fn an_agent_follows_its_conversation_to_a_space_where_its_name_is_used() {
         let (_temp, _, mut registry) = fixture();
         let private = private_space(&registry);
+        let holder = new_agent();
         registry
-            .create_in(private, &new_agent(), Some(ALIAS), &definition(), NOW)
+            .create_in(private, &holder, Some(ALIAS), &definition(), NOW)
             .unwrap();
+        let (agent, session) = with_conversation(&mut registry, GENERAL, NODE, ALIAS);
+
+        registry
+            .spaces()
+            .follow_sessions(NODE, &[(session, private)].into())
+            .unwrap();
+
+        let name = scoped(private, ALIAS);
+        assert_eq!(placed(&registry, &agent), (private, format!("{name}-2")));
+        assert_eq!(placed(&registry, &holder.id), (private, name));
+    }
+
+    #[test]
+    fn agents_of_one_name_may_swap_their_spaces() {
+        let (_temp, _, mut registry) = fixture();
+        let private = private_space(&registry);
         let agents =
-            [ALIAS, OTHER_ALIAS].map(|alias| with_conversation(&mut registry, NODE, alias));
-        let reported = BTreeMap::from(agents.map(|(_, session)| (session, private)));
-        let follow = |registry: &AgentRegistry| {
-            let clashes = registry.spaces().follow_sessions(NODE, &reported).unwrap();
-            let homes = agents.map(|(id, _)| registry.home(&id).unwrap());
-            (clashes, homes)
-        };
+            [GENERAL, private].map(|space| with_conversation(&mut registry, space, NODE, ALIAS));
+        let [(_, first), (_, second)] = agents;
 
-        let (clashes, homes) = follow(&registry);
-        assert!(
-            matches!(clashes[..], [SpaceError::AliasConflict { .. }]),
-            "{clashes:?}"
+        registry
+            .spaces()
+            .follow_sessions(NODE, &[(first, private), (second, GENERAL)].into())
+            .unwrap();
+
+        assert_eq!(
+            agents.map(|(id, _)| placed(&registry, &id)),
+            [
+                (private, format!("{}-2", scoped(private, ALIAS))),
+                (GENERAL, ALIAS.to_owned())
+            ]
         );
-        assert_eq!(homes, [GENERAL, private]);
-
-        let taken = scoped(private, ALIAS);
-        registry.retire_alias(&taken, NOW).unwrap();
-        let (clashes, homes) = follow(&registry);
-        assert!(clashes.is_empty(), "{clashes:?}");
-        assert_eq!(homes, [private; 2]);
-        let [(healed, _), _] = agents;
-        assert_eq!(registry.alias_of(&healed).unwrap().unwrap().alias, taken);
     }
 
     #[test]
@@ -1584,7 +1627,7 @@ mod tests {
         let (_temp, _, mut registry) = fixture();
         let private = private_space(&registry);
         let agents = [(NODE, ALIAS), (HUB, OTHER_ALIAS)]
-            .map(|(node, alias)| with_conversation(&mut registry, node, alias));
+            .map(|(node, alias)| with_conversation(&mut registry, GENERAL, node, alias));
         let reported = BTreeMap::from(agents.map(|(_, session)| (session, private)));
 
         registry.spaces().follow_sessions(NODE, &reported).unwrap();
@@ -1598,7 +1641,7 @@ mod tests {
         let (_temp, _, mut registry) = fixture();
         let [deleted, heir] = [ALIAS, OTHER_ALIAS].map(|name| space(&registry, name));
         registry.spaces().delete(deleted, heir, USER).unwrap();
-        let (agent, session) = with_conversation(&mut registry, NODE, ALIAS);
+        let (agent, session) = with_conversation(&mut registry, GENERAL, NODE, ALIAS);
 
         registry
             .spaces()

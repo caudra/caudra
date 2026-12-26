@@ -8,8 +8,8 @@ use test_case::test_case;
 use super::{
     COMPUTER_PATH, HOME_GIB, ID_FIELD, IMAGES_PATH, Linked, NAME, NAME_PLACEHOLDER, RUNNING,
     SELF_NODE, SESSION, STOP_PATH, TEMPLATE_BASE, TEMPLATE_CPUS, TEMPLATE_DISK_GIB,
-    TEMPLATE_MEMORY_MIB, TEMPLATES_PATH, Via, WAIT, agent, computing, hub_call, json_of, listed,
-    of, self_path, space, start_transfer, targets, transfer_result,
+    TEMPLATE_MEMORY_MIB, TEMPLATES_PATH, Via, WAIT, agent, computing, hub_call, hub_space, json_of,
+    listed, of, self_path, space, start_transfer, stored, targets, transfer_result,
 };
 use crate::computers::NODE_MIRRORS;
 use crate::computers::transfers::{MIRRORS, PLAN, UPDATES, detached_there, independent_there};
@@ -292,16 +292,21 @@ fn transfer_detaches_a_mirror_without_losing_versions(unlink: bool) {
     assert_eq!(catalog(&l, true)["current"], 2);
 }
 
-#[test]
-fn transfer_agents_can_mirror_but_not_move_a_template_or_stop_sync() {
+#[test_case(false; "in_general")]
+#[test_case(true; "in_a_space_of_their_own")]
+fn transfer_agents_can_mirror_but_not_move_a_template_or_stop_sync(divided: bool) {
     let (l, _) = computing();
+    let session = match divided {
+        true => stored(&l, hub_space(&l)),
+        false => SESSION.to_owned(),
+    };
+    let session = Some(session.as_str());
     let id = draft(&l);
-    publish(&l, &id);
     let name = format!("{}:{NAME}", l.id);
     let plan = |mode| {
         hub_call(
             &l,
-            Some(SESSION),
+            session,
             AgentRequest::TransferPlan {
                 names: vec![name.clone()],
                 to: SELF_NODE.into(),
@@ -310,13 +315,8 @@ fn transfer_agents_can_mirror_but_not_move_a_template_or_stop_sync() {
             },
         )
     };
-    assert!(plan(TransferMode::Move).is_err());
-    let approved = plan(TransferMode::Copy).unwrap();
-    assert_eq!(approved["mirrors"][0]["template"], id);
-    let ended = hub_call(
-        &l,
-        Some(SESSION),
-        AgentRequest::Transfer {
+    let ended = |approved| {
+        let transfer = AgentRequest::Transfer {
             names: vec![name.clone()],
             to: SELF_NODE.into(),
             mode: TransferMode::Copy,
@@ -324,10 +324,16 @@ fn transfer_agents_can_mirror_but_not_move_a_template_or_stop_sync() {
             plan: approved,
             names_map: Default::default(),
             wait_sec: None,
-        },
-    )
-    .unwrap();
-    assert_eq!(ended["items"][0]["result"]["status"], "copied", "{ended}");
+        };
+        let ended = hub_call(&l, session, transfer).unwrap();
+        ended["items"][0]["result"]["status"].clone()
+    };
+    assert_eq!(ended(plan(TransferMode::Copy).unwrap()), "skipped");
+    publish(&l, &id);
+    assert!(plan(TransferMode::Move).is_err());
+    let approved = plan(TransferMode::Copy).unwrap();
+    assert_eq!(approved["mirrors"][0]["template"], id);
+    assert_eq!(ended(approved), "copied");
     let mirrors = |session, remove| {
         hub_call(
             &l,
@@ -340,7 +346,7 @@ fn transfer_agents_can_mirror_but_not_move_a_template_or_stop_sync() {
     };
     let listed = mirrors(None, None).unwrap();
     assert_eq!(listed["mirrors"][0]["synced"], 1);
-    assert!(mirrors(Some(SESSION), Some(SELF_NODE.into())).is_err());
+    assert!(mirrors(session, Some(SELF_NODE.into())).is_err());
     let stopping = mirrors(None, Some(SELF_NODE.into())).unwrap();
     assert_eq!(stopping["stopping"], SELF_NODE);
     let label = &stopping["labels"][SELF_NODE];

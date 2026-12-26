@@ -934,10 +934,25 @@ fn purge_collection(
     Ok(())
 }
 
-/// Adds the row of shared `collection` as `draft` describes it, refused
-/// when the name is taken or [`MAX_SHARED_COLLECTIONS`] exist. A retired
+/// Puts shared `collection`, which has no row yet, in `space`. A retired
 /// collection of the name comes back with its history and its shares, unless
 /// it belonged to another space than `space`, which gets nothing of it.
+pub(crate) fn place_new(
+    transaction: &Transaction<'_>,
+    collection: &Collection,
+    space: SpaceId,
+    actor: &str,
+) -> Result<(), CollectionStoreError> {
+    let name = collection.as_str();
+    if spaces::home(transaction, ItemKind::Memory, name)? != space {
+        purge_collection(transaction, collection)?;
+        spaces::place(transaction, ItemKind::Memory, name, space, actor)?;
+    }
+    Ok(())
+}
+
+/// Adds the row of shared `collection` as `draft` describes it in `space`,
+/// refused when the name is taken or [`MAX_SHARED_COLLECTIONS`] exist.
 fn insert_created(
     transaction: &Transaction<'_>,
     collection: &Collection,
@@ -960,11 +975,7 @@ fn insert_created(
     if shared >= MAX_SHARED_COLLECTIONS {
         return Err(CollectionStoreError::CapReached);
     }
-    let name = collection.as_str();
-    if spaces::home(transaction, ItemKind::Memory, name)? != space {
-        purge_collection(transaction, collection)?;
-        spaces::place(transaction, ItemKind::Memory, name, space, SPACE_ACTOR)?;
-    }
+    place_new(transaction, collection, space, SPACE_ACTOR)?;
     transaction.query_row_and_then(
         &format!(
             "INSERT INTO memory_collections (scope, kind, description, belongs, excludes, \
@@ -1148,7 +1159,7 @@ pub(crate) fn backfill(connection: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
-fn read_row(
+pub(crate) fn read_row(
     connection: &Connection,
     scope: &str,
 ) -> Result<Option<CollectionMeta>, CollectionStoreError> {

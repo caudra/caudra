@@ -57,7 +57,6 @@ use caudra_browser::wire::{
 };
 use caudra_browser::{BrowserError, NAVIGATED};
 use caudra_config::browser::FilterList;
-use caudra_config::limits::Refusal;
 use caudra_config::spaces::CallerSpace;
 use caudra_storage::id::SpaceId;
 #[cfg(unix)]
@@ -105,7 +104,7 @@ use super::{
 #[cfg(unix)]
 use super::{NODE_UNREACHABLE, RUN_BY_NODE};
 use crate::acp_socket::TICKET_PROTOCOL_PREFIX;
-use crate::auth::{Principal, SocketScope};
+use crate::auth::{Principal, SocketScope, UNKNOWN_SPACE};
 use crate::instance::{RECORD_MODE, record_path};
 use crate::node::{NodeChanges, SELF_FRAME_PREFIX, SELF_PREFIX};
 use crate::projects::{PROJECT_PATH, PROJECTS_PATH};
@@ -823,7 +822,7 @@ fn an_agent_call_from_an_unknown_space_is_refused() {
 
     let answered = fixture.agent(&call);
 
-    assert_eq!(answered, AgentReply::Error(Refusal::Gone.to_string()));
+    assert_eq!(answered, AgentReply::Error(UNKNOWN_SPACE.to_owned()));
 }
 
 #[test]

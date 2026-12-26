@@ -45,6 +45,7 @@ import {
   openShellOf,
   sessionNode,
   sessionWritable,
+  spacesRefusal,
   useApp,
   type Reach,
 } from "@/store"
@@ -345,12 +346,12 @@ export function ChatPane({ sessionId }: { sessionId: string }) {
   const connection = useApp((state) => chatConnectionOf(state, sessionOn(node, sessionId)))
   const ended = useApp((state) => linkEndedText(state, sessionOn(node, sessionId)))
   const reach = useApp((state) => machineOf(state, node, sessionId)?.reach ?? "online")
-  const notice = MACHINE_NOTICES[reach]
+  const notice = useApp((state) => (reach === "blocked" ? spacesRefusal(state, node) : MACHINE_NOTICES[reach]))
   const reconnectNode = useApp((state) => state.reconnectNode)
   return (
     <div className="flex min-h-0 flex-1 flex-col">
       <div className="px-4 pt-2 empty:hidden">
-        {notice !== undefined ? (
+        {notice ? (
           <Notice tone={reach === "revoked" ? "warning" : "info"} role="status" data-testid="machine-notice" data-reach={reach}>
             {notice}
           </Notice>

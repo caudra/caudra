@@ -54,6 +54,7 @@ A `node` event updates `GET /api/nodes` results without polling whenever a node 
 | `instances` | Process metadata and policies per instance, as in `GET /api/nodes` |
 | `management` | `"managing"`, `"operational"`, or `"opted_out"` once the server holds the node |
 | `"incompatible": true` | The last link attempt used an incompatible link protocol version. |
+| `spaces` | How the node follows the hub's spaces, as in [`GET /api/nodes`](/docs/serve/node-api/#list-nodes). Omitted while spaces are not in use. |
 
 ## Node lists
 

@@ -3,6 +3,7 @@
 //! them with, and `/api/messaging/status`, the setup check as the hub sees
 //! it. Refusals answer `{"reason"}` as the mail endpoints do.
 
+use std::path::Path as FilePath;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,7 +21,8 @@ use caudra_storage::agents::{
     Lifecycle, NewAgent, Resolution, Revision,
 };
 use caudra_storage::id::{AgentId, Node, PeerName, SpaceId, canonical_id, canonical_slug};
-use caudra_storage::sessions::{PermissionMode, StoredInboundPolicy, StoredMode};
+use caudra_storage::project_registry::ProjectRegistryError;
+use caudra_storage::sessions::{PermissionMode, SessionDatabase, StoredInboundPolicy, StoredMode};
 use caudra_storage::spaces::{GENERAL, SpaceError, scoped, split_scoped};
 use http::{Method, StatusCode};
 use serde::de::DeserializeOwned;
@@ -217,11 +219,10 @@ async fn create(
     if !pinnable {
         return Err(MailError::bad(UNKNOWN_NODE));
     }
+    let (state, cwd) = (mail.state.clone(), definition.cwd.clone());
     let space = match request.space {
         Some(space) => space,
         None if node == hub => {
-            let state = mail.state.clone();
-            let cwd = definition.cwd.clone();
             tokio::task::spawn_blocking(move || spaces::enter(&state, None, None, cwd.as_ref()))
                 .await
                 .map_err(MailError::internal)?
@@ -229,7 +230,13 @@ async fn create(
                 .shown()
                 .space()
         }
-        None => GENERAL,
+        None => {
+            let node = node.clone();
+            tokio::task::spawn_blocking(move || space_on(&state, &node, cwd.as_ref()))
+                .await
+                .map_err(MailError::internal)?
+                .map_err(MailError::internal)?
+        }
     };
     let agent = NewAgent {
         id: AgentId::generate(),
@@ -250,6 +257,20 @@ async fn create(
     })
     .await?;
     Ok((StatusCode::CREATED, Json(view)))
+}
+
+/// The space of the project that the folder `cwd` is in on the linked machine
+/// `node`, or General when the machine told the hub of none. Blocks.
+fn space_on(state: &StateDir, node: &str, cwd: &FilePath) -> Result<SpaceId, ProjectRegistryError> {
+    let database = SessionDatabase::open_state(state)?;
+    let registry = database.project_registry();
+    let around = registry
+        .node_bindings(Some(node))?
+        .into_iter()
+        .filter(|folder| cwd.starts_with(&folder.display_path))
+        .filter_map(|folder| Some((folder.display_path.len(), folder.decision.project?)))
+        .max_by_key(|(length, _)| *length);
+    around.map_or(Ok(GENERAL), |(_, project)| registry.home(project))
 }
 
 async fn edit(
@@ -570,4 +591,64 @@ pub fn reclaim_alias(
         &at(RECLAIM_PATH, new),
         Some(request),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use caudra_storage::project_registry::{
+        BindingState, DecidedBy, Decision, NodeBinding, ProjectKind,
+    };
+    use caudra_storage::spaces::limits::Limits;
+    use caudra_storage::spaces::{ALL_SPACES, ItemKind, NewSpace};
+    use test_case::test_case;
+
+    use super::*;
+    use crate::test_server::private_dir;
+
+    const ACTOR: &str = "test";
+    const SPACE: &str = "Release";
+    const NODE: &str = "studio";
+    const OUTER: &str = "/work";
+    const INNER: &str = "/work/app";
+
+    /// The registry lists the folders by their IDs, so either may come last.
+    #[test_case([OUTER, INNER]; "listed_last")]
+    #[test_case([INNER, OUTER]; "listed_first")]
+    fn an_agent_works_in_the_space_of_the_nearest_project(folders: [&str; 2]) {
+        let directory = private_dir();
+        let state = StateDir::from_path(directory.path().to_owned());
+        let database = SessionDatabase::open_state(&state).unwrap();
+        let space = NewSpace {
+            name: SPACE.into(),
+            parent: ALL_SPACES,
+            limits: Limits::default(),
+            default_mode: None,
+        };
+        let space = database.spaces().create(space, ACTOR).unwrap().id;
+        let registry = database.project_registry();
+        for (id, folder) in folders.into_iter().enumerate() {
+            let project = registry.create(folder, ProjectKind::Git, NODE, true);
+            let project = project.unwrap().id;
+            let bound = NodeBinding {
+                node: NODE.into(),
+                local_id: id.to_string(),
+                decision: Decision {
+                    state: BindingState::Bound,
+                    project: Some(project),
+                    decided_by: Some(DecidedBy::Operator),
+                    candidates: Vec::new(),
+                },
+                display_path: folder.into(),
+                updated_ms: 0,
+            };
+            registry.upsert_node_binding(&bound).unwrap();
+            if folder == INNER {
+                (database.spaces())
+                    .set_home(ItemKind::Project, &project.to_string(), space, ACTOR)
+                    .unwrap();
+            }
+        }
+
+        assert_eq!(space_on(&state, NODE, FilePath::new(INNER)).unwrap(), space);
+    }
 }

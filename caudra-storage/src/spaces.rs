@@ -60,6 +60,8 @@ pub const MAX_NAME_CHARS: usize = 64;
 pub const THIS_NODE: &str = "";
 /// Who changed what a hub decided, in the history of a machine it manages.
 pub const HUB_ACTOR: &str = "hub";
+/// Who placed the copy that a transfer made, see [`Spaces::hand_on`].
+const TRANSFER_ACTOR: &str = "transfer";
 const ID_FIELD: &str = "spaces.id";
 const LIMITS_FIELD: &str = "spaces.limits";
 /// Limits kept outside the tree: the field, how to read each with the two
@@ -1041,13 +1043,19 @@ impl Spaces<'_> {
             self.check_edit(None)?;
             let tree = tree(connection)?;
             let space = tree.get(id).ok_or(SpaceError::NotFound(id))?;
-            self.remove(space.clone(), into, actor)
+            self.remove(space.clone(), into, actor, NameClash::Refuse)
         })
     }
 
     /// Deletes `space`, also on a machine that a hub manages. The history
     /// keeps the space as it is given here.
-    fn remove(&self, space: Space, into: SpaceId, actor: &str) -> Result<(), SpaceError> {
+    fn remove(
+        &self,
+        space: Space,
+        into: SpaceId,
+        actor: &str,
+        clash: NameClash,
+    ) -> Result<(), SpaceError> {
         self.write(|connection| {
             let tree = tree(connection)?;
             let id = space.id;
@@ -1070,7 +1078,7 @@ impl Spaces<'_> {
                 .query_map([scoped(id, "*")], |row| row.get::<_, String>(0))?
                 .collect::<Result<Vec<_>, _>>()?;
             for agent in aliases {
-                move_alias(connection, &agent, into, actor)?;
+                move_alias(connection, &agent, into, clash)?;
             }
             // An inner space of the same name may take its place.
             connection.execute(
@@ -1107,10 +1115,11 @@ impl Spaces<'_> {
                     &key,
                     into,
                     actor,
+                    clash,
                 )?;
             }
             for key in named_keys(connection, None, GROUP_TABLES, id)? {
-                move_named(connection, None, GROUP_TABLES, &key, into, actor)?;
+                move_named(connection, None, GROUP_TABLES, &key, into, actor, clash)?;
             }
             let named = tree
                 .items
@@ -1170,7 +1179,7 @@ impl Spaces<'_> {
             if has_conversation(connection, &agent)? {
                 return Err(SpaceError::Bound);
             }
-            move_agent(connection, &agent, into, actor)
+            move_agent(connection, &agent, into, actor, NameClash::Refuse)
         })
     }
 
@@ -1192,7 +1201,8 @@ impl Spaces<'_> {
                 ItemKind::Secret => &[],
                 _ => return Err(SpaceError::Named(kind)),
             };
-            move_named(connection, Some(kind), tables, key, into, actor)
+            let clash = NameClash::Refuse;
+            move_named(connection, Some(kind), tables, key, into, actor, clash)
         })
     }
 
@@ -1303,12 +1313,17 @@ impl Spaces<'_> {
     }
 
     /// Moves saved sessions to `space` and returns how many were elsewhere.
+    /// What a hub decided about its machine is never refused.
     pub fn move_sessions(
         &self,
         sessions: &[SessionId],
         space: SpaceId,
         actor: &str,
     ) -> Result<usize, SpaceError> {
+        let clash = match actor {
+            HUB_ACTOR => NameClash::Number,
+            _ => NameClash::Refuse,
+        };
         self.write(|connection| {
             check_holder(connection, space)?;
             let mut assign = connection.prepare_cached(
@@ -1328,8 +1343,8 @@ impl Spaces<'_> {
                     for agent in agents {
                         let (agent, persistent) = agent?;
                         match persistent {
-                            true => move_agent(connection, &agent, space, actor)?,
-                            false => move_alias(connection, &agent, space, actor)?,
+                            true => move_agent(connection, &agent, space, actor, clash)?,
+                            false => move_alias(connection, &agent, space, clash)?,
                         }
                     }
                     moved.entry(before).or_default().push(*session);
@@ -1403,15 +1418,14 @@ impl Spaces<'_> {
     }
 
     /// Moves each agent pinned to the machine `node` to the space that its
-    /// conversation has there by `spaces`, and answers why an agent stayed: its
-    /// name is used where its conversation is.
+    /// conversation has there by `spaces`.
     pub fn follow_sessions(
         &self,
         node: &str,
         spaces: &BTreeMap<SessionId, SpaceId>,
-    ) -> Result<Vec<SpaceError>, SpaceError> {
+    ) -> Result<(), SpaceError> {
         if spaces.is_empty() {
-            return Ok(Vec::new());
+            return Ok(());
         }
         self.write(|connection| {
             let tree = tree(connection)?;
@@ -1422,23 +1436,17 @@ impl Spaces<'_> {
                  WHERE node = ?1 AND persistent AND lifecycle != 'retired'",
             )?;
             let mut rows = pinned.query([node])?;
-            let mut clashes = Vec::new();
             while let Some(row) = rows.next()? {
                 let ConversationBinding { agent, session, .. } = conversation_row(row)?;
                 let agent = agent.to_string();
-                let Some(space) = spaces
-                    .get(&session)
-                    .and_then(|space| holders.get(space))
-                    .filter(|space| tree.home(ItemKind::Agent, &agent) != **space)
-                else {
-                    continue;
-                };
-                match move_agent(connection, &agent, *space, node) {
-                    Err(clash @ SpaceError::AliasConflict { .. }) => clashes.push(clash),
-                    moved => moved?,
+                let space = spaces.get(&session).and_then(|space| holders.get(space));
+                if let Some(space) = space
+                    && tree.home(ItemKind::Agent, &agent) != *space
+                {
+                    move_agent(connection, &agent, *space, node, NameClash::Number)?;
                 }
             }
-            Ok(clashes)
+            Ok(())
         })
     }
 
@@ -1737,7 +1745,7 @@ impl Spaces<'_> {
                 put(connection, before.cloned(), after.clone(), HUB_ACTOR)?;
             }
             for (space, into) in removed {
-                self.remove(space.clone(), into, HUB_ACTOR)?;
+                self.remove(space.clone(), into, HUB_ACTOR, NameClash::Number)?;
             }
             take_items(connection, hub, sent)
         })
@@ -1809,6 +1817,47 @@ impl Spaces<'_> {
         })
     }
 
+    /// Gives `copy`, which a transfer made of `source`, the home that `source`
+    /// has here now, and its shares too when it `moved`. This happens once, so
+    /// that a repeat undoes no change made since. A source that nobody placed
+    /// here tells nothing, and the copy stays where its own machine put it.
+    pub fn hand_on(
+        &self,
+        kind: ItemKind,
+        source: &str,
+        copy: &str,
+        moved: bool,
+    ) -> Result<(), SpaceError> {
+        self.write(|connection| {
+            let mut changed = connection.prepare_cached(
+                "SELECT 1 FROM space_revisions
+                 WHERE change ->> '$.on' = 'item' AND change ->> '$.kind' = ?1
+                     AND change ->> '$.item' = ?2 AND actor = coalesce(?3, actor)",
+            )?;
+            let placed = changed.exists(params![kind.as_str(), source, None::<&str>])?;
+            let handed_on = changed.exists(params![kind.as_str(), copy, TRANSFER_ACTOR])?;
+            if !placed || handed_on {
+                return Ok(());
+            }
+            let mut rows = item_rows(connection, kind, source)?;
+            rows.retain(|held| moved || held.access == Access::Home);
+            for held in &mut rows {
+                copy.clone_into(&mut held.item);
+            }
+            let before = item_rows(connection, kind, copy)?;
+            let home = home_in(&rows);
+            Ok(replace_item(
+                connection,
+                kind,
+                copy,
+                home,
+                TRANSFER_ACTOR,
+                before,
+                rows,
+            )?)
+        })
+    }
+
     /// What was spent since the UTC day `from_day`, without what `peer` said
     /// itself, for [`Self::take_spend`] there.
     pub fn spent_for(&self, peer: &str, from_day: u64) -> Result<Vec<DaySpend>, SpaceError> {
@@ -1863,26 +1912,35 @@ impl Spaces<'_> {
     }
 }
 
+/// What becomes of a thing whose name is used where it moves to.
+#[derive(Clone, Copy, PartialEq)]
+enum NameClash {
+    /// It stays, and so does all that moves along with it.
+    Refuse,
+    /// It gets a number there.
+    Number,
+}
+
 /// Moves the persistent `agent` to `into` with its name, or neither.
 fn move_agent(
     connection: &Connection,
     agent: &str,
     into: SpaceId,
     actor: &str,
+    clash: NameClash,
 ) -> Result<(), SpaceError> {
-    move_alias(connection, agent, into, actor)?;
+    move_alias(connection, agent, into, clash)?;
     place(connection, ItemKind::Agent, agent, into, actor)
 }
 
 /// Moves the name of `agent` to `into`. When the name is used there, that of
-/// a session or of a retired agent steps aside. Two persistent agents of one
-/// name refuse a move by the user, and in a tree from the hub the moved one
-/// steps aside.
+/// a session or of a retired agent steps aside. Between two persistent agents
+/// `clash` decides.
 fn move_alias(
     connection: &Connection,
     agent: &str,
     into: SpaceId,
-    actor: &str,
+    clash: NameClash,
 ) -> Result<(), SpaceError> {
     let binding = connection
         .prepare_cached(
@@ -1923,7 +1981,7 @@ fn move_alias(
             )?;
             target
         }
-        Some(true) if persistent && actor != HUB_ACTOR => {
+        Some(true) if persistent && clash == NameClash::Refuse => {
             let tree = tree(connection)?;
             let [first, second] =
                 [from, into].map(|space| format!("{}{PATH_SEPARATOR}{alias}", tree.path(space)));
@@ -2015,8 +2073,8 @@ fn is_taken(
     Ok(false)
 }
 
-/// Moves what is named `key` to `into`. A name already used there refuses a
-/// move by the user, and steps aside in a tree from the hub.
+/// Moves what is named `key` to `into`, where `clash` decides about a name
+/// that is used already.
 fn move_named(
     connection: &Connection,
     kind: Option<ItemKind>,
@@ -2024,6 +2082,7 @@ fn move_named(
     key: &str,
     into: SpaceId,
     actor: &str,
+    clash: NameClash,
 ) -> Result<(), SpaceError> {
     let (from, name) = split_scoped(key);
     if from == into {
@@ -2032,7 +2091,7 @@ fn move_named(
     let taken = |target: &str| is_taken(connection, kind, tables, key, target);
     let mut target = scoped(into, name);
     if taken(&target)? {
-        if actor != HUB_ACTOR {
+        if clash == NameClash::Refuse {
             return Err(SpaceError::Taken(name.into()));
         }
         let max_bytes = match kind {
@@ -2344,10 +2403,23 @@ fn rehome(rows: &mut BTreeMap<SpaceId, Access>, space: SpaceId) {
     }
 }
 
+/// Whether `agent` ever held the conversation it is bound to, or this machine
+/// stores it. A hub binds one before it asks a machine, which may refuse it.
 fn has_conversation(connection: &Connection, agent: &str) -> Result<bool, SessionError> {
-    Ok(connection
-        .prepare_cached("SELECT 1 FROM agent_conversations WHERE agent_id = ?1")?
-        .exists([agent])?)
+    let mut bound = connection.prepare_cached(
+        "SELECT agent_id, session_id, generation, bound_ms, holder_session IS session_id
+         FROM agent_conversations JOIN agents USING(agent_id) WHERE agent_id = ?1",
+    )?;
+    let mut rows = bound.query([agent])?;
+    let Some(row) = rows.next()? else {
+        return Ok(false);
+    };
+    let held: bool = row.get(4)?;
+    let session = conversation_row(row)?.session;
+    Ok(held
+        || connection
+            .prepare_cached("SELECT 1 FROM sessions WHERE id = ?1")?
+            .exists([session.as_bytes().as_slice()])?)
 }
 
 /// Rewrites whom `item` belongs to and is shared with, recording the change
@@ -2375,6 +2447,20 @@ fn change_item(
     if before == after {
         return Ok(());
     }
+    replace_item(connection, kind, item, space, actor, before, after)
+}
+
+/// Puts the rows `after` of `item` in place of `before`, and records it also
+/// when both are the same.
+fn replace_item(
+    connection: &Connection,
+    kind: ItemKind,
+    item: &str,
+    space: SpaceId,
+    actor: &str,
+    before: Vec<SpaceItem>,
+    after: Vec<SpaceItem>,
+) -> Result<(), SessionError> {
     connection.execute(DELETE_ITEM, params![kind.as_str(), item])?;
     let mut insert = connection.prepare_cached(
         "INSERT INTO space_items (kind, item, space, access) VALUES (?1, ?2, ?3, ?4)",
@@ -4090,6 +4176,81 @@ mod tests {
             [COMPUTER, OWN_COMPUTER].map(|computer| tree.home(ItemKind::Computer, computer)),
             [caudra, GENERAL]
         );
+    }
+
+    #[test_case(true, Some(Access::Use); "moved")]
+    #[test_case(false, None; "copied")]
+    fn a_transfer_hands_on_the_home_and_a_move_the_shares_too(moved: bool, shared: Option<Access>) {
+        let (_directory, hub) = database();
+        let [caudra, client] = ["Caudra", "Client"].map(|name| space(&hub, name, ALL_SPACES));
+        let spaces = hub.spaces();
+        spaces
+            .set_home(ItemKind::Computer, COMPUTER, caudra, ACTOR)
+            .unwrap();
+        spaces
+            .share(
+                ItemKind::Computer,
+                COMPUTER,
+                client,
+                Some(Access::Use),
+                ACTOR,
+            )
+            .unwrap();
+
+        spaces
+            .hand_on(ItemKind::Computer, COMPUTER, OWN_COMPUTER, moved)
+            .unwrap();
+
+        let tree = spaces.tree().unwrap();
+        let access = |computer| tree.access(client, ItemKind::Computer, computer);
+        assert_eq!(tree.home(ItemKind::Computer, OWN_COMPUTER), caudra);
+        assert_eq!(access(OWN_COMPUTER), shared);
+        assert_eq!(access(COMPUTER), Some(Access::Use));
+    }
+
+    /// The machine reported the home of the copy already, so the first time changes nothing.
+    #[test]
+    fn a_home_is_handed_on_once() {
+        let (_directory, hub) = database();
+        let [caudra, client] = ["Caudra", "Client"].map(|name| space(&hub, name, ALL_SPACES));
+        let spaces = hub.spaces();
+        let place = |computer, space| {
+            spaces
+                .set_home(ItemKind::Computer, computer, space, ACTOR)
+                .unwrap();
+        };
+        let hand_on = || {
+            spaces
+                .hand_on(ItemKind::Computer, COMPUTER, OWN_COMPUTER, true)
+                .unwrap();
+        };
+        place(COMPUTER, caudra);
+        place(OWN_COMPUTER, caudra);
+        hand_on();
+        place(OWN_COMPUTER, client);
+
+        hand_on();
+
+        let tree = spaces.tree().unwrap();
+        assert_eq!(tree.home(ItemKind::Computer, OWN_COMPUTER), client);
+    }
+
+    #[test]
+    fn a_source_that_nobody_placed_hands_nothing_on() {
+        let (_directory, hub) = database();
+        let caudra = space(&hub, "Caudra", ALL_SPACES);
+        let spaces = hub.spaces();
+        let homes = [(OWN_COMPUTER.to_owned(), caudra)].into();
+        spaces
+            .take_homes(ItemKind::Computer, &homes, MACHINE)
+            .unwrap();
+
+        spaces
+            .hand_on(ItemKind::Computer, COMPUTER, OWN_COMPUTER, true)
+            .unwrap();
+
+        let tree = spaces.tree().unwrap();
+        assert_eq!(tree.home(ItemKind::Computer, OWN_COMPUTER), caudra);
     }
 
     #[test]

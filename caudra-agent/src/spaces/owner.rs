@@ -191,6 +191,9 @@ pub struct Written {
     pub warnings: Vec<String>,
     /// The open sessions of this machine that stop or lose something.
     pub affected: Vec<Affected>,
+    /// Whether spaces are in use from this change on.
+    #[serde(skip)]
+    pub first_use: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -424,6 +427,7 @@ impl<'a> Editor<'a> {
             removed,
             warnings: new_warnings(space, &before, &after),
             affected: self.affected(&standing, &self.standing(spaces, &after)?)?,
+            first_use: after.is_used() && !before.is_used(),
         };
         Ok(Box::new((written, before)))
     }

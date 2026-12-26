@@ -4,6 +4,7 @@
 //! sessions and projects.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -15,51 +16,59 @@ use caudra_agent::projects::sync::{
     NodeProjects, PROJECTS_SYNC_VERSION, ProjectsFrame, SpacesReport, TreeRefusal, read_frame,
     tell_changed, write_frame,
 };
+use caudra_config::config_file::CONFIG_FILE;
 use caudra_config::limits::{ModelUse, Refusal};
 use caudra_config::spaces::{Price, SpaceContext};
 use caudra_link::control::{Hello, Message, Policy, SPACES_FEATURE};
 use caudra_link::identity::random_id;
-use caudra_link::{Channel, ChannelKind, CloseCode, Management, OpenHeader};
+use caudra_link::{Channel, ChannelKind, CloseCode, Link, Management, OpenHeader};
 use caudra_storage::StateDir;
 use caudra_storage::hub_managed::hub_managed_dir;
 use caudra_storage::id::{SessionId, SessionRef, SpaceId};
 use caudra_storage::project_identity::ProjectId;
 use caudra_storage::project_registry::{LOCAL_NODE, ProjectKind};
 use caudra_storage::secrets::{list_remembered_secrets, save_remembered_secret};
-use caudra_storage::sessions::{Session, SessionDatabase};
+use caudra_storage::sessions::{SESSIONS_DB_FILE, Session, SessionDatabase};
 use caudra_storage::spaces::limits::{Budget, BudgetPeriod, Limits};
 use caudra_storage::spaces::{
-    ALL_SPACES, GENERAL, ItemKind, NewSpace, SpaceError, SpaceSpend, SpaceTree, scoped,
+    ALL_SPACES, GENERAL, HubTree, ItemKind, NewSpace, SpaceError, SpaceSpend, SpaceTree, scoped,
 };
 use futures_lite::io::{AsyncBufRead, AsyncReadExt, AsyncWriteExt, BufReader, empty, sink};
+use http::header::IF_MATCH;
+use http::{Method, StatusCode};
+use rusqlite::Connection;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use test_case::{test_case, test_matrix};
-use tokio::sync::oneshot;
+use tokio::sync::oneshot::{self, error::TryRecvError};
 use tokio::time;
+use tracing::subscriber;
 
 use super::hub_provider_accounts::{manage, managed, tell_management};
 use super::memory::bare_link;
 use super::native::Echo;
+use super::projects::bound_folder;
 use super::relay::{Paired, Process, ended, hub_hosting};
 use super::{
     CWD, ID_FIELD, INITIALIZE, Linked, MODEL, NEVER_FETCHED, NODE_FIELD, NODES_EVENT, ONLINE_FIELD,
     POLL, PROBED_PATH, PROTOCOL_VERSION, Probe, Rig, SAVED_FIELD, Showing, StatusStream,
     StoredMessage, TREE_FIELD, TestNode, WAIT, eventually, link_hub, now_ms,
 };
+use crate::Access;
 use crate::acp_socket::SOCKET_LIMITS;
 use crate::events::PROJECTS_EVENT;
 use crate::incognito::INCOGNITO_TICKET_PATH;
 use crate::link::dial::LinkStore;
 use crate::link::linked::{ID_PARAMETER, NODE_REFUSED};
-use crate::link::mail::mail_only_policy;
 use crate::link::projects::keep_projects;
-use crate::link::{LinkHub, Selection, SpacesView};
+use crate::link::spaces::UNREAD;
+use crate::link::{HubSpaces, LinkHub, Selection, SpacesView};
 use crate::manage::library::mirror::MirrorLock;
 use crate::node::{AcpClient, Node, NodeLookup};
 use crate::projects::PROJECTS_PATH;
+use crate::spaces::SPACES_PATH;
 use crate::take_over::TAKE_OVER_PATH;
-use crate::test_server::private_dir;
+use crate::test_server::{TestServer, private_dir};
 
 pub(super) const ACTOR: &str = "test";
 const NAME: &str = "Caudra";
@@ -72,7 +81,7 @@ const EFFORT: &str = "low";
 const SESSION_FIELD: &str = "session";
 const SPACE_FIELD: &str = "space";
 const NEVER_RELEASED: &str = "the machine never ended what its former hub decided";
-const NEVER_APPLIED: &str = "the machine never applied what its hub decided";
+pub(super) const NEVER_APPLIED: &str = "the machine never applied what its hub decided";
 pub(super) const NEVER_SYNCED: &str = "the machine's project never reached its hub";
 const NEVER_COUNTED: &str = "a hub and its machines never agreed on what was spent";
 const NEVER_TOLD: &str = "the other side of the projects channel fell silent";
@@ -88,6 +97,9 @@ const MACHINE: &str = "studio";
 const RENAMED: &str = "attic";
 const REVISION: u64 = 3;
 const PIPE_BYTES: usize = 1024;
+const LOG: &str = "log";
+const REVISIONS_TABLE: &str = "space_revisions";
+const HIDDEN_TABLE: &str = "hidden_space_revisions";
 const SAID: &[u8] = b"a prompt";
 const WAITING: &str = "studio has not applied your spaces and limits yet. Try again in a moment.";
 const TOO_OLD: Unfit = Unfit {
@@ -121,6 +133,19 @@ pub(super) fn database(state: &Path) -> SessionDatabase {
 
 fn hub_database(rig: &Rig) -> SessionDatabase {
     database(rig.hub.state_dir.persistent_path())
+}
+
+/// Keeps the spaces in `state` from being read, or lets them be read again at
+/// the revision they had.
+pub(super) fn hide_spaces(state: &StateDir, hidden: bool) {
+    let (from, to) = if hidden {
+        (REVISIONS_TABLE, HIDDEN_TABLE)
+    } else {
+        (HIDDEN_TABLE, REVISIONS_TABLE)
+    };
+    let database = Connection::open(state.persistent_path().join(SESSIONS_DB_FILE)).unwrap();
+    let rename = format!("ALTER TABLE {from} RENAME TO {to}");
+    database.execute(&rename, []).unwrap();
 }
 
 fn tree(node: &TestNode) -> SpaceTree {
@@ -166,8 +191,9 @@ fn spent(database: &SessionDatabase, space: SpaceId) -> u64 {
     spaces.spend(&within, 0..u32::MAX.into()).unwrap().tokens
 }
 
-pub(super) fn knows_spaces(hello: &mut Hello) {
-    hello.features.insert(SPACES_FEATURE.to_owned());
+/// What a version says that predates spaces.
+pub(super) fn knows_no_spaces(hello: &mut Hello) {
+    hello.features.remove(SPACES_FEATURE);
 }
 
 /// What [`MACHINE`] says of itself, whose version knows spaces when `known`
@@ -181,9 +207,8 @@ fn machine_says(known: bool, managed: bool) -> impl FnOnce(&mut Hello) {
             paused: false,
             ..Policy::default()
         };
-        hello.features.remove(SPACES_FEATURE);
-        if known {
-            knows_spaces(hello);
+        if !known {
+            knows_no_spaces(hello);
         }
         if managed {
             hello.management = Management::Managing;
@@ -192,21 +217,14 @@ fn machine_says(known: bool, managed: bool) -> impl FnOnce(&mut Hello) {
     }
 }
 
-/// A hub and a machine it manages, where `hub_says` and `machine_says` change
-/// what each says of itself.
-fn managed_saying(hub_says: fn(&mut Hello), machine_says: fn(&mut Hello)) -> Linked {
-    let rig = Rig::start();
-    rig.hub.server.links().unwrap().say(hub_says);
-    let node = TestNode::local(Arc::default())
-        .with_store()
-        .saying(machine_says);
-    let linked = Linked::around(rig, node);
-    manage(&linked.rig, &linked.node, &linked.open);
-    linked
+/// A hub and a machine it manages.
+fn following() -> Linked {
+    managed(TestNode::local(Arc::default()).with_store())
 }
 
-/// Gives `node` the spaces of the hub `rig` drives, which manages it. The lock
-/// waits for a settle that still saw no hub manage the node.
+/// Gives `node` the spaces of the hub `rig` drives, which manages it, where the
+/// node does not take them by itself. The lock waits for a settle that still saw
+/// no hub manage the node.
 fn install(rig: &Rig, node: &TestNode) -> Result<(), SpaceError> {
     let _held = MirrorLock::take(&hub_managed_dir(node.root())).unwrap();
     let (hub, _) = node.trust.managing_hub(now_ms()).unwrap().unwrap();
@@ -218,7 +236,7 @@ fn install(rig: &Rig, node: &TestNode) -> Result<(), SpaceError> {
 /// A machine with the spaces of the hub that manages it: General, which has
 /// limits, and another one.
 fn with_spaces() -> (Linked, SpaceId) {
-    let linked = managed(TestNode::local(Arc::default()).with_store());
+    let linked = following();
     let hub = hub_database(&linked.rig);
     let space = space(&hub, NAME, ALL_SPACES, Limits::default());
     hub.spaces()
@@ -226,7 +244,10 @@ fn with_spaces() -> (Linked, SpaceId) {
             general.limits.effort = Some(EFFORT.into());
         })
         .unwrap();
-    install(&linked.rig, &linked.node).unwrap();
+    eventually(NEVER_APPLIED, || {
+        let tree = tree(&linked.node);
+        tree.get(GENERAL).unwrap().limits.effort.is_some()
+    });
     (linked, space)
 }
 
@@ -281,8 +302,7 @@ fn the_same_hub_takes_over_again_and_another_is_refused() {
     until_released(node);
 
     manage(rig, node, open);
-    install(rig, node).unwrap();
-    assert!(!tree(node).get(space).unwrap().paused);
+    eventually(NEVER_APPLIED, || !tree(node).get(space).unwrap().paused);
 
     let other = Rig::start();
     let other_open = node.pair(&other.invite()).unwrap();
@@ -301,17 +321,84 @@ pub(super) fn project(database: &SessionDatabase) -> ProjectId {
         .id
 }
 
-/// What the next `count` frames on `channel` are.
-async fn told(channel: &mut Channel, count: usize) -> Vec<String> {
-    let mut kinds = Vec::new();
+/// The next `count` frames on `channel`.
+async fn heard(channel: &mut Channel, count: usize) -> Vec<Value> {
+    let mut frames = Vec::new();
     for _ in 0..count {
         let frame = time::timeout(WAIT, read_frame(channel))
             .await
             .expect(NEVER_TOLD);
-        let frame = serde_json::to_value(frame.unwrap()).unwrap();
-        kinds.push(frame["type"].as_str().unwrap().to_owned());
+        frames.push(serde_json::to_value(frame.unwrap()).unwrap());
     }
-    kinds
+    frames
+}
+
+/// What the next `count` frames on `channel` are.
+async fn told(channel: &mut Channel, count: usize) -> Vec<String> {
+    let frames = heard(channel, count).await;
+    let kinds = frames.iter().map(|frame| frame["type"].as_str().unwrap());
+    kinds.map(str::to_owned).collect()
+}
+
+/// A machine that keeps its projects in step with a hub the test speaks for:
+/// the hub's end of their link, the hub's id and the machine's state.
+async fn keeping_projects() -> (Link, String, TempDir) {
+    let (hub, machine, state) = bare_link(|_| {}).await;
+    let root = state.path().canonicalize().unwrap();
+    let store = Arc::new(LinkStore::open(&root).unwrap());
+    let id = store.pins().unwrap().pop().unwrap().id;
+    assert!(store.set_management(&id, Management::Managing).unwrap());
+    let manager = id.clone();
+    tokio::spawn(async move { keep_projects(&machine, &store, &manager).await });
+    (hub, id, state)
+}
+
+/// The projects channel that a machine opens on `link`, whose hub welcomes it
+/// and sends `tree`.
+async fn welcomed(link: &Link, tree: HubTree) -> Channel {
+    let opened = time::timeout(WAIT, link.accept()).await.expect(NEVER_TOLD);
+    let mut channel = opened.unwrap().1.accept().await.unwrap();
+    let welcome = ProjectsFrame::Welcome {
+        v: PROJECTS_SYNC_VERSION,
+    };
+    for frame in [welcome, ProjectsFrame::Spaces(tree)] {
+        write_frame(&mut channel, &frame).await.unwrap();
+    }
+    channel
+}
+
+/// Adds a space to the hub `id` that `machine` has too, and answers what the
+/// hub sends of its spaces.
+fn space_of_hub(id: &str, machine: &SessionDatabase) -> (SpaceId, HubTree) {
+    let directory = private_dir();
+    let hub = database(directory.path());
+    let space = space(&hub, NAME, ALL_SPACES, Limits::default());
+    let tree = hub.spaces().tree_for(MACHINE).unwrap();
+    machine.spaces().install(id, &tree).unwrap();
+    (space, tree)
+}
+
+/// A machine with a project that `hub` does not hold yet, its offer of the
+/// project, and the channel it opens to offer it on, once the hub sent its
+/// spaces there.
+async fn offering(hub: &Arc<LinkHub>) -> (Process, ProjectsFrame, Channel) {
+    let machine = Process::link_saying(hub, machine_says(true, true)).await;
+    let state = StateDir::from_path(machine.state.as_ref().unwrap().path().to_owned());
+    project(&database(state.persistent_path()));
+    let node = NodeProjects::open(&state, machine.key.clone(), None).unwrap();
+    let projects = node.offer(&BTreeSet::new(), false).unwrap();
+    let header = OpenHeader::new(
+        ChannelKind::Projects,
+        random_id().unwrap().to_string(),
+        machine.key.clone(),
+    );
+    let mut channel = machine.link.open(header).await.unwrap();
+    let hello = ProjectsFrame::Hello {
+        v: PROJECTS_SYNC_VERSION,
+    };
+    write_frame(&mut channel, &hello).await.unwrap();
+    assert_eq!(told(&mut channel, 2).await, ["welcome", "spaces"]);
+    (machine, ProjectsFrame::Offer { projects }, channel)
 }
 
 /// Otherwise the machine would hold a project in another space than the hub
@@ -320,34 +407,17 @@ async fn told(channel: &mut Channel, count: usize) -> Vec<String> {
 async fn a_hub_tells_its_spaces_ahead_of_every_project_and_once() {
     let directory = private_dir();
     let hub = Arc::new(link_hub(&directory.path().canonicalize().unwrap()));
-    hub.say(knows_spaces);
-    let machine = Process::link_saying(&hub, machine_says(true, true)).await;
-    let state = StateDir::from_path(machine.state.as_ref().unwrap().path().to_owned());
-    project(&database(state.persistent_path()));
-    let node = NodeProjects::open(&state, machine.key.clone(), None).unwrap();
-    let projects = node.offer(&BTreeSet::new(), false).unwrap();
+    let (machine, offer, mut channel) = offering(&hub).await;
     let database = SessionDatabase::open_state(&hub.store).unwrap();
     let change = |name| {
         let space = space(&database, name, ALL_SPACES, Limits::default());
         charge(&database, space, 1);
     };
     let decide = || assert!(hub.unbind_node_folder(&machine.key, PROJECT));
-    let header = OpenHeader::new(
-        ChannelKind::Projects,
-        random_id().unwrap().to_string(),
-        machine.key.clone(),
-    );
-    let mut channel = machine.link.open(header).await.unwrap();
     let report = ProjectsFrame::Report {
         held: Vec::new(),
         folders: Vec::new(),
     };
-
-    let hello = ProjectsFrame::Hello {
-        v: PROJECTS_SYNC_VERSION,
-    };
-    write_frame(&mut channel, &hello).await.unwrap();
-    assert_eq!(told(&mut channel, 1).await, ["welcome"]);
 
     change(NAME);
     write_frame(&mut channel, &report).await.unwrap();
@@ -358,7 +428,6 @@ async fn a_hub_tells_its_spaces_ahead_of_every_project_and_once() {
     assert_eq!(told(&mut channel, 3).await, ["spaces", "spent", "unbind"]);
 
     change(PROJECT);
-    let offer = ProjectsFrame::Offer { projects };
     write_frame(&mut channel, &offer).await.unwrap();
     assert_eq!(told(&mut channel, 3).await, ["spaces", "spent", "adopted"]);
 
@@ -367,24 +436,36 @@ async fn a_hub_tells_its_spaces_ahead_of_every_project_and_once() {
     assert_eq!(told(&mut channel, 1).await, ["unbind"]);
 }
 
+/// It ignores the answer to its offer meanwhile, so it reports nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_that_refuses_the_spaces_gets_the_ones_after_them() {
+    let directory = private_dir();
+    let hub = Arc::new(link_hub(&directory.path().canonicalize().unwrap()));
+    let (_machine, offer, mut channel) = offering(&hub).await;
+    let refusal = SpacesReport {
+        refused: Some(TreeRefusal::Failed),
+        ..SpacesReport::default()
+    };
+    for frame in [ProjectsFrame::SpacesReport(refusal), offer] {
+        write_frame(&mut channel, &frame).await.unwrap();
+    }
+    assert_eq!(told(&mut channel, 1).await, ["adopted"]);
+
+    let database = SessionDatabase::open_state(&hub.store).unwrap();
+    space(&database, NAME, ALL_SPACES, Limits::default());
+    tell_changed();
+
+    assert_eq!(told(&mut channel, 1).await, ["spaces"]);
+}
+
 /// Otherwise the hub would hold what a machine made in a space in General
 /// until the report reaches it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_machine_tells_which_space_its_projects_are_in_before_it_offers_them() {
-    let (hub, machine, state) = bare_link(knows_spaces).await;
-    let root = state.path().canonicalize().unwrap();
-    project(&database(&root));
-    let store = Arc::new(LinkStore::open(&root).unwrap());
-    let pin = store.pins().unwrap().pop().unwrap();
-    assert!(store.set_management(&pin.id, Management::Managing).unwrap());
-    tokio::spawn(async move { keep_projects(&machine, &store, &pin.id).await });
+    let (hub, _, state) = keeping_projects().await;
+    project(&database(state.path()));
 
-    let opened = time::timeout(WAIT, hub.accept()).await.expect(NEVER_TOLD);
-    let mut channel = opened.unwrap().1.accept().await.unwrap();
-    let welcome = ProjectsFrame::Welcome {
-        v: PROJECTS_SYNC_VERSION,
-    };
-    write_frame(&mut channel, &welcome).await.unwrap();
+    let mut channel = welcomed(&hub, HubTree::default()).await;
 
     assert_eq!(
         told(&mut channel, 3).await,
@@ -392,20 +473,67 @@ async fn a_machine_tells_which_space_its_projects_are_in_before_it_offers_them()
     );
 }
 
+/// Its hub forgets a folder that a report leaves out.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_first_report_of_a_machine_has_its_folders_of_every_space() {
+    let (hub, id, state) = keeping_projects().await;
+    let machine = database(state.path());
+    let (space, tree) = space_of_hub(&id, &machine);
+    let project = project(&machine);
+    let registry = machine.project_registry();
+    registry.place(project, space).unwrap();
+    registry.mark_synced(project).unwrap();
+    bound_folder(&StateDir::from_path(state.path().to_owned()), project);
+
+    let mut channel = welcomed(&hub, tree).await;
+
+    let opening = ["hello", "spaces_report", "spent"];
+    assert_eq!(told(&mut channel, 3).await, opening);
+    let report = heard(&mut channel, 1).await;
+    assert_eq!(report[0]["folders"][0]["project"], project.to_string());
+}
+
+/// Its hub was restored from a backup that lacks a space, and then got the
+/// space back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_that_refuses_the_spaces_syncs_anew_once_they_apply() {
+    let (hub, id, state) = keeping_projects().await;
+    let (_, tree) = space_of_hub(&id, &database(state.path()));
+    let opening = ["hello", "spaces_report", "spent", "report"];
+    let mut channel = welcomed(&hub, HubTree::default()).await;
+    assert_eq!(told(&mut channel, 4).await, opening);
+
+    let registry = ProjectsFrame::Registry {
+        aliases: Vec::new(),
+        projects: Vec::new(),
+    };
+    for frame in [registry, ProjectsFrame::Spaces(tree.clone())] {
+        write_frame(&mut channel, &frame).await.unwrap();
+    }
+
+    assert_eq!(told(&mut channel, 1).await, ["spaces_report"]);
+    assert_eq!(read_frame(&mut channel).await.unwrap(), None);
+    let mut channel = welcomed(&hub, tree).await;
+    assert_eq!(told(&mut channel, 4).await, opening);
+}
+
 /// The machine's project reaches its hub whatever either knows of spaces, and
 /// only after every frame before it.
-#[test_case(knows_spaces, knows_spaces, true, true; "both know spaces")]
-#[test_case(knows_spaces, |_| {}, true, false; "an older machine")]
-#[test_case(|_| {}, knows_spaces, false, true; "an older hub")]
+#[test_case(|_| {}, |_| {}, true; "both know spaces")]
+#[test_case(|_| {}, knows_no_spaces, false; "an older machine")]
+#[test_case(knows_no_spaces, |_| {}, false; "an older hub")]
 fn a_peer_without_the_feature_gets_no_new_frame(
     hub_says: fn(&mut Hello),
     machine_says: fn(&mut Hello),
-    hub_hears: bool,
-    machine_hears: bool,
+    told: bool,
 ) {
+    let rig = Rig::start();
+    rig.hub.server.links().unwrap().say(hub_says);
+    let node = TestNode::local(Arc::default()).with_store();
     let Linked {
         rig, node, open, ..
-    } = managed_saying(hub_says, machine_says);
+    } = Linked::around(rig, node.saying(machine_says));
+    manage(&rig, &node, &open);
     let hub = hub_database(&rig);
     let first = space(&hub, NAME, ALL_SPACES, Limits::default());
     install(&rig, &node).unwrap();
@@ -430,14 +558,14 @@ fn a_peer_without_the_feature_gets_no_new_frame(
         .tree()
         .unwrap()
         .home(ItemKind::Computer, COMPUTER);
-    assert_eq!(home == first, hub_hears);
-    assert_eq!(tree(&node).get(second).is_some(), machine_hears);
+    assert_eq!(home == first, told);
+    assert_eq!(tree(&node).get(second).is_some(), told);
 }
 
 /// Another process writes the change, so nothing tells the hub of it.
 #[test]
 fn a_change_on_the_hub_applies_on_the_machine() {
-    let linked = managed_saying(knows_spaces, knows_spaces);
+    let linked = following();
     let hub = hub_database(&linked.rig);
     let space = space(&hub, NAME, ALL_SPACES, Limits::default());
     eventually(NEVER_APPLIED, || tree(&linked.node).get(space).is_some());
@@ -455,7 +583,7 @@ fn a_change_on_the_hub_applies_on_the_machine() {
 
 #[test]
 fn applied_spaces_wake_the_collections_that_came_before_them() {
-    let linked = managed_saying(knows_spaces, knows_spaces);
+    let linked = following();
     let woken = memory_sync::changed();
 
     space(
@@ -473,7 +601,7 @@ fn applied_spaces_wake_the_collections_that_came_before_them() {
 fn an_offline_machine_enforces_and_catches_up() {
     let Linked {
         rig, node, open, ..
-    } = managed_saying(knows_spaces, knows_spaces);
+    } = following();
     let hub = hub_database(&rig);
     let space = space(&hub, NAME, ALL_SPACES, at_most(100));
     charge(&hub, space, 40);
@@ -501,10 +629,8 @@ fn an_offline_machine_enforces_and_catches_up() {
 fn two_machines_spend_once() {
     let Linked {
         rig, node, open, ..
-    } = managed_saying(knows_spaces, knows_spaces);
-    let other = TestNode::local(Arc::default())
-        .with_store()
-        .saying(knows_spaces);
+    } = following();
+    let other = TestNode::local(Arc::default()).with_store();
     let other_open = other.pair(&rig.invite()).unwrap();
     rig.until_online(&other.id(), true);
     manage(&rig, &other, &other_open);
@@ -537,19 +663,21 @@ fn two_machines_spend_once() {
 }
 
 /// What applies a deletion commits before any file moves, so a process that
-/// stops in between leaves the secrets of the space to the next one.
+/// stops in between leaves the secrets of the space to the next one. Without a
+/// link store the machine takes no spaces by itself.
 #[test]
 fn the_next_start_moves_the_secrets_of_a_deleted_space() {
-    let (linked, gone) = with_spaces();
-    let hub = hub_database(&linked.rig);
-    let heir = space(&hub, INNER, ALL_SPACES, Limits::default());
-    let machine = StateDir::from_path(linked.node.root().to_owned());
+    let Linked { rig, node, .. } = &managed(TestNode::local(Arc::default()));
+    let hub = hub_database(rig);
+    let [gone, heir] = [NAME, INNER].map(|name| space(&hub, name, ALL_SPACES, Limits::default()));
+    install(rig, node).unwrap();
+    let machine = StateDir::from_path(node.root().to_owned());
     save_remembered_secret(&machine, &scoped(gone, SECRET), VALUE).unwrap();
     hub.spaces().delete(gone, heir, ACTOR).unwrap();
-    install(&linked.rig, &linked.node).unwrap();
+    install(rig, node).unwrap();
     assert!(list_remembered_secrets(&machine, heir).unwrap().is_empty());
 
-    LinkStore::open(linked.node.root()).unwrap();
+    LinkStore::open(node.root()).unwrap();
 
     assert_eq!(
         list_remembered_secrets(&machine, heir).unwrap(),
@@ -601,11 +729,9 @@ struct Machine {
 }
 
 impl Machine {
-    /// `hub_says` changes what the hub says of itself; the rest is for
-    /// [`machine_says`].
-    async fn linked(hub_says: fn(&mut Hello), known: bool, managed: bool) -> Self {
+    /// Links a machine that [`machine_says`] describes.
+    async fn linked(known: bool, managed: bool) -> Self {
         let (hub, own, state) = hub_hosting(SessionId::generate());
-        hub.say(hub_says);
         let process = Process::link_saying(&hub, machine_says(known, managed)).await;
         let session = SessionId::generate();
         process.announce(&hub, session).await;
@@ -722,7 +848,7 @@ impl Machine {
 )]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_machine_that_cannot_enforce_gets_no_session(entrance: Entrance, unfit: Unfit) {
-    let mut machine = Machine::linked(knows_spaces, unfit.known, unfit.managed).await;
+    let mut machine = Machine::linked(unfit.known, unfit.managed).await;
     machine.add_space(NAME);
     machine.report(None, unfit.refused);
     let said = unfit.said.to_owned();
@@ -746,24 +872,63 @@ async fn a_machine_that_cannot_enforce_gets_no_session(entrance: Entrance, unfit
 )]
 #[tokio::test(flavor = "multi_thread")]
 async fn nothing_changes_while_spaces_are_unused(entrance: Entrance, unfit: Unfit) {
-    let mut machine = Machine::linked(knows_spaces, unfit.known, unfit.managed).await;
+    let mut machine = Machine::linked(unfit.known, unfit.managed).await;
 
     assert_eq!(machine.ask(entrance).await, Opened::There);
     assert_eq!(machine.listed().await, None);
+    let stops = json!([{ NODE_FIELD: machine.process.key, BLOCKED_FIELD: unfit.said }]);
+    assert_eq!(serde_json::to_value(machine.hub.unfit()).unwrap(), stops);
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_hub_that_does_not_share_its_spaces_holds_no_machine_to_them() {
-    let mut machine = Machine::linked(|_| {}, false, false).await;
-    machine.add_space(NAME);
+/// The machines that the preview of `change` names, made from the spaces as
+/// they are now.
+fn stopped_by(rig: &Rig, (method, path, change): (Method, &str, Value)) -> Value {
+    let revision = hub_database(rig).spaces().revision().unwrap();
+    let path = format!("{path}?preview=true");
+    let previewed = rig.hub.send(method, &path, |request| {
+        let request = request.bearer_auth(&rig.token).json(&change);
+        request.header(IF_MATCH, format!("\"{revision}\""))
+    });
+    assert_eq!(previewed.status, StatusCode::OK, "{}", previewed.body);
+    let mut previewed: Value = serde_json::from_str(&previewed.body).unwrap();
+    previewed["machines"].take()
+}
 
-    assert_eq!(machine.ask(Entrance::Acp).await, Opened::There);
-    assert_eq!(machine.listed().await, None);
+#[test]
+fn first_use_names_machines_that_open_no_more_sessions() {
+    let config = private_dir();
+    let hub = TestServer::start_with_access(Access {
+        config_path: Some(config.path().join(CONFIG_FILE)),
+        ..Access::default()
+    });
+    let node = TestNode::local(Arc::default()).with_store();
+    let Linked {
+        rig, node, open, ..
+    } = &Linked::around(Rig::around(hub), node);
+    manage(rig, node, open);
+    let other = TestNode::local(Arc::default())
+        .saying(|hello| hello.label = Some(MACHINE.parse().unwrap()));
+    let _other_open = other.pair(&rig.invite()).unwrap();
+    rig.until_online(&other.id(), true);
+    let add = |name| {
+        let space = json!({ "name": name, "parent": ALL_SPACES });
+        (Method::POST, SPACES_PATH, space)
+    };
+    let nobody = json!([]);
+
+    let stops = json!([{ NODE_FIELD: other.id(), BLOCKED_FIELD: NOT_MANAGED.said }]);
+    eventually(NEVER_APPLIED, || stopped_by(rig, add(NAME)) == stops);
+    let general = format!("{SPACES_PATH}/{GENERAL}");
+    let asks = json!({ "default_mode": "ask" });
+    assert_eq!(stopped_by(rig, (Method::PATCH, &general, asks)), nobody);
+
+    space(&hub_database(rig), NAME, ALL_SPACES, Limits::default());
+    assert_eq!(stopped_by(rig, add(INNER)), nobody);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_open_chat_ends_when_spaces_come_into_use() {
-    let mut machine = Machine::linked(knows_spaces, false, false).await;
+    let mut machine = Machine::linked(false, false).await;
     let chat = machine.chat(empty()).await;
     let _chat = machine.process.held().await;
     let attached = machine.tui.open(&machine.process.key, machine.session);
@@ -780,7 +945,7 @@ async fn an_open_chat_ends_when_spaces_come_into_use() {
 /// What it applied counts only while this hub manages it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_machine_its_hub_no_longer_manages_loses_its_chats() {
-    let mut machine = Machine::linked(knows_spaces, true, true).await;
+    let mut machine = Machine::linked(true, true).await;
     machine.add_space(NAME);
     machine.report(Some(REVISION), None);
     let chat = machine.chat(empty()).await;
@@ -819,7 +984,7 @@ async fn until_linked(hub: &LinkHub, id: &str, links: usize) {
 /// nor a second process that links for mail alone, which reports nothing.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_edit_elsewhere_interrupts_nothing() {
-    let mut machine = Machine::linked(knows_spaces, true, true).await;
+    let mut machine = Machine::linked(true, true).await;
     machine.report(Some(REVISION), None);
     let (input, mut says) = piper::pipe(PIPE_BYTES);
     let _ended = machine.chat(BufReader::new(input)).await;
@@ -827,11 +992,7 @@ async fn an_edit_elsewhere_interrupts_nothing() {
 
     machine.add_space(NAME);
     machine.add_space(INNER);
-    let relinked = machine.process.relinked_saying(&machine.hub, |hello| {
-        machine_says(true, true)(hello);
-        hello.policy = mail_only_policy();
-    });
-    let _mail = relinked.await;
+    let _mail = machine.process.relinked_for_mail(&machine.hub).await;
     until_linked(&machine.hub, &machine.process.key, 2).await;
 
     let applied = SpacesView {
@@ -846,27 +1007,54 @@ async fn an_edit_elsewhere_interrupts_nothing() {
     assert_eq!(heard, SAID);
 }
 
+/// The hello of such a process says that no hub manages the machine.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_process_linked_for_mail_alone_leaves_its_machine_managed() {
+    let mut machine = Machine::linked(true, true).await;
+    machine.add_space(NAME);
+    machine.report(Some(REVISION), None);
+    let mut chat = machine.chat(empty()).await;
+    let _chat = machine.process.held().await;
+    let records = || machine.hub.pairing.registry.list().unwrap();
+    let managed = records();
+
+    let _mail = machine.process.relinked_for_mail(&machine.hub).await;
+    until_linked(&machine.hub, &machine.process.key, 2).await;
+
+    assert_eq!(records(), managed);
+    assert_eq!(machine.ask(Entrance::Acp).await, Opened::There);
+    assert_eq!(chat.try_recv(), Err(TryRecvError::Empty));
+}
+
 /// It reports nothing over such a link, and its mail says why it waits.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_machine_linked_for_mail_alone_is_not_called_outdated() {
+    let machine = Machine::linked(true, true).await;
+    machine.add_space(NAME);
+    let restarted = Arc::new(link_hub(&machine.state.path().canonicalize().unwrap()));
+
+    let mail = machine.process.relinked_for_mail(&restarted).await;
+    until_linked(&restarted, &mail.key, 1).await;
+
+    assert_eq!(restarted.blocked(&mail.key).as_deref(), Some(WAITING));
+}
+
+/// The hub started just now and has not looked at its spaces yet.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_is_held_to_the_spaces_from_its_first_link_on() {
     let (hub, _own, _state) = hub_hosting(SessionId::generate());
-    hub.say(knows_spaces);
-    let machine = Process::link_saying(&hub, |hello| {
-        machine_says(true, true)(hello);
-        hello.policy = mail_only_policy();
-    });
-    let machine = machine.await;
-    until_linked(&hub, &machine.key, 1).await;
     let database = SessionDatabase::open_state(&hub.store).unwrap();
     space(&database, NAME, ALL_SPACES, Limits::default());
-    assert!(hub.spaces().look());
+
+    let machine = Process::link_saying(&hub, machine_says(true, true)).await;
+    until_linked(&hub, &machine.key, 1).await;
 
     assert_eq!(hub.blocked(&machine.key).as_deref(), Some(WAITING));
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_new_link_waits_for_its_tree() {
-    let mut machine = Machine::linked(knows_spaces, true, true).await;
+    let mut machine = Machine::linked(true, true).await;
     machine.add_space(NAME);
     machine.report(Some(REVISION), None);
     let stands = |blocked: Option<&str>| {
@@ -898,7 +1086,7 @@ async fn a_new_link_waits_for_its_tree() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_renamed_machine_is_blocked_under_its_new_name() {
-    let machine = Machine::linked(knows_spaces, false, false).await;
+    let machine = Machine::linked(false, false).await;
     machine.add_space(NAME);
 
     let label = Some(RENAMED.to_owned());
@@ -917,7 +1105,7 @@ async fn a_renamed_machine_is_blocked_under_its_new_name() {
 /// links again.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_machine_that_is_not_linked_is_not_called_blocked() {
-    let machine = Machine::linked(knows_spaces, false, false).await;
+    let machine = Machine::linked(false, false).await;
     machine.add_space(NAME);
     let never_linked = Paired::with(&machine.hub).await;
     let lost = async {
@@ -942,7 +1130,7 @@ async fn a_machine_that_is_not_linked_is_not_called_blocked() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_blocked_machine_still_serves_its_files() {
-    let machine = Machine::linked(knows_spaces, false, false).await;
+    let machine = Machine::linked(false, false).await;
     machine.add_space(NAME);
 
     assert_eq!(machine.request(PROBED_PATH).await, Opened::There);
@@ -951,7 +1139,7 @@ async fn a_blocked_machine_still_serves_its_files() {
 /// It reads the spaces of the hub itself.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_process_on_the_hubs_machine_is_never_held_back() {
-    let machine = Machine::linked(knows_spaces, true, true).await;
+    let machine = Machine::linked(true, true).await;
     machine.add_space(NAME);
     let session = SessionId::generate();
     machine.tui.announce(&machine.hub, session).await;
@@ -971,7 +1159,7 @@ fn a_machine_gets_sessions_once_it_applied_the_spaces() {
         node,
         open,
         id,
-    } = managed_saying(knows_spaces, knows_spaces);
+    } = following();
     let mut stream = StatusStream::open(&rig);
     stream.presence(&rig, NODES_EVENT, &id);
     let hub = hub_database(&rig);
@@ -1007,6 +1195,29 @@ fn a_machine_gets_sessions_once_it_applied_the_spaces() {
 }
 
 #[test]
+fn the_log_says_once_each_time_that_the_spaces_cannot_be_read() {
+    let directory = private_dir();
+    let state = StateDir::from_path(directory.path().to_owned());
+    database(directory.path());
+    let log = directory.path().join(LOG);
+    let written = Arc::new(File::create(&log).unwrap());
+    let logger = tracing_subscriber::fmt().with_writer(written).finish();
+    let spaces = HubSpaces::new(state.clone());
+
+    subscriber::with_default(logger, || {
+        for _ in 0..2 {
+            hide_spaces(&state, true);
+            assert!(spaces.look() && spaces.look());
+            hide_spaces(&state, false);
+            assert!(!spaces.look());
+        }
+    });
+
+    let logged = fs::read_to_string(log).unwrap();
+    assert_eq!(logged.matches(UNREAD).count(), 2);
+}
+
+#[test]
 fn a_moved_session_is_told_again() {
     let showing = Arc::new(Showing::default());
     let linked = managed(TestNode::showing(Arc::clone(&showing) as _).with_store());
@@ -1016,7 +1227,7 @@ fn a_moved_session_is_told_again() {
         ALL_SPACES,
         Limits::default(),
     );
-    install(&linked.rig, &linked.node).unwrap();
+    eventually(NEVER_APPLIED, || tree(&linked.node).get(space).is_some());
     let mut session = Session::<StoredMessage, Value, Value>::new(MODEL, CWD);
     session.set_space(Some(GENERAL));
     let mut node = database(linked.node.root());

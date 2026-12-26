@@ -77,7 +77,7 @@ impl LinkHub {
     ) {
         let takes_spaces = matches!(
             link.link.ready().await,
-            Ok(negotiated) if negotiated.peer.features.contains(SPACES_FEATURE)
+            Ok(negotiated) if negotiated.selected.features.contains(SPACES_FEATURE)
         );
         let mut channels = JoinSet::new();
         let mail_slots = Arc::new(Semaphore::new(MAX_MAIL_CHANNELS_PER_LINK));

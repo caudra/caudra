@@ -43,7 +43,7 @@ use tokio::{task, time};
 use super::headless::{parts, state_dir};
 use super::hub_assignments::hold;
 use super::relay::{Paired, Process, refusal};
-use super::spaces::{ACTOR, database, space};
+use super::spaces::{ACTOR, NEVER_APPLIED, database, space};
 use super::{FIRST_EPOCH, HUB_LABEL, Rig, TestNode, WAIT, eventually, link_hub};
 use crate::access::Scope;
 use crate::link::dial::{Hub, LinkStore};
@@ -1172,9 +1172,9 @@ async fn a_revoked_node_loses_its_memory_channel_and_cannot_open_another() {
     assert_eq!(wire.store().file(NAME).unwrap().as_deref(), Some(BODY));
 }
 
-/// A node's link to a server whose hello `says` changes, and that serves
-/// nothing on it: the server's end, then the node's.
-pub(super) async fn bare_link(says: impl FnOnce(&mut Hello)) -> (Link, Link, TempDir) {
+/// A node's link to a server that serves nothing on it, where `says` changes
+/// both hellos: the server's end, then the node's.
+pub(super) async fn bare_link(says: impl Fn(&mut Hello)) -> (Link, Link, TempDir) {
     let state = private_dir();
     let hub = Arc::new(link_hub(&state.path().canonicalize().unwrap()));
     let paired = Paired::with(&hub).await;
@@ -1189,12 +1189,13 @@ pub(super) async fn bare_link(says: impl FnOnce(&mut Hello)) -> (Link, Link, Tem
         random_id().unwrap(),
         ProcessKind::Server,
     );
-    says(&mut server_hello);
-    let node_hello = hello(
+    let mut node_hello = hello(
         paired.identity.public(),
         random_id().unwrap(),
         ProcessKind::Headless,
     );
+    says(&mut server_hello);
+    says(&mut node_hello);
     let (server, server_driver) = Link::start(paired.hub_session, options(server_hello)).unwrap();
     let (node, node_driver) = Link::start(paired.node_session, options(node_hello)).unwrap();
     tokio::spawn(server_driver);
@@ -1439,16 +1440,11 @@ fn divided() -> (Rig, Node, SpaceId) {
     let rig = sharing_hub();
     let space = made_space(&rig.hub_state(), TEAM);
     let node = Node::paired(&rig);
-    divide(&rig, &node);
+    eventually(NEVER_APPLIED, || {
+        let spaces = node.journal().spaces().tree().unwrap();
+        spaces.get(space).is_some()
+    });
     (rig, node, space)
-}
-
-/// Gives `node` the spaces the hub has now.
-fn divide(rig: &Rig, node: &Node) {
-    let links = rig.hub.server.links().unwrap();
-    let hub = links.acceptor.identity().node_id().to_string();
-    let sent = rig.hub_journal().spaces().tree_for(&node.id).unwrap();
-    node.journal().spaces().install(&hub, &sent).unwrap();
 }
 
 #[test]
@@ -1476,20 +1472,44 @@ fn a_shared_collection_arrives_in_its_space() {
 }
 
 #[test]
-fn a_collection_that_comes_before_its_space_waits_while_the_others_sync() {
+fn a_collection_that_comes_before_its_space_arrives_in_it() {
     let (rig, node, _) = divided();
     let space = made_space(&rig.hub_state(), TRAIL);
     place(&rig, TEAM, space);
     written(&rig.hub_store(TEAM), NAME, BODY);
-    rig.share(TEAM, &node);
-    joined(&rig, &node, &[TRAIL]);
-    assert!(!node.mirrors(TEAM));
 
-    divide(&rig, &node);
-    tell_changed();
+    joined(&rig, &node, &[TEAM]);
 
     holds(&node, TEAM, NAME, Some(BODY));
     assert_eq!(home(&node.journal(), TEAM), space);
+}
+
+/// Whoever uses the other space would read them.
+#[test_case(true ; "written_by_an_agent")]
+#[test_case(false ; "put_there_by_hand")]
+fn a_node_keeps_its_default_notes_out_of_another_space(written_here: bool) {
+    let (rig, node, space) = divided();
+    let fallback = Collection::fallback();
+    let name = fallback.as_str();
+    if written_here {
+        written(&node.store(name), NAME, BODY);
+    } else {
+        let folder = collection_dir(&node.state(), &fallback);
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join(NAME), BODY).unwrap();
+    }
+    place(&rig, name, space);
+
+    assert_eq!(rig.share(name, &node), MemberOutcome::Added);
+    joined(&rig, &node, &[TRAIL]);
+    trail(&rig, &node, OTHER);
+
+    assert_eq!(
+        node.journal().refused_creates().unwrap(),
+        [(name.to_owned(), CreateRefusal::NameTaken.to_string())]
+    );
+    assert!(!node.mirrors(name));
+    assert_eq!(rig.hub_store(name).file(NAME).unwrap(), None);
 }
 
 #[test]
@@ -1502,12 +1522,13 @@ fn a_reconnect_keeps_the_mirror_and_unsent_notes() {
     node.unlink(&rig);
     written(&node.store(TEAM), OTHER, FIRST_EDIT);
 
-    place(&rig, TEAM, made_space(&rig.hub_state(), TRAIL));
+    let moved = made_space(&rig.hub_state(), TRAIL);
+    place(&rig, TEAM, moved);
     node.link(&rig);
 
     hub_holds(&rig, TEAM, OTHER, Some(FIRST_EDIT));
+    eventually(NEVER_APPLIED, || home(&node.journal(), TEAM) == moved);
     assert_eq!(node.file(TEAM, NAME).as_deref(), Some(BODY));
-    assert_eq!(home(&node.journal(), TEAM), space);
 }
 
 #[test_case(true ; "online")]

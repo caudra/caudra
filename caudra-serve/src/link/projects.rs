@@ -11,7 +11,9 @@
 //! Where both offer the `spaces` feature, the channel also carries the
 //! hub's spaces to the node. They are read after every frame that names a
 //! project and go out ahead of it, so the node knows where each project
-//! belongs before it takes it.
+//! belongs before it takes it. The node names none before it has them. What it
+//! ignores while it refuses them comes again on a new channel, which it opens
+//! once they apply.
 
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap};
@@ -35,7 +37,7 @@ use caudra_storage::StateDir;
 use caudra_storage::auth::now_millis;
 use caudra_storage::hub_managed::hub_managed_dir;
 use caudra_storage::project_identity::ProjectId;
-use caudra_storage::spaces::{DaySpend, HubTree, SpaceError};
+use caudra_storage::spaces::{DaySpend, HubTree};
 use futures_lite::future;
 use futures_lite::io::{AsyncRead, AsyncWrite, AsyncWriteExt, split};
 use tokio::sync::{Notify, mpsc, watch};
@@ -65,6 +67,7 @@ const NO_HELLO: &str = "the projects channel did not open with a hello";
 const NO_WELCOME: &str = "the hub did not welcome the projects channel";
 const OUT_OF_TURN: &str = "a projects frame came out of turn";
 const NO_LONGER_MANAGING: &str = "the hub no longer manages this machine";
+const NO_LONGER_REFUSED: &str = "this machine takes the spaces of the hub again";
 
 /// The hub's registry, opened by the first use, and the channel of each
 /// node syncing now, by which an operator's decision reaches it.
@@ -339,6 +342,7 @@ async fn serve_hub(
         sync,
         syncing,
         takes_spaces,
+        answered: false,
         reported: None,
         spaces: Arc::default(),
         sent: Latest::default(),
@@ -359,6 +363,9 @@ struct HubChannel {
     sync: Arc<HubProjects>,
     syncing: Syncing,
     takes_spaces: bool,
+    /// Whether the hub answered an offer of the node, so that the spaces it
+    /// sends have the homes of the node's own projects.
+    answered: bool,
     /// What the node last reported, which what it is sent follows.
     reported: Option<Arc<Reported>>,
     /// What the node last said of its spaces.
@@ -383,6 +390,7 @@ impl HubChannel {
         };
         write_frame(writer, &welcome).await?;
         let mut changed = sync::changed();
+        self.send_spaces(writer).await?;
         let mut rescans = rescans();
         loop {
             tokio::select! {
@@ -424,6 +432,7 @@ impl HubChannel {
                 for answer in &answers {
                     write_frame(writer, answer).await?;
                 }
+                self.answered = true;
                 Ok(())
             }
             ProjectsFrame::Report { held, folders } => {
@@ -437,9 +446,7 @@ impl HubChannel {
             }
             ProjectsFrame::SpacesReport(report) => {
                 self.spaces = Arc::new(report);
-                for clash in self.take_homes().await? {
-                    tracing::warn!(%node, %clash, "an agent stays in another space than its conversation");
-                }
+                self.take_homes().await?;
                 self.syncing.links.note_spaces(&node, &self.spaces);
                 Ok(())
             }
@@ -450,21 +457,25 @@ impl HubChannel {
         }
     }
 
-    /// Gives what the node made, and its agents, the spaces it last reported,
-    /// and answers why an agent stayed where it was.
-    async fn take_homes(&self) -> Result<Vec<SpaceError>, ProjectsSyncError> {
+    /// Gives what the node made, and its agents, the spaces it last reported.
+    async fn take_homes(&self) -> Result<(), ProjectsSyncError> {
         let (node, spaces) = (self.syncing.node.clone(), Arc::clone(&self.spaces));
         off(&self.sync, move |sync| sync.take_homes(&node, &spaces)).await
     }
 
-    /// Sends the node the registry and the spaces again, once it reported and
-    /// when they changed since they were last sent.
+    /// Sends the node the registry and the spaces again when they changed since
+    /// they were last sent, once it reported. A node that refuses the spaces
+    /// ignores the answer to its offer and reports nothing until they apply, so
+    /// it gets those from that answer on.
     async fn push(
         &mut self,
         writer: &mut (impl AsyncWrite + Unpin),
     ) -> Result<(), ProjectsSyncError> {
         let Some(reported) = self.reported.clone() else {
-            return Ok(());
+            return match self.answered {
+                true => self.send_spaces(writer).await,
+                false => Ok(()),
+            };
         };
         let registry = off(&self.sync, move |sync| {
             sync.registry(&reported.held, &reported.folders)
@@ -509,7 +520,7 @@ pub(super) async fn keep_projects(link: &Link, store: &Arc<LinkStore>, hub: &str
     if let Ok(negotiated) = link.ready().await
         && negotiated.peer.features.contains(PROJECTS_FEATURE)
     {
-        let takes_spaces = negotiated.peer.features.contains(SPACES_FEATURE);
+        let takes_spaces = negotiated.selected.features.contains(SPACES_FEATURE);
         keep_in_step(link, store, hub, takes_spaces).await;
     }
     future::pending().await
@@ -629,7 +640,7 @@ async fn sync_over(
 struct NodeChannel {
     sync: Arc<NodeProjects>,
     store: Arc<LinkStore>,
-    /// Whether the hub takes frames about spaces.
+    /// Whether the hub sends its spaces and takes frames about them.
     takes_spaces: bool,
     /// The spaces the hub last sent, and what it last said was spent.
     tree: Option<Arc<HubTree>>,
@@ -692,11 +703,16 @@ impl NodeChannel {
     }
 
     /// Offers every project no hub holds yet that is not in flight, once the
-    /// hub heard which space each is in, then reports.
+    /// hub heard which space each is in, then reports. Until the spaces of the
+    /// hub are here the report would leave out all but General, and the hub
+    /// forgets a folder that a report leaves out.
     async fn wake(
         &mut self,
         writer: &mut (impl AsyncWrite + Unpin),
     ) -> Result<(), ProjectsSyncError> {
+        if self.takes_spaces && self.tree.is_none() {
+            return Ok(());
+        }
         loop {
             let (skip, applied) = (self.in_flight.clone(), self.applied());
             let projects = off(&self.sync, move |sync| sync.offer(&skip, applied)).await?;
@@ -730,7 +746,8 @@ impl NodeChannel {
 
     /// Applies what the hub last said of its spaces, also again when this
     /// machine changed since, and tells it what became of them and what was
-    /// spent here.
+    /// spent here. Fails when they apply after they were refused, because the
+    /// hub sends what this machine ignored meanwhile only on a new channel.
     async fn install(
         &mut self,
         writer: &mut (impl AsyncWrite + Unpin),
@@ -749,10 +766,14 @@ impl NodeChannel {
         if installed.applied != self.installed.applied {
             memory_sync::tell_changed();
         }
+        let refused_before = self.installed.refused.is_some();
         self.installed = Arc::new(installed.clone());
         self.sent
             .send(ProjectsFrame::SpacesReport(installed), writer)
             .await?;
+        if refused_before && self.installed.refused.is_none() {
+            return Err(io::Error::other(NO_LONGER_REFUSED).into());
+        }
         match spent {
             Some(spent) => self.sent.send(spent, writer).await,
             None => Ok(()),

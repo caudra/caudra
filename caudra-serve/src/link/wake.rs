@@ -7,8 +7,8 @@
 use std::sync::{Arc, Weak};
 
 use caudra_agent::peers::hub::{
-    AdmissionRefusal, AdmissionRequest, Budgets, MailStore, Stage, WakeAdmission, WakeHost,
-    WakeRequest, WakeSender,
+    AdmissionRefusal, AdmissionRequest, Budgets, MailStore, WakeAdmission, WakeHost, WakeRequest,
+    WakeSender,
 };
 use caudra_agent::peers::mail::MailFuture;
 use caudra_link::LinkError;
@@ -17,7 +17,9 @@ use caudra_storage::agents::{
     AgentDefinition, AgentError, AgentRegistry, ConversationBinding, Lifecycle, Revision,
 };
 use caudra_storage::id::{AgentId, SessionId, SpaceId};
-use caudra_storage::spaces::{GENERAL, split_scoped};
+use caudra_storage::mail::MailQueue;
+use caudra_storage::sessions::SessionDatabase;
+use caudra_storage::spaces::{GENERAL, SpaceError, split_scoped};
 use futures_lite::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use serde_json::{Value, json};
 use tokio::runtime::Handle;
@@ -61,9 +63,9 @@ pub(crate) struct AgentWaker {
     runtime: Handle,
 }
 
-/// Keeps the mail for a conversation that is open on a machine waiting while
-/// the machine may hold no session. Whatever else mail has to pass is up to
-/// `budgets`.
+/// Keeps the mail for the agents of a machine waiting while the machine may
+/// hold no session, and says why, so that mail for its other sessions is
+/// refused. Whatever else mail has to pass is up to `budgets`.
 struct Admission {
     links: Weak<LinkHub>,
     budgets: Budgets,
@@ -75,14 +77,6 @@ impl WakeAdmission for Admission {
         store: &mut dyn MailStore,
         request: &AdmissionRequest<'_>,
     ) -> Result<(), AdmissionRefusal> {
-        if request.stage == Stage::Drain
-            && let Some(recipient) = request.recipient
-            && let Some(links) = self.links.upgrade()
-            && let Some(agent) = store.agent(recipient).map_err(AdmissionRefusal::Store)?
-            && let Some(blocked) = links.blocked(&agent.node)
-        {
-            return Err(AdmissionRefusal::Limit(blocked));
-        }
         self.budgets.admit(store, request)
     }
 
@@ -91,7 +85,15 @@ impl WakeAdmission for Admission {
         store: &mut dyn MailStore,
         agent: &AgentId,
     ) -> Result<(), AdmissionRefusal> {
-        self.budgets.check_home(store, agent)
+        let home = store.agent(agent).map_err(AdmissionRefusal::Store)?;
+        match home.and_then(|home| self.blocked(&home.node)) {
+            Some(blocked) => Err(AdmissionRefusal::Limit(blocked)),
+            None => self.budgets.check_home(store, agent),
+        }
+    }
+
+    fn blocked(&self, node: &str) -> Option<String> {
+        self.links.upgrade()?.blocked(node)
     }
 
     fn finished(&self, agent: &AgentId, put_off: bool) {
@@ -278,7 +280,15 @@ async fn wake(links: Arc<LinkHub>, own: Arc<dyn Node>, asked: Asked) -> WakeRequ
         if !wake.definition.limits.is_empty() {
             request["revision"]["limits"] = json!(wake.definition.limits);
         }
-        open(host.as_ref(), asked.controller, request).await
+        open(host.as_ref(), asked.controller, request).await?;
+        if wake.node == links.acceptor.identity().node_id().to_string() {
+            let store = links.store.clone();
+            let settled = blocking(move || settle(&store, &wake.node, &bound, wake.space)).await;
+            if let Ok(Err(error)) = settled {
+                tracing::warn!(%agent, %error, "an agent may be in another space than its conversation");
+            }
+        }
+        Ok(())
     };
     match woken.await {
         Ok(()) => WakeRequest::Started,
@@ -365,6 +375,23 @@ fn bind(
             AgentError::StaleGeneration { .. } => deferred(CONVERSATION_MOVED),
             error => unavailable(error),
         })
+}
+
+/// Moves the agent of the conversation `opened`, on the hub's own `node`, to
+/// where that is: `space`, or the space it moved to since. An owner can move an
+/// agent alone until it holds its conversation, as it does from here on. A
+/// linked node tells the hub the spaces of its conversations.
+pub(super) fn settle(
+    store: &StateDir,
+    node: &str,
+    opened: &ConversationBinding,
+    space: SpaceId,
+) -> Result<(), SpaceError> {
+    MailQueue::open(store)?.hold(&opened.agent, opened.session)?;
+    let database = SessionDatabase::open_state(store)?;
+    let spaces = database.spaces();
+    let space = spaces.session_space(opened.session)?.unwrap_or(space);
+    spaces.follow_sessions(node, &[(opened.session, space)].into())
 }
 
 /// Asks `node`'s host, as the agent host held by `controller`, to open the
