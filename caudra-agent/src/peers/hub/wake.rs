@@ -152,7 +152,7 @@ impl Wakes {
     }
 
     /// Drops `agent`'s reservation unless a wake of it runs now.
-    fn forget_backoff(&mut self, agent: &AgentId) {
+    pub(super) fn forget_backoff(&mut self, agent: &AgentId) {
         if self
             .reservations
             .get(agent)
@@ -366,12 +366,7 @@ impl<S: MailStore> Router<S> {
             let Some(host) = state.wakes.host.clone() else {
                 return false;
             };
-            if state.paused {
-                return false;
-            }
-            if state.holder(pin).is_some() {
-                // Held, so the last wake worked: the next starts without backoff.
-                state.wakes.forget_backoff(&pin.agent);
+            if state.paused || state.holder(pin).is_some() {
                 return false;
             }
             let now = (self.options.clock)();

@@ -2723,6 +2723,8 @@ impl<S: MailStore> RouterState<S> {
             .inspect_err(|error| warn!(%error, alias = pin.alias, "queued mail not read"))
             .ok()?;
         let (owner, route) = self.holder(pin)?;
+        // Held, so the last wake worked: the next starts without backoff.
+        self.wakes.forget_backoff(&pin.agent);
         if !self.home_takes_mail(&pin.agent, &rows) {
             rows.retain(|row| row.admission.is_some());
         }
@@ -3409,7 +3411,7 @@ mod tests {
         ExternalSender, HELLO_FIRST, HOP_LIMIT, HUB_FRAME, HUB_FULL, HUB_RATE_LIMITED, HUB_STORE,
         HubHistory, INVALID_CAUSE, MAIL_RETENTION, MAX_AGENT_MAIL, MAX_DIRECTORY, MAX_HUB_MAIL,
         MailConnection, MailCounts, MailRouter, MailStore, MailTask, MemoryMailStore, NO_ANSWER,
-        NOT_ATTESTED, NewMail, OwnerPost, QUEUED_AT_HUB, QueuedMail, RECIPIENT_BACKLOG,
+        NOT_ATTESTED, NewMail, Next, OwnerPost, QUEUED_AT_HUB, QueuedMail, RECIPIENT_BACKLOG,
         REQUEST_CONFLICT, REQUEST_IN_FLIGHT, RouterOptions, SqliteMailStore, root,
     };
     use super::{
@@ -7855,6 +7857,34 @@ mod tests {
         run(Some(drain));
 
         assert_eq!(holder.durable_delivery().2, taken);
+    }
+
+    /// A conversation may stop again as soon as it took its mail.
+    #[test]
+    fn mail_wakes_an_agent_at_once_after_a_wake_that_worked() {
+        let asleep = Asleep::new(None, 1);
+        let (entered, entered_rx) = flume::unbounded();
+        let (release, release_rx) = flume::unbounded();
+        asleep.hub.router.set_wake_host(
+            Arc::new(WakeProbe {
+                entered,
+                release: release_rx,
+            }),
+            None,
+        );
+        release.send(()).unwrap();
+        assert!(asleep.wake());
+        assert_eq!(entered_rx.try_recv(), Ok(asleep.agent));
+
+        let (holder, _) = asleep.open();
+        let (pin, now) = (pin(&asleep.hub), now(&asleep.hub));
+        let next = lock(&asleep.hub.router.0.state).next_forward(&pin, now, &HashSet::new());
+        assert!(matches!(next, Next::Offered { .. }));
+        drop(holder);
+
+        release.send(()).unwrap();
+        assert!(asleep.wake());
+        assert_eq!(entered_rx.try_recv(), Ok(asleep.agent));
     }
 
     /// [`Budgets`] that count how often the hub asks about the space of an
