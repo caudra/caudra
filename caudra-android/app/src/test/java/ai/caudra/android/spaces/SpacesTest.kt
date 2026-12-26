@@ -72,6 +72,16 @@ class SpacesTest {
         assertFalse(spent.takes("40", "5,000,000"))
     }
 
+    @Test fun aTypedAmountGoesOnceTheBudgetOrItsPeriodChanges() {
+        val budget = """{"budget":{"usd":20.0,"tokens":5000000,"per":"week"}}"""
+        val space = limited(budget)
+        fun keeps(now: Space) = typedFor(now) == typedFor(space)
+        assertTrue(keeps(limited("""{"effort":"low",""" + budget.drop(1), usd = 13.0, tokens = 1_900_000).copy(name = "Canary", paused = false)))
+        assertFalse(keeps(space.copy(spent = space.spent.copy(per = Period.DAY))))
+        for ((now, new) in listOf("20.0" to "10.0", "5000000" to "6000000", ""","tokens":5000000""" to ""))
+            assertFalse(keeps(limited(budget.replace(now, new))))
+    }
+
     @Test fun anAmountThatIsTooLowSaysWhy() {
         val budget = """{"budget":{"usd":20.0,"tokens":5000000,"per":"week"}}"""
         fun Space.problems(usd: String, tokens: String) = listOf(dollarsProblem(this, dollarsIn(usd)), tokensProblem(this, tokensIn(tokens)))
