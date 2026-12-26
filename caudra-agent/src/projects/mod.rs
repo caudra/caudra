@@ -455,6 +455,7 @@ mod tests {
     use crate::StoredSession;
     use crate::code::board::repository_key;
     use crate::spaces::check_folder;
+    use crate::spaces::owner::{self, Edit};
     use crate::spaces::tests::space;
 
     const ACTOR: &str = "test";
@@ -626,6 +627,18 @@ mod tests {
                 .unwrap()
                 .id
         }
+    }
+
+    /// Moves `project` to `space` as the user does.
+    fn move_to_space(state: &StateDir, project: ProjectId, space: SpaceId) {
+        let expected = open(state).unwrap().spaces().revision().unwrap();
+        let config = state.path().with_file_name(CONFIG_FILE);
+        let edit = Edit::Hold {
+            space,
+            items: vec![(ItemKind::Project, project.to_string())],
+            access: Some(Access::Home),
+        };
+        owner::edit(state, &config, expected, edit, ACTOR, true).unwrap();
     }
 
     #[test_case(true ; "id")]
@@ -862,9 +875,8 @@ mod tests {
         let guests = [guest];
         let spaces = database.spaces();
         assert_eq!(spaces.move_sessions(&guests, elsewhere, ACTOR).unwrap(), 1);
-        let moved = operator::move_to_space(&fixture.state, found.project, space, ACTOR).unwrap();
+        move_to_space(&fixture.state, found.project, space);
 
-        assert_eq!(moved, moving.len());
         assert_eq!(moving.map(|id| fixture.space_of(id)), [Some(space); 3]);
         assert_eq!(fixture.space_of(staying), Some(GENERAL));
         assert_eq!(fixture.space_of(guest), Some(elsewhere));
@@ -886,7 +898,7 @@ mod tests {
         bind(&fixture.state, &folder, project, by).unwrap();
         let space = space(&fixture.state, NAME);
 
-        operator::move_to_space(&fixture.state, project, space, ACTOR).unwrap();
+        move_to_space(&fixture.state, project, space);
 
         assert_eq!(fixture.space_of(session), Some(space));
     }
@@ -907,7 +919,7 @@ mod tests {
         let [space, elsewhere] = [NAME, SECOND].map(|name| space(&fixture.state, name));
         let decider_after = |moves: &[(ProjectId, SpaceId)]| {
             for (project, space) in moves {
-                operator::move_to_space(&fixture.state, *project, *space, ACTOR).unwrap();
+                move_to_space(&fixture.state, *project, *space);
             }
             fixture.binding(&outer).decision.decided_by
         };
@@ -954,7 +966,7 @@ mod tests {
         change_state(&fixture, &folder, state);
         let space = space(&fixture.state, NAME);
 
-        operator::move_to_space(&fixture.state, project, space, ACTOR).unwrap();
+        move_to_space(&fixture.state, project, space);
 
         let decision = fixture.binding(&folder).decision;
         assert_eq!(
@@ -1044,7 +1056,7 @@ mod tests {
         };
         let move_on_the_hub = |name| {
             let space = space(&hub_state, name);
-            operator::move_to_space(&hub_state, project, space, ACTOR).unwrap();
+            move_to_space(&hub_state, project, space);
             install();
             space
         };
@@ -1078,7 +1090,7 @@ mod tests {
             .create(NAME, ProjectKind::Git, LOCAL_NODE, false)
             .unwrap();
         let space = space(&hub_state, NAME);
-        operator::move_in(&hub, theirs.id, space, ACTOR).unwrap();
+        move_to_space(&hub_state, theirs.id, space);
         let machine = open(&fixture.state).unwrap();
         let reader = open(&fixture.state).unwrap();
         let seen = || {
@@ -1107,7 +1119,7 @@ mod tests {
             .create(NAME, ProjectKind::Git, LOCAL_NODE, false)
             .unwrap();
         let theirs = space(&hub_state, NAME);
-        operator::move_in(&hub, project.id, theirs, ACTOR).unwrap();
+        move_to_space(&hub_state, project.id, theirs);
         space(&fixture.state, NAME);
         fixture.session_in(&fixture.folder(PLAIN));
         let damage = hold_alone(&fixture.state).unwrap();
@@ -1294,7 +1306,7 @@ mod tests {
         let project = fixture.create_project();
         let owner = space(&fixture.state, OWNER);
         bind(&fixture.state, folder, project, DecidedBy::Operator).unwrap();
-        operator::move_to_space(&fixture.state, project, owner, ACTOR).unwrap();
+        move_to_space(&fixture.state, project, owner);
         owner
     }
 
