@@ -2842,8 +2842,7 @@ mod tests {
     };
     use caudra_storage::id::{ComputerId, NodeId, SpaceId};
     use caudra_storage::sessions::SessionDatabase;
-    use caudra_storage::spaces::limits::Limits;
-    use caudra_storage::spaces::{ALL_SPACES, Access, GENERAL, ItemKind, NewSpace};
+    use caudra_storage::spaces::{Access, GENERAL, ItemKind};
     use futures_util::{StreamExt, stream};
     use rusqlite::Connection;
     use serde_json::{from_value, json};
@@ -3013,15 +3012,8 @@ mod tests {
     }
 
     pub(super) fn space(state: &StateDir, name: &str) -> SpaceId {
-        let space = NewSpace {
-            name: name.to_owned(),
-            parent: ALL_SPACES,
-            limits: Limits::default(),
-            default_mode: None,
-        };
         let database = SessionDatabase::open_state(state).unwrap();
-        let made = database.spaces().create(space, USER_CREATOR).unwrap();
-        made.id
+        database.spaces().made(name)
     }
 
     pub(super) fn access(state: &StateDir, space: SpaceId, computer: ComputerId) -> Option<Access> {

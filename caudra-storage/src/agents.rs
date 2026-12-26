@@ -1142,7 +1142,7 @@ mod tests {
     use crate::mail_journal::{MailJournal, WokenAgent};
     use crate::sessions::Session;
     use crate::spaces::limits::{Budget, BudgetPeriod, Limits};
-    use crate::spaces::{self, Access, GENERAL, ItemKind, NewSpace, SpaceError, scoped};
+    use crate::spaces::{self, Access, GENERAL, ItemKind, SpaceError, scoped};
 
     const ALIAS: &str = "ci-watcher";
     const OTHER_ALIAS: &str = "release-watcher";
@@ -1205,20 +1205,12 @@ mod tests {
         space(registry, ALIAS)
     }
 
+    /// Creates the space `name` in General.
     fn space(registry: &AgentRegistry, name: &str) -> SpaceId {
-        registry
-            .spaces()
-            .create(
-                NewSpace {
-                    name: name.into(),
-                    parent: GENERAL,
-                    limits: Default::default(),
-                    default_mode: None,
-                },
-                HUB,
-            )
-            .unwrap()
-            .id
+        let spaces = registry.spaces();
+        let space = spaces.made(name);
+        spaces.changed(space, |space| space.parent = Some(GENERAL));
+        space
     }
 
     /// Records that `session` held the alias of `agent`.
@@ -1681,19 +1673,7 @@ mod tests {
         assert_eq!(named(&registry, ALIAS, false).unwrap(), alias);
 
         registry.retire_alias(&alias, NOW).unwrap();
-        let elsewhere = registry
-            .spaces()
-            .create(
-                NewSpace {
-                    name: OTHER_ALIAS.into(),
-                    parent: GENERAL,
-                    limits: Default::default(),
-                    default_mode: None,
-                },
-                USER,
-            )
-            .unwrap()
-            .id;
+        let elsewhere = space(&registry, OTHER_ALIAS);
         registry
             .create_in(elsewhere, &new_agent(), Some(&alias), &definition(), NOW)
             .unwrap();

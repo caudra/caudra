@@ -62,9 +62,7 @@ use crate::policy::{
 use crate::server::{CONNECTION_BUDGET_BYTES, ForkRunner, Open, TabParams};
 use crate::tabs::Publication;
 use crate::test_link::{MemoryLink, native_channels};
-use crate::test_support::{
-    ACTOR, CLIENT_SPACE, FRAME_TIMEOUT, OFFLINE_SPEC, SELECTED_SPEC, client_space,
-};
+use crate::test_support::{CLIENT_SPACE, FRAME_TIMEOUT, OFFLINE_SPEC, SELECTED_SPEC, client_space};
 
 const BEFORE_SUBSCRIBING: usize = 8;
 const RACING: usize = 256;
@@ -1072,8 +1070,7 @@ fn a_link_keeps_a_session_within_its_space() {
         SessionDatabase::open_state(&state)
             .unwrap()
             .spaces()
-            .update(GENERAL, None, ACTOR, |general| general.limits = blocked)
-            .unwrap();
+            .changed(GENERAL, |general| general.limits = blocked);
         let (opener, _) = opened(&host, Serving::Spawned, &cwd);
         let (running, mut hub, _serving) = joined_across_a_link(&host, &opener, None);
 

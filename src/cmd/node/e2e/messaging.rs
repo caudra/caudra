@@ -21,8 +21,6 @@ use caudra_serve::{
 use caudra_storage::StateDir;
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::{PermissionMode, SessionDatabase};
-use caudra_storage::spaces::limits::Limits;
-use caudra_storage::spaces::{ALL_SPACES, NewSpace};
 use clap::Parser;
 use http::Method;
 use serde_json::Value;
@@ -225,14 +223,8 @@ fn a_token_keeps_the_space_it_was_created_for() {
         let state = StateDir::from_path(state_root.path().canonicalize().unwrap());
         let _hub = Hub::start(&state, ANY_PORT);
         let link = LinkConfig::default();
-        let space = NewSpace {
-            name: SPACE.to_owned(),
-            parent: ALL_SPACES,
-            limits: Limits::default(),
-            default_mode: None,
-        };
         let database = SessionDatabase::open_state(&state).unwrap();
-        let space = database.spaces().create(space, SENDER_LABEL).unwrap().id;
+        let space = database.spaces().made(SPACE);
         let token = |extra: &[&str]| {
             let create = ["tokens", "create", "--label", SENDER_LABEL, "--json"];
             let (_, created, _) = message(&state, &link, &[&create, extra].concat());

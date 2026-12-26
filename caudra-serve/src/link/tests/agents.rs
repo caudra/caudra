@@ -46,8 +46,7 @@ use caudra_storage::sessions::{
 };
 use caudra_storage::spaces::limits::{Budget, BudgetPeriod, Limits};
 use caudra_storage::spaces::{
-    ALL_SPACES, Access as ItemAccess, GENERAL, ItemKind as SpaceItem, NewSpace, SpaceError,
-    SpaceSpend, scoped,
+    Access as ItemAccess, GENERAL, ItemKind as SpaceItem, SpaceError, SpaceSpend, scoped,
 };
 use caudra_terminal_host::status::{BlockKind, PaneState};
 use futures_lite::future::{self, block_on};
@@ -62,9 +61,7 @@ use test_case::{test_case, test_matrix};
 use super::headless::{StopOnDrop, parts, run_claimed, state_dir};
 use super::hub_provider_accounts::manage;
 use super::mail::{Machine, REQUEST, TEXT, listed, listing, messaging, routing_mail};
-use super::spaces::{
-    BLOCKED_FIELD, NEVER_APPLIED, NEVER_SYNCED, SPACES_FIELD, database, project, space,
-};
+use super::spaces::{BLOCKED_FIELD, NEVER_APPLIED, NEVER_SYNCED, SPACES_FIELD, database, project};
 use super::{
     HUB_LABEL, INSTANCES_FIELD, Linked, MODEL, PAUSED_FIELD, POLICY_FIELD, Rig, Showing,
     StatusStream, StoredMessage, TestNode, eventually, now_ms,
@@ -520,14 +517,8 @@ fn create_in(
 
 /// A space of the hub besides General.
 fn new_space(rig: &Rig, name: &str) -> SpaceId {
-    let space = NewSpace {
-        name: name.to_owned(),
-        parent: ALL_SPACES,
-        limits: Limits::default(),
-        default_mode: None,
-    };
     let database = SessionDatabase::open_state(&rig.hub.state_dir).unwrap();
-    database.spaces().create(space, TESTER).unwrap().id
+    database.spaces().made(name)
 }
 
 /// Moves `project` to `space` as the owner of the hub does.
@@ -1021,7 +1012,7 @@ fn mail_for_an_agent_waits_while_its_machine_may_hold_no_session(open: bool, unb
         eventually(NEVER_DELIVERED, || host.held() == before);
     }
     let database = SessionDatabase::open_state(&rig.hub.state_dir).unwrap();
-    let space = space(&database, SPACE_NAME, ALL_SPACES, Limits::default());
+    let space = database.spaces().made(SPACE_NAME);
     assert!(links.spaces().look());
 
     mail(&sender, ALIAS);
@@ -1209,11 +1200,8 @@ fn set_budget(rig: &Rig, space: SpaceId, usd: f64) {
         per: BudgetPeriod::Day,
     };
     let database = SessionDatabase::open_state(&rig.hub.state_dir).unwrap();
-    (database.spaces())
-        .update(space, None, TESTER, |space| {
-            space.limits.budget = Some(budget);
-        })
-        .unwrap();
+    let spaces = database.spaces();
+    spaces.changed(space, |space| space.limits.budget = Some(budget));
 }
 
 /// The space `SPACE`, whose budget of a dollar a day is spent.
@@ -1346,9 +1334,8 @@ fn a_spent_budget_moves_the_inbox_version(broken: bool) {
 fn pause_home(rig: &Rig, agent: &AgentId, paused: bool) {
     let registry = AgentRegistry::open(&rig.hub.state_dir).unwrap();
     let space = registry.home(agent).unwrap();
-    (registry.spaces())
-        .update(space, None, TESTER, |space| space.paused = paused)
-        .unwrap();
+    let spaces = registry.spaces();
+    spaces.changed(space, |space| space.paused = paused);
 }
 
 /// A hub that holds mail for the agent it answers, whose space is paused.
@@ -1721,8 +1708,7 @@ fn an_agent_is_held_to_where_its_conversation_opened(stored: bool) {
     let state = state_dir(&directory);
     let cwd = state.persistent_path();
     let mut hub = database(cwd);
-    let [opened_in, moved_to] =
-        [SPACE, OTHER_SPACE].map(|name| space(&hub, name, ALL_SPACES, Limits::default()));
+    let [opened_in, moved_to] = [SPACE, OTHER_SPACE].map(|name| hub.spaces().made(name));
     let agent = NewAgent {
         id: AgentId::generate(),
         node: HUB_LABEL.to_owned(),

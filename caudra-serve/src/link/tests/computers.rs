@@ -34,7 +34,7 @@ use caudra_storage::StateDir;
 use caudra_storage::computers::{ComputerNode, ComputerRecord, ComputerStore};
 use caudra_storage::id::{ComputerId, NodeId, SessionId, SpaceId};
 use caudra_storage::sessions::{PermissionMode, SessionDatabase};
-use caudra_storage::spaces::{ALL_SPACES, Access, GENERAL, ItemKind, NewSpace};
+use caudra_storage::spaces::{Access, GENERAL, ItemKind};
 use futures_util::StreamExt;
 use http::{Method, StatusCode};
 use serde_json::{Value, json};
@@ -380,14 +380,8 @@ fn hub_space(linked: &Linked) -> SpaceId {
 }
 
 fn space_in(state: &StateDir) -> SpaceId {
-    let space = NewSpace {
-        name: SPACE.to_owned(),
-        parent: ALL_SPACES,
-        limits: Default::default(),
-        default_mode: None,
-    };
     let database = SessionDatabase::open_state(state).unwrap();
-    database.spaces().create(space, OWNER).unwrap().id
+    database.spaces().made(SPACE)
 }
 
 /// A machine with computers that has the spaces of its hub, and one of them.

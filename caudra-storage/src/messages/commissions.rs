@@ -2041,8 +2041,7 @@ mod tests {
         Commission, LEASE_MS, MessageAudience, MessageLog, MessageLogError, MessageRecipient,
         MessageSender, NewMessage, PENDING, Retention, WorkRefusal, Worker,
     };
-    use crate::spaces::limits::Limits;
-    use crate::spaces::{self, ALL_SPACES, Access, GENERAL, ItemKind, NewSpace, scoped};
+    use crate::spaces::{self, Access, GENERAL, ItemKind, scoped};
 
     const PRIVATE_NAME: &str = "Private";
     const USER: &str = "user";
@@ -2624,13 +2623,7 @@ mod tests {
     ) {
         let mut fixture = Fixture::new();
         let mut registry = AgentRegistry::open(&fixture.state).unwrap();
-        let private = NewSpace {
-            name: PRIVATE_NAME.into(),
-            parent: ALL_SPACES,
-            limits: Limits::default(),
-            default_mode: None,
-        };
-        let private = registry.spaces().create(private, USER).unwrap().id;
+        let private = registry.spaces().made(PRIVATE_NAME);
         let home = if neighbours { GENERAL } else { private };
         let mut register = |id: AgentId, space: SpaceId, persistent: bool| {
             let agent = NewAgent {

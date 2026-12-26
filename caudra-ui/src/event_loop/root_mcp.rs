@@ -129,8 +129,7 @@ mod tests {
     use caudra_config::spaces::SpaceContext;
     use caudra_storage::StateDir;
     use caudra_storage::sessions::SessionDatabase;
-    use caudra_storage::spaces::limits::Limits;
-    use caudra_storage::spaces::{ALL_SPACES, GENERAL, NewSpace};
+    use caudra_storage::spaces::GENERAL;
     use tempfile::tempdir;
 
     use super::{RootMcp, RootMcps};
@@ -138,7 +137,6 @@ mod tests {
     const ROOT: &str = "/root";
     const OTHER: &str = "/other";
     const SPACE: &str = "Client";
-    const ACTOR: &str = "test";
 
     fn idle(root: &Path, space: &SpaceContext) -> RootMcp {
         RootMcp::new(None, McpConfigErrors::new(root.to_path_buf()), space)
@@ -170,18 +168,8 @@ mod tests {
     fn tabs_of_two_spaces_in_one_root_share_no_servers() {
         let directory = tempdir().unwrap();
         let state = StateDir::from_path(directory.path().join("state"));
-        let other = NewSpace {
-            name: SPACE.to_owned(),
-            parent: ALL_SPACES,
-            limits: Limits::default(),
-            default_mode: None,
-        };
-        let other = SessionDatabase::open_state(&state)
-            .unwrap()
-            .spaces()
-            .create(other, ACTOR)
-            .unwrap()
-            .id;
+        let database = SessionDatabase::open_state(&state).unwrap();
+        let other = database.spaces().made(SPACE);
         let [general, other] =
             [GENERAL, other].map(|space| SpaceContext::enter(&state, None, space).unwrap());
         let roots = RootMcps::default();

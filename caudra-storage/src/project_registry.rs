@@ -1110,8 +1110,7 @@ mod tests {
 
     use super::*;
     use crate::StateDir;
-    use crate::spaces::limits::Limits;
-    use crate::spaces::{ALL_SPACES, Access, GENERAL, NewSpace};
+    use crate::spaces::{Access, GENERAL};
 
     const NAME: &str = "caudra";
     const OTHER_NAME: &str = "workcell";
@@ -1477,13 +1476,7 @@ mod tests {
                 .id
         });
         let spaces = database.spaces();
-        let space = NewSpace {
-            name: NAME.to_owned(),
-            parent: ALL_SPACES,
-            limits: Limits::default(),
-            default_mode: None,
-        };
-        let space = spaces.create(space, SPACE_ACTOR).unwrap().id;
+        let space = spaces.made(NAME);
         spaces
             .set_home(
                 ItemKind::Project,

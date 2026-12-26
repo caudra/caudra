@@ -310,7 +310,7 @@ async fn manage(
 mod tests {
     use caudra_storage::id::SpaceId;
     use caudra_storage::sessions::SessionDatabase;
-    use caudra_storage::spaces::{ALL_SPACES, GENERAL, NewSpace, scoped};
+    use caudra_storage::spaces::{GENERAL, scoped};
     use http::{Method, StatusCode};
     use serde_json::{Value, json};
     use test_case::test_case;
@@ -327,7 +327,6 @@ mod tests {
     const TOPIC: &str = "ci.failed";
     const BODY: &str = "private-payload";
     const SPACE: &str = "Release";
-    const TESTER: &str = "tester";
 
     fn response(reply: Reply, expected: StatusCode) -> Value {
         assert_eq!(reply.status, expected, "{}", reply.body);
@@ -346,14 +345,8 @@ mod tests {
     }
 
     fn new_space(server: &TestServer) -> SpaceId {
-        let space = NewSpace {
-            name: SPACE.into(),
-            parent: ALL_SPACES,
-            limits: Default::default(),
-            default_mode: None,
-        };
         let database = SessionDatabase::open_state(&server.state_dir).unwrap();
-        database.spaces().create(space, TESTER).unwrap().id
+        database.spaces().made(SPACE)
     }
 
     #[test_case(false; "in_general")]

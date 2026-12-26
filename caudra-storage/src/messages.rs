@@ -1373,8 +1373,7 @@ mod tests {
     use crate::id::SpaceId;
     use crate::mail_events::MailEvents;
     use crate::sessions::{SESSIONS_DB_FILE, SessionError};
-    use crate::spaces::limits::Limits;
-    use crate::spaces::{ALL_SPACES, Access, GENERAL, ItemKind, NewSpace, scoped};
+    use crate::spaces::{Access, GENERAL, ItemKind, scoped};
     use rusqlite::{Connection, params};
     use serde_json::{Value, json};
     #[cfg(unix)]
@@ -2691,13 +2690,7 @@ mod tests {
         assert_eq!(named(GENERAL), [true, true]);
 
         let spaces = log.database.spaces();
-        let private = NewSpace {
-            name: PRIVATE_NAME.into(),
-            parent: ALL_SPACES,
-            limits: Limits::default(),
-            default_mode: None,
-        };
-        let private = spaces.create(private, ACTOR).unwrap().id;
+        let private = spaces.made(PRIVATE_NAME);
         spaces
             .share(ItemKind::Topic, TOPIC, private, Some(Access::Use), ACTOR)
             .unwrap();

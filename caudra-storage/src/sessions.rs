@@ -2664,8 +2664,7 @@ mod tests {
     };
     use crate::StateDir;
     use crate::id::{ItemId, MessageId, SessionId};
-    use crate::spaces::limits::Limits;
-    use crate::spaces::{ALL_SPACES, GENERAL, NewSpace};
+    use crate::spaces::GENERAL;
     use crate::tool_outputs::{ToolOutputError, ToolOutputStore};
     use serde_json::Value;
     use std::collections::BTreeMap;
@@ -4140,14 +4139,8 @@ mod tests {
     fn the_latest_of_a_space_counts_one_without_a_space_as_generals() {
         let (_temp, state_dir) = state_dir();
         let [other, empty] = ["Client", "Empty"].map(|name| {
-            let space = NewSpace {
-                name: name.into(),
-                parent: ALL_SPACES,
-                limits: Limits::default(),
-                default_mode: None,
-            };
             let database = SessionDatabase::open(&state_dir).unwrap();
-            database.spaces().create(space, "test").unwrap().id
+            database.spaces().made(name)
         });
         let [unplaced, placed] = [(None, 1000), (Some(other), 2000)].map(|(space, time)| {
             let mut session = TestSession::new("m", "/project");

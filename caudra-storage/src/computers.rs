@@ -456,8 +456,7 @@ mod tests {
     use super::{Claim, ComputerKind, ComputerRecord, ComputerStore, ComputerStoreError};
     use crate::StateDir;
     use crate::id::{ComputerId, SpaceId};
-    use crate::spaces::limits::Limits;
-    use crate::spaces::{ALL_SPACES, Access, GENERAL, ItemKind, NewSpace, SpaceError};
+    use crate::spaces::{Access, GENERAL, ItemKind, SpaceError};
 
     const NAME: &str = "web-test";
     const OWNER: &str = "serve:1";
@@ -490,17 +489,6 @@ mod tests {
             desktop_port: None,
             settings: SETTINGS.to_owned(),
         }
-    }
-
-    fn space(store: &ComputerStore, name: &str) -> SpaceId {
-        let space = NewSpace {
-            name: name.to_owned(),
-            parent: ALL_SPACES,
-            limits: Limits::default(),
-            default_mode: None,
-        };
-        let spaces = store.database.spaces();
-        spaces.create(space, OWNER).unwrap().id
     }
 
     pub(super) fn claim() -> Claim {
@@ -608,7 +596,7 @@ mod tests {
     fn computer_home_is_atomic() {
         let (_temp, mut store) = fixture();
         let recorded = record(NAME);
-        let release = space(&store, "Release");
+        let release = store.database.spaces().made("Release");
 
         assert!(matches!(
             store.insert(&recorded, SpaceId::generate()),
@@ -623,7 +611,8 @@ mod tests {
     fn a_computer_of_a_deleted_space_belongs_to_the_one_that_took_over() {
         let (_temp, mut store) = fixture();
         let recorded = record(NAME);
-        let (release, client) = (space(&store, "Release"), space(&store, "Client"));
+        let [release, client] =
+            ["Release", "Client"].map(|name| store.database.spaces().made(name));
         let spaces = store.database.spaces();
         spaces.delete(release, client, OWNER).unwrap();
 
@@ -636,7 +625,8 @@ mod tests {
     fn stale_remove_preserves_home() {
         let (_temp, mut store) = fixture();
         let recorded = record(NAME);
-        let (release, client) = (space(&store, "Release"), space(&store, "Client"));
+        let [release, client] =
+            ["Release", "Client"].map(|name| store.database.spaces().made(name));
         let id = recorded.id.to_string();
         store.insert(&recorded, release).unwrap();
         store

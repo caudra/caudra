@@ -1286,8 +1286,7 @@ mod tests {
     use caudra_storage::sessions::{
         PermissionMode, SessionDatabase, StoredInboundPolicy, StoredPeerControls,
     };
-    use caudra_storage::spaces::limits::Limits;
-    use caudra_storage::spaces::{ALL_SPACES, GENERAL, ItemKind, NewSpace, scoped};
+    use caudra_storage::spaces::{GENERAL, ItemKind, scoped};
     use caudra_terminal_host::status::PaneState;
     use futures_lite::future;
     use futures_lite::io::{AsyncBufReadExt, AsyncWriteExt};
@@ -1705,13 +1704,7 @@ export async function on_commission_finished(event: CommissionFinishedEvent, ctx
         run_in_process();
         let database = SessionDatabase::open_state(state).unwrap();
         let spaces = database.spaces();
-        let space = NewSpace {
-            name: HOME.to_owned(),
-            parent: ALL_SPACES,
-            limits: Limits::default(),
-            default_mode: None,
-        };
-        let home = spaces.create(space, ACTOR).unwrap().id;
+        let home = spaces.made(HOME);
         spaces.set_home(ItemKind::App, APP, home, ACTOR).unwrap();
         home
     }
@@ -2445,11 +2438,9 @@ export async function on_commission_finished(event: CommissionFinishedEvent, ctx
     }
 
     fn set_paused(state: &StateDir, space: SpaceId, paused: bool) {
-        SessionDatabase::open_state(state)
-            .unwrap()
-            .spaces()
-            .update(space, None, ACTOR, |space| space.paused = paused)
-            .unwrap();
+        let database = SessionDatabase::open_state(state).unwrap();
+        let spaces = database.spaces();
+        spaces.changed(space, |space| space.paused = paused);
     }
 
     /// What a trigger's handler asks its host for that reaches past the app.

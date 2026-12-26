@@ -62,6 +62,8 @@ pub const THIS_NODE: &str = "";
 pub const HUB_ACTOR: &str = "hub";
 /// Who placed the copy that a transfer made, see [`Spaces::hand_on`].
 const TRANSFER_ACTOR: &str = "transfer";
+#[cfg(debug_assertions)]
+const TEST_ACTOR: &str = "test";
 const ID_FIELD: &str = "spaces.id";
 const LIMITS_FIELD: &str = "spaces.limits";
 /// Limits kept outside the tree: the field, how to read each with the two
@@ -1034,6 +1036,24 @@ impl Spaces<'_> {
             tree.check(&after)?;
             Ok(put(connection, Some(before), after, actor)?)
         })
+    }
+
+    /// Creates the space `name` next to General, for tests.
+    #[cfg(debug_assertions)]
+    pub fn made(&self, name: &str) -> SpaceId {
+        let new = NewSpace {
+            name: name.to_owned(),
+            parent: ALL_SPACES,
+            limits: Limits::default(),
+            default_mode: None,
+        };
+        self.create(new, TEST_ACTOR).unwrap().id
+    }
+
+    /// Applies `edit` to the space `id`, for tests.
+    #[cfg(debug_assertions)]
+    pub fn changed(&self, id: SpaceId, edit: impl FnOnce(&mut Space)) {
+        self.update(id, None, TEST_ACTOR, edit).unwrap();
     }
 
     /// Deletes the space `id`, handing what it holds, its inner spaces and its
@@ -3007,10 +3027,7 @@ mod tests {
             )
             .unwrap();
         let caudra = space(&database, "Caudra", ALL_SPACES);
-        database
-            .spaces()
-            .update(caudra, None, ACTOR, |space| space.limits = limits("high"))
-            .unwrap();
+        edit(&database, caudra, |space| space.limits = limits("high"));
         if managed {
             manage(&database);
         }
@@ -3255,16 +3272,10 @@ mod tests {
     fn edits_made_together_fail_together() {
         let (_directory, database) = database();
         let spaces = database.spaces();
-        let new = |parent| NewSpace {
-            name: "Caudra".into(),
-            parent,
-            limits: Limits::default(),
-            default_mode: None,
-        };
         let refused: Result<(), SpaceError> = spaces.atomically(|spaces| {
-            let created = spaces.create(new(ALL_SPACES), ACTOR)?;
+            let created = spaces.create(new("Caudra"), ACTOR)?;
             assert!(spaces.tree()?.get(created.id).is_some());
-            spaces.create(new(ALL_SPACES), ACTOR).map(|_| ())
+            spaces.create(new("Caudra"), ACTOR).map(|_| ())
         });
         assert!(matches!(refused, Err(SpaceError::NameTaken(_))));
         assert_eq!(spaces.tree().unwrap(), SpaceTree::default());
@@ -3276,15 +3287,7 @@ mod tests {
         let outer = space(&database, "Caudra", ALL_SPACES);
         space(&database, "caudra", outer);
         assert!(matches!(
-            database.spaces().create(
-                NewSpace {
-                    name: "CAUDRA".into(),
-                    parent: ALL_SPACES,
-                    limits: Limits::default(),
-                    default_mode: None,
-                },
-                ACTOR,
-            ),
+            database.spaces().create(new("CAUDRA"), ACTOR),
             Err(SpaceError::NameTaken(_))
         ));
     }
@@ -3513,9 +3516,7 @@ mod tests {
         let inner = space(&database, "caudra", doomed);
         let heir = space(&database, "Client", ALL_SPACES);
         let spaces = database.spaces();
-        spaces
-            .update(doomed, None, ACTOR, |space| space.parent = Some(heir))
-            .unwrap();
+        edit(&database, doomed, |space| space.parent = Some(heir));
 
         spaces.delete(doomed, heir, ACTOR).unwrap();
 

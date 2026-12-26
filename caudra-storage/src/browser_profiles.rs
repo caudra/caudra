@@ -218,8 +218,7 @@ mod tests {
     use super::{BrowserProfile, ProfileRemoval};
     use crate::StateDir;
     use crate::sessions::SessionDatabase;
-    use crate::spaces::limits::Limits;
-    use crate::spaces::{ALL_SPACES, Access, ItemKind, NewSpace};
+    use crate::spaces::{Access, ItemKind};
 
     const WORK: &str = "work";
     const QA: &str = "qa";
@@ -413,15 +412,7 @@ mod tests {
     fn profile_recreation_drops_shares() {
         let (_state, database) = database();
         let spaces = database.spaces();
-        let new = |name: &str| NewSpace {
-            name: name.to_owned(),
-            parent: ALL_SPACES,
-            limits: Limits::default(),
-            default_mode: None,
-        };
-        let (home, shared) = (new("Release"), new("Client"));
-        let home = spaces.create(home, ACTOR).unwrap().id;
-        let shared = spaces.create(shared, ACTOR).unwrap().id;
+        let [home, shared] = ["Release", "Client"].map(|name| spaces.made(name));
         let make = || database.create_browser_profile(WORK, CREATED, &[], &[]);
         let kind = ItemKind::BrowserProfile;
         make().unwrap();

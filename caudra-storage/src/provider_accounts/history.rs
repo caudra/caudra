@@ -379,11 +379,7 @@ mod tests {
         };
         let database = SessionDatabase::open(&dir).unwrap();
         let spaces = database.spaces();
-        spaces
-            .update(GENERAL, None, RENAME_ACTOR, |general| {
-                general.limits = blocking(PERSONAL);
-            })
-            .unwrap();
+        spaces.changed(GENERAL, |general| general.limits = blocking(PERSONAL));
 
         let moved =
             rename_provider_account_history(&dir, ANTHROPIC, PERSONAL, TEAM, &owner).unwrap();

@@ -3122,8 +3122,8 @@ mod tests {
         use caudra_storage::id::SessionId;
         use caudra_storage::secrets::save_remembered_secret;
         use caudra_storage::sessions::SessionDatabase;
-        use caudra_storage::spaces::limits::{ItemSet, Limits};
-        use caudra_storage::spaces::{ALL_SPACES, GENERAL, NewSpace, scoped};
+        use caudra_storage::spaces::limits::ItemSet;
+        use caudra_storage::spaces::{GENERAL, scoped};
         use caudra_storage::tool_ledger::ToolOutcome;
         use flume::Receiver;
         use futures_lite::future;
@@ -3140,6 +3140,7 @@ mod tests {
         use crate::code::runner::{
             ReplLease, ReplSlot, ScriptHost, ScriptOutput, ScriptRun, ScriptRunner,
         };
+        use crate::hold::tests::pause;
         use crate::peers::NO_HUB;
         use crate::permissions::{PermissionAnswer, PermissionManager, PermissionMode};
         use crate::secrets::SecretVaults;
@@ -3342,15 +3343,7 @@ export async function on_pushed(_event: WebhookEvent, ctx: AppContext) {
             /// the second.
             async fn apart() -> (Self, [SpaceId; 2]) {
                 let mut fixture = Self::yolo();
-                let spaces = [OWNER, GUEST].map(|name| {
-                    let space = NewSpace {
-                        name: name.to_owned(),
-                        parent: ALL_SPACES,
-                        limits: Limits::default(),
-                        default_mode: None,
-                    };
-                    fixture.database().spaces().create(space, ACTOR).unwrap().id
-                });
+                let spaces = [OWNER, GUEST].map(|name| fixture.database().spaces().made(name));
                 fixture.edit(TODAY, ANY_DAY);
                 fixture.enter(spaces[0]);
                 fixture.run(&fixture.publish()).await;
@@ -3828,11 +3821,7 @@ export async function on_pushed(_event: WebhookEvent, ctx: AppContext) {
             smol::block_on(async {
                 let (fixture, [owner, guest]) = Fixture::apart().await;
                 fixture.share(guest, Some(Access::Use));
-                fixture
-                    .database()
-                    .spaces()
-                    .update(owner, None, ACTOR, |space| space.paused = true)
-                    .unwrap();
+                pause(&fixture.state(), owner, true);
                 let paused = SpaceContext::enter(&fixture.state(), None, owner)
                     .unwrap()
                     .check_running()
@@ -3893,13 +3882,9 @@ export async function on_pushed(_event: WebhookEvent, ctx: AppContext) {
                         session.add_tool_usage(tool, source, ToolOutcome::Ok, 1, 1);
                     }
                 });
-                fixture
-                    .database()
-                    .spaces()
-                    .update(owner, None, ACTOR, |space| {
-                        space.limits.tools = Some(ItemSet::Only(tools));
-                    })
-                    .unwrap();
+                fixture.database().spaces().changed(owner, |space| {
+                    space.limits.tools = Some(ItemSet::Only(tools));
+                });
 
                 assert_eq!(call_each_way().await, filed);
                 let unused = format!("{APP}.{TOOL}({{ text: {NOTE:?} }})");

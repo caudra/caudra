@@ -860,9 +860,7 @@ mod tests {
                 Some(part) => limited(part.path(), json!({list: [named]})),
                 None => limited(BLOCKED, json!([{"tool": "shell", "scope": "git push *"}])),
             };
-            spaces
-                .update(id, None, ACTOR, |space| space.limits = limits)
-                .unwrap();
+            spaces.changed(id, |space| space.limits = limits);
             let command = owner::allow_command(&refusal(part).unwrap()).unwrap();
             pasted(&state, &command);
             assert_eq!(refusal(part), None, "{command}");

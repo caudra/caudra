@@ -28,8 +28,7 @@ use caudra_storage::memory_sync::Queued;
 use caudra_storage::project_identity::Target;
 use caudra_storage::project_registry::{LOCAL_NODE, ProjectKind};
 use caudra_storage::sessions::SessionDatabase;
-use caudra_storage::spaces::limits::Limits;
-use caudra_storage::spaces::{ALL_SPACES, GENERAL, ItemKind};
+use caudra_storage::spaces::{GENERAL, ItemKind};
 use caudra_storage::{StateClass, StateDir};
 use futures_lite::io::AsyncWriteExt;
 use http::header::IF_MATCH;
@@ -43,7 +42,7 @@ use tokio::{task, time};
 use super::headless::{parts, state_dir};
 use super::hub_assignments::hold;
 use super::relay::{Paired, Process, refusal};
-use super::spaces::{ACTOR, NEVER_APPLIED, database, space};
+use super::spaces::{ACTOR, NEVER_APPLIED};
 use super::{FIRST_EPOCH, HUB_LABEL, Rig, TestNode, WAIT, eventually, link_hub};
 use crate::access::Scope;
 use crate::link::dial::{Hub, LinkStore};
@@ -1379,7 +1378,7 @@ async fn a_create_the_hub_cannot_take_is_refused_with_why(reason: CreateRefusal)
             .unwrap();
         }
         CreateRefusal::UnknownProject => {
-            asked.space = Some(made_space(&wire.state(), TEAM));
+            asked.space = Some(journal.spaces().made(TEAM));
         }
         _ => {
             for made in 0.. {
@@ -1410,16 +1409,6 @@ async fn a_create_the_hub_cannot_take_is_refused_with_why(reason: CreateRefusal)
     assert!(journal.sync_members(FRESH).unwrap().is_empty());
 }
 
-/// Space `name`, made in the state directory `state`.
-fn made_space(state: &StateDir, name: &str) -> SpaceId {
-    space(
-        &database(state.persistent_path()),
-        name,
-        ALL_SPACES,
-        Limits::default(),
-    )
-}
-
 fn home(journal: &MemoryJournal, name: &str) -> SpaceId {
     let spaces = journal.spaces().tree().unwrap();
     spaces.home(ItemKind::Memory, name)
@@ -1438,7 +1427,7 @@ fn place(rig: &Rig, name: &str, space: SpaceId) {
 /// A node with the spaces of the hub that manages it, and one of them.
 fn divided() -> (Rig, Node, SpaceId) {
     let rig = sharing_hub();
-    let space = made_space(&rig.hub_state(), TEAM);
+    let space = rig.hub_journal().spaces().made(TEAM);
     let node = Node::paired(&rig);
     eventually(NEVER_APPLIED, || {
         let spaces = node.journal().spaces().tree().unwrap();
@@ -1474,7 +1463,7 @@ fn a_shared_collection_arrives_in_its_space() {
 #[test]
 fn a_collection_that_comes_before_its_space_arrives_in_it() {
     let (rig, node, _) = divided();
-    let space = made_space(&rig.hub_state(), TRAIL);
+    let space = rig.hub_journal().spaces().made(TRAIL);
     place(&rig, TEAM, space);
     written(&rig.hub_store(TEAM), NAME, BODY);
 
@@ -1522,7 +1511,7 @@ fn a_reconnect_keeps_the_mirror_and_unsent_notes() {
     node.unlink(&rig);
     written(&node.store(TEAM), OTHER, FIRST_EDIT);
 
-    let moved = made_space(&rig.hub_state(), TRAIL);
+    let moved = rig.hub_journal().spaces().made(TRAIL);
     place(&rig, TEAM, moved);
     node.link(&rig);
 

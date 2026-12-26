@@ -400,15 +400,12 @@ mod tests {
     use std::fs;
 
     use caudra_storage::sessions::SessionDatabase;
-    use caudra_storage::spaces::limits::Limits;
-    use caudra_storage::spaces::{ALL_SPACES, NewSpace};
     use test_case::test_case;
     use tokio::time::Instant;
 
     use super::*;
     use crate::test_server::private_dir;
 
-    const ACTOR: &str = "test";
     const NAME: &str = "Caudra";
     const MACHINE: &str = "studio";
     const FILE: &str = "state";
@@ -491,14 +488,8 @@ mod tests {
     /// The gate of a machine that has not said anything, on a hub with one
     /// space, and what the machine says.
     fn silent(state: StateDir) -> (watch::Sender<TreeState>, MachineGate) {
-        let space = NewSpace {
-            name: NAME.into(),
-            parent: ALL_SPACES,
-            limits: Limits::default(),
-            default_mode: None,
-        };
         let database = SessionDatabase::open_state(&state).unwrap();
-        database.spaces().create(space, ACTOR).unwrap();
+        database.spaces().made(NAME);
         let spaces = Arc::new(HubSpaces::new(state));
         let machine = watch::Sender::default();
         let gate = MachineGate(Some(Guarded {

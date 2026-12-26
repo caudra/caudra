@@ -6545,8 +6545,8 @@ mod tests {
     use caudra_storage::id::{ControllerId, MessageId, SpaceId};
     use caudra_storage::project_registry::{DecidedBy, LOCAL_NODE, ProjectKind};
     use caudra_storage::sessions::{PendingConversationRevert, hold_lease_catalog};
-    use caudra_storage::spaces::limits::{ItemSet, Limits};
-    use caudra_storage::spaces::{ALL_SPACES, ItemKind, NewSpace, Space};
+    use caudra_storage::spaces::limits::ItemSet;
+    use caudra_storage::spaces::{ItemKind, Space};
     use crossterm::event::{ColorScheme, KeyCode, KeyEvent};
     use ratatui::backend::CrosstermBackend;
     use ratatui::layout::Rect;
@@ -7058,13 +7058,7 @@ mod tests {
             .unwrap()
             .id;
         projects::bind(storage, folder, project, DecidedBy::Operator).unwrap();
-        let client = NewSpace {
-            name: CLIENT.to_owned(),
-            parent: ALL_SPACES,
-            limits: Limits::default(),
-            default_mode: None,
-        };
-        let client = database.spaces().create(client, ACTOR).unwrap().id;
+        let client = database.spaces().made(CLIENT);
         database
             .spaces()
             .set_home(ItemKind::Project, &project.to_string(), client, ACTOR)
@@ -8163,11 +8157,8 @@ mod tests {
     }
 
     pub(super) fn change_general(storage: &StateDir, change: impl FnOnce(&mut Space)) {
-        SessionDatabase::open_state(storage)
-            .unwrap()
-            .spaces()
-            .update(GENERAL, None, ACTOR, change)
-            .unwrap();
+        let database = SessionDatabase::open_state(storage).unwrap();
+        database.spaces().changed(GENERAL, change);
     }
 
     #[test_case(0, &[0, 2] ; "from_a_tab_in_the_process_root")]

@@ -849,8 +849,6 @@ mod tests {
     use caudra_agent::{StoredSession, spaces};
     use caudra_config::config_file::{CONFIG_FILE, CONFIG_VERSION};
     use caudra_storage::secrets::{is_remembered_secret, load_remembered_secret, remembered_path};
-    use caudra_storage::spaces::limits::Limits;
-    use caudra_storage::spaces::{ALL_SPACES, NewSpace};
     use http::Method;
     use http::header::{ETAG, IF_MATCH};
     use serde_json::{Value, json};
@@ -868,7 +866,6 @@ mod tests {
     const MODULE: &str = "manage::env::tests::";
     const MODEL: &str = "test/model";
     const SPACE: &str = "Client";
-    const ACTOR: &str = "test";
     const LITERAL_NAME: &str = "AWS_PROFILE";
     const LITERAL: &str = "literal-canary-6b1e";
     const REFERENCE_NAME: &str = "DOCKER_HOST";
@@ -969,14 +966,8 @@ mod tests {
         }
 
         fn second_space(&self) -> SpaceId {
-            let space = NewSpace {
-                name: SPACE.to_owned(),
-                parent: ALL_SPACES,
-                limits: Limits::default(),
-                default_mode: None,
-            };
             let database = spaces::open(self.state()).unwrap();
-            database.spaces().create(space, ACTOR).unwrap().id
+            database.spaces().made(SPACE)
         }
 
         /// Gives `session` the secret `SESSION_NAME`.

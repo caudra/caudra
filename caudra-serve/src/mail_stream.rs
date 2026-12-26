@@ -583,7 +583,7 @@ mod tests {
 
     use caudra_storage::mail_events::{EventKind, MailEvents, NewMailEvent};
     use caudra_storage::sessions::SessionDatabase;
-    use caudra_storage::spaces::{GENERAL, NewSpace, scoped};
+    use caudra_storage::spaces::{GENERAL, scoped};
     use http::header::HeaderName;
     use http::{Method, StatusCode};
     use reqwest::Response as HttpReply;
@@ -882,19 +882,9 @@ mod tests {
     fn subscription_streams_only_tell_their_tokens_space_even_with_no_filter() {
         let server = TestServer::start();
         let db = SessionDatabase::open_state(&server.state_dir).unwrap();
-        let space = db
-            .spaces()
-            .create(
-                NewSpace {
-                    name: LABEL.into(),
-                    parent: GENERAL,
-                    limits: Default::default(),
-                    default_mode: None,
-                },
-                LABEL,
-            )
-            .unwrap()
-            .id;
+        let spaces = db.spaces();
+        let space = spaces.made(LABEL);
+        spaces.changed(space, |space| space.parent = Some(GENERAL));
         let private = scoped_token(&server, json!({"kind": "subscribe", "space": space}));
         let general = create_token(&server, true);
         let first = subscribe(&server, &private, json!({}));

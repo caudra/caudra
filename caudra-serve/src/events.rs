@@ -1595,8 +1595,7 @@ mod tests {
     use caudra_storage::apps::Principal as RunPrincipal;
     use caudra_storage::project_registry::{DecidedBy, LOCAL_NODE, ProjectKind};
     use caudra_storage::sessions::{OpenSession, SESSIONS_DB_FILE, Session, SessionLease};
-    use caudra_storage::spaces::limits::Limits as SpaceLimits;
-    use caudra_storage::spaces::{ALL_SPACES, Access, GENERAL, ItemKind, NewSpace, THIS_NODE};
+    use caudra_storage::spaces::{Access, GENERAL, ItemKind, THIS_NODE};
     use caudra_storage::state::{self, SCOPE_GLOBAL, StateKey};
     use caudra_terminal_host::status::BlockKind;
     use http::Method;
@@ -2080,16 +2079,6 @@ mod tests {
         );
     }
 
-    fn space(database: &SessionDatabase, name: &str) -> SpaceId {
-        let new = NewSpace {
-            name: name.to_owned(),
-            parent: ALL_SPACES,
-            limits: SpaceLimits::default(),
-            default_mode: None,
-        };
-        database.spaces().create(new, SPACES_ACTOR).unwrap().id
-    }
-
     fn save_in(database: &mut SessionDatabase, id: SessionId, space: Option<SpaceId>) {
         let mut session = Session::<Message, Value, Value>::new(MODEL, CWD);
         session.id = id;
@@ -2121,7 +2110,7 @@ mod tests {
         let fresh = told();
         let revision = unused_spaces(&database).tree.revision();
         let unused = told();
-        space(&database, SPACE);
+        database.spaces().made(SPACE);
         let used = told();
 
         assert_eq!(unused.spaces.tree.revision(), revision);
@@ -2140,7 +2129,7 @@ mod tests {
     fn the_last_space_going_is_told() {
         let (server, _feed) = serve(Vec::new(), SERVE_LIMITS);
         let database = SessionDatabase::open_state(&server.state_dir).unwrap();
-        let space = space(&database, SPACE);
+        let space = database.spaces().made(SPACE);
         let revision = || json!({ "revision": database.spaces().revision().unwrap() });
         let mut events = Events::open(&server);
         assert_eq!(events.next_named(&server, SPACES_EVENT), revision());
@@ -2159,7 +2148,7 @@ mod tests {
         let ids = [(); 4].map(|()| SessionId::generate());
         let (server, _feed) = serve(ids.to_vec(), SERVE_LIMITS);
         let mut database = SessionDatabase::open_state(&server.state_dir).unwrap();
-        let space = space(&database, SPACE);
+        let space = database.spaces().made(SPACE);
         let [in_general, in_a_space, undecided, _never_saved] = ids;
         save_in(&mut database, in_general, Some(GENERAL));
         save_in(&mut database, in_a_space, Some(space));
@@ -2182,7 +2171,7 @@ mod tests {
         let own = SessionId::generate();
         let (server, _feed) = serve(vec![own], SERVE_LIMITS);
         let mut database = SessionDatabase::open_state(&server.state_dir).unwrap();
-        let space = space(&database, SPACE);
+        let space = database.spaces().made(SPACE);
         save_in(&mut database, own, Some(GENERAL));
         let mut events = Events::open(&server);
         let [opened]: [SessionStatus; 1] = events.snapshot(&server).try_into().unwrap();
@@ -2207,7 +2196,7 @@ mod tests {
         let state = TempDir::new().unwrap();
         let state_dir = StateDir::from_path(state.path().to_owned());
         let database = SessionDatabase::open_state(&state_dir).unwrap();
-        let [heir, deleted] = [SPACE, OTHER_SPACE].map(|name| space(&database, name));
+        let [heir, deleted] = [SPACE, OTHER_SPACE].map(|name| database.spaces().made(name));
         database
             .spaces()
             .delete(deleted, heir, SPACES_ACTOR)
@@ -2237,7 +2226,7 @@ mod tests {
         let state = TempDir::new().unwrap();
         let state_dir = StateDir::from_path(state.path().to_owned());
         let mut database = SessionDatabase::open_state(&state_dir).unwrap();
-        let space = space(&database, SPACE);
+        let space = database.spaces().made(SPACE);
         let [known, opened_since] = [(); 2].map(|()| SessionId::generate());
         for id in [known, opened_since] {
             save_in(&mut database, id, Some(space));
@@ -2262,7 +2251,7 @@ mod tests {
     fn projects_are_told_again_as_another_space_shares_one() {
         let (server, _feed) = serve(Vec::new(), SERVE_LIMITS);
         let mut database = SessionDatabase::open_state(&server.state_dir).unwrap();
-        let sharing = space(&database, SPACE);
+        let sharing = database.spaces().made(SPACE);
         let directory = TempDir::new().unwrap();
         let root = directory.path().canonicalize().unwrap();
         let session = Session::<Message, Value, Value>::new(MODEL, root.to_str().unwrap());
@@ -2326,7 +2315,7 @@ mod tests {
         let ids = FIXTURE_SESSIONS.map(|id| id.parse::<SessionId>().unwrap());
         let (server, feed) = serve(ids.to_vec(), SERVE_LIMITS);
         let mut database = SessionDatabase::open_state(&server.state_dir).unwrap();
-        let [home, sharing] = [SPACE, OTHER_SPACE].map(|name| space(&database, name));
+        let [home, sharing] = [SPACE, OTHER_SPACE].map(|name| database.spaces().made(name));
         for (id, space) in ids.into_iter().zip([Some(GENERAL), Some(home), None]) {
             save_in(&mut database, id, space);
             feed.hosted(id, working());

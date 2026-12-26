@@ -2151,8 +2151,7 @@ mod tests {
 
     use super::*;
     use crate::StateDir;
-    use crate::spaces::limits::Limits;
-    use crate::spaces::{ALL_SPACES, Access, GENERAL, NewSpace};
+    use crate::spaces::{Access, GENERAL};
 
     const NAME: &str = "weather";
     const OTHER_NAME: &str = "notes";
@@ -3944,15 +3943,7 @@ mod tests {
     fn installed_in_a_space() -> (TempDir, SessionDatabase, AppId, [SpaceId; 2]) {
         let temp = TempDir::new().unwrap();
         let database = open(&temp);
-        let spaces = [HOME, GUEST].map(|name| {
-            let space = NewSpace {
-                name: name.to_owned(),
-                parent: ALL_SPACES,
-                limits: Limits::default(),
-                default_mode: None,
-            };
-            database.spaces().create(space, SPACE_ACTOR).unwrap().id
-        });
+        let spaces = [HOME, GUEST].map(|name| database.spaces().made(name));
         let app = database.reinstall_app(NAME, spaces[0]).unwrap();
         database
             .spaces()

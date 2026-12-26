@@ -15,7 +15,7 @@ use caudra_config::spaces::{CallerSpace, SpaceContext};
 use caudra_storage::computers::ComputerStore;
 use caudra_storage::id::{ComputerId, SessionId, SpaceId};
 use caudra_storage::sessions::{SessionDatabase, SessionLease};
-use caudra_storage::spaces::{ALL_SPACES, Access, GENERAL, ItemKind, NewSpace};
+use caudra_storage::spaces::{Access, GENERAL, ItemKind};
 use http::StatusCode;
 use serde_json::{Value, json};
 use test_case::test_case;
@@ -87,14 +87,12 @@ impl Rig {
 
     /// A new space next to General, held to `limits`.
     fn space(&self, limits: Value) -> SpaceId {
-        let space = NewSpace {
-            name: SPACE.to_owned(),
-            parent: ALL_SPACES,
-            limits: serde_json::from_value(limits).unwrap(),
-            default_mode: None,
-        };
+        let limits = serde_json::from_value(limits).unwrap();
         let database = SessionDatabase::open_state(&self.server.state_dir).unwrap();
-        database.spaces().create(space, OWNER).unwrap().id
+        let spaces = database.spaces();
+        let space = spaces.made(SPACE);
+        spaces.changed(space, |space| space.limits = limits);
+        space
     }
 
     /// The space of an agent that asks: a new one, or General without spaces to keep apart.

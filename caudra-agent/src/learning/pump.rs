@@ -1188,6 +1188,7 @@ mod tests {
     use crate::agent::task_runner::ModelResolver;
     use crate::cancel::CancelMap;
     use crate::decisions::learning_salience::tests::enforced;
+    use crate::hold::tests::pause;
     use crate::learning::apply::CollectionItem;
     use crate::learning::digest::Signal;
     use crate::memory::collections::tests::everywhere_in;
@@ -1390,17 +1391,10 @@ mod tests {
     fn paused_space_records_no_run() {
         let fixture = Fixture::new(DecidedBy::Operator);
         let learner = Arc::new(learner(&fixture, fixture.home));
-        let pause = |paused| {
-            let database = SessionDatabase::open_state(&fixture.state).unwrap();
-            let edited = database
-                .spaces()
-                .update(fixture.home, None, ACTOR, |space| space.paused = paused);
-            edited.unwrap();
-        };
 
-        pause(true);
+        pause(&fixture.state, fixture.home, true);
         assert_eq!(runs_after_asking(&learner), 0);
-        pause(false);
+        pause(&fixture.state, fixture.home, false);
         assert_eq!(runs_after_asking(&learner), 1);
     }
 

@@ -787,28 +787,19 @@ mod tests {
     }
 
     fn create(state: &StateDir, name: &str, parent: SpaceId) -> SpaceId {
-        SessionDatabase::open_state(state)
-            .unwrap()
-            .spaces()
-            .create(
-                NewSpace {
-                    name: name.into(),
-                    parent,
-                    limits: Limits::default(),
-                    default_mode: None,
-                },
-                ACTOR,
-            )
-            .unwrap()
-            .id
+        let space = NewSpace {
+            name: name.into(),
+            parent,
+            limits: Limits::default(),
+            default_mode: None,
+        };
+        let database = SessionDatabase::open_state(state).unwrap();
+        database.spaces().create(space, ACTOR).unwrap().id
     }
 
     fn edit(state: &StateDir, id: SpaceId, edit: impl FnOnce(&mut Space)) {
-        SessionDatabase::open_state(state)
-            .unwrap()
-            .spaces()
-            .update(id, None, ACTOR, edit)
-            .unwrap();
+        let database = SessionDatabase::open_state(state).unwrap();
+        database.spaces().changed(id, edit);
     }
 
     fn ask(context: &SpaceContext, price: Price) -> Result<(), Refusal> {

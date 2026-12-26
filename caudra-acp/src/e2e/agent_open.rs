@@ -13,7 +13,7 @@ use caudra_storage::id::{AgentId, SessionId};
 use caudra_storage::mail_journal::{MailJournal, WokenAgent};
 use caudra_storage::project_registry::DecidedBy;
 use caudra_storage::sessions::{SessionDatabase, StoredOpenRun};
-use caudra_storage::spaces::{ALL_SPACES, GENERAL, NewSpace};
+use caudra_storage::spaces::GENERAL;
 use serde_json::{Value, json};
 use tempfile::tempdir;
 use test_case::test_case;
@@ -40,7 +40,6 @@ const PROMPT: &str = "Ship it.";
 const REPLY: &str = "Shipped.";
 const TOOL_ID: &str = "toolu_guarded";
 const SPACE: &str = "Release";
-const ACTOR: &str = "test";
 
 /// One agent's conversation, as its hub's agent host names them.
 struct Agent {
@@ -170,13 +169,7 @@ fn a_stored_conversation_opens_in_the_space_it_is_in() {
         let mut client = host.connect_agent_host(CONTROLLER);
         let (cwd, _script) = client.project(PROJECT);
         let mut database = SessionDatabase::open_state(&StateDir::resolve().unwrap()).unwrap();
-        let space = NewSpace {
-            name: SPACE.to_owned(),
-            parent: ALL_SPACES,
-            limits: Default::default(),
-            default_mode: None,
-        };
-        let space = database.spaces().create(space, ACTOR).unwrap().id;
+        let space = database.spaces().made(SPACE);
         let mut moved = StoredSession::new(SELECTED_SPEC, cwd.to_str().unwrap());
         moved.id = agent.conversation;
         moved.set_space(Some(space));

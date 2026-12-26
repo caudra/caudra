@@ -731,8 +731,6 @@ pub(crate) mod tests {
 
     use caudra_storage::id::{ItemId, SessionRef};
     use caudra_storage::sessions::{Session, SessionLease, TitleSource};
-    use caudra_storage::spaces::limits::Limits;
-    use caudra_storage::spaces::{ALL_SPACES, NewSpace};
     use http::Method;
     use serde_json::{Value, json};
     use tempfile::TempDir;
@@ -787,7 +785,6 @@ pub(crate) mod tests {
     const SPACE: &str = "Client";
     const INNER_SPACE: &str = "Website";
     const OTHER_SPACE: &str = "Research";
-    const SPACES_ACTOR: &str = "test";
     /// More prompts than one catch-up batch indexes.
     const PAST_A_BATCH: usize = 300;
     const ALL_THE_TIME: Duration = Duration::from_secs(60);
@@ -814,17 +811,6 @@ pub(crate) mod tests {
         let mut session = Session::<Message, Value, Value>::new(MODEL, &cwd.to_string_lossy());
         session.set_space(Some(space));
         save(state_dir, session, BEST)
-    }
-
-    fn create_space(server: &TestServer, name: &str, parent: SpaceId) -> SpaceId {
-        let new = NewSpace {
-            name: name.to_owned(),
-            parent,
-            limits: Limits::default(),
-            default_mode: None,
-        };
-        let database = SessionDatabase::open_state(&server.state_dir).unwrap();
-        database.spaces().create(new, SPACES_ACTOR).unwrap().id
     }
 
     /// Saves `session` with the one prompt `prompt`, and returns its id.
@@ -1218,7 +1204,8 @@ pub(crate) mod tests {
         };
 
         named(&[(of_general, None), (undecided, None)]);
-        let space = create_space(&server, SPACE, ALL_SPACES);
+        let database = SessionDatabase::open_state(&server.state_dir).unwrap();
+        let space = database.spaces().made(SPACE);
         let of_space = seed_in(&server.state_dir, &cwd, space);
 
         named(&[
@@ -1232,9 +1219,10 @@ pub(crate) mod tests {
     fn a_search_in_a_space_finds_what_is_in_it_and_inside_it() {
         let server = TestServer::start();
         let (_dir, cwd) = project();
-        let space = create_space(&server, SPACE, ALL_SPACES);
-        let inner = create_space(&server, INNER_SPACE, space);
-        let other = create_space(&server, OTHER_SPACE, ALL_SPACES);
+        let database = SessionDatabase::open_state(&server.state_dir).unwrap();
+        let spaces = database.spaces();
+        let [space, inner, other] = [SPACE, INNER_SPACE, OTHER_SPACE].map(|name| spaces.made(name));
+        spaces.changed(inner, |inner| inner.parent = Some(space));
         let [of_general, of_space, of_inner, of_other] =
             [GENERAL, space, inner, other].map(|space| seed_in(&server.state_dir, &cwd, space));
         seed(&server.state_dir, &cwd, BEST);

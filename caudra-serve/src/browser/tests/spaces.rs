@@ -9,7 +9,7 @@ use caudra_storage::project_identity::ProjectId;
 use caudra_storage::project_registry::{DecidedBy, LOCAL_NODE, ProjectKind};
 use caudra_storage::sessions::SessionDatabase;
 use caudra_storage::spaces::limits::{ItemSet, Limits};
-use caudra_storage::spaces::{ALL_SPACES, Access, GENERAL, ItemKind, NewSpace};
+use caudra_storage::spaces::{Access, GENERAL, ItemKind};
 use test_case::test_case;
 
 use super::*;
@@ -37,13 +37,7 @@ impl Rig {
     fn over(fixture: Fixture) -> Self {
         let state = &fixture.server.state_dir;
         let database = SessionDatabase::open_state(state).unwrap();
-        let space = NewSpace {
-            name: SPACE.to_owned(),
-            parent: ALL_SPACES,
-            limits: Limits::default(),
-            default_mode: None,
-        };
-        let space = database.spaces().create(space, ACTOR).unwrap().id;
+        let space = database.spaces().made(SPACE);
         let registry = database.project_registry();
         let project = registry.create(PROJECT, ProjectKind::Folder, LOCAL_NODE, false);
         let project = project.unwrap().id;
@@ -76,11 +70,9 @@ impl Rig {
             websites: Some(ItemSet::Except([host.to_owned()].into())),
             ..Limits::default()
         };
-        SessionDatabase::open_state(&self.fixture.server.state_dir)
-            .unwrap()
-            .spaces()
-            .update(self.space, None, ACTOR, |space| space.limits = limits)
-            .unwrap();
+        let database = SessionDatabase::open_state(&self.fixture.server.state_dir).unwrap();
+        let spaces = database.spaces();
+        spaces.changed(self.space, |space| space.limits = limits);
         let blocked = Blocked {
             by: LevelOwner::Space {
                 id: self.space,

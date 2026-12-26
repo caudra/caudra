@@ -3386,9 +3386,7 @@ mod tests {
         WorkFilter, WorkOutcome, WorkRefusal, WorkState,
     };
     use caudra_storage::sessions::{PermissionMode, SessionDatabase};
-    use caudra_storage::spaces::{
-        ALL_SPACES, Access, GENERAL, ItemKind, NewSpace, SpaceSpend, scoped,
-    };
+    use caudra_storage::spaces::{ALL_SPACES, Access, GENERAL, ItemKind, SpaceSpend, scoped};
     use futures_lite::future;
     use serde_json::Value;
     use sha2::{Digest, Sha256};
@@ -4353,13 +4351,10 @@ mod tests {
 
     /// Creates the space `name` in General.
     fn create_space(registry: &AgentRegistry, name: &str) -> SpaceId {
-        let new = NewSpace {
-            name: name.into(),
-            parent: GENERAL,
-            limits: Default::default(),
-            default_mode: None,
-        };
-        registry.spaces().create(new, HUB).unwrap().id
+        let spaces = registry.spaces();
+        let space = spaces.made(name);
+        spaces.changed(space, |space| space.parent = Some(GENERAL));
+        space
     }
 
     /// Creates a persistent agent on `node` in `space` that no session holds.

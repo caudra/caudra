@@ -5404,7 +5404,6 @@ mod tests {
     /// Only what the crash cut off is left: a turn a pause cuts off later goes on by itself.
     #[test]
     fn a_resume_that_leaves_the_notice_still_holds_a_paused_turn() {
-        const ACTOR: &str = "test";
         isolated(|| {
             let host = Host::start();
             let (cwd, script, sid) = crashed(&host);
@@ -5417,8 +5416,7 @@ mod tests {
             SessionDatabase::open_state(&StateDir::resolve().unwrap())
                 .unwrap()
                 .spaces()
-                .update(GENERAL, None, ACTOR, |space| space.paused = true)
-                .unwrap();
+                .changed(GENERAL, |space| space.paused = true);
             let ended = client.response(running);
 
             let message = ended["error"]["message"].as_str().unwrap();

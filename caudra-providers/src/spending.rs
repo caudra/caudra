@@ -265,7 +265,6 @@ mod tests {
     const SLUG: &str = "anthropic";
     const SPEC: &str = "anthropic/claude-sonnet-4-5";
     const LOCAL_SPEC: &str = "ollama/qwen3";
-    const ACTOR: &str = "test";
     const PROMPT: &str = "eight by";
     const USAGE: TokenUsage = TokenUsage {
         input: 1_000,
@@ -334,11 +333,9 @@ mod tests {
             let directory = tempdir().unwrap();
             let state = StateDir::from_path(directory.path().to_path_buf());
             let limits: Limits = serde_json::from_str(limits).unwrap();
-            SessionDatabase::open_state(&state)
-                .unwrap()
-                .spaces()
-                .update(GENERAL, None, ACTOR, |space| space.limits = limits)
-                .unwrap();
+            let database = SessionDatabase::open_state(&state).unwrap();
+            let spaces = database.spaces();
+            spaces.changed(GENERAL, |space| space.limits = limits);
             let sent = Arc::<Mutex<Vec<_>>>::default();
             let fake = Fake {
                 sent: Arc::clone(&sent),

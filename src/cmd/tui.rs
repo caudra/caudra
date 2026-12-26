@@ -2390,8 +2390,8 @@ mod tests {
     use caudra_storage::project_identity::ProjectId;
     use caudra_storage::project_registry::{DecidedBy, LOCAL_NODE, ProjectKind};
     use caudra_storage::sessions::{LedgerEntry, SESSIONS_DB_FILE, StoredTokenUsage};
+    use caudra_storage::spaces::ItemKind;
     use caudra_storage::spaces::limits::Limits;
-    use caudra_storage::spaces::{ALL_SPACES, ItemKind, NewSpace};
     use caudra_storage::state::write_workspace_tabs;
     use caudra_storage::usage_ledger::{BUCKET_SECONDS, LedgerPurpose};
     use caudra_ui::SessionAddress;
@@ -3000,15 +3000,8 @@ mod tests {
             fs::create_dir(storage.path()).unwrap();
             fs::create_dir(&folder).unwrap();
             let database = SessionDatabase::open_state(&storage).unwrap();
-            let [outer, other] = [OUTER_SPACE, OTHER_SPACE].map(|name| {
-                let space = NewSpace {
-                    name: name.to_owned(),
-                    parent: ALL_SPACES,
-                    limits: Limits::default(),
-                    default_mode: None,
-                };
-                database.spaces().create(space, TEST_MODEL).unwrap().id
-            });
+            let [outer, other] =
+                [OUTER_SPACE, OTHER_SPACE].map(|name| database.spaces().made(name));
             let mut session = AppSession::new(TEST_MODEL, TEST_CWD);
             session.set_space(Some(outer));
             session.save(&storage).unwrap();

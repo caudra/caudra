@@ -1272,8 +1272,7 @@ mod tests {
     use crate::memory_sync::SyncLedger;
     use crate::project_identity::ProjectId;
     use crate::sessions::COLLECTION_GENERATIONS_DOWNGRADE;
-    use crate::spaces::limits::Limits;
-    use crate::spaces::{ALL_SPACES, Access, GENERAL, NewSpace, SpaceTree};
+    use crate::spaces::{ALL_SPACES, Access, GENERAL, SpaceTree};
 
     const PROJECT_SCOPE: &str = "projects/abc";
     const WORK: &str = "work";
@@ -1371,16 +1370,6 @@ mod tests {
         journal
             .append(scope, note, &EntryOrigin::External, || Ok(()))
             .unwrap();
-    }
-
-    fn space(journal: &MemoryJournal, name: &str) -> SpaceId {
-        let space = NewSpace {
-            name: name.to_owned(),
-            parent: ALL_SPACES,
-            limits: Limits::default(),
-            default_mode: None,
-        };
-        journal.spaces().create(space, SPACE_ACTOR).unwrap().id
     }
 
     fn create_in(journal: &MemoryJournal, space: SpaceId) -> CollectionMeta {
@@ -1890,7 +1879,7 @@ mod tests {
     #[test]
     fn reuse_by_another_space_starts_empty() {
         let (_root, journal) = fixture();
-        let [owner, other] = [OWNER, OTHER].map(|name| space(&journal, name));
+        let [owner, other] = [OWNER, OTHER].map(|name| journal.spaces().made(name));
         let retired = retire_from(&journal, owner);
 
         create_in(&journal, other);
@@ -1909,7 +1898,7 @@ mod tests {
     #[test]
     fn reuse_by_the_same_space_keeps_the_journal() {
         let (_root, journal) = fixture();
-        let owner = space(&journal, OWNER);
+        let owner = journal.spaces().made(OWNER);
         let retired = retire_from(&journal, owner);
         let entries = journal.len(&retired.scope).unwrap();
 
@@ -1929,7 +1918,7 @@ mod tests {
     #[test]
     fn delete_forgets_the_home() {
         let (_root, journal) = fixture();
-        let owner = space(&journal, OWNER);
+        let owner = journal.spaces().made(OWNER);
         let row = create_in(&journal, owner);
 
         journal

@@ -45,8 +45,7 @@ use caudra_storage::id::{
 };
 use caudra_storage::project_registry::{DecidedBy, LOCAL_NODE, ProjectKind};
 use caudra_storage::sessions::{SessionDatabase, SessionLease, StoredPlanTarget};
-use caudra_storage::spaces::limits::Limits;
-use caudra_storage::spaces::{ALL_SPACES, ItemKind, NewSpace};
+use caudra_storage::spaces::ItemKind;
 use flume::{Receiver, Sender, WeakSender};
 use serde_json::{Value, json};
 use smol::{Timer, future};
@@ -618,13 +617,7 @@ pub(crate) fn client_space(state: &StateDir, folder: &Path) -> SpaceId {
         .unwrap()
         .id;
     projects::bind(state, folder, project, DecidedBy::Operator).unwrap();
-    let space = NewSpace {
-        name: CLIENT_SPACE.to_owned(),
-        parent: ALL_SPACES,
-        limits: Limits::default(),
-        default_mode: None,
-    };
-    let space = database.spaces().create(space, ACTOR).unwrap().id;
+    let space = database.spaces().made(CLIENT_SPACE);
     database
         .spaces()
         .set_home(ItemKind::Project, &project.to_string(), space, ACTOR)

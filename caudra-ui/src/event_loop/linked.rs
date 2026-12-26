@@ -651,8 +651,7 @@ pub(super) mod tests {
         PermissionMode, SessionDatabase, SessionLease, StoredMode, hold_lease_catalog,
         private_sessions,
     };
-    use caudra_storage::spaces::limits::Limits;
-    use caudra_storage::spaces::{ALL_SPACES, GENERAL, NewSpace};
+    use caudra_storage::spaces::GENERAL;
     use flume::Sender;
     use futures_lite::future;
     use serde_json::json;
@@ -690,7 +689,6 @@ pub(super) mod tests {
     const OPEN_REFUSED: &str = "the host refused to open the fork";
     const REMOTE_NODE: &str = "another-node";
     const OTHER_SPACE: &str = "Client";
-    const ACTOR: &str = "test";
 
     fn new_session(ctx: &SpawnCtx, cap: PermissionMode) -> NewSession {
         new_session_in(
@@ -1087,18 +1085,8 @@ pub(super) mod tests {
     #[test]
     fn a_hub_new_session_works_in_the_space_it_was_admitted_to() {
         let (parent, ctx) = idle_runtime_with_context();
-        let other = NewSpace {
-            name: OTHER_SPACE.to_owned(),
-            parent: ALL_SPACES,
-            limits: Limits::default(),
-            default_mode: None,
-        };
-        let space = SessionDatabase::open_state(&ctx.storage)
-            .unwrap()
-            .spaces()
-            .create(other, ACTOR)
-            .unwrap()
-            .id;
+        let database = SessionDatabase::open_state(&ctx.storage).unwrap();
+        let space = database.spaces().made(OTHER_SPACE);
 
         let tab = ctx
             .spawn_linked_new(NewSession {

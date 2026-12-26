@@ -1273,7 +1273,7 @@ mod tests {
         load_remembered_secret, remembered_path, save_remembered_secret,
     };
     use caudra_storage::sessions::{SessionLease, StoredTokenUsage};
-    use caudra_storage::spaces::{DaySpend, Space};
+    use caudra_storage::spaces::DaySpend;
     use caudra_storage::tool_ledger::ToolOutcome;
     use caudra_storage::usage_ledger::LedgerPurpose;
     use serde_json::{Value, from_value, json};
@@ -1600,9 +1600,9 @@ mod tests {
     fn managed(hub: &Fixture) -> StateDir {
         let machine = StateDir::from_path(hub.state.path().with_file_name(MACHINE));
         let database = open(&machine).unwrap();
+        let spaces = database.spaces();
         for mode in [Some(PermissionMode::Ask), None] {
-            let set = |space: &mut Space| space.default_mode = mode;
-            database.spaces().update(GENERAL, None, ACTOR, set).unwrap();
+            spaces.changed(GENERAL, |space| space.default_mode = mode);
         }
         follow(hub, &machine);
         machine
@@ -2287,12 +2287,9 @@ mod tests {
     fn history_ends_with_the_page_that_has_the_first_change() {
         let fixture = Fixture::new(DecidedBy::Operator);
         let database = open(&fixture.state).unwrap();
+        let spaces = database.spaces();
         for number in 0..HISTORY_PAGE {
-            let paused = |space: &mut Space| space.paused = number % 2 == 0;
-            database
-                .spaces()
-                .update(fixture.home, None, ACTOR, paused)
-                .unwrap();
+            spaces.changed(fixture.home, |space| space.paused = number % 2 == 0);
         }
         let first = history(&fixture.state, None, None).unwrap();
         assert_eq!((first.changes.len(), first.more), (HISTORY_PAGE, true));
@@ -2334,11 +2331,7 @@ mod tests {
         let fixture = Fixture::new(DecidedBy::Operator);
         let database = open(&fixture.state).unwrap();
         let spaces = database.spaces();
-        spaces
-            .update(fixture.other, None, ACTOR, |space| {
-                space.parent = Some(fixture.home)
-            })
-            .unwrap();
+        spaces.changed(fixture.other, |space| space.parent = Some(fixture.home));
         for space in [fixture.home, fixture.other] {
             spaces.charge(space, SpaceSpend::new(1.5, 10)).unwrap();
         }
@@ -2349,10 +2342,9 @@ mod tests {
             tokens: 5,
         };
         spaces.take_spend(MACHINE, &[last_week]).unwrap();
-        let budget = |space: &mut Space| {
+        spaces.changed(fixture.home, |space| {
             space.limits = from_value(json!({"budget": {"tokens": 100, "per": "week"}})).unwrap()
-        };
-        spaces.update(fixture.home, None, ACTOR, budget).unwrap();
+        });
 
         let tree = spaces.tree().unwrap();
         let spent = [fixture.home, fixture.other].map(|space| {

@@ -2206,8 +2206,7 @@ mod tests {
     use caudra_storage::memory_sync::{
         Answer, Mirrored, Queued, Settle, Sibling, SyncLedger, SyncedNote,
     };
-    use caudra_storage::spaces::limits::Limits;
-    use caudra_storage::spaces::{ALL_SPACES, GENERAL, ItemKind, NewSpace};
+    use caudra_storage::spaces::{GENERAL, ItemKind};
     use futures_lite::future::block_on;
     use futures_lite::io::Cursor;
     use tempfile::{TempDir, tempdir};
@@ -2434,7 +2433,7 @@ mod tests {
     ) {
         let hub = Hub::new();
         let journal = MemoryJournal::open(&hub.state).unwrap();
-        let [heir, gone] = [COLLECTION, ASKED].map(|name| made_space(&journal, name));
+        let [heir, gone] = [COLLECTION, ASKED].map(|name| journal.spaces().made(name));
         journal.spaces().delete(gone, heir, NODE).unwrap();
         let team = hub.sync.shared_with(NODE).unwrap().remove(&collection());
         let asked = SharedMeta {
@@ -2454,21 +2453,11 @@ mod tests {
         assert_eq!(home == heir, refusal.is_none());
     }
 
-    fn made_space(journal: &MemoryJournal, name: &str) -> SpaceId {
-        let new = NewSpace {
-            name: name.to_owned(),
-            parent: ALL_SPACES,
-            limits: Limits::default(),
-            default_mode: None,
-        };
-        journal.spaces().create(new, NODE).unwrap().id
-    }
-
     #[test]
     fn a_collection_made_meanwhile_is_shared_in_its_space() {
         let hub = Hub::new();
         let journal = MemoryJournal::open(&hub.state).unwrap();
-        let space = made_space(&journal, ASKED);
+        let space = journal.spaces().made(ASKED);
         fault::at(Fault::SpacesRead, move || {
             let draft = CollectionDraft::default();
             journal
@@ -2986,7 +2975,7 @@ mod tests {
     fn a_collection_made_anew_meanwhile_is_asked_for_in_its_space() {
         let (hub, node) = (Hub::new(), Node::new());
         let hub_journal = MemoryJournal::open(&hub.state).unwrap();
-        let space = made_space(&hub_journal, ASKED);
+        let space = hub_journal.spaces().made(ASKED);
         let sent = hub_journal.spaces().tree_for(NODE).unwrap();
         let journal = MemoryJournal::open(&node.state).unwrap();
         journal.spaces().install(HUB, &sent).unwrap();
@@ -3035,7 +3024,7 @@ mod tests {
             journal.spaces().install(HUB, &sent).unwrap();
         };
         install();
-        let space = made_space(&hub_journal, ASKED);
+        let space = hub_journal.spaces().made(ASKED);
         let draft = CollectionDraft::default();
         hub_journal
             .collections()

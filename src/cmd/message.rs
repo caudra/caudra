@@ -1142,8 +1142,7 @@ mod tests {
         WorkOutcome, WorkRefusal, WorkState, Worker,
     };
     use caudra_storage::sessions::SessionDatabase;
-    use caudra_storage::spaces::limits::Limits;
-    use caudra_storage::spaces::{ALL_SPACES, GENERAL, NewSpace};
+    use caudra_storage::spaces::GENERAL;
     use clap::Parser;
     use color_eyre::Result;
     use serde_json::{Value, json};
@@ -2044,13 +2043,7 @@ mod tests {
         let mut senders = vec![session_actor(&state, session).unwrap()];
         let database = SessionDatabase::open_state(&state).unwrap();
         senders.push(session_actor(&state, session).unwrap());
-        let space = NewSpace {
-            name: SPACE.to_owned(),
-            parent: ALL_SPACES,
-            limits: Limits::default(),
-            default_mode: None,
-        };
-        database.spaces().create(space, LABEL).unwrap();
+        database.spaces().made(SPACE);
 
         let refused = session_actor(&state, session).unwrap_err();
 

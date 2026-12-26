@@ -459,8 +459,8 @@ mod tests {
     use std::thread;
 
     use caudra_storage::sessions::SessionDatabase;
-    use caudra_storage::spaces::limits::{Budget, BudgetPeriod, Limits};
-    use caudra_storage::spaces::{HubTree, NewSpace, Space, SpaceSpend, Spaces};
+    use caudra_storage::spaces::limits::{Budget, BudgetPeriod};
+    use caudra_storage::spaces::{HubTree, Space, SpaceSpend, Spaces};
     use crossterm::event::KeyCode;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -473,7 +473,6 @@ mod tests {
 
     const WIDTH: u16 = 120;
     const HEIGHT: u16 = 40;
-    const SOMEONE_ELSE: &str = "test";
     const HUB: &str = "hub";
     const ALL: &str = "All spaces";
     const OUTER: &str = "Caudra";
@@ -499,25 +498,16 @@ mod tests {
             let folder = private_tempdir();
             let state = StateDir::from_path(folder.path().to_path_buf());
             let database = SessionDatabase::open_state(&state).unwrap();
-            let create = |name: &str, parent, budget| {
-                let space = NewSpace {
-                    name: name.to_owned(),
-                    parent,
-                    limits: Limits {
-                        budget,
-                        ..Limits::default()
-                    },
-                    default_mode: None,
-                };
-                database.spaces().create(space, SOMEONE_ELSE).unwrap().id
-            };
-            let outer = create(OUTER, ALL_SPACES, None);
-            let weekly = Budget {
-                usd: Some(20.0),
-                tokens: None,
-                per: BudgetPeriod::Week,
-            };
-            let inner = create(INNER, outer, Some(weekly));
+            let spaces = database.spaces();
+            let [outer, inner] = [OUTER, INNER].map(|name| spaces.made(name));
+            spaces.changed(inner, |inner| {
+                inner.parent = Some(outer);
+                inner.limits.budget = Some(Budget {
+                    usd: Some(20.0),
+                    tokens: None,
+                    per: BudgetPeriod::Week,
+                });
+            });
             Self {
                 _folder: folder,
                 state,
@@ -532,9 +522,7 @@ mod tests {
         }
 
         fn change(&self, space: SpaceId, change: impl FnOnce(&mut Space)) {
-            self.spaces()
-                .update(space, None, SOMEONE_ELSE, change)
-                .unwrap();
+            self.spaces().changed(space, change);
         }
 
         fn is_paused(&self, space: SpaceId) -> bool {

@@ -1944,15 +1944,13 @@ mod tests {
         let project = fixture.hub_project(REMOTE);
         let hub = open(&fixture.hub_state).unwrap();
         let spaces = hub.spaces();
-        spaces
-            .update(heir, None, ACTOR, |space| {
-                space.limits.budget = Some(Budget {
-                    usd: Some(0.1),
-                    tokens: Some(1),
-                    per: BudgetPeriod::Day,
-                });
-            })
-            .unwrap();
+        spaces.changed(heir, |space| {
+            space.limits.budget = Some(Budget {
+                usd: Some(0.1),
+                tokens: Some(1),
+                per: BudgetPeriod::Day,
+            });
+        });
         spaces.charge(heir, SpaceSpend::new(0.1, 1)).unwrap();
         spaces.delete(deleted, heir, ACTOR).unwrap();
         let (tree, days) = fixture.sent_to(NODE_A);

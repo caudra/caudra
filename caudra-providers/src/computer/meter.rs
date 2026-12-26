@@ -614,7 +614,7 @@ mod tests {
     use caudra_storage::StateDir;
     use caudra_storage::id::{CallId, ComputerId, NodeId, RequestId};
     use caudra_storage::sessions::SessionDatabase;
-    use caudra_storage::spaces::{ALL_SPACES, ItemKind, NewSpace, Space};
+    use caudra_storage::spaces::{ItemKind, Space};
     use caudra_storage::usage_ledger::inference::{
         Amounts, Attempt, Limits, Machine, Outcome, Quota, Receipt,
     };
@@ -949,18 +949,12 @@ mod tests {
         let fixture = Fixture::new(Reply::Success);
         let database = SessionDatabase::open_state(&fixture.scope.state).unwrap();
         let spaces = database.spaces();
-        let home = NewSpace {
-            name: TEXT.into(),
-            parent: ALL_SPACES,
-            limits: Default::default(),
-            default_mode: None,
-        };
-        let home = spaces.create(home, ACCOUNT).unwrap().id;
+        let home = spaces.made(TEXT);
         let computer = fixture.scope.machine.computer.to_string();
         spaces
             .set_home(ItemKind::Computer, &computer, home, ACCOUNT)
             .unwrap();
-        spaces.update(home, None, ACCOUNT, edit).unwrap();
+        spaces.changed(home, edit);
 
         assert_eq!(smol::block_on(fixture.run()).0, Err(DENIED));
         assert!(fixture.receipt().is_none());

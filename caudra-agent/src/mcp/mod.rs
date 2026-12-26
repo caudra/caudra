@@ -3179,8 +3179,7 @@ mod tests {
     use caudra_storage::mcp_trust::{is_project_trusted, trust_project};
     use caudra_storage::project_registry::DecidedBy;
     use caudra_storage::sessions::SessionDatabase;
-    use caudra_storage::spaces::limits::Limits;
-    use caudra_storage::spaces::{ALL_SPACES, Access, GENERAL, ItemKind, NewSpace};
+    use caudra_storage::spaces::{Access, GENERAL, ItemKind};
     use caudra_storage::state::project_scope;
     use config::{
         RawHttpFields, RawServerConfig, RawStdioFields, RawTransport, authority_digest,
@@ -3917,13 +3916,7 @@ mod tests {
         let state = StateDir::from_path(directory.path().to_path_buf());
         let database = SessionDatabase::open_state(&state).unwrap();
         let spaces = database.spaces();
-        let new = NewSpace {
-            name: LIMITED.to_owned(),
-            parent: ALL_SPACES,
-            limits: Limits::default(),
-            default_mode: None,
-        };
-        let id = spaces.create(new, LIMITED).unwrap().id;
+        let id = spaces.made(LIMITED);
         let space = SpaceContext::enter(&state, None, id).unwrap();
         let review = fake_entry(RELOAD_SERVER, FakeTransport::new()).review;
         assert_eq!(blocked_server(&space, RELOAD_SERVER, &review), None);

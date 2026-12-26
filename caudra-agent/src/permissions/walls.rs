@@ -547,8 +547,6 @@ mod tests {
     };
     use caudra_storage::serve_record::serve_record_path;
     use caudra_storage::sessions::SessionDatabase;
-    use caudra_storage::spaces::limits::Limits;
-    use caudra_storage::spaces::{ALL_SPACES, NewSpace};
     use tempfile::TempDir;
     use test_case::test_case;
 
@@ -591,15 +589,7 @@ mod tests {
             let base = directory.path().canonicalize().unwrap();
             let state = StateDir::from_path(base.join("state"));
             let database = SessionDatabase::open_state(&state).unwrap();
-            let [caudra, client] = ["Caudra", "Client"].map(|name| {
-                let space = NewSpace {
-                    name: name.into(),
-                    parent: ALL_SPACES,
-                    limits: Limits::default(),
-                    default_mode: None,
-                };
-                database.spaces().create(space, ACTOR).unwrap().id
-            });
+            let [caudra, client] = ["Caudra", "Client"].map(|name| database.spaces().made(name));
             let project = |name: &str, space: SpaceId, folders: &[&str]| {
                 let id = database
                     .project_registry()
