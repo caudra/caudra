@@ -6,6 +6,9 @@ const SESSION_PATH = /\/sessions\/[^/?]+/
 const PICK_STEP_MS = 5_000
 const ADD_TO_SESSION = "Add to session"
 const TOAST = "[data-sonner-toast]"
+const SESSION_SETTINGS = "Session settings"
+const PERMISSIONS_PICKER = "picker-permissions"
+const ASK_MODE = "Ask"
 
 /** Starts a session in `root` from the session starter the page shows,
  * sending `prompt` as its first message when given, and answers the new
@@ -35,6 +38,19 @@ export async function startSessionIn(page: Page, scope: Page | Locator, root: st
   const path = await sessionAfter(page, before)
   await expect(page.getByTestId("prompt").filter({ visible: true }).first()).toBeVisible()
   return path
+}
+
+/** Sets the session to ask before calls that need approval, since the e2e server runs with `--yolo`. A phone keeps
+ * the pickers in the session settings dialog. */
+export async function askBeforeCalls(page: Page) {
+  const settings = page.getByRole("button", { name: SESSION_SETTINGS, exact: true }).filter({ visible: true })
+  const phone = await settings.isVisible()
+  if (phone) await settings.click()
+  const picker = page.getByTestId(PERMISSIONS_PICKER).filter({ visible: true })
+  await picker.click()
+  await page.getByRole("option", { name: ASK_MODE, exact: true }).click()
+  await expect(picker).toHaveText(ASK_MODE)
+  if (phone) await page.keyboard.press("Escape")
 }
 
 /** Waits for the page to route to a session other than the one at path

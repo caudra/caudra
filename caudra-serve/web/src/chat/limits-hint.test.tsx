@@ -9,7 +9,7 @@ import { PERMISSIONS_OPTION } from "@/acp/wire"
 import type { Ask } from "@/chat/types"
 import type { Mode, SpaceId, SpacesView } from "@/spaces/api"
 import { noNewTool, NOT_NOW, REVIEW_LIMITS } from "@/spaces/text"
-import { activityPath, CLIENT, NOTHING_DONE, spacesHub, TEST_SPACES } from "@/test/spaces"
+import { activityPath, CLIENT, NEW_SPACE, NOTHING_DONE, spacesHub, TEST_SPACES, TWO_RELEASES } from "@/test/spaces"
 
 const PROMPT: Ask = { kind: "permission", requestId: 1, toolCall: { toolCallId: "call", title: "Run make" }, options: [{ optionId: "allow", name: "Allow once", kind: "allow_once" }] }
 const FORM: Ask = { kind: "form", requestId: 2, message: "Who?", schema: { type: "object", properties: {} } }
@@ -37,6 +37,11 @@ test("a prompt of a chat that asks before each tool tells of the offer of its sp
   expect(hint.querySelector("a")?.getAttribute("href")).toBe(`/hub/spaces?space=${CLIENT}&tab=activity`)
   await click(buttonNamed(NOT_NOW))
   expect(shows("limits-hint")).toBe(false)
+})
+
+test("the hint tells two spaces of one name apart", async () => {
+  await chat([PROMPT], { space: NEW_SPACE, view: TWO_RELEASES })
+  expect(testId("limits-hint")?.textContent).toStartWith(noNewTool("Client/Release"))
 })
 
 test("once the offer is put off, a digit answers the prompt, whose text takes no focus from a later click", async () => {

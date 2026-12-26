@@ -75,11 +75,11 @@ Three parts are not lists: [`blocked`](#block-single-commands-and-files), [`effo
 The name of a tool covers everything below it. `computer` covers `computer:exec`, and `mcp:github` covers every tool of that MCP server. Agents are not told about tools that are blocked for them.
 
 - A tool that agents [reach through `code`](/docs/tools/#reached-from-code) has the name of its module call. Write `image:generate` for `image.generate(...)`, or `image` for the whole module.
-- `batch`, `code` and `tool_output` only carry other calls. They are always available, and the calls inside them are checked one by one.
+- `batch`, `code` and `tool_output` only carry other calls. They are always available, even if a list under `except` names them, and the calls inside them are checked one by one.
 - Blocking `shell` also blocks `host` and `pstack`, because they start programs on this machine. A list under `only` has to name each of them.
 - With a list under `only`, an MCP tool needs its server in the list too, such as `mcp:github`. Reading the resources of a server also needs `mcp:read_resource`.
 - A tool that a plugin adds later is blocked under `only` and allowed under `except`.
-- `caudra space set` warns about a name that no tool has.
+- Caudra warns about a name that has no effect, such as one that no tool has.
 
 ## Block single commands and files
 
@@ -210,3 +210,16 @@ When a space blocks a call or a message, the chat shows how to lift that limit:
 - Caudra does not repeat the call. Ask the agent to try again. If the space refused your own message, send it again.
 - `Open Release` replaces the button when no single name can be allowed, such as for a spent budget or a request that names no repository.
 - A limit of one persistent agent has no button. [Change its definition](#limit-one-persistent-agent) instead.
+
+## Block a tool from a permission prompt
+
+Once you use spaces, you can answer a permission prompt by blocking its tool in the whole space. No session there asks about that tool again.
+
+| Where | What to do |
+| --- | --- |
+| Web UI | Select `Block in Release`. A dialog such as `Block shell in Release?` lists the [open sessions that lose the tool](/docs/spaces/web/#see-who-a-change-affects). `Block` saves the limit and rejects the call. |
+| Terminal | Choose `No, and tell the agent what to do instead`. Copy the [`caudra space block`](/docs/cli/spaces/#block-something-in-a-space) command below the text field, and run it in a terminal outside Caudra. |
+
+- The limit covers every call of the tool. Blocking `shell` refuses all commands, also the ones you would allow. To refuse single commands, [write them under `blocked`](#block-single-commands-and-files).
+- If you close the dialog without saving, the prompt still waits for your answer.
+- `Undo` in the message that confirms the limit allows the tool again. The rejected call stays rejected.

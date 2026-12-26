@@ -1,7 +1,7 @@
 import { afterEach, expect, test } from "bun:test"
 import { act } from "react"
 
-import { AllowRefusedHost, App } from "#web/App"
+import { App, LimitQuestionHost } from "#web/App"
 import { ChatPane } from "#web/chat/chat-pane"
 import { MESSAGE_LIST, selectionMarkdown } from "#web/chat/selection-markdown"
 import { NoticeRow } from "#web/chat/timeline-row"
@@ -46,7 +46,7 @@ const snippet = (...refusals: Refusal[]): ToolOutput => ({
 
 /** A chat on `machine`, or on that of the server, where `events` happened. */
 async function chat(hub: SpacesHub, events: ChatEvent[], machine: LinkedNode | null = null) {
-  const page = await mount(hub, <><ChatPane sessionId={SESSION} /><AllowRefusedHost /></>, { nodes: machine ? [machine] : [] })
+  const page = await mount(hub, <><ChatPane sessionId={SESSION} /><LimitQuestionHost /></>, { nodes: machine ? [machine] : [] })
   const session = reduce({ ...emptySession(SESSION, "/proj"), readiness: "ready", node: machine?.id ?? SELF_NODE }, [prompt, ...events])
   await act(async () => page.store.setState({ chatConnection: "open", sessions: { [SESSION]: session } }))
   await flush()
@@ -251,7 +251,7 @@ test.each(OUT_OF_REACH)("the question about a space that %s stays open and says 
 test("the app asks what a card in a chat wants to allow, but not while the browser is signed out", async () => {
   const { store } = await mount(spacesHub(), <App />)
   const allowance = { part: "tool", item: "shell" } as const
-  act(() => store.getState().askToAllow({ kind: "allow", id: RELEASE, allowance }, allowWords(TEST_SPACES, spaceOf(TEST_SPACES, RELEASE)!, allowance)))
+  act(() => store.getState().askAboutLimit({ edit: { kind: "allow", id: RELEASE, allowance }, words: allowWords(TEST_SPACES, spaceOf(TEST_SPACES, RELEASE)!, allowance) }))
   const shown = []
   for (const connection of ["connecting", "signed-out", "connecting"] as const) {
     await act(async () => store.setState({ connection }))

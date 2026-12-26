@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use caudra_config::limits::{
-    Allowance, Blocked, Level, LevelError, LevelOwner, LimitPart, ModelUse, Refusal, allow,
+    Allowance, Blocked, Level, LevelError, LevelOwner, LimitPart, ModelUse, Refusal, allow, block,
 };
 use caudra_config::spaces::{Price, SpaceView};
 use caudra_providers::provider_accounts::check_provider;
@@ -23,7 +23,7 @@ use caudra_storage::id::{ComputerId, SessionId, SpaceId};
 use caudra_storage::memory_collections::Collection;
 use caudra_storage::messages::MessageLog;
 use caudra_storage::project_identity::ProjectId;
-use caudra_storage::project_registry::{DecidedBy, ProjectRegistryError};
+use caudra_storage::project_registry::{Binding, DecidedBy, ProjectRegistryError};
 use caudra_storage::secrets::list_remembered_secrets;
 use caudra_storage::sessions::{PermissionMode, SessionDatabase, SessionError, open_instances};
 use caudra_storage::spaces::limits::{BLOCKED, Budget, BudgetPeriod, Limits};
@@ -38,6 +38,7 @@ use thiserror::Error;
 
 use super::{InstalledNames, open, tool_warnings, used_tool};
 use crate::memory::visibility::shared_rows;
+use crate::permissions::SpaceBlock;
 use crate::projects::BoundFolders;
 use crate::projects::operator::{SessionsByFolder, by_folder, move_to_space, working_on};
 use crate::secrets::scope::{
@@ -50,7 +51,9 @@ const SENTENCE_ENDS: [char; 3] = ['.', '?', '!'];
 const CENTS: u64 = 100;
 const MICROS_PER_CENT: u64 = 10_000;
 const NO_CENTS: &str = ".00";
-const ALLOW_COMMAND: [&str; 3] = ["caudra", "space", "allow"];
+const SPACE_COMMAND: [&str; 2] = ["caudra", "space"];
+const ALLOW_ACTION: &str = "allow";
+const BLOCK_ACTION: &str = "block";
 
 #[derive(Debug, Error)]
 pub enum OwnerError {
@@ -141,6 +144,12 @@ pub enum Edit {
     Allow {
         space: SpaceId,
         what: Allowance,
+    },
+    /// Blocks `item` in the limits of `space`.
+    Block {
+        space: SpaceId,
+        part: LimitPart,
+        item: String,
     },
     /// Takes back the change of this number in the history.
     Undo {
@@ -373,7 +382,7 @@ impl<'a> Editor<'a> {
         }
         Ok(Self {
             items: match edit {
-                Edit::Change { .. } | Edit::Allow { .. } => Vec::new(),
+                Edit::Change { .. } | Edit::Allow { .. } | Edit::Block { .. } => Vec::new(),
                 _ => items(state)?,
             },
             installed: InstalledNames::read(database, config).map_err(unreadable)?,
@@ -517,6 +526,13 @@ impl<'a> Editor<'a> {
                 Level::check(&limits)?;
                 spaces.update(space, None, self.actor, |space| space.limits = limits)?;
                 removed = entries;
+                space
+            }
+            Edit::Block { space, part, item } => {
+                let held = before.get(space).ok_or(SpaceError::NotFound(space))?;
+                let limits = block(&held.limits, part, &item)?;
+                Level::check(&limits)?;
+                spaces.update(space, None, self.actor, |space| space.limits = limits)?;
                 space
             }
             Edit::Undo { change } => {
@@ -946,19 +962,22 @@ pub struct Spent {
 
 impl Spent {
     /// Says it against the space's own `budget`, as in `$12.30 of $20 this
-    /// week`, or in dollars when it has none.
+    /// week`. Without one it is in dollars or, if that is zero, in tokens.
     pub fn of(&self, budget: Option<&Budget>) -> String {
         let spent = dollars(self.amount.micros);
+        let tokens = format_integer(self.amount.tokens);
         let amount = match budget {
+            None if self.amount.micros == 0 && self.amount.tokens > 0 => {
+                format!("{tokens} tokens")
+            }
             None => spent,
             Some(budget) => {
                 let usd = budget
                     .micros()
                     .map(|usd| format!("{spent} of {}", dollars(usd).trim_end_matches(NO_CENTS)));
-                let tokens = budget.tokens.map(|tokens| {
-                    let spent = format_integer(self.amount.tokens);
-                    format!("{spent} of {} tokens", format_integer(tokens))
-                });
+                let tokens = budget
+                    .tokens
+                    .map(|most| format!("{tokens} of {} tokens", format_integer(most)));
                 usd.into_iter().chain(tokens).collect::<Vec<_>>().join(", ")
             }
         };
@@ -1011,9 +1030,7 @@ pub fn spent(spaces: &Spaces<'_>, tree: &SpaceTree, space: SpaceId) -> Result<Sp
 }
 
 /// The command that lifts what `refusal` names, `None` unless the limits of a
-/// space block it. A budget or a pause is not lifted by allowing an item, and
-/// control characters in one could run something else once pasted. The command
-/// names the space by its id, because another space may have the same name.
+/// space block it. A budget or a pause is not lifted by allowing an item.
 pub fn allow_command(refusal: &Refusal) -> Option<String> {
     let (part, item, by) = match refusal {
         Refusal::Blocked(Blocked { part, item, by }) => (part.path(), item.clone(), by),
@@ -1023,11 +1040,30 @@ pub fn allow_command(refusal: &Refusal) -> Option<String> {
     let LevelOwner::Space { id, .. } = by else {
         return None;
     };
+    space_command(ALLOW_ACTION, *id, part, &item)
+}
+
+/// The command that blocks what a prompt offers to block.
+pub fn block_command(block: &SpaceBlock) -> Option<String> {
+    space_command(
+        BLOCK_ACTION,
+        block.space,
+        LimitPart::Tool.path(),
+        &block.tool,
+    )
+}
+
+/// The command that does `action` with `item` in the limits of `space`, whose
+/// id it uses, because another space may have the same name. `None` when
+/// control characters in `item` could run something else once pasted.
+fn space_command(action: &str, space: SpaceId, part: &str, item: &str) -> Option<String> {
     if item.contains(char::is_control) {
         return None;
     }
-    let space = id.to_string();
-    let command = ALLOW_COMMAND.into_iter().chain([&space, part, &item]);
+    let space = space.to_string();
+    let command = SPACE_COMMAND
+        .into_iter()
+        .chain([action, &space, part, item]);
     Some(shell_words::join(command))
 }
 
@@ -1062,6 +1098,7 @@ pub fn history(
         tree: database.spaces().tree()?,
         spaces: database.spaces(),
         items: items(state)?,
+        folders: database.project_registry().bindings()?,
     };
     let managed = names.spaces.managed_by()?.is_some();
     let revisions = names.spaces.history(space, before, HISTORY_PAGE + 1)?;
@@ -1085,6 +1122,7 @@ struct Names<'a> {
     spaces: Spaces<'a>,
     tree: SpaceTree,
     items: Vec<Item>,
+    folders: Vec<Binding>,
 }
 
 impl Names<'_> {
@@ -1175,6 +1213,8 @@ impl Names<'_> {
                 };
                 let project = project.to_string();
                 let project = self.item(ItemKind::Project, &project);
+                let bound = self.folders.iter().find(|held| held.local_id == *folder);
+                let folder = bound.map_or(folder, |held| &held.root);
                 format!("folder {folder} {confirmed} for project {project}")
             }
             Change::AgentLimits { agent } => format!("agent {agent} limits changed"),
@@ -1312,7 +1352,7 @@ mod tests {
         }
     }
 
-    fn every_edit(fixture: &Fixture) -> [Edit; 6] {
+    fn every_edit(fixture: &Fixture) -> [Edit; 7] {
         let space = fixture.home;
         [
             Edit::Create {
@@ -1335,6 +1375,11 @@ mod tests {
                     part: LimitPart::Tool,
                     item: "shell".to_owned(),
                 },
+            },
+            Edit::Block {
+                space,
+                part: LimitPart::Tool,
+                item: "shell".to_owned(),
             },
             Edit::Undo {
                 change: SECOND_CHANGE,
@@ -1838,7 +1883,7 @@ mod tests {
             let folder = folder();
             assert_eq!(folder.decision.decided_by, Some(decided_by));
             let newest = history(&fixture.state, None, None).unwrap().changes;
-            let line = format!("folder {} {told} for project {PROJECT}", folder.local_id);
+            let line = format!("folder {} {told} for project {PROJECT}", folder.root);
             assert!(newest[0].lines.contains(&line), "{:?}", newest[0].lines);
             let undo = Edit::Undo { change };
             change = made(&fixture.state, undo, true).unwrap().change.unwrap();
@@ -2261,15 +2306,22 @@ mod tests {
         assert_eq!((exact.changes.len(), exact.more), (HISTORY_PAGE, false));
     }
 
-    #[test_case(None, "$12.30 this month" ; "without_one")]
-    #[test_case(Some(json!({"usd": 20, "per": "week"})), "$12.30 of $20 this week" ; "in_dollars")]
-    #[test_case(Some(json!({"usd": 1234.5, "per": "day"})), "$12.30 of $1,234.50 today" ; "with_cents")]
-    #[test_case(Some(json!({"tokens": 5_000_000, "per": "week"})), "1,830,000 of 5,000,000 tokens this week" ; "in_tokens")]
-    #[test_case(Some(json!({"usd": 20, "tokens": 5_000_000, "per": "month"})), "$12.30 of $20, 1,830,000 of 5,000,000 tokens this month" ; "in_both")]
-    fn spending_is_said_against_the_budget(budget: Option<Value>, expected: &str) {
+    #[test_case(12.299, 1_830_000, None, "$12.30 this month" ; "without_one")]
+    #[test_case(0.0, 1_830_000, None, "1,830,000 tokens this month" ; "without_one_or_a_price")]
+    #[test_case(0.0, 0, None, "$0.00 this month" ; "nothing")]
+    #[test_case(12.299, 0, Some(json!({"usd": 20, "per": "week"})), "$12.30 of $20 this week" ; "in_dollars")]
+    #[test_case(12.299, 0, Some(json!({"usd": 1234.5, "per": "day"})), "$12.30 of $1,234.50 today" ; "with_cents")]
+    #[test_case(0.0, 1_830_000, Some(json!({"tokens": 5_000_000, "per": "week"})), "1,830,000 of 5,000,000 tokens this week" ; "in_tokens")]
+    #[test_case(12.299, 1_830_000, Some(json!({"usd": 20, "tokens": 5_000_000, "per": "month"})), "$12.30 of $20, 1,830,000 of 5,000,000 tokens this month" ; "in_both")]
+    fn spending_is_said_against_the_budget(
+        usd: f64,
+        tokens: u64,
+        budget: Option<Value>,
+        expected: &str,
+    ) {
         let budget: Option<Budget> = budget.map(|budget| from_value(budget).unwrap());
         let spent = Spent {
-            amount: SpaceSpend::new(12.299, 1_830_000),
+            amount: SpaceSpend::new(usd, tokens),
             per: budget
                 .as_ref()
                 .map_or(BudgetPeriod::Month, |budget| budget.per),

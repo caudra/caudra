@@ -36,8 +36,8 @@ use crate::tools::json_repair::RepairError;
 use crate::tools::native::plan::{self, PlanAccess, PlanTarget};
 use crate::tools::native::{report_to_parent, task_control};
 use crate::tools::registry::{
-    PartialOutputFilter, PlanModeAccess, RegisteredTool, ToolInvocation, ToolRegistry,
-    TrustedToolSource,
+    PartialOutputFilter, PermissionIntent, PlanModeAccess, RegisteredTool, ToolInvocation,
+    ToolRegistry, TrustedToolSource,
 };
 use crate::tools::{
     CHILD_GATED_TOOL_NAMES, DOOM_LOOP_GUIDANCE, Deadline, LocalToolEntry,
@@ -733,12 +733,12 @@ pub(crate) async fn run_screened(
     } else {
         input
     };
-    if !admitted {
-        let took = started.elapsed();
-        account(&mut done, &source, took, ctx.token_scale());
-        if !ctx.is_incognito() {
-            report(&done, canonical, &source, logged_input, took);
-        }
+    let took = started.elapsed();
+    account(&mut done, &source, took, ctx.token_scale());
+    if admitted {
+        done.accounting.outcome = None;
+    } else if !ctx.is_incognito() {
+        report(&done, canonical, &source, logged_input, took);
     }
     (done, screened)
 }
@@ -1184,7 +1184,7 @@ async fn run_inner(
 
         let enforced = enforce_permission(
             invocation.as_ref(),
-            prepared_intent.as_ref(),
+            prepared_intent,
             entry,
             name,
             input,
@@ -1203,8 +1203,8 @@ async fn run_inner(
             return done_error(refusal.failure, refusal.message);
         }
         // The space may have changed while the permission question was open.
-        if !runs_for_module(ctx, name)
-            && let Err(refusal) = ctx.space.check(LimitPart::Tool, name)
+        if !ends_a_wait(ctx, name, call_effect)
+            && let Err(refusal) = ctx.space.check(LimitPart::Tool, ctx.limited_as(name))
         {
             invocation.abandon(ctx).await;
             return refused_by_space(id, tool_id, &refusal);
@@ -2035,6 +2035,14 @@ fn runs_for_module(ctx: &ToolContext, tool: &str) -> bool {
         .is_some_and(|hosted| hosted.is_for(tool))
 }
 
+/// Whether this call of `tool` is the read that ends a durable wait. It was let through with its
+/// start, so it asks nothing, though the rules that deny it still do.
+fn ends_a_wait(ctx: &ToolContext, tool: &str, effect: ToolEffect) -> bool {
+    let hosted = ctx.hosted.as_ref();
+    effect == ToolEffect::ReadOnly
+        && hosted.is_some_and(|hosted| hosted.is_covered() && hosted.is_for(tool))
+}
+
 /// How a call ends that the session's space refuses. The words are the space's, so no plugin is
 /// named as their author.
 fn refused_by_space(id: String, tool: Arc<str>, refusal: &Refusal) -> DispatchResult {
@@ -2121,7 +2129,7 @@ async fn run_local_tool(
 /// Returns an error if `name` contains dots (not a valid native tool name).
 async fn enforce_permission(
     inv: &dyn ToolInvocation,
-    prepared_intent: Option<&crate::tools::PermissionIntent>,
+    prepared_intent: Option<PermissionIntent>,
     entry: &RegisteredTool,
     name: &str,
     input: &Value,
@@ -2143,36 +2151,19 @@ async fn enforce_permission(
     let include_builtin_allows = source
         .as_ref()
         .is_some_and(TrustedToolSource::builtin_allows);
-    let computed_intent;
     let intent = match prepared_intent {
         Some(intent) => Some(intent),
-        None => {
-            computed_intent = inv.permission_intent(ctx).await;
-            computed_intent.as_ref()
-        }
+        None => inv.permission_intent(ctx).await,
     };
+    let intent = intent.map(|intent| ctx.in_prompt(name, intent));
+    let intent = intent.as_ref();
     let hosted_action = ctx.hosted.as_ref().map(|hosted| hosted.called_as.clone());
-    let hosted_intent;
-    let intent = match (intent, &hosted_action) {
-        (Some(intent), Some(action)) => {
-            hosted_intent = intent.clone().with_action(action.clone());
-            Some(&hosted_intent)
-        }
-        (intent, _) => intent,
-    };
-    // The read that ends a durable wait was let through with its start, so it
-    // asks nothing, though the rules that deny it still do.
-    let covered_read = entry.effect_for(inv) == ToolEffect::ReadOnly
-        && ctx
-            .hosted
-            .as_ref()
-            .is_some_and(|hosted| hosted.is_covered() && hosted.is_for(name));
     if let Some(intent) = intent
         && let Some(refusal) = ctx.outside_read_roots(intent)
     {
         return Err(ToolError::new(ToolFailure::Denied, refusal));
     }
-    if covered_read {
+    if ends_a_wait(ctx, name, entry.effect_for(inv)) {
         let scopes = match intent {
             Some(intent) => intent.scopes.clone(),
             None => legacy_scopes(inv, input, ctx).await,
@@ -2254,6 +2245,7 @@ async fn enforce_permission(
                 identity,
                 include_builtin_allows,
                 hosted_action.as_deref(),
+                ctx.space_block(name),
             )
             .await
             .map_err(|error| permission_refusal(ctx, &error))?;
@@ -2650,7 +2642,7 @@ fn report(done: &ToolDoneEvent, name: &str, source: &str, input: &Value, took: D
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use caudra_config::decisions::{DecisionEndpoint, DecisionProtocol};
     use std::collections::{BTreeSet, HashMap};
     use std::fs;
@@ -2703,11 +2695,14 @@ mod tests {
         PermissionManager, PermissionResource, PermissionResourceAccess, PermissionResourceKind,
         PermissionRisk,
     };
+    use crate::session::persist::tool_calls;
     use crate::shell_eta::MIN_TRAINING_RUNS;
+    use crate::spaces::tests::offered_block;
     use crate::tools::native;
     use crate::tools::native::batch::BatchTool;
     use crate::tools::native::peers::{COMMISSION_NAME, CommissionTool};
     use crate::tools::native::skill::SKILL_FILE;
+    use crate::tools::native::view_image::ViewImage;
     use crate::tools::registry::{PermissionIntent, ToolSource};
     use crate::tools::test_support::{
         GUARDED_TOOL_NAME, GuardedMock, guarded_permissions, stub_ctx_asking, stub_ctx_in,
@@ -3130,6 +3125,17 @@ mod tests {
                 scope.wait_for_change(revision).await.unwrap();
             }
         }
+    }
+
+    /// The answer to a command that goes on in the background of a session in `space`.
+    pub(crate) async fn background_shell(space: SpaceContext) -> ToolDoneEvent {
+        let mut fixture = ShellDispatchFixture::named(None, Effect::Allow, SHELL_TOOL).await;
+        fixture.ctx.space = space;
+        let receipt = fixture
+            .dispatch_input(SHELL_TOOL, &background_input())
+            .await;
+        fixture.tasks.shutdown().await.unwrap();
+        receipt
     }
 
     #[test_case(true, false; "foreground")]
@@ -4055,6 +4061,25 @@ mod tests {
                     .is_some_and(|task| task.task_id == card.task_id)
             }));
             fixture.tasks.shutdown().await.unwrap();
+        });
+    }
+
+    /// The receipt is all a session hears of the call, and only the job knows how long it took.
+    #[test_case(background_input(); "asked_for_the_background")]
+    #[test_case(json!({"command": SHELL_COMMAND}); "moved_there")]
+    fn a_shell_in_the_background_counts_as_one_untimed_call(input: Value) {
+        smol::block_on(async {
+            let mut fixture = ShellDispatchFixture::named(None, Effect::Allow, SHELL_TOOL).await;
+            fixture.ctx.config.shell_foreground_limit_secs = 0;
+
+            let receipt = fixture.dispatch_input(SHELL_TOOL, &input).await;
+
+            fixture.tasks.shutdown().await.unwrap();
+            assert!(matches!(receipt.output, ToolOutput::Tasks(_)));
+            assert_eq!(receipt.timed_ms(), None);
+            let calls = tool_calls(&receipt, RECORDED_ROOT);
+            let calls = calls.iter().map(|call| (call.tool.as_str(), call.outcome));
+            assert_eq!(calls.collect::<Vec<_>>(), [(SHELL_TOOL, LedgerOutcome::Ok)]);
         });
     }
 
@@ -7760,6 +7785,8 @@ mod tests {
     const PUSH: &str = "git push origin";
     const PUSHES: &str = "git push *";
     const PAGE: &str = "https://example.com/guide";
+    /// A file outside the project, which no builtin rule lets an agent read.
+    const DIAGRAM: &str = "/srv/diagram.png";
     const DEPLOY: &str = "deploy";
     const REVIEWER: &str = "reviewer";
 
@@ -7832,6 +7859,44 @@ mod tests {
             },
             by: LevelOwner::Task(SCOUT.to_owned()),
         }
+    }
+
+    #[test_case(Arc::new(Asking { tool: SHELL_TOOL, kind: PermissionResourceKind::Command, resource: PUSH }), json!({}); "of_a_call_that_names_its_resources")]
+    #[test_case(Arc::new(ViewImage), json!({"path": DIAGRAM}); "of_a_call_that_names_only_its_scopes")]
+    fn a_prompt_names_what_a_limit_would_block(tool: Arc<dyn Tool>, input: Value) {
+        let dir = TempDir::new().unwrap();
+        let state = StateDir::from_path(dir.path().join("state"));
+        let space = SpaceContext::enter(&state, None, GENERAL).unwrap();
+        let permissions = vouching_permissions(dir.path(), Vouch::None, Vec::new());
+        permissions.enter(&space);
+        let (event_tx, events) = flume::unbounded();
+        let mut ctx = stub_ctx_asking(
+            &AgentMode::Build,
+            Arc::clone(&permissions),
+            &EventSender::new(event_tx, 0),
+        );
+        ctx.space = space;
+        let name = tool.name().to_owned();
+        ctx.registry
+            .register(tool, trusted_native_source())
+            .unwrap();
+        let call = async || {
+            let done = run(
+                &ctx.registry,
+                None,
+                "asked".into(),
+                &name,
+                &input,
+                &ctx,
+                Emit::Silent,
+            )
+            .await;
+            done.output.as_text()
+        };
+
+        let offered = smol::block_on(offered_block(&state, &permissions, &events, call));
+
+        assert_eq!(offered, name);
     }
 
     /// Each text is what the model read before a refusal came with it.

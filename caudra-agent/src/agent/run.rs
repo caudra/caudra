@@ -363,7 +363,7 @@ const OPAQUE_BLOB_CHARS_PER_TOKEN: usize = 5;
 /// Without this note a cancelled reply replays in history as a finished
 /// turn, and a model resuming its own cut-off text can wedge the session
 /// (seen with llama.cpp stuck on an unterminated tool call).
-const CANCELLED_TEXT_NOTE: &str = "[Response cut off by user cancel]";
+const CANCELLED_TEXT_NOTE: &str = "[Response cut off]";
 /// Only reached when a resume has no seam to land on, so it says what the
 /// assistant tail above it cannot: keep going.
 const RESUME_PROMPT: &str =

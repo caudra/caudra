@@ -33,6 +33,7 @@ use caudra_storage::id::MessageId;
 use caudra_storage::media::{MediaHash, MediaStore};
 use caudra_storage::sessions::{SESSIONS_DB_FILE, SessionDatabase};
 use caudra_storage::spaces::GENERAL;
+use caudra_storage::tool_ledger::ToolOutcome;
 use caudra_storage::usage_ledger::LedgerPurpose;
 use caudra_terminal_host::status::RequestDelay;
 use rusqlite::Connection;
@@ -864,6 +865,7 @@ fn structured_settlement_contract() {
         done.is_error = false;
         done.tool = Arc::from(SHELL);
         done.accounting.source = Some(Arc::from(SHELL));
+        done.accounting.outcome = Some(ToolOutcome::Ok);
         done.accounting.duration_ms = SETTLED_MS;
         done.accounting.result_tokens = Some(SETTLED_TOKENS);
         let update =

@@ -15,8 +15,10 @@ use crate::mcp::output::{McpHelper, McpInteraction, McpOutput};
 use crate::tools::{ToolEffect, ToolFailure};
 use crate::types::{BatchToolStatus, ToolInput, ToolOutput, counted};
 
-/// The ledger source of a call a snippet made.
+/// The ledger source of a call a snippet made, before the module it went through.
 pub const CALL_SOURCE: &str = "code";
+/// Parts a ledger source from what it adds, such as the plugin a tool came from.
+pub const SOURCE_SEPARATOR: char = ':';
 
 /// Calls a failed run lists for the model before summarising the rest.
 const MAX_LISTED_CALLS: usize = 20;
@@ -234,6 +236,9 @@ pub struct CodeCall {
     /// The saved connection the call went through, by its name in the limits.
     #[serde(skip)]
     pub connection: Option<String>,
+    /// The module the call went through, `mcp` for a server's tool and `apps` for an app's.
+    #[serde(skip)]
+    pub module: Option<String>,
 }
 
 /// A hosted tool's own card on a `code` call's row: what it shows from the moment the tool starts,
@@ -564,15 +569,16 @@ impl CodeCall {
     /// The tool and source the ledger counts the call under: a hosted tool's own, as when the
     /// model called it, else the module call's.
     pub fn ledger_name(&self) -> (String, String) {
+        let own_source = || match &self.module {
+            Some(module) => format!("{CALL_SOURCE}{SOURCE_SEPARATOR}{module}"),
+            None => CALL_SOURCE.to_owned(),
+        };
         match &self.hosted {
             Some(hosted) => (
                 hosted.tool.clone(),
-                hosted
-                    .source
-                    .clone()
-                    .unwrap_or_else(|| CALL_SOURCE.to_owned()),
+                hosted.source.clone().unwrap_or_else(own_source),
             ),
-            None => (self.qualified_name(), CALL_SOURCE.to_owned()),
+            None => (self.qualified_name(), own_source()),
         }
     }
 

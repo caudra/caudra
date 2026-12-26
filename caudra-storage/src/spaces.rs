@@ -4312,17 +4312,23 @@ mod tests {
         let (_directory, mut database) = database();
         let [outer, beside] = ["Caudra", "Client"].map(|name| space(&database, name, ALL_SPACES));
         let inner = space(&database, "Release", outer);
-        let website = ItemUse {
+        let website = |host: &str| ItemUse {
             kind: "websites".to_owned(),
-            item: "docs.rs".to_owned(),
+            item: host.to_owned(),
             blocked_by: None,
         };
-        let [_, second, first, _] = [None, Some(inner), Some(outer), Some(beside)].map(|space| {
+        let [_, second, first, _] = [
+            (None, "crates.io"),
+            (Some(inner), "docs.rs"),
+            (Some(outer), "serde.rs"),
+            (Some(beside), "tokio.rs"),
+        ]
+        .map(|(space, host)| {
             let mut session = Session::<Value, Value, Value>::new("test/model", "/project");
             session.set_space(space);
             session.set_title(NAME.to_owned());
             session.add_tool_usage("shell", "native:workcell", ToolOutcome::Ok, 1, 1);
-            session.add_use(website.clone());
+            session.add_use(website(host));
             session.created_at = if space == Some(outer) { 1 } else { 2 };
             session.updated_at = 3;
             database.save(&session, None).unwrap();
@@ -4342,7 +4348,7 @@ mod tests {
 
         let records = database.space_records(&[outer, inner].into()).unwrap();
 
-        let recorded = |(id, created_at)| RecordedSession {
+        let recorded = |(id, created_at, host)| RecordedSession {
             id,
             title: NAME.to_owned(),
             created_at,
@@ -4351,10 +4357,12 @@ mod tests {
                 tools: vec![("shell".to_owned(), "native:workcell".to_owned())],
                 models: Vec::new(),
             },
-            uses: [website.clone()].into(),
+            uses: [website(host)].into(),
         };
         let expected = SpaceRecords {
-            sessions: [(first, 1), (second, 2)].map(recorded).into(),
+            sessions: [(first, 1, "serde.rs"), (second, 2, "docs.rs")]
+                .map(recorded)
+                .into(),
             nodes: [MACHINE.to_owned()].into(),
         };
         assert_eq!(records, expected);

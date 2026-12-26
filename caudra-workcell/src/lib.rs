@@ -3655,6 +3655,7 @@ mod tests {
     };
     use caudra_agent::secrets::redact::shown_variable;
     use caudra_agent::secrets::{SecretValue, SecretVaults};
+    use caudra_agent::session::persist::file_uses;
     use caudra_agent::template::Vars;
     #[cfg(target_os = "linux")]
     use caudra_agent::tools::OUTPUT_SO_FAR_HEADING;
@@ -3662,15 +3663,16 @@ mod tests {
     use caudra_agent::tools::{
         Deadline, FILE_GLOB_TOOL_NAME, FILE_READ_TOOL_NAME, FileReadTracker, PLAN_WRITE_RESTRICTED,
         READ_ONLY_TOOL_RESTRICTED, SOURCE_CODE_CONTEXT_TOOL_NAME, SOURCE_CODE_REFS_TOOL_NAME,
-        STALE_READ_MSG, standalone_tool_ctx,
+        STALE_READ_MSG, WEBFETCH_TOOL_NAME, standalone_tool_ctx,
     };
     use caudra_agent::{
         AgentMode, ContentBlock, Envelope, EventSender, History, Mention, Message, StoredSession,
-        TaskCard, ToolFilter,
+        TaskCard, ToolDoneEvent, ToolFilter,
     };
     use caudra_config::decisions::{
         DecisionEndpoint, DecisionFeatures, DecisionProtocol, DecisionsConfig, FeatureMode,
     };
+    use caudra_config::limits::LimitPart;
     use caudra_config::shell_env::ShellEnvConfig;
     use caudra_config::spaces::SpaceContext;
     use caudra_config::{
@@ -3690,6 +3692,7 @@ mod tests {
         secrets::save_remembered_secret,
         sessions::SessionDatabase,
         spaces::GENERAL,
+        tool_ledger::ToolOutcome,
         tool_outputs::ToolOutputStore,
     };
     use caudra_terminal_host::PANE_ENVIRONMENT;
@@ -3716,6 +3719,8 @@ mod tests {
     const PATCH: &str = "*** Begin Patch\n*** Add File: created.txt\n+hello\n*** End Patch";
     const PROJECT_ROOT: &str = "/project";
     const PDF_URL: &str = "https://example.com/paper.pdf";
+    const PDF_HOST: &str = "example.com";
+    const REDIRECTED_HOST: &str = "example.org";
     const PDF_NAME: &str = "paper.pdf";
     /// `%PDF-1.7`, as base64.
     const PDF_DATA: &str = "JVBERi0xLjc=";
@@ -4182,6 +4187,29 @@ mod tests {
         );
         let card = serde_json::to_string(&result.output.unwrap()).unwrap();
         assert!(!card.contains(PDF_DATA), "{card}");
+    }
+
+    #[test]
+    fn a_fetched_page_files_the_websites_it_came_from() {
+        let page = webfetch_result(WebExecution {
+            output: WebfetchOutput {
+                final_url: Some(format!("https://{REDIRECTED_HOST}/")),
+                ..fetched_pdf(false)
+            },
+            model_text: PDF_MODEL_TEXT.into(),
+        });
+        let tool = WEBFETCH_TOOL_NAME.into();
+        let mut done = ToolDoneEvent::success(String::new(), tool, String::new());
+        done.output = page.output.unwrap();
+        done.accounting.outcome = Some(ToolOutcome::Ok);
+        let mut session = StoredSession::new(EMBEDDED_SHELL_CALL, PROJECT_ROOT);
+
+        file_uses(&mut session, &done);
+
+        let used = session.uses().iter();
+        let used: Vec<_> = used.map(|used| (&*used.kind, &*used.item)).collect();
+        let websites = [PDF_HOST, REDIRECTED_HOST].map(|host| (LimitPart::Website.path(), host));
+        assert_eq!(used, websites);
     }
 
     pub(super) fn context(

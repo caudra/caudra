@@ -5,17 +5,18 @@
 pub mod activity;
 pub mod owner;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use caudra_apps::bindings::{MCP_SERVICE, granted_tool};
 use caudra_config::limits::{
     CARRIER_TOOLS, EffectiveLimits, Level, LevelOwner, LimitPart, MCP_TOOL_PREFIX, Refusal,
 };
 use caudra_config::mcp::MCP_FILE;
 use caudra_config::spaces::SpaceContext;
 use caudra_config::{CODE_HOSTED_TOOLS, ToolKey, all_builtin_tool_names, is_builtin_tool};
-use caudra_storage::apps::AppError;
+use caudra_storage::apps::{AppBinding, AppError};
 use caudra_storage::id::{SessionId, SpaceId};
 use caudra_storage::paths::canonicalize_clean;
 use caudra_storage::project_identity::ProjectId;
@@ -27,16 +28,16 @@ use thiserror::Error;
 
 use crate::agent::subagent::STRUCTURED_OUTPUT_TOOL;
 use crate::agent::tool_dispatch::{SOURCE_LOCAL, SOURCE_NATIVE};
-use crate::code::gateway::{GUARD_NAME_SEPARATOR, member_call};
+use crate::code::gateway::{GUARD_NAME_SEPARATOR, guard_name, member_call};
 use crate::code::hosted::hosted_module;
 use crate::code::module::ModuleDoc;
-use crate::code::names::{APPS_MODULE, HISTORY_MODULE};
-use crate::code::output::CALL_SOURCE;
+use crate::code::names::{APPS_MODULE, HISTORY_MODULE, MCP_MODULE};
+use crate::code::output::{CALL_SOURCE, SOURCE_SEPARATOR};
 use crate::code::{MODULE_DOCS, pstack};
 use crate::learning::runner::BACKGROUND_TOOLS;
 use crate::mcp::SEPARATOR;
 use crate::mcp::config::{McpConfigSource, read_config};
-use crate::permissions::{PermissionPolicyError, check_new_folder};
+use crate::permissions::{PermissionPolicyError, SpaceBlock, check_new_folder};
 use crate::projects::{self, Folder, ProjectsError};
 use crate::tools::native::report_to_parent;
 
@@ -63,10 +64,9 @@ const ROWLESS_TOOLS: [&str; 5] = [
     "mcp:search",
     "mcp:servers",
 ];
-/// Where the usage of a session says a tool came from, before the name of its
-/// plugin or owner.
+/// Where the usage of a session says a tool of a plugin came from, before the
+/// name of the plugin.
 const SOURCE_LUA: &str = "lua";
-const SOURCE_SEPARATOR: char = ':';
 
 /// Why a session cannot start in the space it was to work in.
 #[derive(Debug, Error)]
@@ -297,7 +297,8 @@ fn modules() -> impl Iterator<Item = &'static ModuleDoc> {
 /// What this machine has besides the tools that come with Caudra.
 #[derive(Debug, Default)]
 pub struct InstalledNames {
-    pub apps: BTreeSet<String>,
+    /// Each app with the tools of MCP servers it may call, as limits name them.
+    pub apps: BTreeMap<String, BTreeSet<String>>,
     pub mcp_servers: BTreeSet<String>,
 }
 
@@ -305,10 +306,16 @@ impl InstalledNames {
     /// The apps in `database`, and the MCP servers configured beside the global
     /// `config`, none when that file cannot be read.
     pub fn read(database: &SessionDatabase, config: &Path) -> Result<Self, AppError> {
-        let apps = database.app_installations()?;
+        let mut apps = BTreeMap::new();
+        for app in database.app_installations()? {
+            let mut bindings = database.app_bindings(app.id)?;
+            bindings.retain(|binding| binding.service == MCP_SERVICE);
+            let tools = bindings.iter().flat_map(granted_tools).collect();
+            apps.insert(app.name, tools);
+        }
         let servers = read_config(&config.with_file_name(MCP_FILE), McpConfigSource::Global);
         Ok(Self {
-            apps: apps.into_iter().map(|app| app.name).collect(),
+            apps,
             mcp_servers: servers
                 .ok()
                 .flatten()
@@ -318,36 +325,72 @@ impl InstalledNames {
     }
 }
 
+/// The tools of the MCP server in `binding` that it grants an app, as limits
+/// name them.
+fn granted_tools(binding: &AppBinding) -> impl Iterator<Item = String> {
+    let tools = binding.methods.iter().map(|method| granted_tool(method).0);
+    tools.map(|tool| guard_name(MCP_MODULE, &binding.connection, tool))
+}
+
+fn limits_apply_to(tool: &str) -> bool {
+    !CARRIER_TOOLS.contains(&tool) && !NEVER_LIMITED.contains(&tool)
+}
+
+/// What a prompt offers to block in the space a session works in, for a call
+/// limits know as `tool`. There is nothing to offer while spaces are not in use.
+pub(crate) fn space_block(space: &SpaceContext, tool: &str) -> Option<SpaceBlock> {
+    let view = space.held();
+    let space = view.space();
+    (view.tree().is_used() && limits_apply_to(tool)).then(|| SpaceBlock {
+        space,
+        path: view.tree().path(space),
+        tool: tool.to_owned(),
+    })
+}
+
 /// The names limits know `tool` by, which the usage of a session filed under
 /// `source`. There is none for a tool that no limit applies to and for one that
 /// is gone.
 pub fn used_tool(tool: &str, source: &str, installed: &InstalledNames) -> Vec<String> {
-    if CARRIER_TOOLS.contains(&tool) || NEVER_LIMITED.contains(&tool) {
+    if !limits_apply_to(tool) {
         return Vec::new();
     }
     if let Some(module) = hosted_module(tool) {
         return vec![module.to_owned()];
     }
-    let origin = source.split(SOURCE_SEPARATOR).next().unwrap_or_default();
+    let (origin, module) = match source.split_once(SOURCE_SEPARATOR) {
+        Some((origin, rest)) => (origin, Some(rest)),
+        None => (source, None),
+    };
     match origin {
-        CALL_SOURCE => used_call(tool, installed),
+        CALL_SOURCE => used_call(tool, module, installed),
         SOURCE_LUA | SOURCE_LOCAL => vec![tool.to_owned()],
         SOURCE_NATIVE if tool_names().any(|name| name == tool) => vec![tool.to_owned()],
         _ => Vec::new(),
     }
 }
 
-/// [`used_tool`] for a `call` in a snippet, such as `history.search`.
-fn used_call(call: &str, installed: &InstalledNames) -> Vec<String> {
+/// [`used_tool`] for a `call` in a snippet, such as `history.search`. An older
+/// row has no `module`, so what is installed now decides what it can have been.
+fn used_call(call: &str, module: Option<&str>, installed: &InstalledNames) -> Vec<String> {
     let Some((server, member)) = call.split_once(SEPARATOR) else {
         return Vec::new();
     };
+    if let Some(module) = module {
+        let name = guard_name(module, server, member);
+        let is_there = match module {
+            MCP_MODULE => true,
+            APPS_MODULE if server != APPS_MODULE => installed.apps.contains_key(server),
+            _ => tool_names().any(|known| known == name),
+        };
+        return is_there.then_some(name).into_iter().collect();
+    }
     let of_module = [server, member].join(GUARD_NAME_SEPARATOR);
     if tool_names().any(|name| name == of_module) {
         return vec![of_module];
     }
     let of_server = format!("{MCP_TOOL_PREFIX}{call}");
-    if installed.apps.contains(server) {
+    if installed.apps.contains_key(server) {
         let of_app = [APPS_MODULE, call].join(GUARD_NAME_SEPARATOR);
         let shadow = installed.mcp_servers.contains(server).then_some(of_server);
         return [of_app].into_iter().chain(shadow).collect();
@@ -376,16 +419,22 @@ pub fn tool_warnings(limits: &Limits) -> Vec<String> {
         Some(module) => {
             format!("naming the tool {tool:?} does nothing; name the module {module:?} instead")
         }
+        None if CARRIER_TOOLS.contains(&tool) => {
+            format!("naming the tool {tool:?} does nothing, because limits always allow it")
+        }
         None => format!(
             "Caudra has no tool named {tool:?}; naming it does nothing unless a plugin adds it"
         ),
     };
-    unknown_tools(limits).into_iter().map(warning).collect()
+    named_in_vain(limits).into_iter().map(warning).collect()
 }
 
-fn unknown_tools(limits: &Limits) -> BTreeSet<&str> {
+fn named_in_vain(limits: &Limits) -> BTreeSet<&str> {
     let named = limits.tools.iter().flat_map(ItemSet::items);
-    let unmatched = named.map(String::as_str).filter(|name| !names_a_tool(name));
+    let is_exception = matches!(limits.tools, Some(ItemSet::Except(_)));
+    let unmatched = named
+        .map(String::as_str)
+        .filter(|name| !names_a_tool(name) || is_exception && CARRIER_TOOLS.contains(name));
     let blocked = limits.blocked.iter().map(|call| call.tool.as_str());
     let unasked = blocked.filter(
         |tool| matches!(ToolKey::parse(tool), Ok(ToolKey::Native(name)) if !is_builtin_tool(&name)),
@@ -428,22 +477,27 @@ pub(crate) mod tests {
     use std::path::PathBuf;
 
     use caudra_config::SkillPacks;
+    use caudra_config::limits::block;
     use caudra_storage::paths::config_dir_path;
     use caudra_storage::project_registry::{DecidedBy, LOCAL_NODE, ProjectKind};
     use caudra_storage::spaces::{Access, NewSpace};
+    use flume::Receiver;
+    use futures_lite::future;
     use serde_json::{Value, from_value, json};
     use tempfile::{TempDir, tempdir};
     use test_case::test_case;
 
     use super::*;
-    use crate::StoredSession;
     use crate::agent::load_instruction_text;
     use crate::command::discover_commands;
+    use crate::hold::tests::change;
     use crate::mcp::config::load_config;
+    use crate::permissions::{PermissionAnswer, PermissionManager};
     use crate::tools::ToolRegistry;
     use crate::tools::native::skill::SKILLS_SUBDIR;
     use crate::tools::native::{self, skill};
     use crate::worktree::git::fixture::git;
+    use crate::{AgentEvent, Envelope, StoredSession};
 
     const ACTOR: &str = "test";
     pub(crate) const OUTER: &str = "Caudra";
@@ -467,6 +521,8 @@ pub(crate) mod tests {
         "Caudra has no tool named \"bash\"; naming it does nothing unless a plugin adds it";
     const NO_SEND_MESSAGE: &str =
         "naming the tool \"send_message\" does nothing; name the module \"messaging\" instead";
+    const ALWAYS_CODE: &str =
+        "naming the tool \"code\" does nothing, because limits always allow it";
     const TEAM_RULE: &str = "tag the release first";
     const OWN_RULE: &str = "answer in English";
     const FED_NAME: &str = "release";
@@ -561,6 +617,49 @@ pub(crate) mod tests {
         };
         let database = open(state).unwrap();
         database.spaces().create(space, ACTOR).unwrap().id
+    }
+
+    /// The tool that the prompt of `call` offers to block in General. There is
+    /// no offer while spaces are not in use, and once the tool is blocked, the
+    /// same call is refused. `call` answers its error, which fails the test when
+    /// nobody was asked.
+    pub(crate) async fn offered_block(
+        state: &StateDir,
+        permissions: &PermissionManager,
+        events: &Receiver<Envelope>,
+        call: impl AsyncFn() -> String,
+    ) -> String {
+        let deny = async || {
+            loop {
+                let event = events.recv_async().await.unwrap().event;
+                if let AgentEvent::PermissionRequest(request) = event {
+                    assert!(permissions.answer(&request.id, PermissionAnswer::Deny));
+                    return request.presentation.space_block.clone();
+                }
+            }
+        };
+        let asked = async || {
+            let unasked = async { Err::<_, String>(call().await) };
+            future::or(async { Ok(deny().await) }, unasked)
+                .await
+                .unwrap()
+        };
+        assert_eq!(asked().await, None);
+
+        change(state, GENERAL, |space| {
+            space.limits.skills = Some(ItemSet::Except([LIBRARY.to_owned()].into()));
+        });
+        let offer = asked().await.unwrap();
+        assert_eq!((offer.space, offer.path.as_str()), (GENERAL, "General"));
+
+        change(state, GENERAL, |space| {
+            space.limits = block(&space.limits, LimitPart::Tool, &offer.tool).unwrap();
+        });
+        let space = SpaceContext::enter(state, None, GENERAL).unwrap();
+        let refusal = space.check(LimitPart::Tool, &offer.tool).unwrap_err();
+        let asked_again = async { deny().await.unwrap().tool };
+        assert_eq!(future::or(call(), asked_again).await, refusal.to_string());
+        offer.tool
     }
 
     impl Fixture {
@@ -894,6 +993,7 @@ pub(crate) mod tests {
     #[test_case(json!({"tools": {"except": ["mcp:github", "apps:builds"]}}), &[]; "what_only_this_machine_has")]
     #[test_case(json!({"tools": {"except": ["shell", "bash"]}}), &[NO_BASH]; "a_wrong_name")]
     #[test_case(json!({"tools": {"except": ["send_message"]}}), &[NO_SEND_MESSAGE]; "the_tool_behind_a_module")]
+    #[test_case(json!({"tools": {"except": ["code"]}}), &[ALWAYS_CODE]; "a_tool_that_carries_others")]
     #[test_case(json!({"blocked": [{"tool": "bash", "scope": "git push *"}, {"tool": "github.*", "scope": "*"}, {"tool": "send_message", "scope": "*"}]}), &[NO_BASH]; "a_blocked_call_of_no_tool")]
     fn limits_that_name_a_tool_in_vain_are_told(limits: Value, warnings: &[&str]) {
         assert_eq!(tool_warnings(&from_value(limits).unwrap()), warnings);
@@ -916,6 +1016,12 @@ pub(crate) mod tests {
     #[test_case("history.gone", CALL_SOURCE, &[]; "a_module_call_that_is_gone")]
     #[test_case("builds.run", CALL_SOURCE, &["apps:builds.run"]; "an_app")]
     #[test_case("lab.run", CALL_SOURCE, &["apps:lab.run", "mcp:lab.run"]; "an_app_named_like_a_server")]
+    #[test_case("lab.run", "code:apps", &["apps:lab.run"]; "a_call_of_the_app_of_two_named_alike")]
+    #[test_case("lab.run", "code:mcp", &["mcp:lab.run"]; "a_call_of_the_server_of_two_named_alike")]
+    #[test_case("history.search", "code:mcp", &["mcp:history.search"]; "a_server_named_like_a_module")]
+    #[test_case("history.search", "code:history", &["history:search"]; "a_module_call_that_names_its_module")]
+    #[test_case("history.gone", "code:history", &[]; "a_module_call_that_is_gone_since")]
+    #[test_case("gone.run", "code:apps", &[]; "an_app_that_is_gone")]
     #[test_case("github.list_issues", CALL_SOURCE, &["mcp:github.list_issues"]; "a_server_only_a_project_has")]
     #[test_case("deploy", "lua:ship", &["deploy"]; "a_plugin")]
     #[test_case("shell", "native:workcell", &["shell"]; "a_tool_of_caudra")]
@@ -924,10 +1030,21 @@ pub(crate) mod tests {
     #[test_case("github__list_issues", "unknown", &[]; "an_old_name_of_a_servers_tool")]
     fn recorded_names_become_names_of_limits(tool: &str, source: &str, names: &[&str]) {
         let installed = InstalledNames {
-            apps: ["builds", "lab"].map(str::to_owned).into(),
+            apps: ["builds", "lab"]
+                .map(|app| (app.to_owned(), BTreeSet::new()))
+                .into(),
             mcp_servers: ["lab".to_owned()].into(),
         };
         assert_eq!(used_tool(tool, source, &installed), names);
+    }
+
+    #[test_case("shell", true; "a_tool")]
+    #[test_case("batch", false; "not_a_carrier")]
+    #[test_case(STRUCTURED_OUTPUT_TOOL, false; "not_what_no_limit_applies_to")]
+    fn a_prompt_offers_only_tools_that_a_limit_can_block(tool: &str, offered: bool) {
+        let fixture = Fixture::new(DecidedBy::Operator);
+        let context = fixture.context(fixture.home);
+        assert_eq!(space_block(&context, tool).is_some(), offered);
     }
 
     #[test]

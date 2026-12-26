@@ -472,7 +472,7 @@ fn serve_click(copy: &SharedBuf, host: &Arc<dyn BufferHost>) {
 }
 
 /// `event`, or the event a side question's step carries.
-fn carried(event: &AgentEvent) -> &AgentEvent {
+pub(crate) fn carried(event: &AgentEvent) -> &AgentEvent {
     match event {
         AgentEvent::AsideStep(step) => match &step.step {
             AsideStepKind::Event(event) => event,

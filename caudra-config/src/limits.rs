@@ -7,7 +7,7 @@ use std::fmt;
 use std::mem;
 use std::sync::Arc;
 
-use globset::{GlobBuilder, GlobSet};
+use globset::{Glob, GlobBuilder, GlobSet};
 use jiff::civil::Date;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -18,7 +18,9 @@ use caudra_storage::spaces::ALL_SPACES;
 use caudra_storage::spaces::limits::{BLOCKED, BlockedCall, Budget, ItemSet, Limits, LimitsError};
 use caudra_storage::thinking::effort_rank;
 
-use crate::{Effect, PermissionRule, ToolKey, ToolKeyParseError};
+use crate::{
+    CODE_HOSTED_TOOLS, Effect, PermissionRule, ToolKey, ToolKeyParseError, is_builtin_tool,
+};
 
 /// Tools that only carry other calls or show what a call already returned.
 /// Each carried call is checked on its own, so blocking the carrier would
@@ -31,6 +33,8 @@ const BELOW_A_TOOL: [char; 2] = [':', '.'];
 
 /// Starts the name of an MCP server's tool, `mcp:github.list_issues`.
 pub const MCP_TOOL_PREFIX: &str = "mcp:";
+/// The modules of `code` whose tools carry the name of their server or app.
+const NAME_THEIR_SERVER: [&str; 2] = ["apps", "mcp"];
 
 /// The tool that runs commands on this machine.
 const SHELL: &str = "shell";
@@ -250,6 +254,21 @@ pub enum LevelError {
         "limits name a website by its host alone, such as example.com, which covers everything below it, not {0:?}"
     )]
     Website(String),
+    #[error("{}", still_allowed(.item, .entries))]
+    StillAllowed {
+        part: LimitPart,
+        item: String,
+        /// The entries that allow more than `item`.
+        entries: Vec<String>,
+    },
+}
+
+fn still_allowed(item: &str, entries: &[String]) -> String {
+    let named = entries.join(", ");
+    match entries.len() {
+        1 => format!("the entry {named} still allows {item}. Change that entry in the limits"),
+        _ => format!("the entries {named} still allow {item}. Change those entries in the limits"),
+    }
 }
 
 impl LevelError {
@@ -257,7 +276,7 @@ impl LevelError {
     pub fn field(&self) -> String {
         let part = match self {
             Self::Limits(error) => error.part(),
-            Self::Pattern { part, .. } => Some(part.path()),
+            Self::Pattern { part, .. } | Self::StillAllowed { part, .. } => Some(part.path()),
             Self::BlockedTool(_) => Some(BLOCKED),
             Self::Website(_) => Some(LimitPart::Website.path()),
         };
@@ -294,8 +313,7 @@ pub fn allow(limits: &Limits, what: &Allowance) -> Result<(Limits, Vec<String>),
                 }
                 Some(ItemSet::Except(items)) => {
                     for entry in mem::take(items) {
-                        let alone = [entry.clone()].into();
-                        if Matcher::new(*part, false, &alone)?.matches(item) {
+                        if covers(*part, false, &entry, item)? {
                             removed.push(entry);
                         } else {
                             items.insert(entry);
@@ -309,6 +327,78 @@ pub fn allow(limits: &Limits, what: &Allowance) -> Result<(Limits, Vec<String>),
         }
     }
     Ok((limits, removed))
+}
+
+/// `limits` with `item` blocked, and what is below it. A list of the only ones
+/// loses the entries for them, and every other list gains one. An entry that
+/// allows any of it along with something else stays, so the error names it.
+/// Limits that block `item` already stay as they are.
+pub fn block(limits: &Limits, part: LimitPart, item: &str) -> Result<Limits, LevelError> {
+    let mut limits = limits.clone();
+    let entry = literal(part, item);
+    let set = part.set_mut(&mut limits);
+    match set.get_or_insert_with(|| ItemSet::Except(BTreeSet::new())) {
+        ItemSet::Only(items) => {
+            let has_tools = part == LimitPart::Tool && has_tools_below(item);
+            let mut entries = Vec::new();
+            for known in mem::take(items) {
+                if known == entry || covers(part, false, &entry, &known)? {
+                    continue;
+                }
+                if covers(part, true, &known, item)? || has_tools && reaches_below(&known, item) {
+                    entries.push(known.clone());
+                }
+                items.insert(known);
+            }
+            if !entries.is_empty() {
+                return Err(LevelError::StillAllowed {
+                    part,
+                    item: item.to_owned(),
+                    entries,
+                });
+            }
+        }
+        ItemSet::Except(items) => {
+            if !Matcher::new(part, false, items)?.matches(item) {
+                items.insert(entry);
+            }
+        }
+    }
+    Ok(limits)
+}
+
+/// Whether `entry` covers `item` by itself, on a list of the `only` ones or of
+/// the exceptions.
+fn covers(part: LimitPart, only: bool, entry: &str, item: &str) -> Result<bool, LevelError> {
+    Ok(Matcher::new(part, only, &[entry.to_owned()].into())?.matches(item))
+}
+
+/// Whether `item` is a module of `code`, an MCP server or an app. No other tool
+/// has tools below it.
+fn has_tools_below(item: &str) -> bool {
+    match item.split_once(':') {
+        Some((module, name)) => NAME_THEIR_SERVER.contains(&module) && !name.contains('.'),
+        None => !is_builtin_tool(item) || CODE_HOSTED_TOOLS.contains(&item),
+    }
+}
+
+/// Whether the pattern `entry` matches some tool below `item`. It does if some
+/// beginning of it, with its braces closed, matches the start of the names there,
+/// because the rest of a pattern always matches something.
+fn reaches_below(entry: &str, item: &str) -> bool {
+    let ends = entry.char_indices().map(|(end, _)| end);
+    let mut beginnings = ends.chain([entry.len()]).map(|end| &entry[..end]);
+    beginnings.any(|beginning| {
+        (0..=beginning.matches('{').count()).any(|open| {
+            let closed = format!("{beginning}{}", "}".repeat(open));
+            glob(LimitPart::Tool, &closed).is_ok_and(|glob| {
+                let glob = glob.compile_matcher();
+                BELOW_A_TOOL
+                    .iter()
+                    .any(|below| glob.is_match(format!("{item}{below}")))
+            })
+        })
+    })
 }
 
 /// The entry that names `item`, whatever characters a pattern reads otherwise.
@@ -352,28 +442,22 @@ impl Matcher {
             });
             return Ok(Self::Hosts(hosts.collect::<Result<_, _>>()?));
         }
-        let is_model = matches!(part, LimitPart::Model(_));
-        let invalid = |error| LevelError::Pattern { part, error };
-        let glob = |name: &str| {
-            GlobBuilder::new(name)
-                .case_insensitive(is_model || part == LimitPart::Repository)
-                .empty_alternates(true)
-                .build()
-                .map_err(invalid)
-        };
         let mut names = GlobSet::builder();
         for item in items {
-            names.add(glob(item)?);
+            names.add(glob(part, item)?);
             if part == LimitPart::Tool {
                 for below in BELOW_A_TOOL {
-                    names.add(glob(&format!("{item}{below}*"))?);
+                    names.add(glob(part, &format!("{item}{below}*"))?);
                 }
             }
-            if is_model && !only {
-                names.add(glob(&names_of_model(&item.to_lowercase()))?);
+            if matches!(part, LimitPart::Model(_)) && !only {
+                names.add(glob(part, &names_of_model(&item.to_lowercase()))?);
             }
         }
-        Ok(Self::Names(names.build().map_err(invalid)?))
+        let names = names
+            .build()
+            .map_err(|error| LevelError::Pattern { part, error })?;
+        Ok(Self::Names(names))
     }
 
     fn matches(&self, item: &str) -> bool {
@@ -387,6 +471,16 @@ impl Matcher {
             }),
         }
     }
+}
+
+/// The pattern `name` among the items of `part`.
+fn glob(part: LimitPart, name: &str) -> Result<Glob, LevelError> {
+    let ignores_case = matches!(part, LimitPart::Model(_) | LimitPart::Repository);
+    GlobBuilder::new(name)
+        .case_insensitive(ignores_case)
+        .empty_alternates(true)
+        .build()
+        .map_err(|error| LevelError::Pattern { part, error })
 }
 
 /// The pattern of every name that may run the model `entry` names. An entry with
@@ -854,6 +948,100 @@ mod tests {
         assert_eq!(removed, gone);
         if let Allowance::Item { part, item } = what {
             assert!(chain(&after.to_string(), "{}").allows(part, &item));
+        }
+    }
+
+    #[test_case(
+        json!({"skills": {"only": []}}),
+        LimitPart::Tool, "shell",
+        json!({"tools": {"except": ["shell"]}, "skills": {"only": []}});
+        "starts_a_list"
+    )]
+    #[test_case(
+        json!({"tools": {"except": ["browser"]}}),
+        LimitPart::Tool, "lab*",
+        json!({"tools": {"except": ["browser", "lab[*]"]}});
+        "joins_the_exceptions"
+    )]
+    #[test_case(
+        json!({"tools": {"except": ["computer"]}}),
+        LimitPart::Tool, "computer:exec",
+        json!({"tools": {"except": ["computer"]}});
+        "below_an_exception_already"
+    )]
+    #[test_case(
+        json!({"tools": {"only": ["file_read", "lab[*]"]}}),
+        LimitPart::Tool, "lab*",
+        json!({"tools": {"only": ["file_read"]}});
+        "leaves_the_only_ones"
+    )]
+    #[test_case(
+        json!({"websites": {"only": ["API.GitHub.com", "GitHub.com", "docs.rs"]}}),
+        LimitPart::Website, "github.com",
+        json!({"websites": {"only": ["docs.rs"]}});
+        "takes_along_what_is_below_it"
+    )]
+    #[test_case(
+        json!({"models": {"chat": {"only": ["lab/large", "lab/large-1m", "lab/large-mini"]}}}),
+        LimitPart::Model(ModelUse::Chat), "lab/large",
+        json!({"models": {"chat": {"only": ["lab/large-mini"]}}});
+        "takes_along_every_name_of_a_model"
+    )]
+    #[test_case(
+        json!({"tools": {"only": ["file_read"]}}),
+        LimitPart::Tool, "shell",
+        json!({"tools": {"only": ["file_read"]}});
+        "never_among_the_only_ones"
+    )]
+    fn blocking_an_item_keeps_the_other_entries(
+        before: Value,
+        part: LimitPart,
+        item: &str,
+        after: Value,
+    ) {
+        let limits = block(&from_value(before).unwrap(), part, item).unwrap();
+        assert_eq!(serde_json::to_value(&limits).unwrap(), after);
+        assert!(!chain(&after.to_string(), "{}").allows(part, item));
+    }
+
+    #[test_case(
+        &["computer"],
+        "the entry computer still allows computer:exec. Change that entry in the limits";
+        "alone"
+    )]
+    #[test_case(
+        &["comp*", "computer"],
+        "the entries comp*, computer still allow computer:exec. Change those entries in the limits";
+        "among_others"
+    )]
+    fn a_broader_entry_is_named(broader: &[&str], says: &str) {
+        let only = [broader, &["computer:exec", "shell"]].concat();
+        let limits = from_value(json!({"tools": {"only": only}})).unwrap();
+        let error = block(&limits, LimitPart::Tool, "computer:exec").unwrap_err();
+        assert_eq!(error.field(), "limits.tools");
+        assert_eq!(error.to_string(), says);
+    }
+
+    #[test_case("*:exec", "computer", true; "a_call_of_any_module")]
+    #[test_case("mcp:*.list_issues", "mcp:github", true; "a_tool_of_any_server")]
+    #[test_case("{shell,computer:exec}", "computer", true; "one_of_several")]
+    #[test_case("{shell,browser}:exec", "computer", false; "a_call_of_other_modules")]
+    #[test_case("mcp:jira.*", "mcp:github", false; "the_tools_of_another_server")]
+    #[test_case("[ab]*", "computer", false; "names_that_start_otherwise")]
+    #[test_case("apps:*.run", "apps:builds", true; "a_tool_of_any_app")]
+    #[test_case("mcp:*.get_*", "mcp:jira.create_issue", false; "nothing_is_below_a_tool_of_a_server")]
+    #[test_case("*:get", "history:search", false; "nor_below_a_call_of_a_module")]
+    #[test_case("*_read", "shell", false; "nor_below_a_tool_that_is_no_module")]
+    fn a_pattern_that_reaches_below_the_item_is_named(pattern: &str, item: &str, reaches: bool) {
+        let limits = from_value(json!({"tools": {"only": [pattern]}})).unwrap();
+        match block(&limits, LimitPart::Tool, item) {
+            Err(LevelError::StillAllowed { entries, .. }) if reaches => {
+                assert_eq!(entries, [pattern]);
+            }
+            blocked => {
+                assert!(!reaches, "{blocked:?}");
+                assert_eq!(blocked.unwrap(), limits);
+            }
         }
     }
 
