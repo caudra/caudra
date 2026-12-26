@@ -1613,8 +1613,13 @@ mod tests {
             .follow_sessions(NODE, &[(first, private), (second, GENERAL)].into())
             .unwrap();
 
-        let homes = agents.map(|(id, _)| registry.home(&id).unwrap());
-        assert_eq!(homes, [private, GENERAL]);
+        assert_eq!(
+            agents.map(|(id, _)| placed(&registry, &id)),
+            [
+                (private, format!("{}-2", scoped(private, ALIAS))),
+                (GENERAL, ALIAS.to_owned())
+            ]
+        );
     }
 
     #[test]

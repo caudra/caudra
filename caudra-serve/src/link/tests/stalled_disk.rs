@@ -370,10 +370,11 @@ async fn paired_link(hub: &LinkHub, node: &NodeIdentity, pins: &HubTrust) -> Hub
     HubLink::new(Link::start(session, options).unwrap().0, loopback())
 }
 
-/// Runs `meanwhile` once the hub admitted a node's link, and saved the name the
-/// node gave itself, but before the hub adds the link, which it then refuses:
-/// the link's attach is polled by hand. Answers the hub and the node's id.
+/// Runs `meanwhile` once the hub admitted a node's link, which carries
+/// `carries`, but before the hub adds the link, which it then refuses: the
+/// link's attach is polled by hand. Answers the hub and the node's id.
 fn refused_after(
+    carries: Carries,
     meanwhile: impl AsyncFnOnce(&Arc<LinkHub>, &str, &Hello, &HubLink),
 ) -> (Arc<LinkHub>, String) {
     let (hub_state, node_state) = (private_dir(), private_dir());
@@ -397,14 +398,8 @@ fn refused_after(
     let waker = Waker::from(Arc::clone(&woken));
     let mut context = Context::from_waker(&waker);
     let _entered = runtime.enter();
-    let mut attaching = pin!(hub.attach(
-        &id,
-        NodeKind::Remote,
-        FIRST_EPOCH,
-        &hello,
-        &link,
-        Carries::Channels
-    ));
+    let mut attaching =
+        pin!(hub.attach(&id, NodeKind::Remote, FIRST_EPOCH, &hello, &link, carries));
 
     assert!(attaching.as_mut().poll(&mut context).is_pending());
     disk.release();
@@ -418,7 +413,7 @@ fn refused_after(
 
 #[test]
 fn a_revoke_while_a_link_is_admitted_refuses_it() {
-    let (hub, id) = refused_after(async |hub, id, _, _| {
+    let (hub, id) = refused_after(Carries::Channels, async |hub, id, _, _| {
         assert!(hub.revoke(id).await.unwrap());
     });
 
@@ -427,11 +422,15 @@ fn a_revoke_while_a_link_is_admitted_refuses_it() {
 }
 
 /// The node uses the later link by then, and would lose it.
-#[test]
-fn a_link_admitted_late_never_takes_the_place_of_a_later_one() {
-    let (hub, id) = refused_after(async |hub, id, hello, link| {
-        let remote = NodeKind::Remote;
-        let attached = hub.attach(id, remote, LATER_EPOCH, hello, link, Carries::Channels);
+#[test_case(Carries::Channels, true ; "of_a_node_that_started_again")]
+#[test_case(Carries::Mail, false ; "of_a_process_that_links_for_mail_alone")]
+fn a_link_admitted_late_never_takes_the_place_of_a_later_one(carries: Carries, restarted: bool) {
+    let (hub, id) = refused_after(carries, async |hub, id, hello, link| {
+        let mut later = hello.clone();
+        if restarted {
+            later.instance = random_id().unwrap();
+        }
+        let attached = hub.attach(id, NodeKind::Remote, LATER_EPOCH, &later, link, carries);
         assert!(attached.await);
     });
 
