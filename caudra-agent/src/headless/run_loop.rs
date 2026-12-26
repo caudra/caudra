@@ -4040,7 +4040,7 @@ mod tests {
         next_selection, plan_ready, select_plan, sender, told, tool_done,
     };
     use crate::headless::{GuideError, SessionStore, SubmissionRefusal, Submitting, stored_mode};
-    use crate::hold::tests::{Hold, pause, spend_dollars};
+    use crate::hold::tests::{Hold, limit, pause, spend_dollars};
     use crate::hooks::handle::HookHandle;
     use crate::hooks::manager::GOAL_ACTIVE;
     use crate::library::{self, Library, LibraryRoots, LiveSession};
@@ -7039,6 +7039,30 @@ mod tests {
             assert_eq!(early, 0, "{HELD_BACK}");
             assert_eq!(origin.task_id, CUT_OFF_TASK, "{HELD_TURN}");
             assert!(report.contains(SPACE_PAUSED), "{report}");
+        });
+    }
+
+    #[test]
+    fn a_cut_off_task_stays_down_in_a_space_that_blocks_tasks_by_now() {
+        const TASK_BLOCKED: &str = "The space \"Release\" blocks the tool task";
+        const BLOCKED_RESTART: &str = "a restart brings no task back that its space blocks by now";
+        smol::block_on(async {
+            let (session, space) = in_a_space(TestSession {
+                seed_store: Some(cut_off_task),
+                ..TestSession::new(false)
+            });
+            let limits = serde_json::json!({"tools": {"except": [TASK_TOOL_NAME]}});
+            limit(&session.state_dir, space, limits);
+            let handle = session.spawn_session(true).await;
+            let tasks = handle.background.clone().expect(NO_RUNTIME);
+            let restarts = within(BLOCKED_RESTART, restarted(&tasks)).await;
+            shutdown_interactive(handle).await;
+
+            let refusals: Vec<_> = restarts
+                .iter()
+                .map(|seen| seen.refusal.as_deref())
+                .collect();
+            assert_eq!(refusals, [Some(TASK_BLOCKED)], "{BLOCKED_RESTART}");
         });
     }
 
