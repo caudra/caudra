@@ -1359,7 +1359,8 @@ impl MemoryJournal {
     /// notes to itself. A mirrored collection is the hub's to place, so one
     /// this machine stopped using is used here again. One it accepts for the
     /// first time from the hub that manages it goes to `space`, where the hub
-    /// has it. One that is new here from another hub goes to General.
+    /// has it, and fails with [`spaces::SpaceError::NotFound`] until that space
+    /// is here. One that is new here from another hub goes to General.
     pub fn adopt_collection(
         &self,
         row: &CollectionMeta,
@@ -1381,6 +1382,10 @@ impl MemoryJournal {
             return Ok(Membership::OtherRole);
         }
         if accepted.is_none() {
+            let managed = spaces::managed_by(&transaction)?.as_deref() == Some(hub);
+            if managed {
+                spaces::check_holder(&transaction, space)?;
+            }
             let joins = collection == Collection::fallback()
                 && spaces::home(&transaction, ItemKind::Memory, collection.as_str())? == space;
             let acknowledged = transaction
@@ -1401,7 +1406,6 @@ impl MemoryJournal {
                 transaction.commit()?;
                 return Ok(Membership::OtherRole);
             }
-            let managed = spaces::managed_by(&transaction)?.as_deref() == Some(hub);
             if read_row(&transaction, &row.scope)?.is_none() {
                 let space = if managed { space } else { GENERAL };
                 place_new(&transaction, &collection, space, HUB_ACTOR)?;

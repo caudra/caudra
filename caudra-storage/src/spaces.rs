@@ -2467,7 +2467,7 @@ pub(crate) fn limit_agent(
 }
 
 /// Checks that things may live in `space`.
-fn check_holder(connection: &Connection, space: SpaceId) -> Result<(), SpaceError> {
+pub(crate) fn check_holder(connection: &Connection, space: SpaceId) -> Result<(), SpaceError> {
     if space == ALL_SPACES {
         return Err(SpaceError::Baseline);
     }
