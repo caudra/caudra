@@ -1055,7 +1055,7 @@ fn update_row(
     Ok(updated.presented())
 }
 
-fn retire_row(
+pub(crate) fn retire_row(
     connection: &Connection,
     scope: &str,
     expected_revision: u64,

@@ -1623,6 +1623,7 @@ impl NodeSync {
                         CreatedBy::System,
                         None,
                     )?;
+                    MemoryStore::global(&self.state, &collection)?.reconcile()?;
                 }
                 Ok(false) => (),
                 Err(error) => {
@@ -3058,6 +3059,26 @@ mod tests {
             .unwrap()
             .home(ItemKind::Memory, ASKED);
         assert_eq!(home == space, adopted);
+    }
+
+    /// The user can put a note into the folder by hand.
+    #[test]
+    fn a_default_with_a_note_nobody_read_yet_stays_out_of_another_space() {
+        let (hub, node) = (Hub::new(), Node::new());
+        let hub_journal = MemoryJournal::open(&hub.state).unwrap();
+        let space = made_space(&hub_journal, ASKED);
+        let fallback = Collection::fallback();
+        hub_journal
+            .spaces()
+            .set_home(ItemKind::Memory, fallback.as_str(), space, HUB)
+            .unwrap();
+        hub.sync.share(&fallback, NODE).unwrap();
+        let shared = hub.sync.shared_with(NODE).unwrap();
+        let notes = collection_dir(&node.state, &fallback);
+        fs::create_dir_all(&notes).unwrap();
+        fs::write(notes.join(NAME), BODY).unwrap();
+
+        assert_eq!(node.sync.adopt(&shared[&fallback]).unwrap(), None);
     }
 
     #[test]

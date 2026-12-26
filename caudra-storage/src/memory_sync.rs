@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use crate::id::SpaceId;
 use crate::memory_collections::{
     Collection, CollectionMeta, CollectionStoreError, CreateRefusal, CreatedBy, insert_shared,
-    place_new, read_row, upsert_row,
+    place_new, read_row, retire_row, upsert_row,
 };
 use crate::memory_journal::{LIVE, MemoryJournal, MemoryJournalError, row_u64, stands};
 use crate::private_file::PrivateFile;
@@ -1355,11 +1355,12 @@ impl MemoryJournal {
     /// Accepts the collection `row` describes from hub `hub`, which shares
     /// it with this node. A locally owned name joins only when this hub
     /// acknowledged its create for this membership. `default` joins without
-    /// that while it is in `space` here too, and otherwise keeps its notes out
-    /// of that space. A mirrored collection is the hub's to place, so one this
-    /// machine stopped using is used here again. One it accepts for the first
-    /// time from the hub that manages it goes to `space`, where the hub has
-    /// it. One that is new here from another hub goes to General.
+    /// that while it is in `space` here too. In another space it keeps its
+    /// notes to itself, and makes way for the hub's when it holds none. A
+    /// mirrored collection is the hub's to place, so one this machine stopped
+    /// using is used here again. One it accepts for the first time from the
+    /// hub that manages it goes to `space`, where the hub has it. One that is
+    /// new here from another hub goes to General.
     pub fn adopt_collection(
         &self,
         row: &CollectionMeta,
@@ -1381,8 +1382,22 @@ impl MemoryJournal {
             return Ok(Membership::OtherRole);
         }
         if accepted.is_none() {
-            let joins = collection == Collection::fallback()
+            let fallback = collection == Collection::fallback();
+            let joins = fallback
                 && spaces::home(&transaction, ItemKind::Memory, collection.as_str())? == space;
+            if fallback
+                && !joins
+                && let Some(own) = read_row(&transaction, &row.scope)?
+            {
+                match retire_row(&transaction, &row.scope, own.revision) {
+                    Ok(_)
+                    | Err(
+                        CollectionStoreError::HoldsNotes(_)
+                        | CollectionStoreError::SharedWithNodes(_),
+                    ) => (),
+                    Err(error) => return Err(error),
+                }
+            }
             let acknowledged = transaction
                 .query_row(
                     "SELECT hub IS ?2 AND acknowledged IS ?3 AND refused IS NULL \
@@ -2139,19 +2154,35 @@ mod tests {
         }
     }
 
-    /// Queues an edit of the note over `base` in `collection`, as the node
-    /// collects it from the note's live entry, and answers its id.
-    fn queued(journal: &MemoryJournal, collection: &str, base: Option<u64>) -> u64 {
-        let scope = Collection::new(collection).unwrap().scope();
+    fn append(journal: &MemoryJournal, scope: &str, change: JournalChange) {
+        journal
+            .append(scope, change, &EntryOrigin::External, || Ok(()))
+            .unwrap();
+    }
+
+    fn write_note(journal: &MemoryJournal, scope: &str) {
         let note = JournalChange::Note {
             name: NAME.to_owned(),
             body: BODY.to_owned(),
             created_ms: 0,
             provenance: Provenance::default(),
         };
-        journal
-            .append(&scope, note, &EntryOrigin::External, || Ok(()))
-            .unwrap();
+        append(journal, scope, note);
+    }
+
+    fn delete_note(journal: &MemoryJournal, scope: &str) {
+        let delete = JournalChange::Delete {
+            name: NAME.to_owned(),
+            created_ms: 0,
+        };
+        append(journal, scope, delete);
+    }
+
+    /// Queues an edit of the note over `base` in `collection`, as the node
+    /// collects it from the note's live entry, and answers its id.
+    fn queued(journal: &MemoryJournal, collection: &str, base: Option<u64>) -> u64 {
+        let scope = Collection::new(collection).unwrap().scope();
+        write_note(journal, &scope);
         let seq = journal.live(&scope, NAME).unwrap().unwrap().meta.seq;
         let acceptance = journal.acceptance(collection).unwrap().unwrap();
         let source = Collected {
@@ -2477,6 +2508,7 @@ mod tests {
         let rows = journal.collections();
         rows.ensure_shared(&fallback, CreatedBy::System, None)
             .unwrap();
+        write_note(&journal, &fallback.scope());
         let own = rows.get(&fallback.scope()).unwrap();
         let hub_row = CollectionMeta {
             revision: HUB_REVISION,
@@ -2499,6 +2531,29 @@ mod tests {
         assert!(journal.refused_creates().unwrap().is_empty());
     }
 
+    /// Nobody could move the one of a managed machine out of the way.
+    #[test_case(HUB, true ; "the_hub_that_manages_the_machine")]
+    #[test_case(OTHER_HUB, false ; "another_hub")]
+    fn a_default_that_holds_no_note_makes_way_for_the_one_of_a_hub(hub: &str, manages: bool) {
+        let (_root, journal, space) = managed();
+        let fallback = Collection::fallback();
+        let scope = fallback.scope();
+        let rows = journal.collections();
+        rows.ensure_shared(&fallback, CreatedBy::System, None)
+            .unwrap();
+        write_note(&journal, &scope);
+        delete_note(&journal, &scope);
+        let hub_row = rows.get(&scope).unwrap().unwrap();
+
+        let adopted = journal.adopt_collection(&hub_row, space, hub, VERSION, 0);
+
+        assert_eq!(adopted.unwrap(), Membership::Changed);
+        let home = if manages { space } else { GENERAL };
+        let tree = journal.spaces().tree().unwrap();
+        assert_eq!(tree.home(ItemKind::Memory, fallback.as_str()), home);
+        assert_eq!(journal.len(&scope).unwrap() == 0, manages);
+    }
+
     /// The view tells of old entries, and an agent can read them whole.
     #[test_case(HUB, true, true ; "from_general_to_a_space")]
     #[test_case(HUB, false, false ; "in_one_space")]
@@ -2516,20 +2571,8 @@ mod tests {
         let retired = rows
             .create(&collection, &draft, CreatedBy::Operator, former)
             .unwrap();
-        let (name, created_ms) = (NAME.to_owned(), 0);
-        for change in [
-            JournalChange::Note {
-                name: name.clone(),
-                body: BODY.to_owned(),
-                created_ms,
-                provenance: Provenance::default(),
-            },
-            JournalChange::Delete { name, created_ms },
-        ] {
-            journal
-                .append(SCOPE, change, &EntryOrigin::External, || Ok(()))
-                .unwrap();
-        }
+        write_note(&journal, SCOPE);
+        delete_note(&journal, SCOPE);
         rows.retire(SCOPE, retired.revision, || Ok(())).unwrap();
 
         journal
