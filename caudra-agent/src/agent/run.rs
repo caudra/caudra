@@ -383,7 +383,7 @@ const ESCAPED_CLOSE_ANGLE: &str = "\\u003e";
 
 /// Reads the limits of the space again, which may have changed since an idle
 /// session last sent a request.
-fn reread_limits(model_policy: &ModelPolicy) {
+pub fn reread_limits(model_policy: &ModelPolicy) {
     if let Some(space) = model_policy.space() {
         space.shown();
     }

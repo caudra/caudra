@@ -72,6 +72,7 @@ use caudra_acp::{
     SharedMcpStart, TabMcp, TabParams,
 };
 use caudra_agent::agent::change_recording::RecorderSlot;
+use caudra_agent::agent::reread_limits;
 use caudra_agent::headless::{AdoptionPolicy, TabRuntime};
 use caudra_agent::hooks::entry::Frontend;
 use caudra_agent::peers::{PeerHost, PeerPresence, ReleaseRequest};
@@ -1559,12 +1560,14 @@ impl SpawnCtx {
     }
 
     /// Checked as a pick is made, so a model that cannot run is refused here
-    /// rather than once a conversation is already moving to it.
+    /// rather than once a conversation is already moving to it. A controller
+    /// picks for an unfocused tab too, which does not follow its space.
     fn resolve_model(
         &self,
         spec: &str,
         policy: &ModelPolicy,
     ) -> Result<(Model, Arc<dyn Provider>), String> {
+        reread_limits(policy);
         policy.check(spec).map_err(|refusal| refusal.to_string())?;
         let mut model = Model::from_spec(spec).map_err(|e| format!("{INVALID_MODEL_ERR}: {e}"))?;
         let provider = from_model(&mut model, self.timeouts)
@@ -8219,17 +8222,59 @@ mod tests {
         }
     }
 
+    fn block_model(storage: &StateDir, model: &str) {
+        change_general(storage, |general| {
+            general.limits.models.chat = Some(ItemSet::Except([model.to_owned()].into()));
+        });
+    }
+
+    /// The session's runtime enters the space on its own, and what it entered is all that is
+    /// read again.
+    #[test_case(false; "as_it_opens")]
+    #[test_case(true; "after_new")]
+    fn a_tab_offers_models_by_the_limits_its_runtime_reads(after_new: bool) {
+        let (mut runtime, ctx) = idle_runtime_with_context();
+        if after_new {
+            let mut actions = runtime
+                .replace_session(&ctx, App::prepare_session_reset, App::commit_session_reset)
+                .unwrap();
+            let Some(Action::NewSession(lease)) = actions.pop() else {
+                panic!("expected a new session");
+            };
+            runtime.start_new_session(lease, &ctx);
+            runtime.finish_step(&ctx).unwrap();
+        }
+        let blocked = test_model().spec();
+        assert!(runtime.app.model_policy.allows(&blocked));
+
+        block_model(&ctx.storage, &blocked);
+        runtime.app.permissions.space().unwrap().shown();
+
+        assert!(!runtime.app.model_policy.allows(&blocked));
+        runtime.handles.cancel();
+    }
+
+    /// A controller picks for a tab nobody looks at, which reads its space only when it runs.
+    #[test]
+    fn a_pick_is_held_to_the_limits_its_space_has_now() {
+        let (mut runtime, ctx) = idle_runtime_with_context();
+        let blocked = test_model().spec();
+        block_model(&ctx.storage, &blocked);
+
+        let picked = runtime.change_model_with(&blocked, App::select_model, &ctx);
+
+        let refusal = runtime.app.model_policy.check(&blocked).unwrap_err();
+        assert_eq!(picked, Err(refusal.to_string()));
+        runtime.handles.cancel();
+    }
+
     #[test]
     fn a_new_tab_starts_on_a_model_its_space_allows() {
         if !holds_a_key(ANTHROPIC_KEY_ENV, SPACE_MODEL_TEST) {
             return;
         }
         let blocked = test_model().spec();
-        let (mut runtime, ctx) = idle_runtime_configured(|ctx| {
-            change_general(&ctx.storage, |general| {
-                general.limits.models.chat = Some(ItemSet::Except([blocked.clone()].into()));
-            });
-        });
+        let (mut runtime, ctx) = idle_runtime_configured(|ctx| block_model(&ctx.storage, &blocked));
         let opened = runtime.app.state.model.spec();
         assert_ne!(opened, blocked);
         assert_eq!(runtime.handles.model_slot.load().model.spec(), opened);
