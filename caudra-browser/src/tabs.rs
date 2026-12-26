@@ -2,6 +2,7 @@
 //! incognito, who controls it, its console and network rings, what its policies blocked, and which windows render. A viewer of any kind attaches to a tab through
 //! [`Browser::attach`], and its input passes [`Browser::claim_for_user`] first.
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::future::Future;
@@ -259,6 +260,9 @@ pub(crate) struct Tab {
     /// Held by the agent's action under way, so the user's input taking the tab over reaches the
     /// page only after it.
     fence: Arc<AsyncMutex<()>>,
+    /// Held while the tab's interception changes, so Chromium hears the changes in the order the
+    /// registry made them.
+    interception_order: Arc<AsyncMutex<()>>,
     /// What the agent emulates on the tab, which lasts only while the agent controls it.
     pub(crate) emulation: Emulation,
     /// The dedicated workers and frames of other sites its page runs, by the session Chromium
@@ -319,6 +323,7 @@ impl Tab {
             approvals: Vec::new(),
             takeovers: 0,
             fence: Arc::default(),
+            interception_order: Arc::default(),
             emulation: Emulation::default(),
             children: HashMap::new(),
             network_held: owner == Owner::User,
@@ -835,7 +840,7 @@ impl Registry {
     }
 
     /// The policy that holds the requests of frame `frame`: its tab's, or the one it left with.
-    fn policy_of(&self, frame: &str) -> Option<&dyn RequestPolicy> {
+    fn policy_of(&self, frame: &str) -> Option<Arc<dyn RequestPolicy>> {
         let tab = self
             .tabs
             .iter()
@@ -848,7 +853,7 @@ impl Registry {
                 .rfind(|left| left.target == frame)
                 .map(|left| &left.policy),
         };
-        policy.map(Arc::as_ref)
+        policy.cloned()
     }
 
     /// The tabs to open again after a restart: incognito ones kept nothing worth reopening.
@@ -929,9 +934,6 @@ pub struct Browser {
     filters: watch::Receiver<Option<Arc<FilterEngine>>>,
     /// Set while a tab list that tells of blocked requests waits to go out.
     blocked_due: AtomicBool,
-    /// Held while a tab's interception changes, so Chromium hears the changes in the order the
-    /// registry made them.
-    interception: AsyncMutex<()>,
     /// Set once every new page starts paused, from the first policy on: a popup's opener reaches
     /// into it before a session of ours could hold it. Every request pauses for the browser too,
     /// after the session of its frame let it go on. Chromium loads a page without an opener
@@ -984,7 +986,6 @@ impl Browser {
             process: Mutex::new(Some(Process { child, _lock: lock })),
             filters,
             blocked_due: AtomicBool::new(false),
-            interception: AsyncMutex::new(()),
             pausing: OnceCell::new(),
             holds: watch::Sender::new(0),
             names,
@@ -1852,13 +1853,12 @@ impl Browser {
                 let mut answer = json!({ "requestId": params["requestId"] });
                 let frame = params["frameId"].as_str().unwrap_or_default();
                 let url = params["request"]["url"].as_str().unwrap_or_default();
-                let blocked = {
+                let (closing, policy) = {
                     let registry = locked(&self.registry);
-                    registry.closing.contains(frame)
-                        || registry
-                            .policy_of(frame)
-                            .is_some_and(|policy| policy::refusal(policy, url).is_some())
+                    (registry.closing.contains(frame), registry.policy_of(frame))
                 };
+                let blocked = closing
+                    || policy.is_some_and(|policy| policy::refusal(&*policy, url).is_some());
                 let method = match blocked {
                     true => {
                         answer["errorReason"] = json!(BLOCKED_BY_CLIENT);
@@ -2721,19 +2721,35 @@ impl Browser {
         }
     }
 
-    /// Fails request `params`, which session `from` paused, when a policy of its tab `tab` blocks
-    /// it, the tab's own, then the profile's filters: whether one does.
-    fn blocks(self: &Arc<Self>, tab: &mut Tab, from: &str, params: &Value) -> bool {
+    /// What the policies of tab `id` say to request `params`: the tab's own, then the profile's
+    /// filters. `None` once the tab is gone. They decide without the registry, which every tab
+    /// waits for, since a policy may read the session database.
+    fn verdict(&self, id: &str, params: &Value) -> Option<Verdict> {
         let filters = self.filters.borrow().clone();
-        let policies = tab.policy().map(Arc::as_ref).into_iter().chain(
+        let (own, target, page) = self.with_tab(id, |tab| {
+            (tab.policy().cloned(), tab.target.clone(), tab.url.clone())
+        })?;
+        let policies = own.as_deref().into_iter().chain(
             filters
                 .as_deref()
                 .map(|engine| engine as &dyn RequestPolicy),
         );
+        Some(policy::decide(
+            policies,
+            &Paused::of(params, &target, &page),
+        ))
+    }
+
+    /// Fails request `params`, which session `from` of `tab` paused, since a policy blocks it for
+    /// `reason`.
+    fn block(
+        self: &Arc<Self>,
+        tab: &mut Tab,
+        from: &str,
+        params: &Value,
+        reason: Cow<'static, str>,
+    ) {
         let request = Paused::of(params, &tab.target, &tab.url);
-        let Verdict::Block(reason) = policy::decide(policies, &request) else {
-            return false;
-        };
         tracing::debug!(tab = tab.id, url = request.url, %reason, "blocked a request");
         let navigation = request.navigation;
         let blocked = BlockedRequest {
@@ -2759,7 +2775,6 @@ impl Browser {
         }
         tab.blocked_requests.push_back(blocked);
         self.tell_blocked_soon();
-        true
     }
 
     /// Lets page `id` run, now that its own session holds it to its owner's policy or it is no
@@ -2791,12 +2806,13 @@ impl Browser {
     /// matches it does; else lets it go on. What a tab gone meanwhile still asks for pauses for the
     /// browser next.
     fn on_paused(self: &Arc<Self>, id: &str, from: &str, params: &Value) {
+        let verdict = self.verdict(id, params);
         let mut registry = locked(&self.registry);
         let Some(tab) = registry.tab_mut(id) else {
             return;
         };
-        if self.blocks(tab, from, params) {
-            return;
+        if let Some(Verdict::Block(reason)) = verdict {
+            return self.block(tab, from, params, reason);
         }
         let network_id = params["networkId"].as_str();
         let request_id = &params["requestId"];
@@ -2926,7 +2942,10 @@ impl Browser {
     /// holds requests back the tab keeps pausing, since `Fetch.disable` would let them go at once.
     /// A session that Chromium could not change is changed by the next sync.
     async fn sync_interception(&self, id: &str) {
-        let _ordered = self.interception.lock().await;
+        let Some(order) = self.with_tab(id, |tab| Arc::clone(&tab.interception_order)) else {
+            return;
+        };
+        let _ordered = order.lock().await;
         let filtering = self.filters.borrow().is_some();
         let change = self
             .with_tab(id, |tab| {
@@ -3062,7 +3081,8 @@ impl Browser {
         id: &str,
         policy: Option<Arc<dyn RequestPolicy>>,
     ) -> Result<(), BrowserError> {
-        if policy.is_some() {
+        let limited = policy.is_some();
+        if limited {
             // What a page from before asks for pauses for the browser too, but only once the
             // page's own session enables this after it, which `sync_interception` does.
             self.pausing
@@ -3075,17 +3095,20 @@ impl Browser {
                 })
                 .await?;
         }
-        self.with_tab(id, |tab| tab.policy = policy)
+        let before = self
+            .with_tab(id, |tab| mem::replace(&mut tab.policy, policy))
             .ok_or_else(|| BrowserError::NoTab(id.to_owned()))?;
-        self.sync_sockets(id);
-        self.sync_interception(id).await;
+        if limited || before.is_some() {
+            self.sync_sockets(id);
+            self.sync_interception(id).await;
+        }
         Ok(())
     }
 
     /// Why the policy tab `id` is held to now blocks `url`, `None` when it does not.
     pub(crate) fn refusal(&self, id: &str, url: &str) -> Option<String> {
-        self.with_tab(id, |tab| policy::refusal(tab.policy()?.as_ref(), url))
-            .flatten()
+        let policy = self.with_tab(id, |tab| tab.policy().cloned()).flatten()?;
+        policy::refusal(&*policy, url)
     }
 
     async fn refresh_history(&self, id: &str) {
@@ -3931,9 +3954,7 @@ mod tests {
 
     use serde_json::{Value, json};
     use test_case::test_case;
-    use tokio::sync::{
-        Mutex as AsyncMutex, OnceCell, RwLock as AsyncRwLock, broadcast, mpsc, watch,
-    };
+    use tokio::sync::{OnceCell, RwLock as AsyncRwLock, broadcast, mpsc, watch};
     use tokio::time;
 
     use super::{
@@ -3952,7 +3973,7 @@ mod tests {
     use crate::observe::Op;
     use crate::perform::Action;
     use crate::policy::{Paused, Verdict};
-    use crate::routes::{CONTINUE_REQUEST, FAIL_REQUEST};
+    use crate::routes::{CONTINUE_REQUEST, Effect, FAIL_REQUEST, Route};
 
     const PROJECT: &str = "p1";
     const TAB: &str = "t1";
@@ -4029,7 +4050,6 @@ mod tests {
             process: Mutex::default(),
             filters: watch::channel(None).1,
             blocked_due: AtomicBool::new(false),
-            interception: AsyncMutex::default(),
             pausing: OnceCell::new(),
             holds: watch::Sender::new(0),
             names: TabNames::default(),
@@ -4094,6 +4114,52 @@ mod tests {
         let third = asked_to_pause(&browser, &mut sent, paused).await;
 
         assert_eq!((first, second, third), (1, 1, 0));
+    }
+
+    /// Chromium never says how the requests of tab `changing` pause.
+    #[test_case(policed(), POPUP ; "in_another_tab")]
+    #[test_case(tab(TAB, PROJECT, TabContext::Default), TAB ; "in_a_tab_without_a_policy")]
+    #[tokio::test(start_paused = true)]
+    async fn an_action_does_not_wait_while_interception_changes(acted_on: Tab, changing: &str) {
+        let other = tab(POPUP, PROJECT, TabContext::Default);
+        let (browser, mut sent) = browser(vec![acted_on, other]);
+        let route = Route::new(PAGE.to_owned(), None, Effect::Block, None).unwrap();
+        browser
+            .with_tab(changing, |tab| tab.routes.add(route))
+            .unwrap()
+            .unwrap();
+        let mut syncing = pin!(browser.sync_interception(changing));
+        tokio::select! {
+            () = &mut syncing => panic!("Chromium said how the requests pause"),
+            asked = next(&mut sent) => assert_eq!(asked["method"], PAUSE_REQUESTS),
+        }
+
+        let held = time::timeout(A_WHILE, browser.hold_to(TAB, None)).await;
+
+        assert_eq!(held.unwrap(), Ok(()));
+    }
+
+    /// It may read the session database, which every tab would wait for.
+    #[tokio::test]
+    async fn a_policy_decides_while_the_other_tabs_go_on() {
+        let (browser, _sent) = browser(vec![policed()]);
+        let went_on = Arc::new(Mutex::new(Vec::new()));
+        let (deciding, noted) = (Arc::downgrade(&browser), Arc::clone(&went_on));
+        browser.with_tab(TAB, |tab| {
+            tab.policy = Some(Arc::new(move |_: &Paused<'_>| {
+                let free = deciding.upgrade().unwrap().registry.try_lock().is_ok();
+                locked(&noted).push(free);
+                Verdict::Allow
+            }));
+        });
+        let mut asking = asks_for_its_document(TAB);
+        asking["params"]["request"] = json!({ "url": PAGE });
+
+        browser.on_paused(TAB, "", &asking["params"]);
+        browser.on_browser_event(&asking);
+        browser.refusal(TAB, PAGE);
+
+        assert_eq!(*locked(&went_on), [true; 3]);
     }
 
     #[test]
