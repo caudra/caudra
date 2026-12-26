@@ -1613,7 +1613,7 @@ impl NodeSync {
             .accepted_epoch(collection.as_str(), &self.hub)?;
         if old_epoch.is_some_and(|epoch| epoch != meta.epoch) {
             self.remove_held(&collection)?;
-        } else if old_epoch.is_none() && collection != Collection::fallback() {
+        } else if old_epoch.is_none() {
             let folder =
                 AnchoredDir::new(self.state.persistent_path().to_owned(), collection.subdir());
             match folder.exists() {

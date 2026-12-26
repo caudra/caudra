@@ -227,7 +227,7 @@ The hub and its nodes sync notes by name, and the hub controls the collection's 
 | The [fields](#what-a-collection-says) of each shared collection, from the hub to the node only | Transcripts and access counts |
 
 - The hub sends a collection's fields again whenever they change on the hub. A node takes them as they are and never sends changes to them back.
-- Sharing `default` includes the notes already in `default` on the node.
+- Sharing `default` includes the notes already in `default` on the node. If `default` belongs to another [space](/docs/spaces/) on the hub, the node keeps its own `default` and its notes to itself, and `caudra memory collections` there shows `name_taken`.
 - Other collections created on the node stay separate unless this hub acknowledged their create request. Sharing a collection of the same name does not overwrite local rules or upload local notes. This also protects folders you created under `global/`.
 - A machine cannot share a collection it mirrors from a hub.
 - A node keeps a shared collection in the [space](/docs/spaces/) it has on the hub. On a node that does not follow the hub's spaces, the collection belongs to `General`.

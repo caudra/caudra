@@ -1353,12 +1353,13 @@ impl MemoryJournal {
     }
 
     /// Accepts the collection `row` describes from hub `hub`, which shares
-    /// it with this node. A locally owned name other than `default` joins
-    /// only when this hub acknowledged its create for this membership. A
-    /// mirrored collection is the hub's to place, so one this machine
-    /// stopped using is used here again. One it accepts for the first time
-    /// from the hub that manages it goes to `space`, where the hub has it. One
-    /// that is new here from another hub goes to General.
+    /// it with this node. A locally owned name joins only when this hub
+    /// acknowledged its create for this membership. `default` joins without
+    /// that while it is in `space` here too, and otherwise keeps its notes out
+    /// of that space. A mirrored collection is the hub's to place, so one this
+    /// machine stopped using is used here again. One it accepts for the first
+    /// time from the hub that manages it goes to `space`, where the hub has
+    /// it. One that is new here from another hub goes to General.
     pub fn adopt_collection(
         &self,
         row: &CollectionMeta,
@@ -1380,6 +1381,8 @@ impl MemoryJournal {
             return Ok(Membership::OtherRole);
         }
         if accepted.is_none() {
+            let joins = collection == Collection::fallback()
+                && spaces::home(&transaction, ItemKind::Memory, collection.as_str())? == space;
             let acknowledged = transaction
                 .query_row(
                     "SELECT hub IS ?2 AND acknowledged IS ?3 AND refused IS NULL \
@@ -1388,10 +1391,10 @@ impl MemoryJournal {
                     |row| row.get::<_, bool>(0),
                 )
                 .optional()?;
-            if acknowledged == Some(false) {
+            if acknowledged == Some(false) && !joins {
                 return Ok(Membership::OtherRole);
             }
-            if acknowledged.is_none() && collection != Collection::fallback() && transaction.query_row(
+            if acknowledged.is_none() && !joins && transaction.query_row(
                 "SELECT EXISTS(SELECT 1 FROM memory_collections WHERE scope = ?1 AND origin_node IS NULL)",
                 [&row.scope], |r|r.get::<_,bool>(0))? {
                 transaction.execute("INSERT INTO memory_sync_creates(collection, hub, requested_ms, refused) VALUES (?1, ?2, ?3, ?4)", params![collection.as_str(),hub,now_ms, CreateRefusal::NameTaken.as_str()])?;
@@ -2463,6 +2466,37 @@ mod tests {
             manages
         );
         assert_eq!(journal.acceptance(COLLECTION).unwrap().is_none(), manages);
+    }
+
+    /// Whoever uses the other space would read them.
+    #[test_case(HUB ; "the_hub_that_manages_the_machine")]
+    #[test_case(OTHER_HUB ; "another_hub")]
+    fn the_default_notes_of_a_machine_join_only_those_of_the_same_space(hub: &str) {
+        let (_root, journal, space) = managed();
+        let fallback = Collection::fallback();
+        let rows = journal.collections();
+        rows.ensure_shared(&fallback, CreatedBy::System, None)
+            .unwrap();
+        let own = rows.get(&fallback.scope()).unwrap();
+        let hub_row = CollectionMeta {
+            revision: HUB_REVISION,
+            ..own.clone().unwrap()
+        };
+        let adopt = |space| {
+            journal
+                .adopt_collection(&hub_row, space, hub, VERSION, 0)
+                .unwrap()
+        };
+
+        assert_eq!(adopt(space), Membership::OtherRole);
+        assert_eq!(rows.get(&fallback.scope()).unwrap(), own);
+        assert_eq!(
+            journal.refused_creates().unwrap(),
+            [(fallback.to_string(), CreateRefusal::NameTaken.to_string())]
+        );
+
+        assert_eq!(adopt(GENERAL), Membership::Changed);
+        assert!(journal.refused_creates().unwrap().is_empty());
     }
 
     /// The view tells of old entries, and an agent can read them whole.

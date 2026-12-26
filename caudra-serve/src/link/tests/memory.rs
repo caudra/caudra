@@ -1484,6 +1484,34 @@ fn a_collection_that_comes_before_its_space_arrives_in_it() {
     assert_eq!(home(&node.journal(), TEAM), space);
 }
 
+/// Whoever uses the other space would read them.
+#[test_case(true ; "written_by_an_agent")]
+#[test_case(false ; "put_there_by_hand")]
+fn a_node_keeps_its_default_notes_out_of_another_space(written_here: bool) {
+    let (rig, node, space) = divided();
+    let fallback = Collection::fallback();
+    let name = fallback.as_str();
+    if written_here {
+        written(&node.store(name), NAME, BODY);
+    } else {
+        let folder = collection_dir(&node.state(), &fallback);
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join(NAME), BODY).unwrap();
+    }
+    place(&rig, name, space);
+
+    assert_eq!(rig.share(name, &node), MemberOutcome::Added);
+    joined(&rig, &node, &[TRAIL]);
+    trail(&rig, &node, OTHER);
+
+    assert_eq!(
+        node.journal().refused_creates().unwrap(),
+        [(name.to_owned(), CreateRefusal::NameTaken.to_string())]
+    );
+    assert!(!node.mirrors(name));
+    assert_eq!(rig.hub_store(name).file(NAME).unwrap(), None);
+}
+
 #[test]
 fn a_reconnect_keeps_the_mirror_and_unsent_notes() {
     let (rig, mut node, space) = divided();
