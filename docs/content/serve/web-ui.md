@@ -49,7 +49,7 @@ On a screen 1024 pixels wide or more, the sidebar, the center tabs, and the righ
 A collapsed sidebar keeps the toggle, `Search everything`, `New session`, and `Settings` in a narrow rail.
 
 - Under the first three come `Graph`, which works as it does in the full sidebar, and a folder button. The folder button opens the project list. Its corner shows the most pressing [status](/docs/serve/events/#session-status) of the sessions outside the picked row.
-- Between the folder button and `Settings`, the rail shows an icon for each session in `Needs you`, `Pinned`, `Working`, and `Done`, in the list's order. When none of them holds the open session, a speech bubble icon at the end marks it.
+- Between the folder button and `Settings`, the rail shows an icon for each session in `Action required`, `Pinned`, `Working`, and `Done`, in the list's order. When none of them holds the open session, a speech bubble icon at the end marks it.
 - A number at an icon's corner counts the session's running subagents, and a dot means it has shell commands running.
 - Point at an icon, or move the keyboard focus to it, to open the same card that a [row](/docs/serve/events/#session-status) shows. Select a subagent or the count of shell commands in the card to show it in the session's chat. Click the icon to open the session.
 
@@ -128,7 +128,7 @@ Press `?` or select `Keyboard shortcuts` in the `Settings` menu to list the shor
 | `Mod+K` | Search sessions, messages, docs, files, and actions |
 | `Mod+/` | Search the [built-in docs](#built-in-docs) |
 | `Mod+Alt+ArrowDown` or `Mod+Alt+ArrowUp` | Open the next or previous session, in the sidebar's order |
-| `Mod+Shift+ArrowDown` | Open the next session in `Needs you` |
+| `Mod+Shift+ArrowDown` | Open the next session in `Action required` |
 | `ArrowUp`, `ArrowDown`, `Home`, or `End` | Move between sessions while a sidebar row has the focus |
 | `F2` | Rename the focused session |
 | `E` | Archive the focused session |

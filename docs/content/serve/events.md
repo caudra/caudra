@@ -82,7 +82,7 @@ A sidebar row shows the first applicable status in this order, including for TUI
 | `Failed` | Nobody has viewed the failed last turn. |
 | `Done` | A turn finished while you viewed another session and you have not reopened it. This browser remembers across reloads. `Mark all as read` under `Done` clears the status. |
 
-Only `Needs you` rows name the status at the end. `Stopping` appears there after the server closes a session until it stops. Switching sessions keeps their streams attached.
+Only `Action required` rows name the status at the end. `Stopping` appears there after the server closes a session until it stops. Switching sessions keeps their streams attached.
 
 ### Open a subagent or shell command
 
