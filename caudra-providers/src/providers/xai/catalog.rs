@@ -78,19 +78,21 @@ pub(crate) struct ModelPricingDto {
 
 impl From<CachedModel> for ModelInfo {
     fn from(model: CachedModel) -> Self {
+        let pricing = ModelPricing {
+            input: model.pricing.input,
+            output: model.pricing.output,
+            cache_write: model.pricing.cache_write,
+            cache_read: model.pricing.cache_read,
+            fast: None,
+            tiers: ModelPricing::UNTIERED,
+        };
         ModelInfo {
             id: model.id,
             context_window: Some(model.context_window),
             window_excludes_output: false,
             max_output_tokens: Some(model.max_tokens),
-            pricing: Some(ModelPricing {
-                input: model.pricing.input,
-                output: model.pricing.output,
-                cache_write: model.pricing.cache_write,
-                cache_read: model.pricing.cache_read,
-                fast: None,
-                tiers: ModelPricing::UNTIERED,
-            }),
+            // xAI lists no prices, so zeros mean that nobody knows this one.
+            pricing: (!pricing.is_zero()).then_some(pricing),
             supports_thinking: Some(model.reasoning),
             supports_vision: Some(model.vision),
             reasoning_options: (!model.reasoning_efforts.is_empty()).then(|| {
@@ -589,6 +591,7 @@ mod tests {
     use super::*;
     use test_case::test_case;
 
+    const KNOWN_ID: &str = "grok-4.6";
     const VALID_PAYLOAD: &str = r#"{
         "object": "list",
         "data": [
@@ -710,6 +713,14 @@ mod tests {
         assert!(models[0].vision);
         assert_eq!(models[0].context_window, 500_000);
         assert_eq!(models[0].pricing.input, 2.0);
+    }
+
+    #[test_case(KNOWN_ID, true ; "known")]
+    #[test_case("grok-nobody-knows", false ; "unknown")]
+    fn only_a_known_price_is_listed(id: &str, listed: bool) {
+        let payload = VALID_PAYLOAD.replace(KNOWN_ID, id);
+        let model = normalize_catalog_payload(&payload).unwrap().remove(0);
+        assert_eq!(ModelInfo::from(model).pricing.is_some(), listed);
     }
 
     #[test]

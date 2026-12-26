@@ -66,6 +66,12 @@ pub enum ModelUse {
     Image,
 }
 
+/// Lists every name that the provider of the model `spec` takes for it.
+/// `caudra-providers` knows them.
+pub struct ModelAliases(pub fn(spec: &str) -> Vec<String>);
+
+inventory::collect!(ModelAliases);
+
 /// A part of the limits that names items.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -312,8 +318,10 @@ pub fn allow(limits: &Limits, what: &Allowance) -> Result<(Limits, Vec<String>),
                     }
                 }
                 Some(ItemSet::Except(items)) => {
+                    let names = known_names(*part, item);
                     for entry in mem::take(items) {
-                        if covers(*part, false, &entry, item)? {
+                        let named = Matcher::new(*part, false, &[entry.clone()].into())?;
+                        if names.iter().any(|name| named.matches(name)) {
                             removed.push(entry);
                         } else {
                             items.insert(entry);
@@ -407,6 +415,16 @@ fn literal(part: LimitPart, item: &str) -> String {
         LimitPart::Website => host(item).unwrap_or_else(|| item.to_owned()),
         _ => globset::escape(item),
     }
+}
+
+/// `item` and, for a model, the other names its provider takes for it.
+fn known_names(part: LimitPart, item: &str) -> Vec<String> {
+    let mut names = vec![item.to_owned()];
+    if let LimitPart::Model(_) = part {
+        let aliases = inventory::iter::<ModelAliases>();
+        names.extend(aliases.flat_map(|aliases| (aliases.0)(item)));
+    }
+    names
 }
 
 /// The fewest entries that name `tools`: one that is below another needs none
@@ -544,6 +562,8 @@ impl Level {
         let sets = LimitPart::ALL
             .into_iter()
             .filter_map(|part| part.set(&limits).map(|set| (part, set)))
+            // All except nothing is everything, which is no limit.
+            .filter(|(_, set)| !matches!(set, ItemSet::Except(items) if items.is_empty()))
             .map(|(part, set)| {
                 let only = matches!(set, ItemSet::Only(_));
                 Ok(PartSet {
@@ -632,6 +652,9 @@ impl EffectiveLimits {
     /// server. A module that starts programs is blocked where the shell is, and
     /// a level that lists what it allows has to list the module itself.
     pub fn check(&self, part: LimitPart, item: &str) -> Result<(), Blocked> {
+        if let LimitPart::Model(_) = part {
+            return self.check_model(part, item);
+        }
         if part == LimitPart::Tool {
             if CARRIER_TOOLS.contains(&item) {
                 return Ok(());
@@ -676,6 +699,28 @@ impl EffectiveLimits {
                 })
             }
         }
+    }
+
+    /// Whether every level allows the model `spec`. A blocked model stays
+    /// blocked by the other names its provider takes for it, and a refusal then
+    /// says the blocked one. A list of the only models allows just what it names.
+    fn check_model(&self, part: LimitPart, spec: &str) -> Result<(), Blocked> {
+        if !self.limits_part(part) {
+            return Ok(());
+        }
+        let names = known_names(part, spec);
+        let refused = self.levels.iter().find_map(|level| {
+            let item: &str = match level.allows(part, spec, None) {
+                false => spec,
+                true => names.iter().find(|name| level.blocks_by_name(part, name))?,
+            };
+            Some(Blocked {
+                part,
+                item: item.to_owned(),
+                by: level.owner.clone(),
+            })
+        });
+        refused.map_or(Ok(()), Err)
     }
 
     /// Refuses a call that may use any item of `part`, once a level limits
@@ -777,6 +822,17 @@ mod tests {
 
     const OUTER: &str = "outer";
     const INNER: &str = "inner";
+    const MODEL: &str = "lab/vast";
+    const OTHER_NAME: &str = "lab/flagship";
+
+    inventory::submit!(ModelAliases(names_of));
+
+    fn names_of(spec: &str) -> Vec<String> {
+        match spec {
+            MODEL | OTHER_NAME => [MODEL, OTHER_NAME].map(str::to_owned).into(),
+            _ => Vec::new(),
+        }
+    }
 
     fn chain(outer: &str, inner: &str) -> EffectiveLimits {
         EffectiveLimits::new(
@@ -849,6 +905,13 @@ mod tests {
                 by: LevelOwner::Task(INNER.into()),
             })
         );
+    }
+
+    #[test]
+    fn all_except_nothing_is_no_limit() {
+        let limits = chain("{}", r#"{"repositories":{"except":[]}}"#);
+        limits.check_unnamed(LimitPart::Repository).unwrap();
+        assert!(!limits.limits_part(LimitPart::Repository));
     }
 
     #[test_case("mcp:github.list_issues", false; "its_tool")]
@@ -938,6 +1001,12 @@ mod tests {
         item(LimitPart::Model(ModelUse::Chat), "lab/large"),
         json!({"models": {"images": {"except": ["lab/*"]}}}), &["lab/*"];
         "takes_the_last_exception_out"
+    )]
+    #[test_case(
+        json!({"models": {"chat": {"except": ["lab/small", MODEL]}}}),
+        item(LimitPart::Model(ModelUse::Chat), OTHER_NAME),
+        json!({"models": {"chat": {"except": ["lab/small"]}}}), &[MODEL];
+        "a_model_by_its_providers_other_name"
     )]
     #[test_case(
         json!({"tools": {"only": ["browser"]}}),
@@ -1167,6 +1236,18 @@ mod tests {
             limits.allows(LimitPart::Model(ModelUse::Chat), spec),
             allowed
         );
+    }
+
+    #[test]
+    fn a_blocked_model_stays_blocked_by_its_providers_other_name() {
+        let part = LimitPart::Model(ModelUse::Chat);
+        let limits = |kind: &str| {
+            let limits = json!({"models": {"chat": {kind: [MODEL]}}});
+            chain(&limits.to_string(), "{}")
+        };
+        let refused = limits("except").check(part, OTHER_NAME).unwrap_err();
+        assert_eq!(refused.item, MODEL);
+        assert!(!limits("only").allows(part, OTHER_NAME));
     }
 
     #[test]

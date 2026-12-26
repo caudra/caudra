@@ -1571,6 +1571,9 @@ pub(crate) fn no_account(
 /// Refuses `provider` when `limits` block every account of it that this
 /// machine's sessions may sign with.
 pub fn check_provider(provider: &str, limits: &EffectiveLimits) -> Result<(), Blocked> {
+    if !limits.limits_part(LimitPart::ProviderAccount) {
+        return Ok(());
+    }
     slug_state(provider).map_or(Ok(()), |state| state.snapshot().check(limits, provider))
 }
 
@@ -2071,6 +2074,7 @@ mod tests {
     const SLUG: &str = "test-provider";
     const KEYLESS_SLUG: &str = "ollama";
     const PIN_SLUG: &str = "test-pin-follows-rename";
+    const UNREAD_SLUG: &str = "tensorx";
     const PERSONAL: &str = "personal";
     const WORK: &str = "work";
     const TEAM: &str = "team";
@@ -2233,6 +2237,12 @@ mod tests {
         let level = Level::new(LevelOwner::Task(SLUG.to_owned()), limits).unwrap();
         let limits = EffectiveLimits::new(vec![Arc::new(level)]);
         assert_eq!(pool(slots).check(&limits, SLUG).is_ok(), allowed);
+    }
+
+    #[test]
+    fn accounts_are_left_unread_where_nothing_limits_them() {
+        check_provider(UNREAD_SLUG, &EffectiveLimits::default()).unwrap();
+        assert!(!POOLS.lock().unwrap().contains_key(UNREAD_SLUG));
     }
 
     #[test]

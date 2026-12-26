@@ -13,13 +13,13 @@ use std::borrow::Cow;
 use std::fs::{self, File};
 use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use caudra_config::images::ImageSpec;
 use caudra_config::limits::ModelUse;
 use caudra_config::providers::ProvidersConfig;
-use caudra_config::spaces::{Price, SpaceContext};
+use caudra_config::spaces::{Price, SpaceContext, SpaceView};
 use caudra_providers::images::{
     GeneratedImage, ImageCost, ImageEndpoint, ImageModel, ImagePricing, ImageRequest, ImageSize,
     ImageUsage, chat_cost, generate, image_cost, image_entry, image_pricing, list_price_backend,
@@ -303,22 +303,21 @@ impl ImageGenerateCall {
     async fn run(self, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
         let configured = ctx.config.images.model.clone();
         let space = ctx.space.clone();
-        let (spec, endpoint) = smol::unblock(move || {
+        let failed = |error: AgentError| match error {
+            AgentError::Refused(refusal) => ToolError::from(ctx.space.refuse(*refusal)),
+            error => ToolError::from(error.to_string()),
+        };
+        let (dir, spec, backend) = smol::unblock(move || {
             let dir = StateDir::resolve().map_err(|error| AgentError::Config {
                 message: error.to_string(),
             })?;
             let view = space.current()?;
-            let limits = view.limits();
             let providers = ProvidersConfig::load();
-            let selection = select(&dir, configured.as_ref(), &providers, limits)?;
-            let endpoint = resolve_backend(&dir, &selection.backend, limits)?;
-            Ok::<_, AgentError>((selection.spec, endpoint))
+            let selection = select(&dir, configured.as_ref(), &providers, view.limits())?;
+            Ok::<_, AgentError>((dir, selection.spec, selection.backend))
         })
         .await
-        .map_err(|error| match error {
-            AgentError::Refused(refusal) => ToolError::from(ctx.space.refuse(*refusal)),
-            error => ToolError::from(error.to_string()),
-        })?;
+        .map_err(failed)?;
         if let Some(entry) = image_entry(&spec.backend, &[&spec.model]) {
             check_request(
                 &entry,
@@ -340,7 +339,12 @@ impl ImageGenerateCall {
             references: &references,
             seed: self.seed,
         };
-        admit(&ctx.space, &spec).await?;
+        let view = admit(&ctx.space, &spec).await?;
+        // Last, so that an account blocked while the references were read is
+        // not used.
+        let endpoint = smol::unblock(move || resolve_backend(&dir, &backend, view.limits()))
+            .await
+            .map_err(failed)?;
         let mut booking = Booking::new(ctx, &endpoint, &request);
         let generated = generate(&endpoint, &request, &booking.accepted)
             .await
@@ -363,8 +367,9 @@ impl ImageGenerateCall {
     }
 }
 
-/// Asks `space` whether `spec` may be sent a request now, at its list price.
-async fn admit(space: &SpaceContext, spec: &ImageSpec) -> Result<(), ToolError> {
+/// Asks `space` whether `spec` may be sent a request now, at its list price,
+/// and returns what holds there now.
+async fn admit(space: &SpaceContext, spec: &ImageSpec) -> Result<Arc<SpaceView>, ToolError> {
     let entry = image_entry(list_price_backend(&spec.backend), &[&spec.model]);
     let price = match entry
         .as_ref()
@@ -374,8 +379,9 @@ async fn admit(space: &SpaceContext, spec: &ImageSpec) -> Result<(), ToolError> 
         Some(_) => Price::Known,
     };
     let (space, spec) = (space.clone(), spec.to_string());
-    smol::unblock(move || space.check_request(ModelUse::Image, &spec, price)).await?;
-    Ok(())
+    smol::unblock(move || space.check_request(ModelUse::Image, &spec, price))
+        .await
+        .map_err(ToolError::from)
 }
 
 /// Refuses what the model file says the model cannot take, before anything
@@ -444,28 +450,29 @@ impl<'a> Booking<'a> {
     }
 
     /// What the generation cost the user, and the charge to the space, which
-    /// pays list prices for a subscription too, and counts the pixels of a
-    /// backend that names no tokens.
+    /// pays list prices for a subscription too. The pixels of a backend that
+    /// names no tokens are counted and priced as tokens.
     fn book(&mut self, answered: &str, usage: &ImageUsage) -> (ImageCost, Charge) {
         self.booked = true;
         let ended = Timestamp::now();
-        let cost = |billing| {
-            let models = [answered, self.model];
-            let backend = list_price_backend(&self.endpoint.backend);
-            image_cost(backend, &models, self.quality, usage, billing, ended)
-        };
         let tokens = TokenUsage {
             input: u64::from(usage.text_input_tokens) + u64::from(usage.image_input_tokens),
             output: u64::from(usage.output_tokens),
             ..TokenUsage::default()
         };
-        let counted = match tokens.context_tokens() {
-            0 => tokens_of_pixels(usage.output_pixels).into(),
-            tokens => tokens,
+        let mut counted = usage.clone();
+        if tokens.context_tokens() == 0 {
+            counted.output_tokens = tokens_of_pixels(usage.output_pixels);
+        }
+        let cost = |billing| {
+            let models = [answered, self.model];
+            let backend = list_price_backend(&self.endpoint.backend);
+            image_cost(backend, &models, self.quality, &counted, billing, ended)
         };
         let image = cost(Billing::Api).usd().unwrap_or_default();
         let chat = chat_cost(&usage.chat).unwrap_or_default();
-        let spend = SpaceSpend::new(image + chat, counted + usage.chat.context_tokens());
+        let drawn = tokens.input + u64::from(counted.output_tokens);
+        let spend = SpaceSpend::new(image + chat, drawn + usage.chat.context_tokens());
         let cost = cost(self.endpoint.billing);
         self.ctx.json_repair.record_spend(ToolSpend {
             usage: tokens,
@@ -620,6 +627,8 @@ mod tests {
     const MSG_MISSING: &str = "required, expected";
     const BLANK_PROMPT: &str = "prompt is required";
     const EXHAUSTED: &str = "is taken in";
+    const NOT_AN_IMAGE: &str = "is not an image";
+    const MODEL_WITHOUT_ACCOUNT: &str = "bfl/flux-2-pro";
 
     fn call(input: Value) -> Result<Box<dyn ToolInvocation>, ParseError> {
         ImageGenerate.parse(&input)
@@ -913,6 +922,7 @@ mod tests {
     }
 
     #[test_case("chatgpt", "gpt-image-2.5-flare", "openai", 1_056; "a_plan_without_prices")]
+    #[test_case("chatgpt", "gpt-image-2.5-flare", "openai", 0; "a_price_per_token_without_tokens")]
     #[test_case("bfl", "flux-2-pro", "bfl", 0; "a_backend_that_names_no_tokens")]
     fn a_space_pays_the_list_prices_of_an_image_a_plan_covers(
         backend: &str,
@@ -952,14 +962,18 @@ mod tests {
             .unwrap();
         assert_eq!(cost, ImageCost::Subscription);
         let now = Timestamp::now();
-        let image = image_cost(listed_by, &[model], None, &usage, Billing::Api, now);
-        let (image, chat) = (image.usd().unwrap(), chat_cost(&usage.chat).unwrap());
-        assert!(image > 0.0 && chat > 0.0);
         let drawn = match output_tokens {
             0 => tokens_of_pixels(USUAL_PIXELS),
             tokens => tokens,
         };
-        let tokens = u64::from(drawn) + usage.chat.context_tokens();
+        let counted = ImageUsage {
+            output_tokens: drawn,
+            ..usage
+        };
+        let image = image_cost(listed_by, &[model], None, &counted, Billing::Api, now);
+        let (image, chat) = (image.usd().unwrap(), chat_cost(&counted.chat).unwrap());
+        assert!(image > 0.0 && chat > 0.0);
+        let tokens = u64::from(drawn) + counted.chat.context_tokens();
         assert_eq!(spent, SpaceSpend::new(image + chat, tokens));
     }
 
@@ -990,6 +1004,23 @@ mod tests {
         let refused = smol::block_on(call.run(&ctx)).unwrap_err();
 
         assert!(ctx.space.refusal_in(&refused.message).is_some());
+    }
+
+    #[test]
+    fn the_account_of_an_image_is_chosen_after_its_references_are_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = stub_ctx(&AgentMode::Build);
+        ctx.config.images.model = Some(MODEL_WITHOUT_ACCOUNT.parse().unwrap());
+        let call = parse_call(&serde_json::json!({
+            "prompt": PROMPT,
+            "out": SESSION_OUT,
+            "images": [write(&dir, "notes.txt", b"just text")],
+        }))
+        .unwrap();
+
+        let failed = smol::block_on(call.run(&ctx)).unwrap_err();
+
+        assert!(failed.message.contains(NOT_AN_IMAGE), "{failed}");
     }
 
     #[test]
@@ -1087,7 +1118,7 @@ mod tests {
         let error = read_references(&[path]).unwrap_err();
 
         assert_eq!(error.failure, ToolFailure::InvalidInput);
-        assert!(error.message.contains("is not an image"), "{error}");
+        assert!(error.message.contains(NOT_AN_IMAGE), "{error}");
     }
 
     #[test]

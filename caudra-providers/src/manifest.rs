@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 
+use caudra_config::limits::ModelAliases;
 use caudra_storage::thinking::ReasoningOptions;
 use jiff::Timestamp;
 
@@ -126,6 +127,8 @@ pub(crate) fn catalog_pricing(meta: Option<&CatalogMetaView>) -> Option<ModelPri
 
 pub struct ManifestRegistry;
 
+inventory::submit!(ModelAliases(ManifestRegistry::names_of));
+
 impl ManifestRegistry {
     pub fn get(slug: &str) -> Option<&'static ProviderManifest> {
         Self::builtins().iter().find(|m| m.slug == slug)
@@ -246,6 +249,26 @@ impl ManifestRegistry {
         Self::facts_from_manifest(Self::model_supply_manifest(slug)?, model_id)
     }
 
+    /// Every name the provider of the model `spec` has for it: each prefix of
+    /// its entry with the rest of `spec`, such as a date.
+    fn names_of(spec: &str) -> Vec<String> {
+        let names = |(slug, model_id): (&str, &str)| {
+            let (rest, entry) = Self::model_supply_manifest(slug)?
+                .models
+                .iter()
+                .flat_map(|entry| entry.prefixes.iter().map(move |prefix| (prefix, entry)))
+                .filter_map(|(prefix, entry)| Some((model_id.strip_prefix(prefix)?, entry)))
+                .min_by_key(|(rest, _)| rest.len())?;
+            let prefixes = entry.prefixes.iter();
+            Some(
+                prefixes
+                    .map(|prefix| format!("{slug}/{prefix}{rest}"))
+                    .collect(),
+            )
+        };
+        spec.split_once('/').and_then(names).unwrap_or_default()
+    }
+
     /// Which size lane the curated table files `model_id` under.
     pub fn purpose_for_model(slug: &str, model_id: &str) -> Option<ModelPurpose> {
         Self::facts_for_model(slug, model_id).map(|facts| facts.class())
@@ -273,8 +296,11 @@ mod tests {
     use super::*;
     use crate::model::PricingTier;
     use crate::provider::ProviderKind;
+    use caudra_config::limits::{LimitPart, ModelUse};
     use caudra_config::providers::BuiltInProvider;
+    use caudra_config::spaces::SpaceContext;
     use caudra_storage::thinking::ReasoningOption;
+    use serde_json::{from_value, json};
     use std::str::FromStr;
     use strum::IntoEnumIterator;
     use test_case::test_case;
@@ -319,6 +345,16 @@ mod tests {
             "{RETIRED_LEAVES_LISTS}"
         );
         assert!(candidates.contains(&OPUS_4_8), "{RETIRED_LEAVES_LISTS}");
+    }
+
+    #[test_case("openai/gpt-5.6", true ; "its_short_name")]
+    #[test_case("openai/gpt-5.6-2026-07-08", true ; "a_release_of_its_short_name")]
+    #[test_case("openai/gpt-5.6-terra", false ; "another_model")]
+    fn a_blocked_model_stays_blocked_by_every_name_of_its_entry(spec: &str, blocked: bool) {
+        let limits = json!({"models": {"chat": {"except": ["openai/gpt-5.6-sol"]}}});
+        let space = SpaceContext::detached().with_limits("scout", from_value(limits).unwrap());
+        let part = LimitPart::Model(ModelUse::Chat);
+        assert_eq!(space.unwrap().held().limits().allows(part, spec), !blocked);
     }
 
     fn meta_with(reasoning_options: ReasoningOptions, tiers: Vec<PricingTier>) -> CatalogMetaView {
