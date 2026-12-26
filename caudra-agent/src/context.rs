@@ -1190,6 +1190,7 @@ mod tests {
     use std::sync::Arc;
     use std::thread;
 
+    use caudra_config::limits::EffectiveLimits;
     use caudra_providers::{
         DOCUMENT_TOKENS_PER_PAGE, DocumentSource, ImageMediaType, ImageSource, MessageKind,
         ReasoningSource, ReasoningTransport, ResponsesReasoning, Role,
@@ -1370,6 +1371,7 @@ mod tests {
             &caudra_providers::ThinkingConfig::default(),
             &caudra_config::ModelPolicy::default(),
             caudra_providers::Timeouts::default(),
+            &EffectiveLimits::default(),
         );
         let inventory = ContextInventory::configured(
             &ToolRegistry::new(),

@@ -149,7 +149,7 @@ pub struct TaskProfileBindings {
 impl TaskProfileBindings {
     /// These bindings without the profiles `limits` block, `builtin` among them.
     #[must_use]
-    pub fn within(mut self, limits: &EffectiveLimits) -> Self {
+    pub(crate) fn within(mut self, limits: &EffectiveLimits) -> Self {
         let names: Vec<_> = self.available.keys().cloned().collect();
         for name in names.into_iter().chain([Arc::from(BUILTIN_PROFILE_NAME)]) {
             if let Err(blocked) = limits.check(LimitPart::Profile, &name) {
@@ -362,6 +362,7 @@ impl PromptProfileCatalog {
         parent_thinking: &ThinkingConfig,
         model_policy: &ModelPolicy,
         timeouts: Timeouts,
+        limits: &EffectiveLimits,
     ) -> TaskProfileBindings {
         self.bind_tasks_with(|profile| {
             validate_task_profile(
@@ -380,6 +381,7 @@ impl PromptProfileCatalog {
             )
             .inspect_err(|reason| warn_task_profile_once(profile.name(), parent_model, reason))
         })
+        .within(limits)
     }
 
     pub fn bind_for_tasks_for_inspection(
@@ -1024,6 +1026,7 @@ mod tests {
             &ThinkingConfig::Off,
             &policy,
             Timeouts::default(),
+            &EffectiveLimits::default(),
         );
 
         assert!(bindings.resolve("plain").unwrap().is_some());
@@ -1066,15 +1069,14 @@ mod tests {
     fn task_bindings_leave_out_the_profiles_limits_block() {
         let dir = TempDir::new().unwrap();
         let parent = Model::from_spec("anthropic/claude-sonnet-4-6").unwrap();
-        let bindings = plain_and_review(&dir)
-            .bind_for_tasks(
-                &parent,
-                &parent,
-                &ThinkingConfig::Off,
-                &ModelPolicy::default(),
-                Timeouts::default(),
-            )
-            .within(&only_review());
+        let bindings = plain_and_review(&dir).bind_for_tasks(
+            &parent,
+            &parent,
+            &ThinkingConfig::Off,
+            &ModelPolicy::default(),
+            Timeouts::default(),
+            &only_review(),
+        );
 
         assert!(bindings.resolve(REVIEW).unwrap().is_some());
         for blocked in ["plain", BUILTIN_PROFILE_NAME] {

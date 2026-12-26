@@ -1260,16 +1260,14 @@ pub async fn open_task(ctx: &ToolContext, opts: TaskOptions) -> Result<Subagent,
     ctx.space
         .check_listed(LimitPart::Profile, &spec.profile_name)
         .map_err(|refusal| refusal.to_string())?;
-    let bindings = ctx
-        .prompt_profiles
-        .bind_for_tasks(
-            &ctx.model,
-            &ctx.chat_model,
-            &ctx.opts.thinking,
-            &ctx.model_policy,
-            ctx.timeouts,
-        )
-        .within(ctx.space.shown().limits());
+    let bindings = ctx.prompt_profiles.bind_for_tasks(
+        &ctx.model,
+        &ctx.chat_model,
+        &ctx.opts.thinking,
+        &ctx.model_policy,
+        ctx.timeouts,
+        ctx.space.shown().limits(),
+    );
     let catalog_profile = ctx
         .prompt_profiles
         .resolve(Some(&spec.profile_name))

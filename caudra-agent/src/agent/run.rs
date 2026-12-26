@@ -2856,16 +2856,14 @@ impl<'h> Agent<'h> {
             return;
         };
         let options = self.opts.clamped(&self.model);
-        let task_profiles = self
-            .prompt_profiles
-            .bind_for_tasks(
-                &self.model,
-                &self.chat_model,
-                &options.thinking,
-                &self.model_policy,
-                self.timeouts,
-            )
-            .within(self.space.shown().limits());
+        let task_profiles = self.prompt_profiles.bind_for_tasks(
+            &self.model,
+            &self.chat_model,
+            &options.thinking,
+            &self.model_policy,
+            self.timeouts,
+            self.space.shown().limits(),
+        );
         let cwd = self.permissions.project_cwd();
         let inventory = ContextInventory {
             memory: ContextMemoryInventory::at(&cwd, &self.space),

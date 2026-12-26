@@ -950,17 +950,14 @@ impl TurnAssembler {
     /// the mode is judged per call, so the session keeps no mode ceiling.
     pub fn rebuild_tools(&mut self, model: &Model, chat_model: &Model, thinking: &ThinkingConfig) {
         let policy = self.profile_tool_policy();
-        let bindings = self
-            .base
-            .prompt_profiles
-            .bind_for_tasks(
-                model,
-                chat_model,
-                thinking,
-                &self.base.model_policy,
-                self.base.timeouts,
-            )
-            .within(self.base.space.shown().limits());
+        let bindings = self.base.prompt_profiles.bind_for_tasks(
+            model,
+            chat_model,
+            thinking,
+            &self.base.model_policy,
+            self.base.timeouts,
+            self.base.space.shown().limits(),
+        );
         let definitions = self.tool_surface(&policy).definitions(
             model,
             self.vars(),
@@ -999,17 +996,14 @@ impl TurnAssembler {
             slot.provider.reasoning_transport(&slot.model),
         );
         let options = self.context_options.clamped(&slot.model);
-        let task_profiles = self
-            .base
-            .prompt_profiles
-            .bind_for_tasks(
-                &slot.model,
-                &self.model_slot.load().model,
-                &options.thinking,
-                &self.base.model_policy,
-                self.base.timeouts,
-            )
-            .within(self.base.space.shown().limits());
+        let task_profiles = self.base.prompt_profiles.bind_for_tasks(
+            &slot.model,
+            &self.model_slot.load().model,
+            &options.thinking,
+            &self.base.model_policy,
+            self.base.timeouts,
+            self.base.space.shown().limits(),
+        );
         let filter = self.effective_tool_filter();
         let cwd = PathBuf::from(self.cwd());
         let inventory = ContextInventory::configured(
@@ -1146,17 +1140,14 @@ impl ContextRefresh for TurnAssembler {
                 });
             let policy = self.profile_tool_policy();
             let space = self.base.space.shown();
-            let bindings = self
-                .base
-                .prompt_profiles
-                .bind_for_tasks(
-                    active.model,
-                    &self.chat_model,
-                    &active.options.thinking,
-                    &self.base.model_policy,
-                    self.base.timeouts,
-                )
-                .within(space.limits());
+            let bindings = self.base.prompt_profiles.bind_for_tasks(
+                active.model,
+                &self.chat_model,
+                &active.options.thinking,
+                &self.base.model_policy,
+                self.base.timeouts,
+                space.limits(),
+            );
             let definitions = self.tool_surface(&policy).definitions(
                 active.model,
                 &vars,
