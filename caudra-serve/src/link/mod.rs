@@ -1752,14 +1752,14 @@ impl LinkHub {
         });
         node.label = label;
         node.scopes = scopes;
-        node.management = management;
         let knows_spaces = hello.features.contains(SPACES_FEATURE);
         if carries == Carries::Channels {
+            node.management = management;
             node.spaces.relinked(knows_spaces);
         } else {
             node.spaces.introduced(knows_spaces);
         }
-        node.spaces.settle(management);
+        node.spaces.settle(node.management);
         node.instances.retain(|attached| {
             let superseded = same_place(attached);
             if superseded {
