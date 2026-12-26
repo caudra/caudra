@@ -889,12 +889,11 @@ impl Input {
             Self::FileEdit(input) => vec![input.file_path.as_str()],
             Self::FileApplyPatch(input) => patch::paths(&input.patch_text),
             Self::Index(input) => vec![input.path.as_str()],
-            Self::Websearch(_)
-            | Self::Webfetch(_)
-            | Self::Shell(_)
-            | Self::SourceCodeContext(_)
-            | Self::SourceCodeRefs(_)
-            | Self::Environment => Vec::new(),
+            Self::SourceCodeContext(input) => input.path.as_deref().into_iter().collect(),
+            Self::SourceCodeRefs(input) => input.path.as_deref().into_iter().collect(),
+            Self::Websearch(_) | Self::Webfetch(_) | Self::Shell(_) | Self::Environment => {
+                Vec::new()
+            }
         }
     }
 
@@ -2324,7 +2323,7 @@ fn source_code_graph_prepared(
     path: Option<&str>,
     input_pointers: &[&str],
 ) -> PreparedInvocation {
-    let root = match path.map(str::trim).filter(|path| !path.is_empty()) {
+    let root = match path.filter(|path| !path.is_empty()) {
         Some(path) => project.join(path),
         None => project.to_path_buf(),
     };
@@ -10385,6 +10384,27 @@ mod tests {
         );
 
         assert!(result.is_ok(), "a write must still prepare: {result:?}");
+    }
+
+    #[test_case("source_code_context", "task"; "for a task")]
+    #[test_case("source_code_refs", "symbol"; "for a symbol")]
+    fn a_source_code_call_asks_for_the_folder_it_reads(tool: &str, subject: &str) {
+        let root = TempDir::new().expect("tempdir");
+        let project = root
+            .path()
+            .canonicalize()
+            .expect("real path")
+            .join("project");
+        std::fs::create_dir(&project).expect("project");
+        let padded = format!(" {}", root.path().display());
+
+        let error = preflight_error(&project, tool, json!({subject: "run", "path": padded}))
+            .expect_err("no folder of the project is named like that");
+
+        assert_eq!(
+            error.message,
+            format!("{MISSING_READ_TARGET}: {}", project.join(&padded).display())
+        );
     }
 
     #[test_case(PRESENT_NAME; "an existing file still prepares")]

@@ -10,7 +10,8 @@
 //! when it explicitly calls `view_image`.
 
 use std::borrow::Cow;
-use std::io::Cursor;
+use std::fs::{self, File};
+use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -529,11 +530,13 @@ fn save(
     store: Option<&MediaStore>,
 ) -> Result<ToolOutput, String> {
     if let Some(parent) = Path::new(requested).parent() {
-        std::fs::create_dir_all(parent)
+        fs::create_dir_all(parent)
             .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
     }
     let saved = non_overwriting_path(requested)?;
-    std::fs::write(&saved, bytes).map_err(|e| format!("cannot write {saved}: {e}"))?;
+    File::create_new(&saved)
+        .and_then(|mut file| file.write_all(bytes))
+        .map_err(|e| format!("cannot write {saved}: {e}"))?;
 
     let mut message = format!("{SAVED} {}. {note} {VIEW_HINT}", relative_path(&saved, cwd));
     if saved != requested {
@@ -558,9 +561,11 @@ fn save(
 }
 
 /// Generations are expensive and unreproducible, so an existing file is never
-/// clobbered: `art.png` becomes `art-v2.png`, then `art-v3.png`.
+/// clobbered: `art.png` becomes `art-v2.png`, then `art-v3.png`. A link takes
+/// its name even when it leads nowhere.
 fn non_overwriting_path(requested: &str) -> Result<String, String> {
-    if !Path::new(requested).exists() {
+    let is_taken = |path: &Path| fs::symlink_metadata(path).is_ok();
+    if !is_taken(Path::new(requested)) {
         return Ok(requested.to_owned());
     }
     let path = Path::new(requested);
@@ -576,7 +581,7 @@ fn non_overwriting_path(requested: &str) -> Result<String, String> {
 
     for version in 2..=MAX_VERSION {
         let candidate = dir.join(format!("{stem}-v{version}.{ext}"));
-        if !candidate.exists() {
+        if !is_taken(&candidate) {
             return Ok(candidate.to_string_lossy().into_owned());
         }
     }
@@ -656,6 +661,21 @@ mod tests {
         let picked = non_overwriting_path(&requested).unwrap();
 
         assert_eq!(picked, dir.path().join("art-v4.png").to_string_lossy());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_missing_file_is_not_written_through() {
+        let dir = tempfile::tempdir().unwrap();
+        let requested = dir.path().join("art.png");
+        let elsewhere = dir.path().join("elsewhere.png");
+        std::os::unix::fs::symlink(&elsewhere, &requested).unwrap();
+        let requested = requested.to_string_lossy();
+
+        let output = save(&requested, dir.path(), &png(1, 1), provenance(), NOTE, None).unwrap();
+
+        assert!(saved_image(&output).0.ends_with("art-v2.png"), "{output:?}");
+        assert!(!elsewhere.exists());
     }
 
     #[test]

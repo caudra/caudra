@@ -115,6 +115,8 @@ impl Action {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoreUse {
     pub store: String,
+    /// The repository it asks `git` and `gh` about, by `--repo` or `ORCH_REPO`.
+    pub repository: Option<String>,
     pub writes: bool,
 }
 
@@ -125,6 +127,7 @@ pub fn store_use(argv: &[String], env: &dyn Fn(&str) -> Option<String>) -> Optio
     let store = store_directory(&invocation).ok()?.to_owned();
     Some(StoreUse {
         store,
+        repository: frontier_repo(&invocation).ok().map(str::to_owned),
         writes: invocation.action.writes(invocation.flag(PEEK)),
     })
 }
@@ -954,6 +957,7 @@ Options:
 
     const STORE_DIR: &str = "/s";
     const ENV_STORE: &str = "/from-env";
+    const ENV_REPO: &str = "/repo-from-env";
 
     #[test_case(&["--help"], None ; "help_opens_nothing")]
     #[test_case(&["--store", STORE_DIR, "unit", "list", "--help"], None ; "leaf_help_opens_nothing")]
@@ -975,9 +979,23 @@ Options:
             super::store_use(&argv, &env),
             expected.map(|(store, writes)| super::StoreUse {
                 store: store.to_owned(),
+                repository: None,
                 writes,
             })
         );
+    }
+
+    #[test_case(&["--repo", "/r"], "/r"; "by_its_option")]
+    #[test_case(&[], ENV_REPO; "by_the_environment")]
+    fn setting_the_frontier_names_its_repository(options: &[&str], repository: &str) {
+        let argv: Vec<String> = [&["--store", STORE_DIR, "frontier", "set"], options]
+            .concat()
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let env = |name: &str| (name == "ORCH_REPO").then(|| ENV_REPO.to_owned());
+        let used = super::store_use(&argv, &env).unwrap();
+        assert_eq!(used.repository.as_deref(), Some(repository));
     }
 
     #[test_case(&[], STORE_MISSING ; "no_store")]
