@@ -3,13 +3,15 @@
 //! the top-level `[switching]` of `providers.toml` lists, and back again.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use caudra_config::ModelPolicy;
 use caudra_config::providers::ProvidersConfig;
 use caudra_storage::provider_accounts::ProviderAccountSelection;
 
+use super::health::QUOTA_STALE;
 use super::policy::{self, Assessment, Candidate};
-use super::registry::{PoolSnapshot, SlugState, peer_state, percent};
+use super::registry::{PoolSnapshot, SlugState, peer_state, percent, pool_status, slug_state};
 use super::route::{ProviderAccountTier, Reroute, RerouteReason};
 use crate::model::{Model, ModelPurpose};
 use crate::model_registry;
@@ -267,6 +269,41 @@ pub(crate) fn weigh(departure: &Departure, cross: &CrossRoute) -> Option<Reroute
         reason,
         cached_tokens: departure.cached_tokens,
     })
+}
+
+/// When `model`'s quota comes back, in Unix milliseconds, while the provider
+/// account a new conversation gets waits for it and no provider of `cross`
+/// takes over. `None` where a request may go through: only a refusal counts,
+/// as an account at its limit may still serve, and only a recent one, as the
+/// quota may have come back early. Blocks on storage.
+pub fn spent_until(model: &Model, cross: Option<&CrossRoute>) -> Option<u64> {
+    let pool = pool_status(&model.provider, Some(&model.id)).ok()?;
+    let name = match &pool.selection {
+        ProviderAccountSelection::Pinned(name) => name.as_str(),
+        ProviderAccountSelection::Auto => {
+            let next = pool.next.as_ref().filter(|next| next.exhausted)?;
+            next.name.as_str()
+        }
+    };
+    let state = slug_state(&model.provider).ok()?;
+    let account = pool
+        .provider_accounts
+        .iter()
+        .find(|account| account.name == name)?;
+    let refused_ago = Duration::from_millis(state.now_ms().saturating_sub(account.observed_at));
+    let until = account
+        .blocked_until
+        .filter(|_| refused_ago < QUOTA_STALE)?;
+    let departure = Departure {
+        state: &state,
+        model_id: &model.id,
+        cold: true,
+        cached_tokens: 0,
+    };
+    cross
+        .and_then(|cross| weigh(&departure, cross))
+        .is_none()
+        .then_some(until)
 }
 
 fn spec(slug: &str, model_id: &str) -> String {

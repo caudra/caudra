@@ -41,7 +41,7 @@ use super::favorites;
 use super::live_switch::{ConversationControl, SettingsChange};
 use super::steering::{SharedSteering, Steering};
 use super::{ModelRoute, resolve_model_for_purpose, resolve_purpose_model};
-use crate::background::JobScope;
+use crate::background::{JobScope, TaskReporter};
 use crate::cancel::{CancelMap, CancelSlot, CancelToken};
 use crate::code::CodeSession;
 use crate::code::output::snippet_summary;
@@ -56,6 +56,7 @@ use crate::memory::store::MemoryStore;
 use crate::permissions::PassiveDecisionRevision;
 use crate::prompt::profile::SystemPromptProfile;
 use crate::prompt::{HostContract, PromptId};
+use crate::provider_stall;
 use crate::tools::native::batch::{self, MAX_BATCH_SIZE};
 use crate::tools::native::memory;
 use crate::tools::native::plan::PlanTarget;
@@ -122,6 +123,7 @@ async fn relay_session_events(
     subagent_info: Arc<OnceLock<SubagentInfo>>,
     usage_tx: flume::Sender<TokenUsage>,
     live_sink: Option<flume::Sender<ToolLive>>,
+    reporter: Arc<OnceLock<TaskReporter>>,
 ) {
     let mut cost = None;
     let mut progress = ProgressRelay::new();
@@ -139,6 +141,12 @@ async fn relay_session_events(
             AgentEvent::Done { usage, .. } => {
                 let _ = usage_tx.send(*usage);
                 continue;
+            }
+            // A nested task tells its own parent task.
+            AgentEvent::ProviderStall(stall) if envelope.subagent.is_none() => {
+                if let Some(reporter) = reporter.get() {
+                    reporter.provider_stalled(stall.as_deref()).await;
+                }
             }
             // A failed subagent reaches the user as its task tool result, and
             // the parent's own session must not take a child's verdict as its
@@ -559,6 +567,8 @@ pub struct Subagent {
     cancel_slot: CancelSlot,
     parent_event_tx: EventSender,
     subagent_info: Arc<OnceLock<SubagentInfo>>,
+    /// Tells the task's owner when its provider stalls, which its relayed events say.
+    reporter: Arc<OnceLock<TaskReporter>>,
     local_tools: LocalTools,
     name: String,
     usage: TokenUsage,
@@ -838,8 +848,9 @@ impl Subagent {
         self
     }
 
-    pub(crate) fn set_terminal_report(&mut self, ready: Arc<AtomicBool>) {
-        self.terminal_report = Some(ready);
+    pub(crate) fn set_reporter(&mut self, reporter: TaskReporter) {
+        self.terminal_report = Some(Arc::clone(&reporter.blocked));
+        let _ = self.reporter.set(reporter);
     }
 
     pub(crate) async fn correct_report(
@@ -1319,6 +1330,9 @@ pub async fn open_task(ctx: &ToolContext, opts: TaskOptions) -> Result<Subagent,
         }
         result => result?,
     };
+    if let Some(refusal) = spent_refusal(ctx, &model).await {
+        return Err(refusal);
+    }
     announce_model(ctx, &model);
 
     let thinking = spec
@@ -2007,6 +2021,13 @@ async fn resolve_provider(
     Ok((model, provider))
 }
 
+/// Why no task may start on `model` now, instead of waiting for quota that
+/// comes back much later.
+async fn spent_refusal(ctx: &ToolContext, model: &Model) -> Option<String> {
+    let (model, policy) = (model.clone(), Arc::clone(&ctx.model_policy));
+    smol::unblock(move || provider_stall::refusal(&model, &policy)).await
+}
+
 /// The UI names a task's model from `SubagentInfo`; a dispatching caller with
 /// a live sink of its own, such as a Lua plugin, hears it as an annotation.
 fn announce_model(ctx: &ToolContext, model: &Model) {
@@ -2057,12 +2078,15 @@ fn build(
     let subagent_info: Arc<OnceLock<SubagentInfo>> = Arc::new(OnceLock::new());
     let (usage_tx, usage_rx) = flume::unbounded();
 
+    let reporter = Arc::new(OnceLock::new());
+
     smol::spawn(relay_session_events(
         sub_rx,
         parent_tx.clone(),
         Arc::clone(&subagent_info),
         usage_tx,
         ctx.live_sink.clone(),
+        Arc::clone(&reporter),
     ))
     .detach();
 
@@ -2167,6 +2191,7 @@ fn build(
         cancel_slot,
         parent_event_tx: parent_tx,
         subagent_info,
+        reporter,
         local_tools,
         name,
         usage: TokenUsage::default(),
@@ -2223,6 +2248,7 @@ fn expand_history(messages: &[Message]) -> Vec<HistoryItem> {
 #[cfg(test)]
 mod tests {
     use caudra_config::decisions::{DecisionEndpoint, DecisionProtocol};
+    use std::env;
     use std::fs;
     use std::path::Path;
     use std::sync::atomic::AtomicUsize;
@@ -2234,9 +2260,15 @@ mod tests {
     use caudra_providers::provider::{BoxFuture, Provider};
     use caudra_providers::{ModelInfo, ProviderEvent, RequestOptions, StreamResponse};
     use caudra_storage::StateDir;
+    use caudra_storage::auth::ProviderCredentials;
     use caudra_storage::decision_log::{DecisionLabel, DecisionLog};
     use caudra_storage::memory_collections::Collection;
     use caudra_storage::now_epoch;
+    use caudra_storage::provider_accounts::{
+        AccountIdentity, ProviderAccountId, ProviderAccountName, StoredProviderAccount,
+        StoredProviderAccountHealth, StoredSecret, save_provider_account,
+        save_provider_account_health,
+    };
     use serde_json::json;
 
     use super::*;
@@ -2254,6 +2286,7 @@ mod tests {
     use crate::memory::visibility;
     use crate::permissions::{PermissionManager, PermissionMode, PermissionRequest};
     use crate::prompt::EFFICIENT_TOOLS_LABEL;
+    use crate::speed::now_ms;
     use crate::subagent_history::{DeferredTask, testing};
     use crate::tools::BATCH_TOOL_NAME;
     use crate::tools::DEADLINE_EXCEEDED;
@@ -2292,6 +2325,11 @@ mod tests {
     const NEWEST_SONNET: &str = "ollama/fixture-sonnet-2";
     const FAVORITE_SONNET: &str = "ollama/fixture-sonnet-1";
     const OTHER_PROVIDER_SONNET: &str = "llama-cpp/fixture-sonnet-1";
+    const STATE_HOME_ENV: &str = "XDG_STATE_HOME";
+    const SPENT_PROVIDER: &str = "zai";
+    const SPENT_MODEL: &str = "zai/glm-5";
+    const SPENT_ACCOUNT: &str = "work";
+    const QUOTA_RESET: Duration = Duration::from_secs(13 * 60 * 60);
 
     fn routing_fast() -> String {
         Model::curated_default("anthropic", ModelPurpose::Fast)
@@ -2959,6 +2997,63 @@ mod tests {
         });
     }
 
+    #[test_case(QUOTA_RESET => true ; "quota_comes_back_much_later")]
+    #[test_case(Duration::from_secs(1) => false ; "a_rate_limit_is_soon_over")]
+    fn no_task_starts_on_a_spent_model(left: Duration) -> bool {
+        let home = TempDir::new().unwrap();
+        unsafe { env::set_var(STATE_HOME_ENV, home.path()) };
+        smol::block_on(async {
+            let state = StateDir::resolve().unwrap();
+            let id = ProviderAccountId::new(
+                SPENT_PROVIDER,
+                ProviderAccountName::new(SPENT_ACCOUNT).unwrap(),
+            );
+            save_provider_account(
+                &state,
+                &id,
+                &StoredProviderAccount {
+                    secret: StoredSecret::ApiKey(ProviderCredentials {
+                        api_key: SPENT_ACCOUNT.into(),
+                        host: None,
+                        origin: None,
+                    }),
+                    identity: AccountIdentity::default(),
+                    created_at: 0,
+                },
+            )
+            .unwrap();
+            let now_ms = now_ms();
+            save_provider_account_health(
+                &state,
+                &StoredProviderAccountHealth {
+                    provider: SPENT_PROVIDER.into(),
+                    provider_account: SPENT_ACCOUNT.into(),
+                    windows: Vec::new(),
+                    blocked_until: Some(now_ms + left.as_millis() as u64),
+                    blocked_reason: None,
+                    observed_at: now_ms,
+                },
+            )
+            .unwrap();
+            let mut ctx = crate::tools::test_support::stub_ctx(&AgentMode::Build);
+            let model = Arc::new(Model::from_spec(SPENT_MODEL).unwrap());
+            ctx.model = Arc::clone(&model);
+            ctx.chat_model = model;
+
+            match open_task(&ctx, task_options(None)).await {
+                Ok(mut task) => {
+                    task.close();
+                    false
+                }
+                Err(refusal) => {
+                    assert!(refusal.contains(SPENT_MODEL), "{refusal}");
+                    assert_eq!(ctx.subagent_history.active_count(), 0);
+                    true
+                }
+            }
+        })
+    }
+
     #[test_case(false; "active")]
     #[test_case(true; "completed")]
     fn repeated_task_descriptions_allocate_fresh_ids_and_continuations_keep_them(completed: bool) {
@@ -3614,6 +3709,7 @@ mod tests {
             subagent_info,
             usage_tx,
             Some(live_tx),
+            Arc::default(),
         ));
 
         let live = live_rx
@@ -3684,6 +3780,7 @@ mod tests {
             parent_info(),
             usage_tx,
             Some(live_tx),
+            Arc::default(),
         ));
 
         let live = live_rx
@@ -4322,6 +4419,7 @@ mod tests {
             info,
             usage_tx,
             None,
+            Arc::default(),
         ));
 
         parent_rx.drain().collect()
@@ -4478,6 +4576,7 @@ mod tests {
             parent_info(),
             usage_tx,
             None,
+            Arc::default(),
         ));
 
         let counts: Vec<u32> = relayed_progress(&parent_rx)

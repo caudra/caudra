@@ -53,8 +53,8 @@ use crate::AgentMode;
 use crate::tools::native::plan::PlanTarget;
 use crate::{
     AgentEvent, AgentInput, CancelToken, CancelTrigger, CommitRef, Envelope, EventSender,
-    GuidanceOrigin, History, ImageSource, InputDraft, Mention, QueueItemId, Replacement,
-    SharedHistory, SteeringQueue, SubagentHistorySnapshot, SubagentTaskSpec, TaskCard,
+    GuidanceOrigin, History, ImageSource, InputDraft, Mention, ProviderStall, QueueItemId,
+    Replacement, SharedHistory, SteeringQueue, SubagentHistorySnapshot, SubagentTaskSpec, TaskCard,
     TaskProvenance, Tracked,
     agent::{
         steering::SharedSteering,
@@ -62,7 +62,7 @@ use crate::{
         task_runner::{PreparedTask, TaskOutcome, TaskRequest},
     },
     background_reminder::{RuntimeHealth, RuntimeSnapshot, stopped_tasks},
-    code,
+    code, provider_stall,
     restart::{self, DanglingCall, InterruptedJob, RestoredWork, StopCause},
     task_guidance::{GuidanceEnd, TaskGuidance},
     tools::{
@@ -191,6 +191,7 @@ pub use shells::{
 };
 pub use snapshot::TaskSnapshot;
 pub use wait_nudge::WaitNudge;
+pub(crate) use wait_nudge::fill;
 pub use work::{DeliveryHold, SessionWork};
 
 impl From<&TaskRecord> for TaskStatus {
@@ -744,6 +745,56 @@ impl TaskReporter {
             self.blocked.store(true, Ordering::Release);
         }
         Ok("Report durably recorded; no reply is expected.".into())
+    }
+
+    /// Lets the task's owner go on while `stall` keeps the task waiting, and
+    /// tells it so once. The note lapses with the stall.
+    pub(crate) async fn provider_stalled(&self, stall: Option<&ProviderStall>) {
+        if let Err(error) = self.note_stall(stall).await {
+            warn!(invocation = %self.invocation, %error, "provider stall note save failed");
+        }
+    }
+
+    async fn note_stall(&self, stall: Option<&ProviderStall>) -> Result<(), String> {
+        let _gate = self.tasks.0.gate.lock().await;
+        let mut record = self.tasks.record(&self.invocation)?;
+        let mut lapsed = false;
+        {
+            let state = self.tasks.lock();
+            if !state.open
+                || state.transition.is_some()
+                || record.generation != state.generation
+                || record.state != RUNNING_STATE
+            {
+                return Ok(());
+            }
+            for event in &mut record.events {
+                if event.wait_nudge
+                    && !event.accepted
+                    && !event.suppressed
+                    && !state.claims.contains_key(&event.event_id)
+                {
+                    event.suppressed = true;
+                    lapsed = true;
+                }
+            }
+        }
+        if let Some(stall) = stall {
+            record.background = true;
+            record.events.push(TaskEvent {
+                sequence: self.tasks.next_sequence(),
+                event_id: EventId::generate().to_string(),
+                call_id: self.invocation.clone(),
+                body: provider_stall::note(&record.task_id, stall),
+                terminal: false,
+                accepted: false,
+                suppressed: false,
+                wait_nudge: true,
+            });
+        } else if !lapsed {
+            return Ok(());
+        }
+        self.tasks.persist(record).await
     }
 }
 
@@ -4002,7 +4053,7 @@ impl BackgroundTasks {
                 || !record.background
         };
         for event in &mut record.events {
-            event.suppressed |= suppressed;
+            event.suppressed |= suppressed || event.wait_nudge && !event.accepted;
         }
         if !record.events.iter().any(|event| event.terminal) {
             record.events.push(TaskEvent {
@@ -4776,8 +4827,8 @@ fn adopt_receipts(staged: &mut TaskRecord, resident: &TaskRecord) {
     }
 }
 
-/// A wait nudge asks about a command still running, so it lapses with the
-/// command, even one a restart left without its terminal event.
+/// A wait nudge tells of a job still running, so it lapses with the job, even
+/// one a restart left without its terminal event.
 fn deliverable(record: &TaskRecord, event: &TaskEvent) -> bool {
     !event.accepted
         && !event.suppressed
@@ -4882,6 +4933,8 @@ mod tests {
     const BLOCKER: &str = "Missing required authority; explicit user approval is needed.";
     const SUCCEEDED: &str = "succeeded";
     const BLOCKED: &str = "blocked";
+    const TOO_MANY_REQUESTS: u16 = 429;
+    const QUOTA_RESET: Duration = Duration::from_secs(13 * 60 * 60);
     const CANCELLED: &str = "cancelled";
     const FAILED: &str = "failed";
     const SUMMARY: &str = "Earlier task findings were compacted into this summary.";
@@ -7302,6 +7355,102 @@ mod tests {
             fixture.settled().await;
             fixture.open_receipt().await;
             assert!(fixture.tasks.has_pending());
+            fixture.tasks.shutdown().await.unwrap();
+        });
+    }
+
+    /// Refuses its first request until long after, then answers as [`ControlledProvider`] does.
+    struct SpentProvider {
+        refused: AtomicBool,
+        answers: ControlledProvider,
+    }
+
+    impl Provider for SpentProvider {
+        fn stream_message<'a>(
+            &'a self,
+            model: &'a Model,
+            messages: &'a [Message],
+            system: &'a str,
+            tools: &'a Value,
+            events: &'a flume::Sender<ProviderEvent>,
+            options: RequestOptions,
+            cache_key: Option<&'a CacheKey>,
+        ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
+            if self.refused.swap(true, Ordering::Relaxed) {
+                return self
+                    .answers
+                    .stream_message(model, messages, system, tools, events, options, cache_key);
+            }
+            Box::pin(async {
+                Err(AgentError::Api {
+                    status: TOO_MANY_REQUESTS,
+                    message: BLOCKER.into(),
+                    retry_after: Some(QUOTA_RESET),
+                })
+            })
+        }
+
+        fn list_models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>, AgentError>> {
+            self.answers.list_models()
+        }
+    }
+
+    #[test_case(true; "until_the_provider_answers")]
+    #[test_case(false; "until_the_task_ends")]
+    fn a_stalled_task_frees_its_owner_with_one_note(recovers: bool) {
+        smol::block_on(async {
+            let mut fixture = Fixture::new().await;
+            let (responses, receiver) = flume::unbounded();
+            let (start, started) = flume::unbounded();
+            fixture.ctx.provider = Arc::new(SpentProvider {
+                refused: AtomicBool::new(false),
+                answers: ControlledProvider {
+                    responses: receiver,
+                    started: start,
+                },
+            });
+            let TaskDelivery::Background(card) = fixture
+                .tasks
+                .execute(&fixture.ctx, request(TASK), false)
+                .await
+                .unwrap()
+            else {
+                panic!("a stalled task must not hold its owner")
+            };
+            fixture.open_receipt().await;
+
+            let notes = fixture.tasks.claim_messages().unwrap();
+            assert_eq!(notes.len(), 1);
+            let text = notes[0].first_text_content().unwrap();
+            assert!(text.contains(&card.task_id) && text.contains(&fixture.ctx.model.spec()));
+            fixture.tasks.release_messages(&notes);
+
+            if recovers {
+                let reporter = TaskReporter {
+                    tasks: fixture.tasks.clone(),
+                    invocation: card.invocation_id.clone(),
+                    blocked: Arc::default(),
+                    blocker: Arc::default(),
+                };
+                reporter.provider_stalled(None).await;
+                assert!(!fixture.tasks.has_pending());
+            }
+            let control = loop {
+                let envelope = fixture.events.recv_async().await.unwrap();
+                if let AgentEvent::Retry { .. } = envelope.event {
+                    break envelope.subagent.unwrap().control.unwrap();
+                }
+            };
+            control.retry_now.notify();
+            started.recv_async().await.unwrap();
+            responses.send(final_response()).unwrap();
+            fixture.settled().await;
+
+            let delivered = fixture.tasks.claim_messages().unwrap();
+            let events = delivered
+                .iter()
+                .filter(|message| message.task_event.is_some());
+            assert_eq!(events.count(), 1, "only the result is left to deliver");
             fixture.tasks.shutdown().await.unwrap();
         });
     }

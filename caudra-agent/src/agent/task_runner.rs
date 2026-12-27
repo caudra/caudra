@@ -277,7 +277,7 @@ impl PreparedTask {
             Err(message) => return Err(message),
         };
         if let Some(reporter) = &reporter {
-            session.0.set_terminal_report(Arc::clone(&reporter.blocked));
+            session.0.set_reporter(reporter.clone());
         }
         Ok(Self {
             session,
