@@ -108,6 +108,9 @@ pub struct LinkedRequest {
     pub firewall: Option<Policy>,
     pub size: Size,
     pub home_gib: u32,
+    /// The space it belongs to, General when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space: Option<SpaceId>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -270,14 +273,13 @@ impl Computers {
     }
 
     pub async fn new_linked(&self, request: LinkedRequest) -> Result<Computer, RegistryError> {
-        self.new_linked_by(request, USER_CREATOR, GENERAL).await
+        self.new_linked_by(request, USER_CREATOR).await
     }
 
     pub async fn new_linked_by(
         &self,
         request: LinkedRequest,
         owner: &str,
-        space: SpaceId,
     ) -> Result<Computer, RegistryError> {
         name::validate(&request.name)?;
         let firewall = match request.firewall {
@@ -309,7 +311,7 @@ impl Computers {
         };
         self.reserve_private(
             record,
-            Some((origin, space)),
+            Some((origin, request.space.unwrap_or(GENERAL))),
             request.home_gib,
             Some(request.version),
             firewall,

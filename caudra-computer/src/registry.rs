@@ -77,8 +77,8 @@ pub(crate) use templates::cloning::CONTROL_SCRIPT;
 use templates::cloning::volatile_desktop;
 pub use templates::cloning::{CloneRequest, PendingClone, pending_clone};
 pub use templates::disposable::{
-    DEFAULT_LIFETIME_MINUTES, DisposableRequest, DisposableSource, MAX_LIFETIME_MINUTES, NewNode,
-    UNSUPPORTED_ACCOUNT,
+    DEFAULT_LIFETIME_MINUTES, DisposableRequest, DisposableSource, IndependentRequest,
+    MAX_LIFETIME_MINUTES, NewNode, UNSUPPORTED_ACCOUNT,
 };
 pub use templates::initial_home::InitialHomeRequest;
 pub use templates::jobs::ForegroundJob;
@@ -2842,7 +2842,7 @@ mod tests {
     };
     use caudra_storage::id::{ComputerId, NodeId, SpaceId};
     use caudra_storage::sessions::SessionDatabase;
-    use caudra_storage::spaces::{Access, GENERAL, ItemKind};
+    use caudra_storage::spaces::{Access, ItemKind};
     use futures_util::{StreamExt, stream};
     use rusqlite::Connection;
     use serde_json::{from_value, json};
@@ -2857,10 +2857,11 @@ mod tests {
     use super::{
         AdminAccess, BOOT_SHELL, Computer, ComputerSettings, Computers, CreateRequest,
         DEFAULT_LIFETIME_MINUTES, DETACH_ARGV0, DETACH_SCRIPT, DesktopState, DisposableRequest,
-        DisposableSource, DraftRequest, KILLED_START, LinkedRequest, MAX_BOOT_OUTPUT, MAX_CPUS_KEY,
-        MAX_DISK_KEY, MAX_IMAGE_REF_BYTES, MAX_MEMORY_KEY, MAX_PROJECT_BYTES, NewNode, Opened,
-        PORT_MOVES, ROOT_USER, RegistryError, ResizePolicy, SHELL_SCRIPT_FLAG, USER_CREATOR,
-        VNC_PASSWORD_FILE_ENV, VNC_PASSWORD_GUEST_PATH, admin, restrict_spec, runtime,
+        DisposableSource, DraftRequest, IndependentRequest, KILLED_START, LinkedRequest,
+        MAX_BOOT_OUTPUT, MAX_CPUS_KEY, MAX_DISK_KEY, MAX_IMAGE_REF_BYTES, MAX_MEMORY_KEY,
+        MAX_PROJECT_BYTES, NewNode, Opened, PORT_MOVES, ROOT_USER, RegistryError, ResizePolicy,
+        SHELL_SCRIPT_FLAG, USER_CREATOR, VNC_PASSWORD_FILE_ENV, VNC_PASSWORD_GUEST_PATH, admin,
+        restrict_spec, runtime,
     };
     use crate::archive::write_test_images;
     use crate::backend::{
@@ -3994,14 +3995,15 @@ mod tests {
             let version = publish(&computers, template, FIRST).await;
             let size = size(DEFAULT_CPUS, DEFAULT_MEMORY_MIB, DEFAULT_DISK_GIB);
             let copy = computers
-                .independent_from_template(
-                    OTHER.to_owned(),
+                .independent_from_template(IndependentRequest {
+                    name: OTHER.to_owned(),
                     template,
                     version,
                     size,
-                    HOME_GIB,
-                    Policy::offline(),
-                )
+                    home_gib: HOME_GIB,
+                    firewall: Policy::offline(),
+                    space: None,
+                })
                 .await
                 .unwrap();
             assert_eq!(copy.lifecycle.kind, ComputerKind::Independent);
@@ -4043,18 +4045,16 @@ mod tests {
                 firewall: Some(Policy::from_presets("web@1").unwrap()),
                 size: size(DEFAULT_CPUS, DEFAULT_MEMORY_MIB, DEFAULT_DISK_GIB),
                 home_gib: HOME_GIB,
+                space: None,
             };
             assert!(
                 computers
-                    .new_linked_by(request.clone(), OTHER, GENERAL)
+                    .new_linked_by(request.clone(), OTHER)
                     .await
                     .is_err()
             );
             request.firewall = None;
-            let linked = computers
-                .new_linked_by(request, OTHER, GENERAL)
-                .await
-                .unwrap();
+            let linked = computers.new_linked_by(request, OTHER).await.unwrap();
             assert_eq!(linked.record.created_by, OTHER);
             let id = linked.record.id;
             let boot = linked.lifecycle.boot;
@@ -4106,6 +4106,7 @@ mod tests {
                     firewall: None,
                     size: size(DEFAULT_CPUS, DEFAULT_MEMORY_MIB, DEFAULT_DISK_GIB),
                     home_gib: HOME_GIB,
+                    space: None,
                 })
                 .await
                 .unwrap();
@@ -4188,6 +4189,7 @@ mod tests {
             firewall: None,
             size: size(DEFAULT_CPUS, DEFAULT_MEMORY_MIB, DEFAULT_DISK_GIB),
             home_gib: HOME_GIB,
+            space: None,
         }
     }
 
@@ -4222,7 +4224,6 @@ mod tests {
                 .new_disposable(
                     disposable(DisposableSource::Template { template, version }),
                     USER_CREATOR,
-                    GENERAL,
                 )
                 .await
                 .unwrap();
@@ -4440,6 +4441,7 @@ mod tests {
             home_gib: HOME_GIB,
             minutes: DEFAULT_LIFETIME_MINUTES,
             firewall: Policy::offline(),
+            space: None,
         }
     }
 
@@ -4456,17 +4458,9 @@ mod tests {
             });
             request.firewall = policy.clone();
             let before = fixture.backend.launches().len();
-            assert!(
-                owner
-                    .new_disposable(request.clone(), OTHER, GENERAL)
-                    .await
-                    .is_err()
-            );
+            assert!(owner.new_disposable(request.clone(), OTHER).await.is_err());
             assert_eq!(fixture.backend.launches().len(), before);
-            let guest = owner
-                .new_disposable(request, USER_CREATOR, GENERAL)
-                .await
-                .unwrap();
+            let guest = owner.new_disposable(request, USER_CREATOR).await.unwrap();
             let launches = fixture.backend.launches();
             assert_eq!(launches[before].policy, policy);
             let name = runtime(&guest.record, &guest.lifecycle);
@@ -4535,14 +4529,9 @@ mod tests {
             let request = disposable(source);
             let mut invalid = request.clone();
             invalid.minutes = 0;
-            assert!(
-                owner
-                    .new_disposable(invalid, USER_CREATOR, GENERAL)
-                    .await
-                    .is_err()
-            );
+            assert!(owner.new_disposable(invalid, USER_CREATOR).await.is_err());
             let first = owner
-                .new_disposable(request.clone(), USER_CREATOR, GENERAL)
+                .new_disposable(request.clone(), USER_CREATOR)
                 .await
                 .unwrap();
             assert_eq!(first.settings.network, ComputerNetwork::None);
@@ -4561,10 +4550,7 @@ mod tests {
             assert_eq!(reopened.get(name).await.unwrap().record.id, id);
             assert!(reopened.reconcile_private(&first, end).await.unwrap());
             assert!(owner.get(name).await.is_err());
-            let next = owner
-                .new_disposable(request, USER_CREATOR, GENERAL)
-                .await
-                .unwrap();
+            let next = owner.new_disposable(request, USER_CREATOR).await.unwrap();
             assert_ne!(next.record.id, id);
             assert_ne!(next.record.name, *name);
         });

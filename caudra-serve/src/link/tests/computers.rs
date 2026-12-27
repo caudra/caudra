@@ -68,6 +68,7 @@ use crate::link::{LinkHub, LiveNodePolicy, NodePolicy, SESSION_HEADER};
 use crate::node::{Caller, SELF_NODE};
 use crate::roots::Roots;
 use crate::routes::NODE_OFFLINE;
+use crate::spaces::UNKNOWN_SPACE_KIND;
 use crate::terminal::{
     TERMINAL_CONNECT_PATH, TERMINAL_PROTOCOL, TERMINAL_TICKET_PATH, TERMINALS_PATH, Terminals,
 };
@@ -817,6 +818,41 @@ fn a_new_remote_computer_is_never_in_general() {
 
     assert!(plan(&outsider).is_err());
     plan(&insider).unwrap();
+}
+
+/// What the machine answers the hub's page that creates computer [`NAME`] in `space`.
+fn page_creates_in(linked: &Linked, space: SpaceId) -> Reply {
+    linked.rig.send(
+        Method::POST,
+        &linked.path(COMPUTERS_PATH),
+        Some(json!({ NAME_FIELD: NAME, "image": IMAGE, "space": space })),
+    )
+}
+
+#[test]
+fn the_page_creates_a_remote_computer_in_a_space_the_machine_has() {
+    let (linked, space) = following();
+    let hub = database(linked.rig.hub.state_dir.persistent_path());
+
+    let accepted = page_creates_in(&linked, space);
+
+    assert_eq!(accepted.status, StatusCode::ACCEPTED, "{}", accepted.body);
+    let made = json_of(&accepted);
+    let machine = ComputerStore::open(&node_state(&linked)).unwrap();
+    assert_eq!(machine.space(id_of(&made)).unwrap(), space);
+    let made = made[ID_FIELD].as_str().unwrap();
+    eventually(NEVER_PLACED, || held(&hub, made).0 == space);
+}
+
+#[test]
+fn a_machine_makes_no_computer_in_a_space_only_the_hub_has() {
+    let (linked, _service) = computing();
+
+    let refused = page_creates_in(&linked, hub_space(&linked));
+
+    assert_eq!(refused.status, StatusCode::NOT_FOUND, "{}", refused.body);
+    assert_eq!(json_of(&refused)[REASON_FIELD], UNKNOWN_SPACE_KIND);
+    assert_eq!(listed(&linked), json!([]));
 }
 
 /// Once its source is gone, only the copy tells which space the computer is in.

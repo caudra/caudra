@@ -145,6 +145,7 @@ async fn exercise(computers: &Computers, image: &str, tag: &str, _: &StateDir) -
             firewall: None,
             size,
             home_gib: HOME_GIB,
+            space: None,
         })
         .await?;
     ensure!(run_script(computers, FIRST, CHECK).await?.code == 0);

@@ -4,7 +4,7 @@ use caudra_storage::computers::{
     ComputerKind, ComputerRecord, ComputerStoreError, Intent, Lifecycle, LifecycleError, Origin,
     SystemId,
 };
-use caudra_storage::id::ComputerId;
+use caudra_storage::id::{ComputerId, SpaceId};
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -53,6 +53,9 @@ pub struct CloneRequest {
     pub revision: u64,
     pub name: String,
     pub stop: bool,
+    /// The space the copy belongs to, that of its source when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space: Option<SpaceId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,6 +69,8 @@ pub struct PendingClone {
 struct ClonePlan {
     record: ComputerRecord,
     from: CloneFrom,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    space: Option<SpaceId>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -199,6 +204,7 @@ impl Computers {
         let plan = ClonePlan {
             record: self.clone_record(&source, state.kind, &request.name, admin)?,
             from,
+            space: request.space,
         };
         self.absent(&plan.record.name).await?;
         let _clone_lock = self
@@ -452,9 +458,12 @@ impl Computers {
         let record = plan.record.clone();
         let target = serde_json::to_string(&CloneTarget { source: source.id })
             .map_err(|error| RegistryError::Invalid(error.to_string()))?;
-        let source = source.id;
+        let (source, named) = (source.id, plan.space);
         self.with_store(move |store| {
-            let space = store.space(source)?;
+            let space = match named {
+                Some(space) => space,
+                None => store.space(source)?,
+            };
             store.insert_as(
                 &record,
                 &Origin::Independent { from: None },
@@ -785,9 +794,9 @@ mod tests {
     use caudra_storage::computers::{
         ComputerKind, ComputerStore, ComputerStoreError, Intent, LifecycleError, SystemId,
     };
-    use caudra_storage::id::{ComputerId, NodeId};
+    use caudra_storage::id::{ComputerId, NodeId, SpaceId};
     use caudra_storage::sessions::SessionDatabase;
-    use caudra_storage::spaces::{Access, ItemKind};
+    use caudra_storage::spaces::{Access, GENERAL, ItemKind, SpaceError};
     use tempfile::TempDir;
     use test_case::test_case;
 
@@ -906,6 +915,7 @@ mod tests {
             revision: source.lifecycle.revision,
             name: COPY.to_owned(),
             stop,
+            space: None,
         }
     }
 
@@ -980,6 +990,7 @@ mod tests {
                 firewall: None,
                 size: SIZE,
                 home_gib: HOME_GIB,
+                space: None,
             })
             .await
             .unwrap();
@@ -1333,6 +1344,7 @@ mod tests {
                     home_gib: HOME_GIB,
                     minutes: MINUTES,
                     firewall: Policy::offline(),
+                    space: None,
                 },
                 NewNode {
                     hub,
@@ -1437,6 +1449,59 @@ mod tests {
 
         let held = [release, client].map(|space| access(state, space, copy.record.id));
         assert_eq!(held, [Some(Access::Home), None]);
+    }
+
+    #[test_case(false; "at_once")]
+    #[test_case(true; "after_a_retry")]
+    #[tokio::test]
+    async fn a_copy_belongs_to_the_space_it_names(fail: bool) {
+        let fixture = Fixture::new();
+        let release = space(&fixture.state, "Release");
+        let computers = fixture.open().await;
+        linked(&computers).await;
+        let source = computers.get(LINKED).await.unwrap();
+        if fail {
+            fixture.backend.fail_next_create();
+        }
+
+        let named = CloneRequest {
+            space: Some(release),
+            ..request(&source, true)
+        };
+        let mut copied = computers.clone_computer(named).await;
+        if fail {
+            assert!(copied.is_err());
+            let revision = computers.get(LINKED).await.unwrap().lifecycle.revision;
+            copied = computers.retry_clone(source.record.id, revision).await;
+        }
+
+        let copy = copied.unwrap().record.id;
+        let held = [release, GENERAL].map(|space| access(&fixture.state, space, copy));
+        assert_eq!(held, [Some(Access::Home), None]);
+    }
+
+    #[tokio::test]
+    async fn a_copy_for_an_unknown_space_leaves_its_source_running() {
+        let fixture = Fixture::new();
+        let computers = fixture.open().await;
+        linked(&computers).await;
+        let source = computers.get(LINKED).await.unwrap();
+
+        let named = CloneRequest {
+            space: Some(SpaceId::generate()),
+            ..request(&source, true)
+        };
+        let refused = computers.clone_computer(named).await;
+
+        assert!(matches!(
+            refused,
+            Err(RegistryError::Store(ComputerStoreError::Space(error)))
+                if matches!(*error, SpaceError::NotFound(_))
+        ));
+        assert!(unknown(computers.get(COPY).await));
+        let source = computers.get(LINKED).await.unwrap();
+        assert!(source.lifecycle.pending.is_none());
+        assert!(source.state.unwrap().is_up());
     }
 
     #[tokio::test]
@@ -1613,6 +1678,7 @@ mod tests {
             from: CloneFrom::Root {
                 group: GROUP.to_owned(),
             },
+            space: None,
         };
         computers
             .begin_operation(

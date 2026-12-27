@@ -119,6 +119,7 @@ fn request(command: &TemplateCommand) -> Result<Request> {
             firewall: None,
             size: size.into(),
             home_gib: size.home_gib,
+            space: None,
         }),
         TemplateCommand::Seal(target) => TemplateAction::Seal {
             template: target.template,

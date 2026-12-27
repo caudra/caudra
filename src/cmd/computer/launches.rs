@@ -16,7 +16,6 @@ use caudra_computer::registry::{
 };
 use caudra_storage::computers::ComputerKind;
 use caudra_storage::id::ComputerId;
-use caudra_storage::spaces::GENERAL;
 use color_eyre::eyre::{Context, bail, eyre};
 use color_eyre::{Report, Result};
 use serde::Deserialize;
@@ -116,6 +115,7 @@ impl TryFrom<DisposableArgs> for DisposableRequest {
             home_gib: args.size.home_gib,
             minutes: args.minutes,
             firewall,
+            space: None,
         })
     }
 }
@@ -199,9 +199,7 @@ impl Host<'_> {
                 );
                 match self {
                     Self::Local(computers) => {
-                        let made = computers
-                            .new_disposable(request, USER_CREATOR, GENERAL)
-                            .await?;
+                        let made = computers.new_disposable(request, USER_CREATOR).await?;
                         Target::from(&made)
                     }
                     Self::Linked(remote) => remote.create("start", json!(request)).await?,
@@ -333,6 +331,7 @@ impl Host<'_> {
             revision: source.lifecycle.revision,
             name,
             stop,
+            space: None,
         };
         match self {
             Self::Local(computers) => computers

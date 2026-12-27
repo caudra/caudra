@@ -78,6 +78,7 @@ async fn exercise(computers: &Computers, image: &str, tag: &str, _: &StateDir) -
             firewall: None,
             size: size.clone(),
             home_gib: HOME_GIB,
+            space: None,
         })
         .await?;
     ensure!(linked.settings.admin == AdminAccess::Restricted);
