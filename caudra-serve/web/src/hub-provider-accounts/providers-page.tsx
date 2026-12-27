@@ -16,6 +16,7 @@ import { PageHeader } from "#web/fleet/layout"
 import { HubLoginDialog, SignInAgainDialog } from "#web/hub-provider-accounts/login-dialog"
 import type { ManagedResource } from "#web/hub-provider-accounts/manage-nodes"
 import { AddProviderDialog } from "#web/hub-provider-accounts/provider-dialog"
+import { ItemAccess } from "#web/spaces/item-access"
 import { LEND_ONLY, LEND_ONLY_DETAIL, type Thresholds } from "@/provider-accounts/usage"
 import { useFleetHubProviderAccounts, useFleetHubModels, useHubOwnProviderAccounts, useHubOwnModels } from "@/headless/use-hub-provider-accounts"
 import type { HubSide } from "@/headless/use-hub-assignments"
@@ -174,6 +175,7 @@ function FleetProviderAccountCard({ providerAccount, label, hubSide, ownKnown, o
           {nodeReadings && freshest === null && <p className="text-xs text-muted-foreground">{NO_READING}</p>}
         </div>
       )}
+      <ItemAccess part="provider_account" item={`${providerAccount.provider}:${providerAccount.provider_account}`} />
     </ListCard>
   )
 }
@@ -206,7 +208,7 @@ function FleetEndpointCard({ endpoint, label, hubSide, onChanged }: { endpoint: 
       onOpened={() => setManaged(true)}
     />
   )
-  return <ListCard icon={ENDPOINT_ICONS[endpoint.class]} title={endpoint.name} pills={<>{pills}<ResourceActions>{manage}</ResourceActions></>} meta={meta} data-testid="hub-model" data-endpoint={`${endpoint.class}/${endpoint.name}`} />
+  return <ListCard icon={ENDPOINT_ICONS[endpoint.class]} title={endpoint.name} pills={<>{pills}<ResourceActions>{manage}</ResourceActions></>} meta={meta} data-testid="hub-model" data-endpoint={`${endpoint.class}/${endpoint.name}`}><ItemAccess part={{ model: endpoint.class === "decisions" ? "decision" : "embedding" }} item={`${endpoint.name}/${endpoint.model}`} /></ListCard>
 }
 
 /** The decision and embedding models this server defines, which nodes it lends each to, and why it keeps any to itself. */

@@ -7,7 +7,7 @@ import { useAttention } from "#web/attention/context"
 import { useAppsListing } from "@/headless/use-apps"
 import { useApp } from "@/store"
 import { EmptyState } from "#web/components/surfaces/empty-state"
-import { ListCard } from "#web/components/surfaces/list-card"
+import { ListCard, RowMenu, type RowAction } from "#web/components/surfaces/list-card"
 import { Notice } from "#web/components/surfaces/notice"
 import { StatusPill } from "#web/components/surfaces/status-pill"
 import { Button } from "#web/components/ui/button"
@@ -16,11 +16,12 @@ import topics from "#web/docs/topics.json"
 import { docsAddress } from "@/docs/address"
 import { PageHeader } from "#web/fleet/layout"
 import { useLeaveFleet } from "#web/router"
+import { ItemPlace, PageFoot, useHeld, useItemMenu } from "#web/spaces/page-scope"
 import { HealthPill, When } from "./parts"
 
 export const APPS_TITLE = "Apps"
 export const APPS_DETAIL = "Apps the agent published on this server, with how each is doing, its last run and its next trigger."
-export const NO_APPS = "No apps yet. Ask the agent in a session to make one, for example an app that posts a summary of yesterday's commits every morning. Apps it publishes show here."
+export const NO_APPS = "No apps here yet. Ask the agent in a session to make one, for example an app that posts a summary of yesterday's commits every morning. Apps it publishes show here."
 export const HOW_APPS_WORK = "How apps are made"
 export const OPEN_APP = "Open"
 export const HAS_UI = "UI"
@@ -68,7 +69,7 @@ function AppMeta({ app }: { app: AppSummary }) {
   )
 }
 
-function AppCard({ app }: { app: AppSummary }) {
+function AppCard({ app, inSpaces }: { app: AppSummary; inSpaces: RowAction[] }) {
   const navigate = useNavigate()
   const openTab = useOpenAppTab()
   return (
@@ -81,6 +82,7 @@ function AppCard({ app }: { app: AppSummary }) {
         <>
           <HealthPill health={app.health} reasons={app.reasons} />
           {app.ui && <StatusPill size="sm" label={HAS_UI} />}
+          <ItemPlace kind="app" id={app.name} />
         </>
       }
       meta={app.description && <span className="break-words">{app.description}</span>}
@@ -91,6 +93,7 @@ function AppCard({ app }: { app: AppSummary }) {
           </Button>
         )
       }
+      menu={inSpaces.length > 0 && <RowMenu label={`Actions for ${app.name}`} actions={inSpaces} testId="app-menu" />}
       data-testid="app-row"
       data-app={app.name}
     >
@@ -99,9 +102,12 @@ function AppCard({ app }: { app: AppSummary }) {
   )
 }
 
-/** Every app the server runs, with or without a UI: how it is doing, its last run and its next trigger. */
+/** The apps the server runs, on the page of a space those it has: how each is doing, its last run and its next trigger. */
 export function AppsPage() {
-  const { listing, error } = useAppsListing(!useAttention().connected)
+  const { listing: every, error } = useAppsListing(!useAttention().connected)
+  const { pick } = useHeld()
+  const inSpaces = useItemMenu()
+  const listing = every && pick("app", every, ({ name }) => name)
   return (
     <>
       <PageHeader title={APPS_TITLE} topic="apps-page" description={APPS_DETAIL} />
@@ -114,9 +120,11 @@ export function AppsPage() {
       )}
       {listing && listing.length > 0 && (
         <ul className="flex flex-col gap-2" data-testid="apps">
-          {listing.map((app) => <AppCard key={app.name} app={app} />)}
+          {listing.map((app) => <AppCard key={app.name} app={app} inSpaces={inSpaces.actions("app", app.name)} />)}
         </ul>
       )}
+      {listing && <PageFoot kinds={["app"]} />}
+      {inSpaces.dialogs}
     </>
   )
 }

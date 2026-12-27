@@ -12,6 +12,7 @@ import { attentionLabel, railRows, sessionAttention, sessionMode, shownOrder, ty
 import { RailCard } from "#web/sessions/rail-card"
 import { Glyph, middleClickOpens, useRevealedWhileActive, useSessionLabel } from "#web/sessions/session-row"
 import { useOrganized } from "@/sessions/use-organized"
+import { usePageShown } from "#web/spaces/space-pages"
 import { shellsLabel, subagentsLabel, useShells, useSubagents } from "#web/status/session-status"
 import { useApp } from "@/store"
 
@@ -44,6 +45,7 @@ export function badgeCount(subagents: number): string {
 function Marker({ session, pill }: { session: ListedSession; pill: Attention | null }) {
   const open = useApp((state) => state.open)
   const active = useApp((state) => state.activeSessionId === session.id)
+  const covered = usePageShown()
   const subagents = useSubagents(session.id)
   const shells = useShells(session.id)
   const mode = useApp((state) => sessionMode(state, session.id))
@@ -58,7 +60,7 @@ function Marker({ session, pill }: { session: ListedSession; pill: Attention | n
         <HoverCardTrigger asChild {...hold}>
           <SidebarMenuButton
             ref={marker}
-            isActive={active}
+            isActive={active && !covered}
             aria-label={label}
             className="justify-center"
             {...middleClickOpens(open, session)}

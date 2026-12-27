@@ -13,6 +13,7 @@ import { MEMORY_TITLE } from "@/memory/text"
 import { PROVIDERS } from "@/providers/text"
 import { SESSION_HOSTS } from "@/sessions/hosts"
 import { SPACES } from "@/spaces/text"
+import { spaceAddress } from "#web/spaces/space-pages"
 
 const SESSION_HOSTS_PAGE = "session-hosts"
 export const PREFERENCES = "Preferences"
@@ -46,6 +47,9 @@ export const FLEET_PAGES = [
 ] as const
 export type FleetAddress = typeof FLEET_PAGES[number]["to"]
 type FleetPage = typeof FLEET_PAGES[number]
+
+/** The pages the page list of the settings leaves out, as the sidebar has them for each space. */
+export const isSpacePage = ({ to }: FleetPage) => to === SPACES_PAGE || spaceAddress(to) !== null
 
 /** The pages the server offers now: Session hosts only while it runs them, or some still run. */
 export function shownFleetPages(hosts: boolean): readonly FleetPage[] {

@@ -84,8 +84,11 @@ export async function choicesFor(part: Part, read: () => AppState): Promise<Choi
       const { provider_accounts } = await state.hubProviderAccountsClient.fleet()
       return grouped(provider_accounts, ({ provider_name }) => provider_name, ({ provider, provider_account }) => `${provider}:${provider_account}`)
     }
+    case "models.images": {
+      const { choices } = await state.modelsClient.readImages(SELF_NODE)
+      return grouped(choices, ({ backend }) => backend, ({ model }) => model)
+    }
     case "websites":
-    case "models.images":
     case "budget":
       return []
   }

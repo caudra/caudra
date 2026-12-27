@@ -119,7 +119,8 @@ export interface CollectionFields {
   targets: MemoryTarget[]
 }
 
-export type CollectionDraft = CollectionFields & { name: string }
+/** `space` is where the collection goes, which the server does not take yet. */
+export type CollectionDraft = CollectionFields & { name: string; space?: string }
 export type CollectionPatch = Partial<CollectionFields>
 
 const placementSchema = z.object({

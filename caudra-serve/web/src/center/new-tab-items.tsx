@@ -18,6 +18,7 @@ import { everyProject, machineLabel, newTerminalRefusal, nodeComputers, StoreCon
 import { START_DISPOSABLE_ITEM } from "@/computers/launches"
 import { useNewComputer, useOpenComputerTerminal, useStartDisposable } from "#web/computers/address"
 import { useWatchComputers } from "@/headless/use-computers"
+import { useInPicked } from "#web/spaces/page-scope"
 import { NEW_FILE_KINDS, NEW_FILE_TYPES, newFileName, type NewFileKind } from "@/workbench/new-file"
 
 export const NEW_FILE = "New file"
@@ -242,6 +243,8 @@ function useComputerItems(group: GroupId, opened: () => void, shown: boolean): N
   const online = useApp((state) => state.connection === "online")
   const newComputer = useNewComputer()
   const startDisposable = useStartDisposable()
+  const inPicked = useInPicked("computer")
+  const here = (names: readonly string[]) => names.filter((name) => inPicked(`${SELF_NODE}/${name}`))
   const openTerminal = useOpenComputerTerminal()
   if (!listed) return null
   return [
@@ -277,7 +280,7 @@ function useComputerItems(group: GroupId, opened: () => void, shown: boolean): N
       disabled: !online,
       note: null,
       empty: NO_RUNNING_DESKTOPS,
-      places: desktops.map((name) => ({
+      places: here(desktops).map((name) => ({
         key: name,
         label: name,
         node: SELF_NODE,
@@ -295,7 +298,7 @@ function useComputerItems(group: GroupId, opened: () => void, shown: boolean): N
       disabled: !online,
       note: null,
       empty: NO_RUNNING_COMPUTERS,
-      places: running.map((name) => ({
+      places: here(running).map((name) => ({
         key: name,
         label: name,
         node: SELF_NODE,

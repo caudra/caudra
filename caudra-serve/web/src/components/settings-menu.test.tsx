@@ -308,7 +308,7 @@ test("offline disables remote actions but preferences still apply locally", asyn
 
 test("the palette opens Devices, Nodes and Restart server only while the server answers, and sets the theme and effects", () => {
   const shell: Shell = { openPalette: mock(), newSession: mock(), openHelp: mock(), openDevices: mock(), openProviderAccounts: mock(), openNodes: mock(), openSettings: mock(), openIntegrations: mock(), openApps: mock(), openConnect: mock(), openPush: mock(), openMessaging: mock(), openBudget: mock(), openWebhooks: mock(), openInbox: mock(), openIssues: mock(), askRestart: mock() }
-  const actions = (online: boolean, webhooks = false, hosts = false) => settingsActions(shell, online, destinations(shell, { webhooks, hosts }, mock()), mock())
+  const actions = (online: boolean, webhooks = false, hosts = false) => settingsActions(shell, online, destinations(shell, { webhooks, hosts }, mock(), mock()), mock())
   const labels = (online: boolean, webhooks = false, hosts = false) => actions(online, webhooks, hosts).map((action) => action.label)
   const page = ["Theme: Light", "Theme: Dark", "Theme: System", "Effects: Auto", "Effects: Full", "Effects: Reduced"]
   const run = (label: string) => actions(false).find((action) => action.label === label)!.run()

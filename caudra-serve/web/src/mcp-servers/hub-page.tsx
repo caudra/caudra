@@ -12,6 +12,7 @@ import { ManageNodes, ResourceActions, useNodeLabel } from "#web/hub-provider-ac
 import type { HubRow } from "#web/hub-provider-accounts/manage-nodes"
 import { AddServer, asksSignIn, asksSignInOnMachine, LOADING_MCP, McpNotices, ServerCard, ServerList, useServerEditor, type CardActions } from "#web/mcp-servers/server-list"
 import { McpSignInDialog } from "#web/mcp-servers/sign-in-dialog"
+import { ItemAccess } from "#web/spaces/item-access"
 import { useFleetMcp, useMcpSignIn, useNodeMcp, type McpSignIn, type NodeMcp } from "@/headless/use-mcp-servers"
 import { NEVER_LENT, usedBy } from "@/hub-provider-accounts/text"
 import { SELF_NODE } from "@/lib/node"
@@ -146,6 +147,7 @@ function HubServerCard({ server, lent, mcp, signIn, label, onChanged, ...actions
       testId="hub-mcp-server"
     >
       {lending.details}
+      <ItemAccess part="mcp_server" item={server.name} />
     </ServerCard>
   )
 }

@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react"
 import { useShallow } from "zustand/react/shallow"
 
+import { usePageSpace } from "#web/spaces/space-pages"
 import type { ItemKind } from "@/inbox/api"
 import { GENERAL, type SpaceId, type SpaceItem } from "@/spaces/api"
 import { divided } from "@/spaces/model"
@@ -38,10 +39,11 @@ export function useMailRequest() {
   return useApp(state => state.mailRequest)
 }
 
-/** Reads the topics, groups and places in a text after the names of their spaces. */
+/** Reads the topics, groups and places in a text after the names of their spaces, without the one whose page shows them. */
 export function useReadNames(): (text: string) => string {
   const spaces = useApp(state => state.spaces)
-  return text => readNames(spaces, text)
+  const here = usePageSpace()
+  return text => readNames(spaces, here ? text.replaceAll(`${here.id}/`, "") : text)
 }
 
 /** The space each participant works in, as far as this page knows now: its agent's, else its session's. Null while

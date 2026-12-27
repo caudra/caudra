@@ -17,6 +17,7 @@ import { BulkDialog } from "#web/library/bulk-dialog"
 import { ImportWizard } from "#web/library/import-wizard"
 import { EntryEditor } from "#web/library/node-library-page"
 import { UploadWizard } from "#web/library/upload-wizard"
+import { ItemAccess } from "#web/spaces/item-access"
 import { useHubLibrary, type HubLibrary } from "@/headless/use-hub-library"
 import { useLibraryBulk, type LibraryBulk } from "@/headless/use-library-bulk"
 import { hubSource, type EditorSource } from "@/headless/use-library-editor"
@@ -143,6 +144,7 @@ function EntryRow({ library, bulk, kind, entry, label, onEdit, onDelete }: { lib
           )}
         </div>
         <Holders entry={entry} label={label} />
+        {entry.kind !== "command" && <ItemAccess part={entry.kind} item={entry.name} />}
         {entry.holders.filter((holder) => holder.error).map((holder) => (
           <p key={holder.holder} className="text-xs text-destructive" data-testid="hub-library-holder-error">{holderText(label(holder.holder), holder)}</p>
         ))}

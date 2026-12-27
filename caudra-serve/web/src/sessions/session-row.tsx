@@ -68,7 +68,11 @@ import {
   useSubagents,
 } from "#web/status/session-status"
 import { SpaceLine } from "#web/spaces/space-line"
+import { GENERAL } from "@/spaces/api"
 import { pickedHome, sessionPlace } from "@/spaces/place"
+import { sessionSpace } from "@/spaces/scope"
+import { usePageShown } from "#web/spaces/space-pages"
+import { placeText } from "#web/spaces/switch"
 import { machineReachable, projectsOf, useApp, type AppState } from "@/store"
 
 const SessionMenu = lazy(() => import("#web/sessions/session-actions"))
@@ -118,7 +122,7 @@ const UNDER_ACTIONS =
   "min-w-8 text-right group-hover/menu-item:invisible group-has-[:focus-visible]/menu-item:invisible group-has-[[aria-expanded=true]]/menu-item:invisible"
 /** Over the end of the row's title line, opaque so the title never shows through. */
 const OVER_ROW =
-  "absolute top-0.5 right-1 size-7 bg-sidebar-accent text-sidebar-accent-foreground opacity-0 hover:bg-[color-mix(in_oklch,var(--sidebar-accent),var(--sidebar-foreground)_8%)] aria-expanded:bg-[color-mix(in_oklch,var(--sidebar-accent),var(--sidebar-foreground)_8%)] dark:hover:bg-[color-mix(in_oklch,var(--sidebar-accent),var(--sidebar-foreground)_8%)] group-hover/menu-item:opacity-100 group-has-[:focus-visible]/menu-item:opacity-100 aria-expanded:opacity-100"
+  "absolute top-0 right-1 size-7 bg-sidebar-accent text-sidebar-accent-foreground opacity-0 hover:bg-[color-mix(in_oklch,var(--sidebar-accent),var(--sidebar-foreground)_8%)] aria-expanded:bg-[color-mix(in_oklch,var(--sidebar-accent),var(--sidebar-foreground)_8%)] dark:hover:bg-[color-mix(in_oklch,var(--sidebar-accent),var(--sidebar-foreground)_8%)] group-hover/menu-item:opacity-100 group-has-[:focus-visible]/menu-item:opacity-100 aria-expanded:opacity-100"
 
 /** Opens `session` in a tab of its own on a middle click, where a click opens it in the focused one. */
 export function middleClickOpens(open: (session: ListedSession, where: "tab") => void, session: ListedSession) {
@@ -278,10 +282,13 @@ export function useSessionLabel(session: ListedSession): string {
   return sessionLabel(session, openTitle)
 }
 
-export const SessionRow = memo(function SessionRow({ session }: { session: ListedSession }) {
+/** `compact` takes one line and ends with the space of the session, for the lists over every space. */
+export const SessionRow = memo(function SessionRow({ session, compact = false }: { session: ListedSession; compact?: boolean }) {
+  const home = useApp((state) => (compact ? placeText(state.spaces, sessionSpace(state, session) ?? GENERAL) : null))
   const updated = useClock((now) => session.updatedAt && age(session.updatedAt, now))
   const open = useApp((state) => state.open)
   const active = useApp((state) => state.activeSessionId === session.id)
+  const covered = usePageShown()
   const held = useApp((state) => !state.statusLive && Object.hasOwn(state.held, session.id))
   const pill = useApp((state) => sessionAttention(state, session.id))
   const stopping = useApp(
@@ -334,8 +341,8 @@ export const SessionRow = memo(function SessionRow({ session }: { session: Liste
   const content = (
     <SidebarMenuButton
       ref={button}
-      size="lg"
-      isActive={active}
+      size={compact ? "sm" : "lg"}
+      isActive={active && !covered}
       draggable={!touch && !renaming}
       onDragStart={(event) => {
         dismissCard()
@@ -370,7 +377,7 @@ export const SessionRow = memo(function SessionRow({ session }: { session: Liste
       data-held={held}
       data-attention={pill ?? undefined}
       data-selected={selection?.selected.has(session.id) || undefined}
-      className="relative h-auto min-w-0 flex-1 scroll-mt-8 py-1.5 pointer-coarse:scroll-mt-14 data-selected:bg-sidebar-accent data-selected:ring-1 data-selected:ring-sidebar-ring"
+      className={cn("relative min-w-0 flex-1 data-selected:bg-sidebar-accent data-selected:ring-1 data-selected:ring-sidebar-ring", compact ? "h-7 text-sm pointer-coarse:h-11" : "h-auto scroll-mt-30 py-1.5 pointer-coarse:scroll-mt-14")}
     >
       <span className="flex min-w-0 flex-1 flex-col gap-0.5">
         <span className="flex min-w-0 items-center gap-2">
@@ -378,7 +385,13 @@ export const SessionRow = memo(function SessionRow({ session }: { session: Liste
           <span className={cn("min-w-0 flex-1 truncate", (needsUser(pill) || pill === "unseen") && "font-medium")}>
             {title}
           </span>
-          {word && (
+          {compact && (
+            <span className={cn("max-w-2/5 shrink-0 truncate text-xs font-normal text-muted-foreground", !touch && UNDER_ACTIONS)} data-testid="session-space" title={home ?? undefined}>
+              {home}
+              {word && <span className="sr-only">{home && ", "}{word}</span>}
+            </span>
+          )}
+          {word && !compact && (
             <span
               className={cn(
                 "shrink-0 text-xs font-normal tabular-nums",
@@ -391,13 +404,13 @@ export const SessionRow = memo(function SessionRow({ session }: { session: Liste
             </span>
           )}
         </span>
-        <span className="flex min-w-0 items-center gap-2 pl-6 text-xs font-normal text-muted-foreground empty:hidden [&_svg]:size-3!">
+        {!compact && <span className="flex min-w-0 items-center gap-2 pl-6 text-xs font-normal text-muted-foreground empty:hidden [&_svg]:size-3!">
           {(space !== null || place !== scope) && <SpaceLine space={space} rest={place} data-testid="session-place" />}
           <SessionHolder id={session.id} node={nodeOf(session)} quiet />
           <RowCount icon={BotIcon} count={subagents} words={subagentsLabel} testId="subagent-count" />
           <RowCount icon={SquareTerminalIcon} count={shells ?? 0} words={shellsLabel} testId="shell-count" />
-        </span>
-        {plan && (
+        </span>}
+        {plan && !compact && (
           <span className="flex min-w-0 pl-6 text-xs font-normal text-muted-foreground">
             <PlanDots line={plan} hover={!touch} onEnter={dismissCard} />
           </span>

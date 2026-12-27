@@ -1,8 +1,8 @@
 import type { EnvSource, Forwarding, HubUse, LentKind, LentStatus, PassRow } from "@/env/api"
 
-export const ENV_TITLE = "Env & secrets"
+export const ENV_TITLE = "Variables"
 export const NODE_ENV_DETAIL = "The variables and secrets this node's shell commands get. Values stay on the node. Secrets never show here, and a variable shows only when you reveal it."
-export const HUB_ENV_DETAIL = "This hub's own variables and secrets, and the entries it lends to nodes. A node keeps a lent value in memory only."
+export const HUB_ENV_DETAIL = "This hub's own variables, which reach every space, and the entries it lends to nodes. A node keeps a lent value in memory only."
 export const LOADING_ENV = "Loading variables…"
 export const ENV_UNSUPPORTED = "This node runs a Caudra too old to manage its variables from here."
 export const STALE_ENV = "The variables changed since this page read them, so nothing was saved. The page shows them as they are now. Make the change again."

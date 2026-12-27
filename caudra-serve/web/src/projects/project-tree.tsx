@@ -58,7 +58,10 @@ import { Note } from "#web/sessions/session-list"
 import { useOpenInTab } from "#web/workbench/open"
 import { worktreeRefOf } from "#web/workbench/use-worktree"
 import { maxStickyRows } from "#web/workbench/sticky-rows"
-import type { SpaceId } from "@/spaces/api"
+import { useHeld, useItemMenu } from "#web/spaces/page-scope"
+import { useSwitchSpace } from "#web/spaces/switch"
+import { projectInPickedSpace } from "@/spaces/scope"
+import { countText, spaceLabel } from "@/spaces/text"
 import {
   ADDING,
   machineOf,
@@ -84,6 +87,7 @@ export const NEW_CHAT = "New session"
 export const REMOVE = "Remove"
 export const OPEN_BOARD = "Open board"
 const LISTING_PROJECTS = "Listing projects…"
+const IN_OTHER_SPACES = "more in other spaces"
 const BRANCH_NAME = "Branch, or empty for a new name"
 const CANCEL = "Cancel"
 const DISMISS = "Dismiss"
@@ -115,16 +119,15 @@ function usePicked(row: SessionGroup): boolean {
   return useProjectRow((state) => state.group !== null && scopeKey(state.group) === scopeKey(row))
 }
 
-/** Picks a project or worktree row, else a space, else every project. */
-export function usePick(): (group: SessionGroup | null, space?: SpaceId | null) => void {
+/** Picks a project or worktree row, or every project, and leaves the picked space as it is. */
+export function usePick(): (group: SessionGroup | null) => void {
   const store = useContext(StoreContext)!
   const picked = useContext(ScopePickedContext)
   const follow = useFollowLayout()
-  return (group, space = null) => {
+  return (group) => {
     const state = store.getState()
-    if (scopeKey(state.group) !== scopeKey(group) || state.space !== space) {
-      if (space === null) state.pickProject(group)
-      else state.pickSpace(space)
+    if (scopeKey(state.group) !== scopeKey(group)) {
+      state.pickProject(group)
       follow()
     }
     picked()
@@ -443,6 +446,10 @@ function ProjectRow({ project, reachable, duplicate }: { project: Project; reach
   const expanded = foldable && !folded
   const other = checkoutPicked ? whole : checkout
   const newChat = () => void chatIn(whole)
+  const { view, space, itemOf } = useHeld("sidebar")
+  const inSpaces = useItemMenu("sidebar")
+  const home = itemOf("project", project.id)?.home
+  const elsewhere = view !== null && home !== undefined && home !== space?.id ? spaceLabel(view, home) : undefined
   const actions: RowAction[] = [
     ...(project.worktrees === null
       ? []
@@ -452,6 +459,7 @@ function ProjectRow({ project, reachable, duplicate }: { project: Project; reach
       : []),
     ...(main ? [{ label: OPEN_BOARD, icon: KanbanIcon, disabled: !reachable, onSelect: () => openBoard(main) }] : []),
     { label: COPY_PATH, icon: CopyIcon, onSelect: () => copy(project.root, PATH) },
+    ...inSpaces.actions("project", project.id),
     ...destinations.map((destination) => ({
       label: publishLabel(destination, destinations),
       icon: UploadIcon,
@@ -499,6 +507,7 @@ function ProjectRow({ project, reachable, duplicate }: { project: Project; reach
               <span className="sr-only"> {WORKTREES}</span>
             </span>
           )}
+          {elsewhere && <span className="ml-auto shrink-0 text-xs font-normal text-muted-foreground" data-testid="project-space">{elsewhere}</span>}
           <ActivityMark activity={activity} />
         </SidebarMenuButton>
         <RowButton label={`${NEW_CHAT} in ${project.name}`} testId="project-new-chat" disabled={!reachable} onClick={newChat}>
@@ -528,6 +537,7 @@ function ProjectRow({ project, reachable, duplicate }: { project: Project; reach
         </SidebarMenuSub>
       )}
       <Refusal row={refusalRow(project.id, nodeOf(project))} at={{ node: nodeOf(project), root: project.root }} />
+      {inSpaces.dialogs}
       {publishable && publishing && <PublishForm tree={publishable} destination={publishing} close={() => setPublishing(null)} />}
     </SidebarMenuItem>
   )
@@ -566,10 +576,12 @@ function machineHeading(state: AppState, node: NodeId, alone: boolean): string {
  * cannot reach keeps what it listed, read-only. */
 function MachineProjects({ node, alone, all }: { node: NodeId; alone: boolean; all: boolean }) {
   const heading = useApp((state) => machineHeading(state, node, alone))
-  const projects = useApp((state) => projectsOf(state, node))
+  const projects = useApp(useShallow((state) => projectsOf(state, node)?.filter((project) => projectInPickedSpace(state, project)) ?? null))
+  const others = useApp((state) => (projectsOf(state, node)?.length ?? 0) - (projects?.length ?? 0))
+  const switchTo = useSwitchSpace()
   const projectsError = useApp((state) => (node === SELF_NODE ? state.projectsError : null))
   const reachable = useApp((state) => machineReachable(state, node))
-  const allPicked = useApp((state) => state.group === null && state.space === null)
+  const allPicked = useApp((state) => state.group === null)
   const pick = usePick()
   const picked = useContext(ScopePickedContext)
   const [adding, setAdding] = useState(false)
@@ -634,6 +646,9 @@ function MachineProjects({ node, alone, all }: { node: NodeId; alone: boolean; a
               <ProjectRow key={project.id} project={project} reachable={reachable} duplicate={projects.some(other => other !== project && other.name === project.name)} />
             ))}
           </SidebarMenu>
+        )}
+        {projects !== null && others > 0 && (
+          <SidebarMenuButton size="sm" className="text-muted-foreground pointer-coarse:h-10" onClick={() => switchTo(null)} data-testid="projects-elsewhere">{`${countText(others)} ${IN_OTHER_SPACES}`}</SidebarMenuButton>
         )}
       </SidebarGroupContent>
     </SidebarGroup>

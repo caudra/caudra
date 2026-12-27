@@ -1,19 +1,18 @@
 import { useState, type SubmitEvent } from "react"
-import { ArchiveIcon, HashIcon, MailIcon, NetworkIcon, RadioIcon } from "lucide-react"
+import { ArchiveIcon, ArchiveRestoreIcon, HashIcon, MailIcon, NetworkIcon, PencilIcon, RadioIcon } from "lucide-react"
 
-import { splitName } from "@/spaces/names"
-import { spaceBefore } from "@/spaces/text"
-import { useApp } from "@/store"
+import { GENERAL } from "@/spaces/api"
+import { scopedName, splitName } from "@/spaces/names"
 import type { Snapshot, Topic } from "@/store/messaging"
+import { RowMenu, type RowAction } from "#web/components/surfaces/list-card"
 import { Button } from "#web/components/ui/button"
 import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "#web/components/ui/dialog"
 import { Input } from "#web/components/ui/input"
 import { Textarea } from "#web/components/ui/textarea"
-import { SpaceLine } from "#web/spaces/space-line"
+import { ItemPlace, useHeld, useItemMenu, useNewHome } from "#web/spaces/page-scope"
 import { matchingGroups, matchingPatterns, MembershipEditor, namesOf, placeOf, reaches, recipients, SELECT, validTopic, type Selection } from "./memberships"
 import { useMailRequest, useReadNames, type MessagingProps } from "./model"
 import { Directory, Recent, ROW, stateOf } from "./participants"
-import { SpaceNote, TOPIC_SPACE } from "./space-field"
 
 function category(topic: Topic) {
   return topic.archived ? "Archived" : topic.revision ? "Managed" : "Observed"
@@ -52,7 +51,10 @@ export function TopicEditor(props: MessagingProps & { close: () => void; edit?: 
   const request = useMailRequest()
   const read = useReadNames()
   const original = edit?.original
-  const [name, setName] = useState(original?.name ?? "")
+  const home = useNewHome()
+  const [typed, setName] = useState("")
+  const bare = typed.trim()
+  const name = original?.name ?? (bare && scopedName(home.into, bare))
   const [description, setDescription] = useState(original?.description ?? "")
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState("")
@@ -61,7 +63,7 @@ export function TopicEditor(props: MessagingProps & { close: () => void; edit?: 
   const action = edit?.toggle ? (archived ? "Archive topic" : "Restore topic") : original?.revision ? "Save description" : current ? "Adopt topic" : "Create topic"
   const issue = original && original.revision !== current?.revision ? "This topic changed. Close and review its latest settings."
     : !original && current && (current.revision || current.name !== name) ? "This name is already taken. Edit the existing topic instead."
-    : name && !validTopic(name) ? "Use 1 to 8 lowercase segments separated by dots. Each must start with a letter or digit. Wildcards are only for subscriptions." : ""
+    : name && !validTopic(name) ? "A topic is lowercase words with dots between them, such as ci.failures." : ""
 
   async function submit(event: SubmitEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -69,7 +71,7 @@ export function TopicEditor(props: MessagingProps & { close: () => void; edit?: 
     setBusy(true)
     setError("")
     try {
-      await request("/api/messaging/topics", { name, description: description.trim(), archived, revision: original?.revision ?? 0 })
+      await request("/api/messaging/topics", { name: bare || name, ...(!original && { space: home.into }), description: description.trim(), archived, revision: original?.revision ?? 0 })
       refresh()
       close()
       go({ view: "topics", topic: name, status: undefined })
@@ -84,15 +86,15 @@ export function TopicEditor(props: MessagingProps & { close: () => void; edit?: 
   return <Dialog open onOpenChange={open => { if (!open && !busy) close() }}>
     <DialogContent className="sm:max-w-lg" showCloseButton={!busy}>
       <DialogHeader>
-        <DialogTitle>{!edit ? "New topic" : edit.toggle ? action : original?.revision ? "Edit topic" : "Adopt topic"}</DialogTitle>
-        <DialogDescription>{edit?.toggle ? read(name) : "Topic names are permanent. Managing a topic does not change who subscribes."}</DialogDescription>
+        <DialogTitle>{!edit ? home.title("New topic") : edit.toggle ? action : original?.revision ? "Edit topic" : "Adopt topic"}</DialogTitle>
+        <DialogDescription>{edit?.toggle ? read(name) : original ? "The name cannot change." : "Agents post to a topic. Agents that listen to it get each post. Its name cannot change later."}</DialogDescription>
       </DialogHeader>
       <DialogBody>
         {edit?.toggle && (archived ? <ArchivePreview {...props} topic={edit.original} /> : <p>Restoring this topic allows new posts and replies. The hub won’t replay old messages.</p>)}
         <form id="topic-editor" className="space-y-3" onSubmit={submit}>
           {!edit?.toggle && <>
-            <label className="grid gap-1">Topic name<Input required value={original ? read(name) : name} onChange={event => setName(event.target.value)} readOnly={!!original} disabled={busy} placeholder="ci.failures" maxLength={128} /></label>
-            {!original && <SpaceNote text={TOPIC_SPACE} testId="topic-space" />}
+            {!original && home.field}
+            <label className="grid gap-1">Topic name<Input required value={original ? read(name) : typed} onChange={event => setName(event.target.value)} readOnly={!!original} disabled={busy} placeholder="ci.failures" maxLength={128} autoCapitalize="none" spellCheck={false} data-testid="topic-name" /></label>
             <label className="grid gap-1">Description<Textarea value={description} onChange={event => setDescription(event.target.value)} disabled={busy} /></label>
           </>}
         </form>
@@ -100,7 +102,7 @@ export function TopicEditor(props: MessagingProps & { close: () => void; edit?: 
       {(issue || error) && <p role="alert" className="text-sm wrap-anywhere text-destructive">{issue || error}</p>}
       <DialogFooter>
         <Button type="button" variant="outline" disabled={busy} onClick={close}>Cancel</Button>
-        <Button form="topic-editor" type="submit" variant={edit?.toggle && archived ? "destructive" : "default"} disabled={busy || !name || !!issue}>{busy ? "Saving…" : action}</Button>
+        <Button form="topic-editor" type="submit" variant={edit?.toggle && archived ? "destructive" : "default"} disabled={busy || !name || !!issue} data-testid="topic-save">{busy ? "Saving…" : action}</Button>
       </DialogFooter>
     </DialogContent>
   </Dialog>
@@ -150,6 +152,7 @@ function TopicDetail({ topic, edit, membership, ...props }: MessagingProps & { t
   const { data, go, compose } = props
   const read = useReadNames()
   const groups = matchingGroups(data.groups, topic.name)
+  const away = useHeld().sharedIn("topic", topic.name)
   return <>
     <header className="space-y-1">
       <h2 className="text-base font-semibold">{read(topic.name)}</h2>
@@ -160,8 +163,8 @@ function TopicDetail({ topic, edit, membership, ...props }: MessagingProps & { t
     <div className="flex flex-wrap gap-2">
       <Button size="sm" disabled={topic.archived} onClick={() => compose("topic", topic.name)}><MailIcon /> Compose</Button>
       <Button size="sm" variant="outline" onClick={() => go({ view: "map", topic: topic.name })}><NetworkIcon /> Map</Button>
-      <Button size="sm" variant="outline" onClick={() => edit({ original: topic, toggle: false })}>{topic.revision ? "Edit description" : "Adopt"}</Button>
-      <Button size="sm" variant="outline" onClick={() => edit({ original: topic, toggle: true })}><ArchiveIcon /> {topic.archived ? "Restore" : "Archive"}</Button>
+      {!away && <Button size="sm" variant="outline" onClick={() => edit({ original: topic, toggle: false })}>{topic.revision ? "Edit description" : "Adopt"}</Button>}
+      {!away && <Button size="sm" variant="outline" onClick={() => edit({ original: topic, toggle: true })}><ArchiveIcon /> {topic.archived ? "Restore" : "Archive"}</Button>}
     </div>
     <Subscribers {...props} topic={topic} edit={membership} />
     {!!groups.length && <section className="space-y-2 border-t pt-3">
@@ -177,13 +180,22 @@ function TopicDetail({ topic, edit, membership, ...props }: MessagingProps & { t
 
 export function Topics(props: MessagingProps) {
   const { data, search, go, compose, newTopic } = props
-  const spaces = useApp(state => state.spaces)
+  const held = useHeld()
+  const inSpaces = useItemMenu()
   const read = useReadNames()
   const [query, setQuery] = useState("")
   const [edit, setEdit] = useState<CatalogEdit>()
   const [selection, setSelection] = useState<Selection>()
   const selected = data.topics.find(t => namesOf(t).some(name => name === search.topic))
   const shown = data.topics.filter(t => (!search.status || category(t).toLowerCase() === search.status) && `${read(t.name)} ${t.description}`.toLowerCase().includes(query.trim().toLowerCase()))
+  const actionsOf = (topic: Topic): RowAction[] => {
+    if (held.sharedIn("topic", topic.name)) return inSpaces.actions("topic", topic.name)
+    return [
+      { label: "Edit description…", icon: PencilIcon, movesFocus: true, onSelect: () => setEdit({ original: topic, toggle: false }), testId: "topic-edit" },
+      ...inSpaces.actions("topic", topic.name),
+      { label: topic.archived ? "Restore…" : "Archive…", icon: topic.archived ? ArchiveRestoreIcon : ArchiveIcon, movesFocus: true, onSelect: () => setEdit({ original: topic, toggle: true }), testId: "topic-archive" },
+    ]
+  }
   return <>
     <Directory selected={search.topic} back={() => go({ topic: undefined })} detail={selected ?
       <TopicDetail key={selected.name} {...props} topic={selected} edit={setEdit} membership={setSelection} /> : <p role="status">This topic is no longer in the catalog or retained history.</p>}>
@@ -197,19 +209,21 @@ export function Topics(props: MessagingProps) {
       {search.node && <p className="text-xs text-muted-foreground">Topics belong to the hub. The machine filter applies to subscribers.</p>}
       <div className="divide-y rounded-xl border">
         {shown.map(topic => {
-          const { space, name } = splitName(topic.name)
-          return <button key={topic.name} aria-current={topic === selected} className={ROW} onClick={() => go({ topic: topic.name })}>
+          const { name } = splitName(topic.name)
+          return <div key={topic.name} className="flex items-center pr-2" data-testid="topic-row" data-topic={name}><button aria-current={topic === selected} className={ROW} onClick={() => go({ topic: topic.name })}>
             <HashIcon className="size-4 shrink-0 text-muted-foreground" />
-            <span className="grid min-w-0 flex-1"><SpaceLine space={spaceBefore(spaces, space)} rest={name} className="font-medium" />
+            <span className="grid min-w-0 flex-1"><span className="truncate font-medium">{name}</span>
               <span className="truncate text-xs text-muted-foreground">{category(topic)}{topic.description && ` · ${topic.description}`}</span>
             </span>
+            <span className="flex shrink-0 max-sm:hidden"><ItemPlace kind="topic" id={topic.name} /></span>
             <span className="shrink-0 text-right text-xs text-muted-foreground">{topic.count} messages{topic.latest_ms !== null && <span className="block">{new Date(topic.latest_ms).toLocaleDateString()}</span>}</span>
-          </button>
+          </button><RowMenu label={`Actions for ${name}`} actions={actionsOf(topic)} testId="topic-menu" /></div>
         })}
         {!shown.length && <div className="space-y-2 p-4 text-center text-muted-foreground"><p>{data.topics.length ? "No matching topics." : "No topics yet."}</p><Button variant="outline" onClick={newTopic}>New topic</Button></div>}
       </div>
-      <Button variant="ghost" onClick={() => compose("broadcast")}><RadioIcon /> Compose a broadcast</Button>
+      {(held.space === null || held.space.id === GENERAL) && <Button variant="ghost" onClick={() => compose("broadcast")}><RadioIcon /> Compose a broadcast</Button>}
     </Directory>
+    {inSpaces.dialogs}
     {selection && <MembershipEditor {...props} selection={selection} close={() => setSelection(undefined)} />}
     {edit && <TopicEditor {...props} edit={edit} close={() => setEdit(undefined)} />}
   </>

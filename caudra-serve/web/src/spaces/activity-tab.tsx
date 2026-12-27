@@ -262,11 +262,11 @@ function Changes({ space, go }: { space: SpaceView; go: Go }) {
   )
 }
 
-/** What the sessions of the space did and who changed it. While no space or limit is in use, only the latter. */
+/** What the sessions of the space did and who changed it. */
 export function ActivityTab({ view, space, go }: { view: SpacesView; space: SpaceView; go: Go }) {
   return (
     <div className="flex flex-col gap-4">
-      {view.used && <Usage view={view} space={space} />}
+      <Usage view={view} space={space} />
       <Changes space={space} go={go} />
     </div>
   )

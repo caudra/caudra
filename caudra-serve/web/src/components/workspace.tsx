@@ -1,5 +1,6 @@
 import { lazy, Suspense, useContext, useEffect, useEffectEvent, useRef, useState, type ComponentProps, type RefObject } from "react"
 import { AppWindowIcon, BookOpenIcon, FileIcon, GitBranchIcon, LayersIcon, ListTreeIcon, XIcon } from "lucide-react"
+import { Outlet } from "@tanstack/react-router"
 import { usePanelRef } from "react-resizable-panels"
 import { toast } from "sonner"
 
@@ -19,7 +20,7 @@ import { isEdgeSwipe, type Point } from "#web/lib/edge-swipe"
 import { draggedWidths, PANEL_IDS, readLayout, saveLayout, SIDEBAR_RAIL_PX, type PanelSelection } from "#web/lib/layout"
 import { undoToast } from "#web/lib/toast"
 import { useArtifactAutoOpen } from "#web/media/auto-open"
-import { useFleetShown, usePanel } from "#web/router"
+import { useCloseFleetDocs, useFleetDocs, useFleetShown, usePanel, useSpacePageShown } from "#web/router"
 import { StoreContext, useApp } from "@/store"
 import { useCaudraFilesView } from "#web/workbench/files-view-setting"
 import { fileLocation, pathBelow } from "@/workbench/model"
@@ -46,10 +47,20 @@ const PHONE_TAB_BAR = { Start: DrawerToggle, End: AppMenu }
 
 type TabFit = "full" | "labels" | "icons"
 
-function PhoneNavigation() {
+/** The chats, which stay as they are behind a page of a space. */
+function Center({ page, phone = false }: { page: boolean; phone?: boolean }) {
+  return (
+    <>
+      <div className={page ? "hidden" : "contents"}>{phone ? <CenterArea flat edges={PHONE_TAB_BAR} /> : <CenterArea />}</div>
+      {page && <Outlet />}
+    </>
+  )
+}
+
+function PhoneNavigation({ page }: { page: boolean }) {
   const { panel, setPanel } = usePanel()
   return <nav aria-label="Workspace" className="bottom-bar flex shrink-0 border-t bg-background">
-    {PHONE_PANELS.map((id) => <PanelTab key={id} id={id} phone current={panel === id} select={() => setPanel(id)} />)}
+    {PHONE_PANELS.map((id) => <PanelTab key={id} id={id} phone current={!page && panel === id} select={() => setPanel(id)} />)}
   </nav>
 }
 
@@ -136,12 +147,14 @@ function RightPanel({ phone = false, workbenchLoaded }: { phone?: boolean; workb
 
 /** The sidebar collapses to a rail of its buttons, and the right panel to nothing. Dragging the
  * sidebar's edge collapses and expands it too. */
-function DesktopWorkspace({ workbenchLoaded }: { workbenchLoaded: boolean }) {
+function DesktopWorkspace({ workbenchLoaded, page }: { workbenchLoaded: boolean; page: boolean }) {
   const { open, setOpen } = useSidebar()
   const { panel, setPanel, sessionId } = usePanel()
   const sidebar = usePanelRef()
   const right = usePanelRef()
-  const rightOpen = panel !== "chat"
+  const docs = useFleetDocs()
+  const closeDocs = useCloseFleetDocs()
+  const rightOpen = page ? docs : panel !== "chat"
   useEffect(() => {
     const saved = readLayout(localStorage, sessionId)
     if (open) sidebar.current?.resize(`${saved.sidebar}%`)
@@ -154,15 +167,15 @@ function DesktopWorkspace({ workbenchLoaded }: { workbenchLoaded: boolean }) {
     const railed = sidebar.current?.isCollapsed() ?? false
     saveLayout(localStorage, sessionId, draggedWidths(meta.requestedLayout ?? layout, railed))
     if (railed === open) setOpen(!railed)
-    if (layout.right === 0 && rightOpen) setPanel("chat")
+    if (layout.right === 0 && rightOpen) { if (page) closeDocs(); else setPanel("chat") }
   }}>
     <ResizablePanel id="sidebar" panelRef={sidebar} defaultSize="20%" minSize="180px" maxSize="35%" collapsible collapsedSize={SIDEBAR_RAIL_PX}>
       <AppSidebar collapsible="none" className="w-full" />
     </ResizablePanel>
     <ResizableHandle aria-label="Resize sidebar" />
-    <ResizablePanel id="chat" data-testid="chat-panel" minSize="300px" defaultSize="45%" className="flex min-h-0 flex-col"><main className="flex min-h-0 min-w-0 flex-1 flex-col"><CenterArea /></main></ResizablePanel>
+    <ResizablePanel id="chat" data-testid="chat-panel" minSize="300px" defaultSize={rightOpen ? "45%" : "80%"} className="flex min-h-0 flex-col"><main className="flex min-h-0 min-w-0 flex-1 flex-col"><Center page={page} /></main></ResizablePanel>
     <ResizableHandle aria-label="Resize right panel" disabled={!rightOpen} />
-    <ResizablePanel id="right" panelRef={right} defaultSize="35%" minSize="240px" maxSize="65%" collapsible inert={!rightOpen}><RightPanel workbenchLoaded={workbenchLoaded} /></ResizablePanel>
+    <ResizablePanel id="right" panelRef={right} defaultSize={rightOpen ? "35%" : "0%"} minSize="240px" maxSize="65%" collapsible inert={!rightOpen}><RightPanel workbenchLoaded={workbenchLoaded} /></ResizablePanel>
   </ResizablePanelGroup>
 }
 
@@ -244,15 +257,19 @@ export function Workspace() {
   useEffect(() => { saveLayout(localStorage, sessionId, { panel }) }, [sessionId, panel])
   useEffect(() => { if (sessionId !== null) setOpenMobile(false) }, [sessionId, setOpenMobile])
   const fleet = useFleetShown()
-  useSwipeBack(isMobile && !fleet, () => panel === "chat" ? setOpenMobile(true) : setPanel("chat"))
+  const page = useSpacePageShown()
+  const docs = useFleetDocs()
+  const pageOnly = page && !docs
+  const chat = page ? pageOnly : panel === "chat"
+  useSwipeBack(isMobile && !fleet, () => chat ? setOpenMobile(true) : setPanel("chat"))
   const { open } = useDocsNavigation()
   return <DocsLinks.Provider value={open}>
     {isMobile ? <>
       <AppSidebar />
-      <main className={panel === "chat" ? "flex min-h-0 flex-1 flex-col" : "hidden"}><CenterArea flat edges={PHONE_TAB_BAR} /></main>
-      <div className={panel !== "chat" ? "min-h-0 flex-1" : "hidden"}><RightPanel phone workbenchLoaded={workbenchVisited} /></div>
-      <PhoneNavigation />
-    </> : <div className="min-h-0 flex-1"><DesktopWorkspace workbenchLoaded={workbenchVisited} /></div>}
+      <main className={chat ? "flex min-h-0 flex-1 flex-col" : "hidden"}><Center page={page} phone /></main>
+      <div className={chat ? "hidden" : "min-h-0 flex-1"}><RightPanel phone workbenchLoaded={workbenchVisited} /></div>
+      <PhoneNavigation page={page} />
+    </> : <div className="min-h-0 flex-1"><DesktopWorkspace workbenchLoaded={workbenchVisited} page={page} /></div>}
     {(workbenchVisited || tabbed) && <Suspense fallback={null}>
       <WorkbenchHosts withCurrent={workbenchVisited} surfaces={{ panel: isWorkbenchPanel(panel), caudra: panel === "files" && caudraView, center: !isMobile || panel === "chat" }} />
     </Suspense>}

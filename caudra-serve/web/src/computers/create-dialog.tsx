@@ -7,6 +7,7 @@ import type { ComputerImage, CreateComputer, ImageArchive } from "@/computers/ap
 import { policyOf } from "@/computers/firewall"
 import { GIB_NUMBER, sizeValue } from "@/computers/size"
 import type { NodeId } from "@/lib/node"
+import type { SpaceId } from "@/spaces/api"
 import { isComputerRefusal, machineLabel, nodeComputers, useApp } from "@/store"
 import { ServerText } from "#web/components/server-text"
 import { Notice } from "#web/components/surfaces/notice"
@@ -149,13 +150,15 @@ export function MachineSelect({ machines, node, pick, disabled, testId }: { mach
 /** Creates a computer on `node` from a catalog image, an image archive on that machine, or any OCI reference, with
  * `before` above its fields. Leaves once the machine accepts the create, which goes on in the list, and stays on why the
  * machine refused it. */
-export function ImageForm({ node, name, setName, busy, setBusy, before, leave }: {
+export function ImageForm({ node, name, setName, busy, setBusy, before, into, leave }: {
   node: NodeId
   name: string
   setName: (name: string) => void
   busy: boolean
   setBusy: (busy: boolean) => void
   before: (busy: boolean) => ReactNode
+  /** The space it goes to, which the server does not take yet. */
+  into: SpaceId
   leave: () => void
 }) {
   const id = useId()
@@ -189,7 +192,8 @@ export function ImageForm({ node, name, setName, busy, setBusy, before, leave }:
   const submit = async (event: FormEvent) => {
     event.preventDefault()
     if (!ready) return
-    const request: CreateComputer = {
+    const request: CreateComputer & { space: SpaceId } = {
+      space: into,
       name: name.trim(),
       image: source,
       ...(network && { network: firewall ?? network }),

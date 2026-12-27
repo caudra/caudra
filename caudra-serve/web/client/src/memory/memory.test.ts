@@ -261,7 +261,7 @@ test("a search asks the owner's machine, scoped to one collection when named, an
 
 test("a project's own memory never shows its id, listed or not", () => {
   const local = collection("local:Y2F1ZHJh", { kind: "local", project: "caudra-0123456789abcdef" })
-  expect(collectionLabel(local.id, [local])).toBe("caudra (Local)")
+  expect(collectionLabel(local.id, [local])).toBe("caudra (Project notes)")
   expect(collectionLabel("local:Z29uZQ", [local])).toBe(PROJECT_MEMORY)
   expect(collectionLabel("work", [])).toBe("work")
   expect(deletedCollection("local:Z29uZQ")).toBe(`${PROJECT_MEMORY} (deleted)`)
@@ -271,7 +271,7 @@ test("two projects' own memories of one name are numbered in id order, never by 
   const second = collection("local:b", { kind: "local", project: "web-0123456789abcdef" })
   const first = collection("local:a", { kind: "local", project: "web-fedcba9876543210" })
   const listed = [second, first, collection("local:c", { kind: "local", project: "api-0123456789abcdef" })]
-  expect(listed.map((local) => collectionTitle(local, listed))).toEqual(["web (2) (Local)", "web (1) (Local)", "api (Local)"])
+  expect(listed.map((local) => collectionTitle(local, listed))).toEqual(["web (2) (Project notes)", "web (1) (Project notes)", "api (Project notes)"])
   expect(localName(second, listed)).toBe("web (2)")
 })
 

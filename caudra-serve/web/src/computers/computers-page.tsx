@@ -30,8 +30,9 @@ import { usePhoneLayout } from "#web/hooks/use-mobile"
 import topics from "#web/docs/topics.json"
 import { PageHeader } from "#web/fleet/layout"
 import { MachineMark } from "#web/nodes/machine-mark"
-import { computersSearch, COMPUTERS_PATH, FIREWALLS_TAB, TEMPLATES_TAB, useNewComputer, useOpenTemplate, type ComputersSearch } from "./address"
-import { ComputerCard, OFFLINE, OFFLINE_LISTED, OFFLINE_UNLISTED, type RowDrag, type RowSelection } from "./computer-card"
+import { PageFoot, useHeld } from "#web/spaces/page-scope"
+import { computersSearch, FIREWALLS_TAB, TEMPLATES_TAB, useNewComputer, useOpenTemplate, type ComputersSearch } from "./address"
+import { ComputerCard, computerItem, OFFLINE, OFFLINE_LISTED, OFFLINE_UNLISTED, type RowDrag, type RowSelection } from "./computer-card"
 import { ComputersBulkBar, MachineBar, selectionKeys, useMachineSelection, type ChosenComputer } from "./computer-selection"
 import { creatable, templatable } from "./creatable"
 import { NEW_COMPUTER } from "./create-dialog"
@@ -50,7 +51,7 @@ import { UpdateBanner, UpdateDialog, type UpdateRequest } from "./update-dialog"
 export { DESKTOP, OFFLINE, OFFLINE_LISTED, OFFLINE_UNLISTED } from "./computer-card"
 
 export const COMPUTERS_DETAIL = "Virtual machines on this server and the machines linked to it. Each has its own disk and terminals, and you and your agents share them."
-export const NO_COMPUTERS = "No computers yet. Each one is a Linux machine separate from its host."
+export const NO_COMPUTERS = "No computers here yet. Each one is a Linux machine separate from its host."
 const HOST_REQUIREMENTS = "To host computers, use Linux with KVM or the ARM64 build of Caudra on an Apple Silicon Mac with macOS 14 or later."
 export const NO_SERVICE = `This server does not run computers. ${HOST_REQUIREMENTS}`
 export const NO_MACHINE_SERVICE = `This machine does not run computers. ${HOST_REQUIREMENTS}`
@@ -75,6 +76,12 @@ function tasksOf(started: LaunchedTask[], listing: Computer[]): LaunchedTask[] {
     .filter((computer) => computer.lifecycle?.task && !started.some((task) => task.id === computer.id))
     .map((computer): LaunchedTask => ({ id: computer.id, name: computer.name, command: "", deadline: computer.lifecycle?.deadline_ms ?? null }))
   return [...started, ...listed]
+}
+
+/** Leaves the computers of a machine that the page lists: those of its space and those shared with it, or all. */
+function useComputersHere(): (node: NodeId, listing: Computer[] | null) => Computer[] | null {
+  const { pick } = useHeld()
+  return (node, listing) => listing && pick("computer", listing, ({ name }) => computerItem(node, name))
 }
 
 /** Whether a computer can be chosen for the actions on many: created, not running a task, and not held by a transfer. */
@@ -117,7 +124,9 @@ function ComputerList({ node, listing, failed = [], images, reachable, selection
 
 /** `node`'s computers, read while it is linked, and as last listed, offering nothing, while it is `offline`. */
 function MachineComputers({ node, offline, unavailable, selection, updating, update }: { node: NodeId; offline: boolean; unavailable: string; selection: ListSelection; updating: boolean; update: (request: UpdateRequest | null) => void }) {
-  const { listing, error, runtime, runtimeError, images } = useNodeComputers(node, !offline)
+  const here = useComputersHere()
+  const { listing: every, error, runtime, runtimeError, images } = useNodeComputers(node, !offline)
+  const listing = here(node, every)
   useWatchTemplates(node, !offline && listing?.some((computer) => kindOf(computer) !== "independent") === true)
   useNodeFirewalls(node, !offline && listing !== null && listing.length > 0)
   const refresh = useApp((state) => state.refreshComputers)
@@ -207,9 +216,10 @@ function MachineSection({ node, selection, updating, update, drop }: { node: Nod
  * dialogs those actions open. */
 function ComputersTab({ machines, grouped }: { machines: NodeId[]; grouped: boolean }) {
   const phone = usePhoneLayout()
-  const shown = useApp(useShallow((state) => machines.flatMap((node) => nodeOffline(state, node) ? [] : sectionOf(node, nodeComputers(state, node).listing))))
+  const here = useComputersHere()
+  const shown = useApp(useShallow((state) => machines.flatMap((node) => nodeOffline(state, node) ? [] : sectionOf(node, here(node, nodeComputers(state, node).listing)))))
   const selection = useMachineSelection(shown)
-  const listings = useApp(useShallow((state) => machines.map((node) => nodeComputers(state, node).listing)))
+  const listings = useApp(useShallow((state) => machines.map((node) => nodeComputers(state, node).listing))).map((listing, index) => here(machines[index]!, listing))
   const labels = useApp(useShallow((state) => machines.map((node) => machineLabel(state, node))))
   const chosen: ChosenComputer[] = machines.flatMap((node, index) => (listings[index] ?? [])
     .filter((computer) => selection.selection.keys.has(chosenKey({ node, id: computer.id })))
@@ -284,7 +294,8 @@ export function ComputersPage() {
   const search = useRouterState({ select: (state) => computersSearch(state.location.search) })
   const templates = search.tab === TEMPLATES_TAB
   const firewalls = search.tab === FIREWALLS_TAB
-  const show = (next: ComputersSearch) => void router.navigate({ to: COMPUTERS_PATH, search: next, replace: true })
+  const { space } = useHeld()
+  const show = (next: ComputersSearch) => void router.navigate({ to: ".", search: next, replace: true })
   const showCreate = (open: boolean) => show({ ...(templates && { tab: TEMPLATES_TAB }), ...(open && { create: true }) })
   const showDisposable = (open: boolean) => show(open ? { disposable: true } : {})
   const grouped = machines.length > 1
@@ -317,7 +328,7 @@ export function ComputersPage() {
           </>
         }
       />
-      {(grouped || serverRuns) && (
+      {(grouped || serverRuns) && space === null && (
         <Tabs value={search.tab ?? "computers"} onValueChange={(value) => show(computersSearch({ tab: value }))}>
           <TabsList variant="line" className="h-10 pointer-coarse:h-11">
             {TABS.map(([value, label]) => <TabsTrigger key={value} value={value} className="pointer-coarse:min-h-11" data-testid={`computers-tab-${value}`}>{label}</TabsTrigger>)}
@@ -331,6 +342,7 @@ export function ComputersPage() {
       ) : (
         <ComputersTab machines={grouped ? machines : [SELF_NODE]} grouped={grouped} />
       )}
+      <PageFoot kinds={["computer"]} />
       {search.create && !search.tab && creatableNow.length > 0 && <CreateComputerDialog machines={creatableNow} on={search.node} close={() => showCreate(false)} />}
       {search.disposable && !search.tab && creatableNow.length > 0 && <StartDisposableSheet machines={creatableNow} close={() => showDisposable(false)} />}
       {transferShown && <TransferDialog />}

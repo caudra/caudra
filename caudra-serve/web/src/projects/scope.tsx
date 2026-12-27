@@ -12,12 +12,6 @@ import { MachineMark } from "#web/nodes/machine-mark"
 import { groupProject, placeLabel, PLACE_SEPARATOR, projectGroup, worktreeGroup, worktreeName, type Project, type Worktree } from "@/projects/api"
 import { ALL_PROJECTS } from "#web/projects/project-tree"
 import { usePanel } from "#web/router"
-import { ActivityMark, activityLabel } from "#web/sessions/activity-mark"
-import { activity, type Activity } from "@/sessions/organization"
-import { Glyph } from "#web/sessions/session-row"
-import { NOT_LISTED, useActiveOutside } from "@/sessions/use-organized"
-import { pickedName } from "@/spaces/place"
-import { inPickedSpace } from "@/spaces/scope"
 import { everyProject, machineReachable, nodeLabel, projectsOf, useApp } from "@/store"
 import { useOpenInTab } from "#web/workbench/open"
 import { worktreeRefOf } from "#web/workbench/use-worktree"
@@ -59,14 +53,6 @@ function GraphChoices({ project, open }: { project: Project | null | undefined; 
   )
 }
 
-function useElsewhere(): Activity {
-  const listed = useApp((state) => state.listed) ?? NOT_LISTED
-  const outside = useActiveOutside(listed)
-  return useApp(
-    useShallow((state) => activity(state, outside.filter((session) => state.group !== null || !inPickedSpace(state, session)).map((session) => session.id)))
-  )
-}
-
 export function Scope({ rail, switcher, projectsId, browsing, toggle }: {
   rail: boolean
   switcher: Ref<HTMLButtonElement>
@@ -86,11 +72,8 @@ export function Scope({ rail, switcher, projectsId, browsing, toggle }: {
   const projectWide = project && projectGroup(project).sessions === group?.sessions && trees.length > 1
   const tree = trees.find(tree => worktreeGroup(tree).sessions === group?.sessions)
     ?? (trees.length === 1 && trees[0]?.root === group?.root ? trees[0] : undefined)
-  const space = useApp(pickedName)
-  const label = !group ? (space ?? ALL_PROJECTS) : projectWide ? project.name : placeLabel(group.root, projects)
-  const elsewhere = useElsewhere()
-  const elsewhereLabel = activityLabel(elsewhere)
-  const said = `${SCOPE} ${label}${machine === null ? "" : ` on ${machine}`}${elsewhereLabel && `. ${ELSEWHERE}${elsewhereLabel}`}`
+  const label = !group ? ALL_PROJECTS : projectWide ? project.name : placeLabel(group.root, projects)
+  const said = `${SCOPE} ${label}${machine === null ? "" : ` on ${machine}`}`
   const openGraph = (target: Worktree) => {
     openInTab.graph(worktreeRefOf(target))
     setOpenMobile(false)
@@ -122,19 +105,7 @@ export function Scope({ rail, switcher, projectsId, browsing, toggle }: {
       {graph}
       <Tipped tip={said} side="right">
         <Button variant="ghost" size="icon-sm" aria-label={`Show projects. ${said}`} data-testid="scope" onClick={toggle}>
-          <span className="relative flex">
-            <FolderIcon aria-hidden />
-            {elsewhere.pill !== null && (
-              <span
-                aria-hidden
-                className="absolute -right-1.5 -bottom-1.5 flex rounded-full bg-sidebar [&_svg]:size-3!"
-                data-testid="scope-elsewhere"
-                data-attention={elsewhere.pill}
-              >
-                <Glyph pill={elsewhere.pill} pinned={false} />
-              </span>
-            )}
-          </span>
+          <FolderIcon aria-hidden />
         </Button>
       </Tipped>
     </>
@@ -149,9 +120,8 @@ export function Scope({ rail, switcher, projectsId, browsing, toggle }: {
           event.preventDefault()
           toggle()
         }}>
-        {browsing ? <><ArrowLeftIcon /><span className="truncate">Sessions</span></> : <span className="truncate" data-testid={group || space ? "scope-label" : undefined}>{label}</span>}
+        {browsing ? <><ArrowLeftIcon /><span className="truncate">Sessions</span></> : <span className="truncate" data-testid={group ? "scope-label" : undefined}>{label}</span>}
         {machine && <><MachineMark node={node} /><span className="max-w-1/3 shrink-0 truncate text-xs font-normal text-muted-foreground">{machine}</span></>}
-        <ActivityMark activity={elsewhere} prefix={ELSEWHERE} />
         {!browsing && <ChevronDownIcon className="ml-auto size-3.5 text-muted-foreground" />}
       </Button>
       {graph}

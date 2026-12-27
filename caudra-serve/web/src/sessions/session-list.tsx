@@ -30,6 +30,7 @@ import { RECENT_SHELF, SHELF_CLOSED, SHELF_KEY, SHELF_OPEN } from "#web/sessions
 import { useOrganized } from "@/sessions/use-organized"
 import { inScope } from "#web/home/model"
 import { SpaceLine } from "#web/spaces/space-line"
+import { usePageShown } from "#web/spaces/space-pages"
 import { pickedHome, pickedName, sessionPlace } from "@/spaces/place"
 import { useApp } from "@/store"
 
@@ -48,7 +49,7 @@ const ARCHIVED = "Archived"
 export const SELECTION = "Selected sessions"
 const CLEAR = "Clear"
 const HEADING =
-  "sticky top-0 z-1 -mx-2 flex items-center gap-1 bg-sidebar px-4 py-1 text-xs font-medium text-muted-foreground"
+  "sticky top-(--list-top,0px) z-1 -mx-2 flex items-center gap-1 bg-sidebar px-4 py-1 text-xs font-medium text-muted-foreground"
 const SEARCHING = "Searching…"
 export const INDEXING = "Indexing messages…"
 const LISTING = "Listing sessions…"
@@ -127,7 +128,8 @@ export function Snippet({ segments }: { segments: Segment[] }) {
 
 function MatchRow({ match }: { match: SessionMatch }) {
   const open = useApp((state) => state.open)
-  const active = useApp((state) => state.activeSessionId === match.id)
+  const covered = usePageShown()
+  const active = useApp((state) => state.activeSessionId === match.id && !covered)
   const { space, place } = useApp(useShallow((state) => sessionPlace(state, match, state.space ?? pickedHome(state))))
   return (
     <SidebarMenuItem>
@@ -316,7 +318,7 @@ function rowAfter(list: HTMLElement, leaving: ReadonlySet<string>): HTMLElement 
 }
 
 /** Moves the focus between the rows shown, when it is on one of them. */
-function moveFocus(event: KeyboardEvent<HTMLElement>) {
+export function moveFocus(event: KeyboardEvent<HTMLElement>) {
   const step = Object.hasOwn(STEPS, event.key) ? STEPS[event.key] : undefined
   if (step === undefined || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
   const rows = visibleRows(event.currentTarget)
@@ -389,14 +391,13 @@ function OrganizedSessions() {
           onKeyDown={(event) => {
             if (!event.currentTarget.contains(event.target as Node)) return
             if (event.key === "Escape") clear()
-            else moveFocus(event)
           }}
         >
           {chosen.length > 0 && (
             <div
               role="toolbar"
               aria-label={SELECTION}
-              className="sticky top-0 z-10 flex items-center gap-1 rounded-md bg-sidebar-accent px-2 py-1 text-xs"
+              className="sticky top-(--list-top,0px) z-10 flex items-center gap-1 rounded-md bg-sidebar-accent px-2 py-1 text-xs"
               data-testid="selection"
             >
               <span className="flex-1">{selectedLabel(chosen.length)}</span>
@@ -430,14 +431,6 @@ function OrganizedSessions() {
             </div>
           )}
           {deleting && <DeleteSessionsDialog rows={deleting} close={() => setDeleting(null)} />}
-          {organized.needs.length > 0 && (
-            <section aria-label={NEEDS_YOU} data-section="needs">
-              <h3 className={HEADING}>
-                <SectionHeading label={NEEDS_YOU} count={organized.needs.length} />
-              </h3>
-              <Rows items={organized.needs} />
-            </section>
-          )}
           {organized.pinned.length > 0 && (
             <Shelf
               name="pinned"
@@ -456,11 +449,6 @@ function OrganizedSessions() {
               }}
             >
               <Rows items={organized.pinned} />
-            </Shelf>
-          )}
-          {organized.working.length > 0 && (
-            <Shelf name="working" label={WORKING} count={organized.working.length} holdsOpen={holding(organized.working, activeId)}>
-              <Rows items={organized.working} />
             </Shelf>
           )}
           {organized.done.length > 0 && (
@@ -491,7 +479,6 @@ function OrganizedSessions() {
               name={RECENT_SHELF}
               label={RECENT}
               count={organized.recent.length}
-              defaultOpen={false}
               peek={recentPeek && <Rows items={[recentPeek]} />}
             >
               <RecentRows items={organized.recent} />

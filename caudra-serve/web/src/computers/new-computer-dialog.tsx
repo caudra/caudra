@@ -6,6 +6,7 @@ import type { NodeId } from "@/lib/node"
 import { nodeComputers, useApp } from "@/store"
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "#web/components/ui/dialog"
 import { Select, SelectContent, SelectItem, SelectSeparator, SelectTrigger, SelectValue } from "#web/components/ui/select"
+import { useNewHome } from "#web/spaces/page-scope"
 import { ImageForm, MachineSelect, NEW_COMPUTER, NEW_COMPUTER_DETAIL } from "./create-dialog"
 import { LinkedForm } from "./template-dialogs"
 
@@ -16,6 +17,7 @@ const FROM_IMAGE_VALUE = " image"
  * machine answered templates, linked to one of its published templates. */
 export function CreateComputerDialog({ machines, on, close }: { machines: NodeId[]; on?: NodeId; close: () => void }) {
   const id = useId()
+  const home = useNewHome()
   const [picked, setPicked] = useState<NodeId | null>(on ?? null)
   const node = picked !== null && machines.includes(picked) ? picked : machines[0]!
   useWatchTemplates(node)
@@ -28,6 +30,7 @@ export function CreateComputerDialog({ machines, on, close }: { machines: NodeId
   const [creating, setCreating] = useState(false)
   const before = (busy: boolean) => (
     <>
+      {home.field}
       <MachineSelect machines={machines} node={node} pick={(machine) => { setPicked(machine); setSource(FROM_IMAGE_VALUE) }} disabled={busy} testId="computer-create-machine" />
       {templates.length > 0 && (
         <div className="flex flex-col gap-1 text-sm">
@@ -53,12 +56,12 @@ export function CreateComputerDialog({ machines, on, close }: { machines: NodeId
     <Dialog open onOpenChange={(open) => { if (!open && !creating) close() }}>
       <DialogContent className="sm:max-w-lg" data-testid="computer-create-dialog">
         <DialogHeader>
-          <DialogTitle>{NEW_COMPUTER}</DialogTitle>
+          <DialogTitle>{home.title(NEW_COMPUTER)}</DialogTitle>
           <DialogDescription>{template ? NEW_LINKED_DETAIL : NEW_COMPUTER_DETAIL}</DialogDescription>
         </DialogHeader>
         {template
           ? <LinkedForm key={`${node}/${template.id}`} node={node} template={template} draft={listing ? computersOf(template, listing).draft : undefined} name={name} setName={setName} before={before} leave={close} testId="computer-create-linked" />
-          : <ImageForm key={node} node={node} name={name} setName={setName} busy={creating} setBusy={setCreating} before={before} leave={close} />}
+          : <ImageForm key={node} node={node} name={name} setName={setName} busy={creating} setBusy={setCreating} before={before} into={home.into} leave={close} />}
       </DialogContent>
     </Dialog>
   )

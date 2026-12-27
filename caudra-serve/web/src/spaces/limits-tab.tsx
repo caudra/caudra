@@ -9,7 +9,7 @@ import { Group } from "#web/spaces/parts"
 import { useSaveNow } from "#web/spaces/saved"
 import { nextSearch, SPACES_PAGE } from "#web/spaces/search"
 import { MODES, type SpacesView, type SpaceView } from "@/spaces/api"
-import { inherited, modeCap, PART_GROUPS, partOf, type Part } from "@/spaces/model"
+import { divided, inherited, modeCap, PART_GROUPS, partOf, type Part } from "@/spaces/model"
 import {
   CHANGE,
   changePart,
@@ -116,7 +116,7 @@ function LimitRow({ view, space, part, edit }: { view: SpacesView; space: SpaceV
 export function LimitsTab({ view, space, edit }: { view: SpacesView; space: SpaceView; edit: ((part: Part) => void) | null }) {
   return (
     <div className="flex flex-col gap-4" data-testid="space-limits">
-      {space.parent === null ? <p className="text-muted-foreground">{HOLDS_EVERYWHERE}</p> : (
+      {space.parent === null ? divided(view) && <p className="text-muted-foreground">{HOLDS_EVERYWHERE}</p> : (
         <Group title={HOW_SESSIONS_START}><StartingMode space={space} readOnly={edit === null} /></Group>
       )}
       {PART_GROUPS.map(({ title, parts }) => (

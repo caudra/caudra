@@ -67,7 +67,7 @@ export const modeSaved = (space: string, mode: Mode | null) => `New sessions in 
 export const SAME_AS_ABOVE = "Same as above"
 export const NO_LIMIT = "No limit"
 export const CHANGE = "Change"
-export const SHELL_GETS_AROUND = "An agent with shell on this machine runs as you and can get around a space."
+export const SHELL_GETS_AROUND = "An agent with shell on this machine runs as you and can get around its limits."
 export const limitsSaved = (space: string) => `Saved the limits of ${space}.`
 
 export const ALLOW = "Allow"
@@ -306,6 +306,13 @@ export function spendText({ spent, limits: { budget } }: SpaceView): string {
   return `${amounts.filter(Boolean).join(", ")} ${PERIOD_NOW[spent.per]}`
 }
 
+/** What a space spent, of its budget where it has one, without the period. */
+export function spentShort({ spent, limits: { budget } }: SpaceView): string {
+  if (budget?.usd === undefined && budget?.tokens !== undefined) return `${formatTokens(spent.tokens)} of ${formatTokens(budget.tokens)}`
+  const usd = spent.usd < 100 ? CENTS.format(spent.usd) : dollars(Math.round(spent.usd))
+  return `${usd}${budget?.usd === undefined ? "" : ` of ${dollars(budget.usd)}`}`
+}
+
 /** What a change takes from an open session in the space at `path`, which a space still to be made does not have. */
 export function affectedText({ name, loses, stops }: AffectedSession, path?: string): string {
   const session = `${name || UNTITLED}${path === undefined ? "" : ` in ${path}`}`
@@ -362,7 +369,7 @@ function itemWords({ action, does, ofShell }: typeof ALLOWING, view: SpacesView,
 
 export const allowWords = (view: SpacesView, space: SpaceView, allowance: Allowance) => itemWords(ALLOWING, view, space, allowance)
 export const blockWords = (view: SpacesView, space: SpaceView, tool: string) => itemWords(BLOCKING, view, space, { part: "tool", item: tool })
-export const limitWords = (view: SpacesView, space: SpaceView, edit: LimitEdit) => (edit.kind === "allow" ? allowWords(view, space, edit.allowance) : blockWords(view, space, edit.item))
+export const limitWords = (view: SpacesView, space: SpaceView, edit: LimitEdit) => (edit.kind === "allow" ? allowWords(view, space, edit.allowance) : itemWords(BLOCKING, view, space, { part: edit.part, item: edit.item }))
 
 /** What keeps the linked `machine` from following the space `id` as the hub has it: why it opens no sessions, and a pause
  * it has not heard of. */

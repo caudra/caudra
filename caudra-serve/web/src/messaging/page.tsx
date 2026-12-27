@@ -1,7 +1,8 @@
 import { lazy, Suspense, useLayoutEffect, useRef, useState, type ComponentType, type RefObject } from "react"
 import { Link, useRouter, useRouterState } from "@tanstack/react-router"
-import { ActivityIcon, HashIcon, InboxIcon, LayoutDashboardIcon, ListChecksIcon, MessagesSquareIcon, RefreshCwIcon, SquarePenIcon, UsersIcon, WaypointsIcon, type LucideIcon } from "lucide-react"
+import { ActivityIcon, HashIcon, InboxIcon, LayoutDashboardIcon, ListChecksIcon, MessagesSquareIcon, RefreshCwIcon, SquarePenIcon, UsersIcon, WaypointsIcon, WebhookIcon, type LucideIcon } from "lucide-react"
 
+import { useShell } from "#web/components/shell"
 import { EmptyState } from "#web/components/surfaces/empty-state"
 import { Notice } from "#web/components/surfaces/notice"
 import { Button } from "#web/components/ui/button"
@@ -16,16 +17,22 @@ import { Messages } from "#web/messaging/messages"
 import { useMessaging, type Audience, type MessagingProps, type MessagingSearch } from "#web/messaging/model"
 import { actionTally, countText, inboxCounts, Overview, tallyText } from "#web/messaging/overview"
 import { Participants } from "#web/messaging/participants"
-import { DEFAULT_BOX, INBOX_BOXES, MESSAGING, MESSAGING_PATH, MESSAGING_VIEWS, messagingSearch, nextSearch, viewOf, type InboxBox, type MessagingView } from "#web/messaging/search"
+import { DEFAULT_BOX, INBOX_BOXES, MESSAGING, MESSAGING_PATH, MESSAGING_VIEWS, messagingSearch, nextSearch, SPACE_VIEWS, viewOf, type InboxBox, type MessagingView } from "#web/messaging/search"
 import { TopicEditor, Topics } from "#web/messaging/topics"
 import { Work } from "#web/messaging/work"
 import { MachineMark } from "#web/nodes/machine-mark"
+import { PageFoot, useHeld } from "#web/spaces/page-scope"
 import { relativeTime } from "@/apps/text"
 import { SELF_NODE } from "@/lib/node"
+import { GENERAL, type ItemKind } from "@/spaces/api"
+import { within } from "@/spaces/model"
+import { splitName } from "@/spaces/names"
 import { useApp } from "@/store"
 import type { Snapshot } from "@/store/messaging"
 
 export const MESSAGING_DETAIL = "What the agents on this hub and its nodes send each other, and what waits on you."
+const SPACE_DETAIL = "The agents of this space, the topics they listen to, and what they send each other."
+const WEBHOOKS = "Webhooks"
 export const MESSAGING_UNAVAILABLE = "Messaging is unavailable on this hub."
 export const READING = "Reading messaging…"
 export const LOADING_VIEW = "Loading…"
@@ -45,7 +52,7 @@ export const NOT_CURRENT = "Not current"
 export const VIEW_LABELS: Record<MessagingView, string> = {
   overview: "Overview",
   inbox: "Inbox",
-  participants: "Participants",
+  participants: "Agents",
   topics: "Topics",
   work: "Work",
   activity: "Activity",
@@ -62,6 +69,8 @@ const VIEW_ICONS: Record<MessagingView, LucideIcon> = {
   activity: ActivityIcon,
   map: WaypointsIcon,
 }
+/** The things a view lists, which its foot counts in the other spaces. */
+const LISTED: Partial<Record<MessagingView, ItemKind>> = { participants: "agent", topics: "topic" }
 /** The scope picker's value for every machine, which no node id takes. */
 const ALL = "*"
 const TAB_LINK =
@@ -154,13 +163,13 @@ function Freshness({ updated, error, refresh }: { updated: number; error: string
   )
 }
 
-function ViewTabs({ badges }: { badges: Partial<Record<MessagingView, string>> }) {
+function ViewTabs({ views, current, badges }: { views: readonly MessagingView[]; current: MessagingView; badges: Partial<Record<MessagingView, string>> }) {
   return (
     <nav aria-label={VIEWS} className="-mx-1 flex gap-1 overflow-x-auto border-b px-1">
-      {MESSAGING_VIEWS.map((view) => {
+      {views.map((view) => {
         const Icon = VIEW_ICONS[view]
         return (
-          <Link key={view} to={MESSAGING_PATH} search={(previous) => nextSearch(previous, { view })} activeOptions={{ exact: true }} className={TAB_LINK} data-testid={`messaging-view-${view}`}>
+          <Link key={view} to="." search={(previous) => nextSearch(previous, { view })} activeOptions={{ exact: true }} aria-current={view === current ? "page" : undefined} className={TAB_LINK} data-testid={`messaging-view-${view}`}>
             <Icon aria-hidden />
             {VIEW_LABELS[view]}
             {badges[view] && <span className={BADGE}>{badges[view]}</span>}
@@ -175,7 +184,7 @@ function ViewTabs({ badges }: { badges: Partial<Record<MessagingView, string>> }
 function useScrollMemory(root: RefObject<HTMLElement | null>) {
   const entry = useRouterState({ select: (state) => state.location.state.__TSR_key ?? String(state.location.state.__TSR_index) })
   useLayoutEffect(() => {
-    const scroller = root.current?.closest("main")
+    const scroller = root.current?.closest("[data-testid=space-page-scroller], main")
     if (!scroller) return
     const saved = scrolled.get(entry)
     if (saved !== undefined) scroller.scrollTop = saved
@@ -183,6 +192,20 @@ function useScrollMemory(root: RefObject<HTMLElement | null>) {
     scroller.addEventListener("scroll", remember, { passive: true })
     return () => scroller.removeEventListener("scroll", remember)
   }, [root, entry])
+}
+
+/** What the page lists of `data`: all of it, or what the space of the page has and what others share with it. */
+function useListed(data: Snapshot | null): Snapshot | null {
+  const { view, space, pick } = useHeld()
+  if (data === null || view === null || space === null) return data
+  const inside = within(view, space.id)
+  const agents = pick("agent", data.agents, ({ agent }) => agent.id)
+  const topics = pick("topic", data.topics, ({ name }) => name)
+  return {
+    ...data, agents, topics,
+    participants: data.participants.filter((peer) => (peer.agent ? agents.some(({ agent }) => agent.id === peer.agent) : inside.has(peer.space ?? GENERAL))),
+    groups: data.groups.filter(({ name }) => splitName(name).space === space.id),
+  }
 }
 
 /**
@@ -193,16 +216,21 @@ function useScrollMemory(root: RefObject<HTMLElement | null>) {
 export function MessagingPage() {
   const router = useRouter()
   const address = useRouterState({ select: (state) => messagingSearch(state.location.search), structuralSharing: true })
-  const { data, error, refresh, updated, unavailable } = useMessaging(address)
+  const { data: all, error, refresh, updated, unavailable } = useMessaging(address)
+  const data = useListed(all)
+  const { space } = useHeld()
+  const { openWebhooks } = useShell()
   const search = resolvedSearch(address, data)
-  const view = viewOf(search)
+  const views = space === null ? MESSAGING_VIEWS : SPACE_VIEWS
+  const view = views.find((known) => known === viewOf(search)) ?? "participants"
+  const listed = LISTED[view]
   const waiting = tallyText(actionTally(inboxCounts(useApp((state) => state.inboxListing), useApp((state) => state.inboxSummary))))
   const [composing, setComposing] = useState<{ kind: Audience; target: string } | null>(null)
   const [editingTopic, setEditingTopic] = useState(false)
   const root = useRef<HTMLDivElement>(null)
   useFollowedInbox(!unavailable)
   useScrollMemory(root)
-  const go = (change: MessagingSearch) => void router.navigate({ to: MESSAGING_PATH, search: (previous) => nextSearch(previous, change) })
+  const go = (change: MessagingSearch) => void router.navigate({ to: views.includes(change.view ?? view) ? "." : MESSAGING_PATH, search: (previous) => nextSearch(previous, change) })
   const props: MessagingProps | null = data && {
     data,
     search,
@@ -213,6 +241,10 @@ export function MessagingPage() {
   }
   const actions = props && !unavailable && (
     <>
+      <Button variant="ghost" size="sm" className="pointer-coarse:min-h-11" onClick={openWebhooks} data-testid="messaging-webhooks">
+        <WebhookIcon />
+        <span className="max-sm:sr-only">{WEBHOOKS}</span>
+      </Button>
       <Button variant="outline" size="sm" className="pointer-coarse:min-h-11" onClick={props.newTopic} data-testid="messaging-new-topic">
         <HashIcon />
         {NEW_TOPIC}
@@ -226,7 +258,7 @@ export function MessagingPage() {
   const Shown = SHOWN[view]
   return (
     <div ref={root} className="flex flex-col gap-4" data-testid="messaging" data-view={view}>
-      <PageHeader title={MESSAGING} topic="messaging" description={MESSAGING_DETAIL} actions={actions} />
+      <PageHeader title={MESSAGING} topic="messaging" description={space === null ? MESSAGING_DETAIL : SPACE_DETAIL} actions={actions} />
       {unavailable ? (
         <EmptyState icon={MessagesSquareIcon} data-testid="messaging-unavailable">{MESSAGING_UNAVAILABLE}</EmptyState>
       ) : props === null ? (
@@ -237,11 +269,13 @@ export function MessagingPage() {
         )
       ) : (
         <>
-          <div className="flex flex-wrap items-center gap-2">
-            <ScopePicker data={props.data} node={search.node} go={go} />
-            <Freshness updated={updated} error={error} refresh={refresh} />
-          </div>
-          <ViewTabs badges={{ inbox: waiting ?? undefined }} />
+          {space === null && (
+            <div className="flex flex-wrap items-center gap-2">
+              <ScopePicker data={props.data} node={search.node} go={go} />
+              <Freshness updated={updated} error={error} refresh={refresh} />
+            </div>
+          )}
+          <ViewTabs views={views} current={view} badges={{ inbox: waiting ?? undefined }} />
           {error && <Notice tone="warning" role="alert" data-testid="messaging-stale">{`${STALE} ${error}`}</Notice>}
           {search.node !== undefined && !props.data.machines.some((machine) => machine.node === search.node) && (
             <Notice tone="warning" action={<Button size="sm" variant="outline" onClick={() => go({ node: undefined })} data-testid="messaging-all-machines">{ALL_MACHINES}</Button>} data-testid="messaging-unlisted">
@@ -251,6 +285,7 @@ export function MessagingPage() {
           <Suspense fallback={<p role="status" className="text-sm text-muted-foreground">{LOADING_VIEW}</p>}>
             <Shown key={view} {...props} />
           </Suspense>
+          {listed && <PageFoot kinds={[listed]} />}
           {composing && <Compose {...props} kind={composing.kind} target={composing.target} close={() => setComposing(null)} />}
           {editingTopic && <TopicEditor {...props} close={() => setEditingTopic(false)} />}
         </>

@@ -1,13 +1,11 @@
 import { useContext, useRef, useState } from "react"
 import { useRouter } from "@tanstack/react-router"
-import { BellIcon, BlocksIcon, GaugeIcon, InboxIcon, KeyboardIcon, MessagesSquareIcon, MonitorIcon, PaletteIcon, RotateCwIcon, ScrollTextIcon, SettingsIcon, SlidersHorizontalIcon, WebhookIcon, type LucideIcon } from "lucide-react"
+import { BellIcon, GaugeIcon, InboxIcon, KeyboardIcon, LayersIcon, PaletteIcon, RotateCwIcon, ScrollTextIcon, SettingsIcon, SlidersHorizontalIcon, WebhookIcon, type LucideIcon } from "lucide-react"
 import { toast } from "sonner"
 
-import { COMPUTERS_TITLE } from "@/computers/text"
 import { EFFECTS, setEffects, useEffects } from "#web/components/effects"
 import { useShell, type Shell } from "#web/components/shell"
 import { ConfirmAction } from "#web/components/surfaces/confirm-action"
-import { useShowComputers } from "#web/computers/address"
 import { setTheme, THEMES, useTheme } from "#web/components/theme"
 import { Button } from "#web/components/ui/button"
 import { Dialog, DialogBody, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "#web/components/ui/dialog"
@@ -20,13 +18,14 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "#web/components/ui/tool
 import { releaseNotesPlace } from "@/docs/address"
 import { useDocsNavigation } from "#web/docs/navigation"
 import { AttentionMark } from "#web/attention/context"
-import { FLEET, FLEET_PAGES, HUB, MANAGE, NOTIFICATIONS, PREFERENCES, SettingsNavigation, shownFleetPages, THIS_BROWSER, WORKSPACE, type FleetAddress, type SettingsPanel } from "#web/fleet/navigation"
+import { FLEET, FLEET_PAGES, HUB, isSpacePage, MANAGE, NOTIFICATIONS, PREFERENCES, SettingsNavigation, shownFleetPages, THIS_BROWSER, WORKSPACE, type FleetAddress, type SettingsPanel } from "#web/fleet/navigation"
 import { SHELL_KEYS } from "#web/lib/keybindings"
 import { serverVersion } from "#web/lib/server-status"
 import { useArtifactsAutoOpen } from "#web/media/auto-open-setting"
-import { MESSAGING } from "#web/messaging/search"
 import { matchesAction } from "#web/palette/match"
 import type { PaletteAction } from "#web/palette/palette"
+import { OVERVIEW_NAME, pageAddress, SPACE_PAGES, usePickedSpace, type SpacePage, type SpacePageId } from "#web/spaces/space-pages"
+import { useOpenOverview } from "#web/spaces/switch"
 import { SELF_NODE } from "@/lib/node"
 import { hubName, sessionHostsOn, useApp, webhooksOn } from "@/store"
 import { MigrationRequired } from "@/store/shell"
@@ -45,6 +44,12 @@ const RELEASE_NOTES = "Release notes"
 const SEARCH = "Search settings"
 const SERVER = "Server node"
 
+/** What else the search finds the pages of a space by. */
+const SPACE_PAGE_ALIASES: Record<SpacePageId, string> = {
+  memory: "collections notes", agents: "messaging messages mail", computers: "microvms sandboxes virtual machines desktops", apps: "applications",
+  secrets: "passwords tokens keys", limits: "websites commands tools models spending", activity: "history changes",
+}
+
 type Destination = PaletteAction & { group: string; icon: LucideIcon }
 type DestinationPath = FleetAddress | "/nodes/$node/models"
 
@@ -54,20 +59,21 @@ export interface Offered {
   hosts: boolean
 }
 
-export function destinations(shell: Shell, { webhooks, hosts }: Offered, navigate: (to: DestinationPath) => void): Destination[] {
+export function destinations(shell: Shell, { webhooks, hosts }: Offered, navigate: (to: DestinationPath) => void, openPage: (page: SpacePage) => void): Destination[] {
   const open: Partial<Record<typeof FLEET_PAGES[number]["id"], () => void>> = {
     nodes: shell.openNodes, devices: shell.openDevices, integrations: shell.openIntegrations,
-    apps: shell.openApps, messaging: () => shell.openMessaging(), connect: shell.openConnect, push: shell.openPush,
+    connect: shell.openConnect, push: shell.openPush,
   }
   return [
     { id: "server-settings", label: SERVER_SETTINGS, group: SERVER, icon: SlidersHorizontalIcon, aliases: "global caudra.toml config node settings", run: shell.openSettings },
     { id: "models", label: "Models", group: SERVER, icon: GaugeIcon, aliases: "node models", run: () => navigate("/nodes/$node/models") },
-    ...shownFleetPages(hosts).map(({ id, to, label, icon, group, aliases }) => ({
+    ...shownFleetPages(hosts).filter((page) => page.id === "spaces" || !isSpacePage(page)).map(({ id, to, label, icon, group, aliases }) => ({
       id, label, icon, group, aliases, run: open[id] ?? (() => navigate(to)),
     })),
     { id: "provider-accounts", label: "Provider accounts", group: FLEET, icon: GaugeIcon, aliases: "quotas limits", run: shell.openProviderAccounts },
     ...(webhooks ? [{ id: "webhooks", label: "Webhooks", group: HUB, icon: WebhookIcon, aliases: "tokens", run: shell.openWebhooks }] : []),
     { id: "restart-server", label: RESTART_SERVER, group: HUB, icon: RotateCwIcon, run: shell.askRestart },
+    ...SPACE_PAGES.map((page) => ({ id: `page-${page.id}`, label: page.label, group: WORKSPACE, icon: page.icon, aliases: SPACE_PAGE_ALIASES[page.id], run: () => openPage(page) })),
   ]
 }
 
@@ -75,11 +81,12 @@ export function useDestinations() {
   const shell = useShell()
   const webhooks = useApp(webhooksOn)
   const hosts = useApp(sessionHostsOn)
+  const space = usePickedSpace()
   const router = useRouter()
   return destinations(shell, { webhooks, hosts }, (to) => {
     if (to === "/nodes/$node/models") void router.navigate({ to, params: { node: SELF_NODE } })
     else void router.navigate({ to })
-  })
+  }, (page) => void router.navigate({ to: pageAddress(page, space) }))
 }
 
 export function settingsActions(shell: Shell, online: boolean, pages: Destination[], show: (panel: SettingsPanel) => void): PaletteAction[] {
@@ -216,9 +223,9 @@ export function SettingsDialog({ panel, close, onCloseAutoFocus }: { panel: Sett
 }
 
 export function SettingsMenu({ iconOnly = false }: { iconOnly?: boolean }) {
-  const { openHelp, openApps, openMessaging, openInbox } = useShell()
+  const { openHelp, openInbox } = useShell()
   const show = useContext(SettingsNavigation)!
-  const showComputers = useShowComputers()
+  const openOverview = useOpenOverview()
   const online = useApp((state) => state.connection === "online")
   const version = useApp(serverVersion)
   const versionNumber = useApp((state) => state.info?.version ?? null)
@@ -269,14 +276,8 @@ export function SettingsMenu({ iconOnly = false }: { iconOnly?: boolean }) {
         <DropdownMenuItem disabled={!online} onSelect={opens(openInbox)} data-testid="open-inbox">
           <InboxIcon />Inbox…<AttentionMark path="inbox" />
         </DropdownMenuItem>
-        <DropdownMenuItem disabled={!online} onSelect={opens(() => openMessaging())} data-testid="open-messaging">
-          <MessagesSquareIcon />{MESSAGING}<AttentionMark path="messaging" />
-        </DropdownMenuItem>
-        <DropdownMenuItem disabled={!online} onSelect={opens(openApps)} data-testid="open-apps">
-          <BlocksIcon />Apps<AttentionMark path="apps" />
-        </DropdownMenuItem>
-        <DropdownMenuItem disabled={!online} onSelect={showComputers} data-testid="open-computers">
-          <MonitorIcon />{COMPUTERS_TITLE}
+        <DropdownMenuItem disabled={!online} onSelect={opens(openOverview)} data-testid="open-spaces">
+          <LayersIcon />{OVERVIEW_NAME}
         </DropdownMenuItem>
         <DropdownMenuSeparator />
         <DropdownMenuItem onSelect={opens(() => show("preferences"))} data-testid="open-preferences">

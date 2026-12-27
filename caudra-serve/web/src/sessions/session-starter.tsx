@@ -15,15 +15,14 @@ import { HubLoginDialog } from "#web/hub-provider-accounts/login-dialog"
 import { DISCLOSURE, INCOGNITO, UNAVAILABLE, useIncognitoAvailable } from "@/incognito"
 import { MachineMark } from "#web/nodes/machine-mark"
 import { WorktreeSettings } from "#web/sessions/worktree-settings"
-import { SpaceLine } from "#web/spaces/space-line"
+import { SpaceChoice, spacesFor } from "#web/sessions/space-choice"
 import { SELF_NODE } from "@/lib/node"
 import { checkoutAt, placeLabel } from "@/projects/api"
 import { defaultPlace, type SessionPlace } from "@/sessions/place"
 import { placeRefusal, preparePlace, START_FAILED, startModels, startSession, UncertainCreation, useStartMode, type FreshWorktree } from "@/sessions/start"
-import { GENERAL } from "@/spaces/api"
+import { GENERAL, type SpaceId } from "@/spaces/api"
 import { homeAt, openingSpace } from "@/spaces/place"
 import { askedSpace } from "@/spaces/scope"
-import { spaceBefore } from "@/spaces/text"
 import { machineLabel, projectsOf, StoreContext, useApp, type CardLaunch } from "@/store"
 
 const PlacePicker = lazy(() => import("#web/sessions/place-picker"))
@@ -83,12 +82,16 @@ export default function SessionStarter({
   const busy = phase !== null
   const at = target && checkoutAt(target.cwd, projects ?? [])
   const tree = at?.worktree
-  const space = useApp(state => target && spaceBefore(state.spaces, openingSpace(state, node, target.cwd)))
+  const spaces = useApp(state => state.spaces)
+  const [opensIn, setOpensIn] = useState<SpaceId | null>(null)
+  const opening = useApp(state => target ? openingSpace(state, node, target.cwd) : undefined)
+  const mayOpenIn = target ? spacesFor(spaces, at?.project) : []
   const pinned = card && projects?.find(project => project.worktrees?.some(item => item.id === card.origin.worktree.worktree))
   const wrongProject = card && (!pinned || pinned.id !== at?.project.id || node !== card.origin.worktree.node || !tree)
   const source = at && tree && !tree.folder ? { source: tree.id, project: at.project.id, expected_branch: tree.branch } : undefined
   if (previousScope !== scope) {
     setPreviousScope(scope)
+    setOpensIn(null)
     if (!place && !text && !busy && !fresh && !error) {
       setChosen(null)
       setModel(undefined)
@@ -143,6 +146,7 @@ export default function SessionStarter({
       setMode(undefined)
     }
     setChosen(picked)
+    setOpensIn(null)
     setFresh(null)
     setUncertain(false)
     setError(null)
@@ -150,7 +154,7 @@ export default function SessionStarter({
   }
   async function submit() {
     if (!ready || !target || starting.current) return
-    const asked = askedSpace(store.getState(), node, target.cwd)
+    const asked = opensIn ?? askedSpace(store.getState(), node, target.cwd)
     if (incognito) {
       const state = store.getState()
       const id = state.incognito.start({ node, cwd: target.cwd, space: asked ?? undefined, model, effort: effort?.value, text, sends })
@@ -244,10 +248,11 @@ export default function SessionStarter({
         </div>
       </form>
       <div className="flex min-w-0 flex-wrap items-center gap-1 text-sm">
+        {spaces && mayOpenIn.length > 0 && <SpaceChoice view={spaces} options={mayOpenIn} value={opensIn ?? opening ?? GENERAL} disabled={busy} choose={setOpensIn} />}
         <Button type="button" variant="ghost" size="sm" className="min-w-0 max-w-full gap-1.5 text-muted-foreground pointer-coarse:min-h-11"
           aria-expanded={picking} aria-busy={target === null && !listed} data-testid="place-chip" ref={placeChip}
           title={target?.cwd} disabled={busy || (!!card && !pinned)} onClick={() => setChoosing(picking ? "closed" : "explicit")}>
-          <FolderIcon aria-hidden /><SpaceLine space={space} rest={target ? placeLabel(target.cwd, projects ?? []) : CHOOSE_PLACE} />
+          <FolderIcon aria-hidden /><span className="truncate">{target ? placeLabel(target.cwd, projects ?? []) : CHOOSE_PLACE}</span>
           {target && machine && <><MachineMark node={node} /><span className="truncate">{machine}</span></>}
           <ChevronDownIcon aria-hidden />
         </Button>

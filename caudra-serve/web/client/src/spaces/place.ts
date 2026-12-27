@@ -2,7 +2,7 @@ import { nodeOf, type NodeId } from "@/lib/node"
 import { checkoutAt, groupProject, placeLabel } from "@/projects/api"
 import type { ListedSession } from "@/sessions/api"
 import type { Candidate } from "@/sessions/send-to"
-import { GENERAL, type SpaceId, type SpacesView } from "@/spaces/api"
+import { ALL_SPACES, GENERAL, type SpaceId, type SpacesView } from "@/spaces/api"
 import { divided } from "@/spaces/model"
 import { askedSpace, sessionSpace } from "@/spaces/scope"
 import { PICKED_SPACE, placeInSpace, spaceBefore, spaceLabel } from "@/spaces/text"
@@ -17,11 +17,13 @@ export interface PlaceInSpace {
   place: string
 }
 
-/** The home of the picked project, which a list of its sessions leaves unnamed, or General while none is picked. Each row
- * asks on every change of the store, so nothing looks for it while there is no other space. */
-export function pickedHome(state: Pick<AppState, "group" | "spaces" | "projectTree" | "nodeProjects">): SpaceId {
-  const { group, spaces } = state
-  if (group === null || spaces === null || !divided(spaces)) return GENERAL
+/** The space a list leaves unnamed: the picked one, else the home of the picked project. A list of every space names
+ * them all. Each row asks on every change of the store, so nothing looks for it while there is no other space. */
+export function pickedHome(state: Pick<AppState, "group" | "space" | "spaces" | "projectTree" | "nodeProjects">): SpaceId {
+  const { group, space, spaces } = state
+  if (spaces === null || !divided(spaces)) return GENERAL
+  if (space !== null) return space
+  if (group === null) return ALL_SPACES
   return groupProject(group, projectsOf(state, nodeOf(group)) ?? [])?.spaces?.[0] ?? GENERAL
 }
 

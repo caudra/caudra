@@ -25,6 +25,7 @@ import { NewNoteDialog } from "#web/memory/new-note-dialog"
 import { PlacementStrip } from "#web/memory/placement-review"
 import { Highlighted, MemoryTopBar } from "#web/memory/quick-search"
 import { WhereShown } from "#web/memory/where-shown"
+import { ItemPlace, useItemMenu } from "#web/spaces/page-scope"
 import { useMemoryBulk, type MemoryBulk } from "@/headless/use-memory-bulk"
 import { draftOf, matchingNotes, patchOf, projectLabel, saveImpact, useMemoryCollection, useMemoryProjects, type MemoryCollectionPage, type MemoryProjects, type NoteMatch, type NoteOrder } from "@/headless/use-memory-collection"
 import { useMemoryPlacement, type MemoryPlacement } from "@/headless/use-memory-placement"
@@ -337,6 +338,7 @@ export function CollectionView({ owner, id }: { owner: MemoryOwner; id: string }
   const placement = useMemoryPlacement(owner, id, page.detail?.revision ?? null, page.reload)
   const projects = useMemoryProjects(owner)
   const navigate = useMemoryNavigate(owner)
+  const inSpaces = useItemMenu()
   const [managing, setManaging] = useState(false)
   const [deleting, setDeleting] = useState(false)
   const [deleteError, setDeleteError] = useState("")
@@ -356,7 +358,7 @@ export function CollectionView({ owner, id }: { owner: MemoryOwner; id: string }
       {shareable && detail.id !== DEFAULT_COLLECTION && (
         <RowMenu
           label={actionsFor(detail.id)}
-          actions={[{ label: DELETE, icon: Trash2Icon, destructive: true, movesFocus: true, onSelect: () => { setDeleteError(""); setDeleting(true) }, testId: "memory-delete-collection" }]}
+          actions={[...inSpaces.actions("memory", detail.id), { label: DELETE, icon: Trash2Icon, destructive: true, movesFocus: true, onSelect: () => { setDeleteError(""); setDeleting(true) }, testId: "memory-delete-collection" }]}
         />
       )}
     </>
@@ -375,7 +377,8 @@ export function CollectionView({ owner, id }: { owner: MemoryOwner; id: string }
         </div>
       )}
       {detail && (
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2 empty:hidden">
+          {owner === HUB_MEMORY && detail.kind === "shared" && <ItemPlace kind="memory" id={detail.id} />}
           {detail.kind === "local" && <StatusPill size="sm" label={LOCAL_BADGE} data-testid="memory-local-badge" />}
           {detail.sensitive && <StatusPill size="sm" tone="warn" label={SENSITIVE} />}
           {detail.mirrored_from !== undefined && <StatusPill size="sm" tone="busy" label={SYNCED_FROM_HUB} data-testid="memory-mirrored" />}
@@ -393,6 +396,7 @@ export function CollectionView({ owner, id }: { owner: MemoryOwner; id: string }
           <ActivitySection owner={owner} collection={detail.id} collections={catalog?.collections ?? []} refresh={detail} />
         </>
       )}
+      {inSpaces.dialogs}
       {managing && detail && (
         <MembersDialog
           collection={detail}

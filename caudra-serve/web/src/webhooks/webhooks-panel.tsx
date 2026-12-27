@@ -29,8 +29,10 @@ import type { PanelSheet } from "#web/devices/devices-panel"
 import { formatTime } from "@/devices/text"
 import { useFocusReturn } from "#web/hooks/use-focus-return"
 import { SPACE, SpaceField, TOKEN_SPACE } from "#web/messaging/space-field"
+import { LINK, useHeld } from "#web/spaces/page-scope"
+import { GENERAL } from "@/spaces/api"
 import { spaceOf } from "@/spaces/model"
-import { placeInSpace } from "@/spaces/text"
+import { countText, placeInSpace } from "@/spaces/text"
 import { failureText, useApp, webhooksOn } from "@/store"
 import type { CreatedMailToken, MailToken, NewMailToken, TokenPolicy } from "@/webhooks/api"
 import { changeOf, formOf, limitsText, parseForm, type TokenForm } from "#web/webhooks/model"
@@ -48,7 +50,7 @@ export const REVOKED = "Revoked"
 export const NEVER_USED = "Never used"
 export const POLICIES: Record<TokenPolicy, { badge: string; choice: string }> = {
   hold: { badge: "Held for review", choice: "Hold every message for review" },
-  accept: { badge: "Inbound policy decides", choice: "Let the recipient's inbound policy decide" },
+  accept: { badge: "Each agent decides", choice: "Let each agent's own setting for new messages decide" },
 }
 const SCOPES_HINT = "Separate with spaces or commas."
 const SELECT = "h-9 w-full min-w-0 rounded-md border bg-background px-2 pointer-coarse:min-h-11"
@@ -212,6 +214,7 @@ function TokenEditor({
  * the answer has somewhere to show. */
 export function CreateWebhook() {
   const create = useApp((state) => state.createWebhook)
+  const { space } = useHeld()
   const [open, setOpen] = useState(false)
   const [busy, setBusy] = useState(false)
   const [created, setCreated] = useState<CreatedMailToken | null>(null)
@@ -237,7 +240,7 @@ export function CreateWebhook() {
         </Button>
       </DialogTrigger>
       <DialogContent className="sm:max-w-md" showCloseButton={!busy} onInteractOutside={(event) => created !== null && event.preventDefault()}>
-        {created ? <Created created={created} /> : <TokenEditor title="New token" initial={formOf()} creating action="Create" busy={busy} submit={submit} />}
+        {created ? <Created created={created} /> : <TokenEditor title="New token" initial={{ ...formOf(), space: space?.id ?? GENERAL }} creating action="Create" busy={busy} submit={submit} />}
       </DialogContent>
     </Dialog>
   )
@@ -383,7 +386,12 @@ export function WebhookList() {
   const listing = useApp((state) => state.webhookListing)
   const error = useApp((state) => state.webhooksError)
   const [shown, setShown] = useState<string | null>(null)
-  const tokens = listing?.kind === "listed" ? listing.tokens : []
+  const { space } = useHeld()
+  const all = listing?.kind === "listed" ? listing.tokens : []
+  const [everywhere, setEverywhere] = useState(false)
+  const isHere = ({ scopes }: MailToken) => space === null || (scopes.space ?? GENERAL) === space.id
+  const tokens = all.filter((token) => everywhere || isHere(token))
+  const elsewhere = all.filter((token) => token.revoked_ms === null && !isHere(token)).length
   const live = tokens.filter((token) => token.revoked_ms === null)
   const revoked = tokens.filter((token) => token.revoked_ms !== null)
   return (
@@ -405,6 +413,7 @@ export function WebhookList() {
           </CollapsibleContent>
         </Collapsible>
       )}
+      {space && elsewhere > 0 && <button type="button" className={cn(LINK, "self-start text-sm pointer-coarse:min-h-11")} onClick={() => setEverywhere(!everywhere)} data-testid="webhooks-elsewhere">{everywhere ? `Only those of ${space.name}` : `${countText(elsewhere)} more in other spaces`}</button>}
       <TokenDetails token={tokens.find((token) => token.id === shown)} onOpenChange={(open) => { if (!open) setShown(null) }} />
     </SheetBody>
   )

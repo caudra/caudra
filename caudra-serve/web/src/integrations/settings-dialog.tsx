@@ -6,13 +6,14 @@ import { StatusPill, type PillTone } from "#web/components/surfaces/status-pill"
 import { Button } from "#web/components/ui/button"
 import { Input } from "#web/components/ui/input"
 import { HelpButton, type HelpTopic } from "#web/docs/help-button"
+import { ItemAccess } from "#web/spaces/item-access"
 import { cn } from "cn"
 import { useApp } from "@/store"
 import type { ConnectionCheck } from "@/store/integrations"
-import { ExternalLink, IntegrationFailure } from "./parts"
-import { integrationIcon } from "./registry"
+import { ExternalLink, IntegrationFailure } from "#web/integrations/parts"
+import { integrationIcon } from "#web/integrations/registry"
 import type { Connection, Descriptor } from "@/integrations/schema"
-import { useIntegrations, useRecheckOnOpen } from "./use-integrations"
+import { useIntegrations, useRecheckOnOpen } from "#web/integrations/use-integrations"
 import { normalizeHost } from "@/integrations/connection"
 
 export const DISCONNECT_WARNING = "Caudra deletes the saved connection and its credentials. To use this service again, connect again."
@@ -140,6 +141,7 @@ function ConnectionRow({ connection, check }: { connection: Connection; check: C
       {failing && <Button size="xs" variant="outline" className="pointer-coarse:min-h-11" onClick={recheck}><RefreshCwIcon />Recheck</Button>}
     </div>}
     {error !== null ? <IntegrationFailure error={error} /> : check?.state === "failed" && <IntegrationFailure error={check.error} />}
+    <ItemAccess part="connection" item={`${connection.integration}:${connection.account ? `${connection.account.login} on ${connection.host}` : connection.host}`} />
     <ConfirmAction open={disconnecting} onOpenChange={setDisconnecting} title={`Disconnect ${connection.host}?`} detail={DISCONNECT_WARNING} confirm="Disconnect" onConfirm={() => { void run(() => client.disconnect(connection.id)) }} />
   </li>
 }

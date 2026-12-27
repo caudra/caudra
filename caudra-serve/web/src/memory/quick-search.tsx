@@ -103,10 +103,10 @@ function NoteRow({ hit, collections }: { hit: NoteHit; collections: readonly Mem
 
 /** What the panel says besides its rows: that a search runs, failed, or found nothing. The live region beside the
  * field announces the counts. */
-function SearchState({ search }: { search: MemorySearch }) {
+function SearchState({ search, none }: { search: MemorySearch; none: boolean }) {
   if (search.state === "failed") return <p role="alert" className="px-2 py-1.5 text-sm text-destructive" data-testid="memory-search-failed">{search.message}</p>
   if (search.state === "loading" && search.reply === null) return <p className="px-2 py-1.5 text-sm text-muted-foreground">{SEARCHING}</p>
-  if (search.state === "ready" && searchResults(search.reply).length === 0) return <p className="px-2 py-1.5 text-sm text-muted-foreground" data-testid="memory-search-empty">{noMatches(search.query)}</p>
+  if (search.state === "ready" && none) return <p className="px-2 py-1.5 text-sm text-muted-foreground" data-testid="memory-search-empty">{noMatches(search.query)}</p>
   return null
 }
 
@@ -122,7 +122,9 @@ export function MemoryQuickSearch({ owner, collections, className }: { owner: Me
   const search = useMemorySearch(owner, typed)
   const navigate = useMemoryNavigate(owner)
   useSlashFocus(field)
-  const reply = shownReply(search)
+  const found = shownReply(search)
+  const known = new Set(collections.map(({ id }) => id))
+  const reply = found && { ...found, collections: found.collections.filter(({ id }) => known.has(id)), notes: found.notes.filter(({ collection }) => known.has(collection)) }
   const fresh = answered(search, typed)
   const results = searchResults(reply)
   const shown = open && searchQuery(typed) !== ""
@@ -221,7 +223,7 @@ export function MemoryQuickSearch({ owner, collections, className }: { owner: Me
       </span>
       {shown && (
         <div className="absolute inset-x-0 top-full z-50 mt-1 flex max-h-[min(28rem,60dvh)] flex-col overflow-y-auto overscroll-contain rounded-lg bg-popover p-1 text-popover-foreground shadow-md ring-1 ring-foreground/10" data-testid="memory-search-results">
-          <SearchState search={search} />
+          <SearchState search={search} none={results.length === 0} />
           <div id={`${id}-results`} role="listbox" aria-label={SEARCH_MEMORY} aria-busy={!fresh} className={cn("flex flex-col transition-opacity", !fresh && "opacity-60")}>
             {group(COLLECTIONS_GROUP, "collection")}
             {group(NOTES_GROUP, "note")}

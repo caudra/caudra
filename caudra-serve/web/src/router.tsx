@@ -15,6 +15,7 @@ import { NEW_SESSION_PATH, parsePromptLink } from "@/navigation/prompt-link"
 import { validateUsageSearch } from "@/usage/query"
 import { isSignedIn } from "#web/lib/server-status"
 import { SPACES_PAGE, spacesSearch } from "#web/spaces/search"
+import { OVERVIEW } from "#web/spaces/space-pages"
 import { useApp, type AppStore, type SessionRoute, type TokenStorage } from "@/store"
 
 const HOME = "/"
@@ -28,6 +29,8 @@ const newSessionRoute = createRoute({ getParentRoute: () => workspaceRoute, path
 const nodePages = () => import("#web/fleet/node-pages")
 const hubPages = () => import("#web/fleet/hub-pages")
 const fleetRoute = createRoute({ getParentRoute: () => rootRoute, id: "fleet", component: lazyRouteComponent(() => import("#web/fleet/layout"), "FleetLayout"), validateSearch: fleetSearch })
+/** The pages of a space and those that show every space, which take the place of the chat and leave the sidebar where it is. */
+const spacePageRoute = createRoute({ getParentRoute: () => rootRoute, id: "space-page", component: lazyRouteComponent(() => import("#web/spaces/page-layout"), "SpacePageLayout"), validateSearch: fleetSearch })
 const nodesRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/nodes", component: lazyRouteComponent(nodePages, "NodesPage") })
 const usageRoute = createRoute({
   getParentRoute: () => fleetRoute,
@@ -67,38 +70,79 @@ const hubProvidersRoute = createRoute({ getParentRoute: () => fleetRoute, path: 
 const hubMcpRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/mcp", component: lazyRouteComponent(() => import("#web/mcp-servers/hub-page"), "HubMcpPage") })
 const hubEnvRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/env", component: lazyRouteComponent(() => import("#web/env/hub-page"), "HubEnvPage") })
 const hubLibraryRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/library", component: lazyRouteComponent(() => import("#web/library/hub-page"), "HubLibraryPage") })
-const hubMemoryRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/memory", validateSearch: memorySearch, component: lazyRouteComponent(() => import("#web/memory/collections-page"), "HubMemoryPage") })
-const hubMemoryCollectionRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/memory/$collection", component: lazyRouteComponent(() => import("#web/memory/collection-page"), "HubCollectionPage") })
-const hubMemoryNoteRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/memory/$collection/notes/$name", component: lazyRouteComponent(() => import("#web/memory/note-page"), "HubNotePage") })
+const hubMemoryRoute = createRoute({ getParentRoute: () => spacePageRoute, path: "/hub/memory", validateSearch: memorySearch, component: lazyRouteComponent(() => import("#web/memory/collections-page"), "HubMemoryPage") })
+const hubMemoryCollectionRoute = createRoute({ getParentRoute: () => spacePageRoute, path: "/hub/memory/$collection", component: lazyRouteComponent(() => import("#web/memory/collection-page"), "HubCollectionPage") })
+const hubMemoryNoteRoute = createRoute({ getParentRoute: () => spacePageRoute, path: "/hub/memory/$collection/notes/$name", component: lazyRouteComponent(() => import("#web/memory/note-page"), "HubNotePage") })
 const hubProjectsRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/projects", component: lazyRouteComponent(() => import("#web/hub-projects/projects-page"), "HubProjectsPage") })
+/** Leads the addresses the Spaces page had to the page that shows the same now, with its open dialog. */
 const spacesRoute = createRoute({
-  getParentRoute: () => fleetRoute,
+  getParentRoute: () => rootRoute,
   path: SPACES_PAGE,
   validateSearch: spacesSearch,
-  staticData: { wide: true },
-  component: lazyRouteComponent(() => import("#web/spaces/spaces-page"), "SpacesPage"),
+  beforeLoad: ({ search: { space, tab, edit, undo } }) => {
+    if (space === undefined) throw redirect({ to: OVERVIEW, search: { undo }, replace: true })
+    throw redirect({ to: tab === "activity" ? "/spaces/$space/activity" : "/spaces/$space/limits", params: { space }, search: { edit, undo }, replace: true })
+  },
 })
+const spacesOverviewRoute = createRoute({ getParentRoute: () => spacePageRoute, path: OVERVIEW, validateSearch: spacesSearch, staticData: { wide: true }, component: lazyRouteComponent(() => import("#web/spaces/overview-page"), "SpacesOverviewPage") })
+const spaceIndexRoute = createRoute({
+  getParentRoute: () => spacePageRoute,
+  path: "/spaces/$space",
+  beforeLoad: ({ params }) => {
+    throw redirect({ to: "/spaces/$space/limits", params, replace: true })
+  },
+})
+const spaceMemoryRoute = createRoute({ getParentRoute: () => spacePageRoute, path: "/spaces/$space/memory", validateSearch: memorySearch, component: lazyRouteComponent(() => import("#web/memory/collections-page"), "HubMemoryPage") })
+const spaceAgentsRoute = createRoute({ getParentRoute: () => spacePageRoute, path: "/spaces/$space/agents", validateSearch: messagingSearch, staticData: { wide: true }, component: lazyRouteComponent(() => import("#web/messaging/page"), "MessagingPage") })
+const spaceComputersRoute = createRoute({ getParentRoute: () => spacePageRoute, path: "/spaces/$space/computers", validateSearch: computersSearch, component: lazyRouteComponent(() => import("#web/computers/computers-page"), "ComputersPage") })
+const spaceAppsRoute = createRoute({ getParentRoute: () => spacePageRoute, path: "/spaces/$space/apps", component: lazyRouteComponent(() => import("#web/apps/manage/apps-page"), "AppsPage") })
+const spaceSecretsRoute = createRoute({ getParentRoute: () => spacePageRoute, path: "/spaces/$space/secrets", component: lazyRouteComponent(() => import("#web/spaces/secrets-page"), "SecretsPage") })
+const spaceLimitsRoute = createRoute({ getParentRoute: () => spacePageRoute, path: "/spaces/$space/limits", validateSearch: spacesSearch, component: lazyRouteComponent(() => import("#web/spaces/limits-page"), "LimitsPage") })
+const spaceActivityRoute = createRoute({ getParentRoute: () => spacePageRoute, path: "/spaces/$space/activity", validateSearch: spacesSearch, component: lazyRouteComponent(() => import("#web/spaces/activity-page"), "ActivityPage") })
+const hubSecretsRoute = createRoute({ getParentRoute: () => spacePageRoute, path: "/hub/secrets", component: lazyRouteComponent(() => import("#web/spaces/secrets-page"), "SecretsPage") })
 const devicesRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/devices", component: lazyRouteComponent(hubPages, "DevicesPage") })
 const integrationsRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/integrations", component: lazyRouteComponent(hubPages, "IntegrationsPage") })
 const connectRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/connect", component: lazyRouteComponent(hubPages, "ConnectPage") })
 const pushRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/push", component: lazyRouteComponent(hubPages, "PushPage") })
 const sessionHostsRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/session-hosts", component: lazyRouteComponent(() => import("#web/session-hosts/page"), "SessionHostsPage") })
 const messagingRoute = createRoute({
-  getParentRoute: () => fleetRoute,
+  getParentRoute: () => spacePageRoute,
   path: MESSAGING_PATH,
   validateSearch: messagingSearch,
   staticData: { wide: true },
   component: lazyRouteComponent(() => import("#web/messaging/page"), "MessagingPage"),
 })
-const appsRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/apps", component: lazyRouteComponent(() => import("#web/apps/manage/apps-page"), "AppsPage") })
-const appRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/apps/$name", validateSearch: appSearch, component: lazyRouteComponent(() => import("#web/apps/manage/app-detail"), "AppDetailRoute") })
-const computersRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/computers", validateSearch: computersSearch, component: lazyRouteComponent(() => import("#web/computers/computers-page"), "ComputersPage") })
-const computerRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/computers/$node/$name", component: lazyRouteComponent(() => import("#web/computers/computer-detail"), "ComputerDetailRoute") })
-const templateRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/computers/$node/templates/$template", component: lazyRouteComponent(() => import("#web/computers/template-page"), "TemplateRoute") })
+const appsRoute = createRoute({ getParentRoute: () => spacePageRoute, path: "/hub/apps", component: lazyRouteComponent(() => import("#web/apps/manage/apps-page"), "AppsPage") })
+const appRoute = createRoute({ getParentRoute: () => spacePageRoute, path: "/hub/apps/$name", validateSearch: appSearch, component: lazyRouteComponent(() => import("#web/apps/manage/app-detail"), "AppDetailRoute") })
+const computersRoute = createRoute({ getParentRoute: () => spacePageRoute, path: "/hub/computers", validateSearch: computersSearch, component: lazyRouteComponent(() => import("#web/computers/computers-page"), "ComputersPage") })
+const computerRoute = createRoute({ getParentRoute: () => spacePageRoute, path: "/hub/computers/$node/$name", component: lazyRouteComponent(() => import("#web/computers/computer-detail"), "ComputerDetailRoute") })
+const templateRoute = createRoute({ getParentRoute: () => spacePageRoute, path: "/hub/computers/$node/templates/$template", component: lazyRouteComponent(() => import("#web/computers/template-page"), "TemplateRoute") })
 /** An app's UI on a page of its own, which the workspace stays behind as it does for a fleet page. */
 const appPageRoute = createRoute({ getParentRoute: () => rootRoute, path: "/app/$name", component: lazyRouteComponent(() => import("#web/apps/app-page"), "AppPage") })
 const routeTree = rootRoute.addChildren([
   appPageRoute,
+  spacesRoute,
+  spacePageRoute.addChildren([
+    spacesOverviewRoute,
+    spaceIndexRoute,
+    spaceMemoryRoute,
+    spaceAgentsRoute,
+    spaceComputersRoute,
+    spaceAppsRoute,
+    spaceSecretsRoute,
+    spaceLimitsRoute,
+    spaceActivityRoute,
+    hubSecretsRoute,
+    hubMemoryRoute,
+    hubMemoryCollectionRoute,
+    hubMemoryNoteRoute,
+    messagingRoute,
+    appsRoute,
+    appRoute,
+    computersRoute,
+    computerRoute,
+    templateRoute,
+  ]),
   workspaceRoute.addChildren([homeRoute, sessionRoute, newSessionRoute]),
   fleetRoute.addChildren([
     nodesRoute,
@@ -108,22 +152,12 @@ const routeTree = rootRoute.addChildren([
     hubMcpRoute,
     hubEnvRoute,
     hubLibraryRoute,
-    hubMemoryRoute,
-    hubMemoryCollectionRoute,
-    hubMemoryNoteRoute,
     hubProjectsRoute,
-    spacesRoute,
     devicesRoute,
     integrationsRoute,
     connectRoute,
     pushRoute,
     sessionHostsRoute,
-    messagingRoute,
-    appsRoute,
-    appRoute,
-    computersRoute,
-    computerRoute,
-    templateRoute,
   ]),
 ])
 /** The workspace address each router showed last, which a fleet page leaves the workspace at. */
@@ -148,9 +182,13 @@ declare module "@tanstack/react-router" {
   }
 }
 
-/** Whether `pathname` is a page of the nodes or the hub, or an app's, which the workspace stays behind. */
+/** The pages without the sidebar. A route gets its ID only when the router is made. */
+const FULL_PAGES: { id: string }[] = [fleetRoute, appPageRoute]
+const matches = (router: AppRouter, pathname: string, routes: { id: string }[]) => router.matchRoutes(pathname).some((match) => routes.some(({ id }) => id === match.routeId))
+
+/** Whether `pathname` is a page of a space, of the nodes or the hub, or an app's, which the chats stay behind. */
 export function onFleetPage(router: AppRouter, pathname: string): boolean {
-  return router.matchRoutes(pathname).some((match) => match.routeId === fleetRoute.id || match.routeId === appPageRoute.id)
+  return matches(router, pathname, [...FULL_PAGES, spacePageRoute])
 }
 
 /** What a fleet page's address keeps of the panel search: the Docs panel beside the page and the place it reads,
@@ -232,10 +270,17 @@ export function useOnFleetPage(): boolean {
   return useRouterState({ select: (state) => onFleetPage(router, state.location.pathname) })
 }
 
+/** Whether a page of a space shows in place of the chat, with the sidebar beside it. */
+export function useSpacePageShown(): boolean {
+  const router = useRouter()
+  return useRouterState({ select: (state) => matches(router, state.location.pathname, [spacePageRoute]) })
+}
+
 /** Whether a fleet page shows in place of the workspace: at its address, unless the page is
  * signed out, whose workspace then asks to sign in. */
 export function useFleetShown(): boolean {
-  const address = useOnFleetPage()
+  const router = useRouter()
+  const address = useRouterState({ select: (state) => matches(router, state.location.pathname, FULL_PAGES) })
   const signedIn = useApp((state) => state.connection === "connecting" || isSignedIn(state))
   return address && signedIn
 }

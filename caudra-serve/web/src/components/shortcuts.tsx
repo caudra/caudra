@@ -54,7 +54,7 @@ import { InboxPanel } from "#web/inbox/inbox-panel"
 import { MESSAGING_PATH } from "#web/messaging/search"
 import { SPACES_PAGE } from "#web/spaces/search"
 import { WatchSheet } from "#web/watch/watch-sheet"
-import { useLeaveFleet, usePanel } from "#web/router"
+import { useLeaveFleet, usePanel, useSpacePageShown } from "#web/router"
 import { SELF_NODE } from "@/lib/node"
 import type { ListedSession } from "@/sessions/api"
 import { openChildOf, StoreContext, useApp } from "@/store"
@@ -300,6 +300,7 @@ export function Shortcuts({ children }: { children: ReactNode }) {
   const shownChild = useApp((state) => (active === null ? null : openChildOf(state, active)))
   const todosShown = useApp((state) => active !== null && hasTodos(state.sessions[active], shownChild))
   const phone = usePhoneLayout()
+  const spacePage = useSpacePageShown()
   useLeaveGuard()
   useEffect(() => {
     window.addEventListener("keydown", deleteWordOnCtrlW)
@@ -466,7 +467,7 @@ export function Shortcuts({ children }: { children: ReactNode }) {
   ]
   const bindings = keys.map((binding) => {
     const run = binding.run
-    return run && !FLEET_BINDINGS.has(binding.id) ? { ...binding, run: () => { leave(); run() } } : binding
+    return run && !FLEET_BINDINGS.has(binding.id) && !(spacePage && binding.id === "sidebar") ? { ...binding, run: () => { leave(); run() } } : binding
   })
   useEffect(() => {
     const handle = (event: KeyboardEvent) =>

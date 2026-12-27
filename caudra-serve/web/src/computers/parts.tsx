@@ -15,7 +15,7 @@ import { isComputerRefusal, useApp } from "@/store"
 import { ServerText } from "#web/components/server-text"
 import { ConfirmAction } from "#web/components/surfaces/confirm-action"
 import { EmptyState } from "#web/components/surfaces/empty-state"
-import { ListCard, RowMenu } from "#web/components/surfaces/list-card"
+import { ListCard, RowMenu, type RowAction } from "#web/components/surfaces/list-card"
 import { ExternalLink, Notice } from "#web/components/surfaces/notice"
 import { RefreshButton } from "#web/components/surfaces/panel-header"
 import { StatusPill } from "#web/components/surfaces/status-pill"
@@ -147,8 +147,8 @@ function desktopOpens(computer: Pick<Computer, "state" | "capabilities" | "deskt
  * the computer as it was listed when the confirmation opened, so confirming never reaches a later boot or another
  * computer that took the name. Answers once the computer is gone through `removed`. A draft or an independent computer
  * on a node that tells its administrator access offers `changeAdmin` in its menu. While a transfer holds it, `locked`
- * says why, and it offers nothing. */
-export function ComputerActions({ node, computer: listed, layout, removed, changeSize, changeAdmin, locked }: { node: NodeId; computer: Computer; layout: "row" | "header"; removed?: () => void; changeSize?: () => void; changeAdmin?: () => void; locked?: string | null }) {
+ * says why, and it offers nothing. Its menu has `inSpaces` too, and only those while another space shares it here. */
+export function ComputerActions({ node, computer: listed, layout, removed, changeSize, changeAdmin, inSpaces = [], sharedIn = false, locked }: { node: NodeId; computer: Computer; layout: "row" | "header"; removed?: () => void; changeSize?: () => void; changeAdmin?: () => void; inSpaces?: RowAction[]; sharedIn?: boolean; locked?: string | null }) {
   const [asking, setAsking] = useState<{ confirm: "remove" | "reset"; reviewed: Computer } | null>(null)
   const computer = asking?.reviewed ?? listed
   const ask = (confirm: "remove" | "reset" | null) => setAsking(confirm && { confirm, reviewed: listed })
@@ -272,7 +272,7 @@ export function ComputerActions({ node, computer: listed, layout, removed, chang
       {desktopOpens(computer) && <ActionButton action="desktop" busy={busy} icon={MonitorIcon} label={OPEN_DESKTOP} variant="outline" onClick={() => openDesktop(node, computer.name)} />}
       {terminal("outline")}
       {power}
-      <RowMenu label={actionsFor(computer.name)} testId="computer-menu" actions={[
+      <RowMenu label={actionsFor(computer.name)} testId="computer-menu" actions={sharedIn ? inSpaces : [
         ...(template ? [{ label: kind === "draft" ? EDIT_TEMPLATE : OPEN_TEMPLATE, icon: kind === "draft" ? PencilRulerIcon : LayersIcon, onSelect: () => openTemplate(node, template.id), testId: "computer-open-template" }] : []),
         ...(kind === "draft" && adminReady && isRunning(computer)
           ? [{ label: ADMIN_TERMINAL, icon: ShieldIcon, disabled: busy !== null, onSelect: () => void run("terminal", () => openAdminTerminal(node, computer.name)), testId: "computer-admin-terminal" }]
@@ -286,6 +286,7 @@ export function ComputerActions({ node, computer: listed, layout, removed, chang
         ...keepActions,
         ...(changeSize ? [{ label: CHANGE_SIZE, icon: ScalingIcon, movesFocus: true, onSelect: changeSize, testId: "computer-change-size" }] : []),
         ...(changeAdmin && adminEditable(computer) ? [{ label: CHANGE_ADMIN, icon: ShieldIcon, movesFocus: true, onSelect: changeAdmin, testId: "computer-change-admin" }] : []),
+        ...inSpaces,
         { label: removeLabel, icon: Trash2Icon, destructive: true, movesFocus: true, disabled: busy !== null, onSelect: () => ask("remove"), testId: "computer-remove" },
       ]} />
       {confirm()}

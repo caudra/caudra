@@ -13,6 +13,7 @@ import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, Dia
 import { Input } from "#web/components/ui/input"
 import { Switch } from "#web/components/ui/switch"
 import { useNow } from "#web/lib/countdown"
+import { ItemPlace, useHeld, useItemMenu, useNewHome } from "#web/spaces/page-scope"
 import type { EnvReply, HostRow, LentRow, LentStatus, SecretScope, SetRow } from "@/env/api"
 import {
   ACTIONS_FOR,
@@ -81,6 +82,7 @@ import { hostGroup, hostGroups, switchable, type NodeEnv } from "@/headless/use-
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import { GENERAL, type SpaceId } from "@/spaces/api"
 import { divided } from "@/spaces/model"
+import { scopedName } from "@/spaces/names"
 import { sharingSpace } from "@/spaces/place"
 import { spaceLabel } from "@/spaces/text"
 import { useApp } from "@/store"
@@ -257,6 +259,8 @@ interface SecretTarget {
  * of the name is set, the node asks first, and Replace sends it again with consent. */
 function SecretDialog({ env, target, onClose }: { env: NodeEnv; target: SecretTarget | null; onClose: () => void }) {
   const id = useId()
+  const home = useNewHome("Only its sessions get the secret.")
+  const scope = target?.scope ?? (home.into === GENERAL ? "remembered" : { space: home.into })
   const [name, setName] = useState(target?.name ?? "")
   const [value, setValue] = useState("")
   const [checked, setChecked] = useState(false)
@@ -267,7 +271,7 @@ function SecretDialog({ env, target, onClose }: { env: NodeEnv; target: SecretTa
   const save = async (replace: boolean) => {
     setChecked(true)
     if (problems.name !== null || problems.value !== null) return
-    const outcome = await env.saveSecret(name.trim(), value, target?.scope ?? "remembered", replace)
+    const outcome = await env.saveSecret(name.trim(), value, scope, replace)
     if (outcome.done) {
       setValue("")
       onClose()
@@ -281,13 +285,14 @@ function SecretDialog({ env, target, onClose }: { env: NodeEnv; target: SecretTa
       <DialogContent className="sm:max-w-md" data-testid="env-secret-form">
         <form className="contents" onSubmit={(event) => { event.preventDefault(); void save(false) }} noValidate>
           <DialogHeader>
-            <DialogTitle>{target ? inSpace(REPLACE_SECRET, target.space) : ADD_SECRET}</DialogTitle>
+            <DialogTitle>{target ? inSpace(REPLACE_SECRET, target.space) : home.title(ADD_SECRET)}</DialogTitle>
             <DialogDescription>{SECRETS_DETAIL}</DialogDescription>
           </DialogHeader>
           <DialogBody className="flex flex-col gap-3">
             <Field id={`${id}-name`} label={NAME} problem={shown(problems.name)}>
               <Input id={`${id}-name`} autoComplete="off" spellCheck={false} autoCapitalize="none" readOnly={target !== null} value={name} onChange={(event) => setName(event.target.value)} aria-invalid={shown(problems.name) !== null} className="font-mono pointer-coarse:min-h-11" data-testid="env-secret-name" />
             </Field>
+            {target === null && home.field}
             <Field id={`${id}-value`} label={VALUE} hint={SECRET_VALUE_HINT} problem={shown(problems.value)}>
               <Input id={`${id}-value`} type="password" autoComplete="new-password" spellCheck={false} value={value} onChange={(event) => setValue(event.target.value)} aria-invalid={shown(problems.value) !== null} className="pointer-coarse:min-h-11" data-testid="env-secret-value" />
             </Field>
@@ -307,7 +312,7 @@ function SecretDialog({ env, target, onClose }: { env: NodeEnv; target: SecretTa
   )
 }
 
-interface SecretRow {
+export interface SecretRow {
   name: string
   scope: SecretScope
   /** A space other than General, whose sessions get the secret. */
@@ -321,8 +326,13 @@ function SavedFor({ space }: { space: string | null }) {
   return <StatusPill size="sm" label={inSpace(ALL_SESSIONS, space)} className={space === null ? undefined : "h-auto max-w-full whitespace-normal wrap-anywhere"} data-testid="env-secret-scope" />
 }
 
-function SecretsSection({ env, node, rows }: { env: NodeEnv; node: NodeId; rows: readonly SecretRow[] }) {
+const secretItem = ({ name, space }: SecretRow) => scopedName(space?.id ?? GENERAL, name)
+
+export function SecretsSection({ env, node, rows: saved }: { env: NodeEnv; node: NodeId; rows: readonly SecretRow[] }) {
   const now = useNow()
+  const held = useHeld()
+  const menu = useItemMenu()
+  const rows = [...held.pick("secret", saved.filter(({ session }) => session === undefined), secretItem), ...saved.filter(({ session }) => session !== undefined)]
   const [target, setTarget] = useState<SecretTarget | null | undefined>(undefined)
   const [deleting, setDeleting] = useState<SecretRow | null>(null)
   const [moving, setMoving] = useState<SecretRow | null>(null)
@@ -340,9 +350,9 @@ function SecretsSection({ env, node, rows }: { env: NodeEnv; node: NodeId; rows:
     { label: RENEW, onSelect: () => void env.renewSecret(row.name, session.id), testId: "env-secret-renew" },
     ...(session.expired ? [] : [{ label: moveLabel(session.id), onSelect: () => void move(row, false), testId: "env-secret-move" }]),
   ]
-  const actions = (row: SecretRow): RowAction[] => [
+  const actions = (row: SecretRow): RowAction[] => row.session === undefined && held.sharedIn("secret", secretItem(row)) ? menu.actions("secret", secretItem(row)) : [
     { label: REPLACE, onSelect: () => setTarget({ name: row.name, scope: row.scope, space: savedIn(row) }), movesFocus: true, testId: "env-secret-replace-open" },
-    ...(row.session ? sessionActions(row, row.session) : []),
+    ...(row.session ? sessionActions(row, row.session) : menu.actions("secret", secretItem(row))),
     { label: DELETE, onSelect: () => setDeleting(row), destructive: true, movesFocus: true, testId: "env-secret-delete" },
   ]
   return (
@@ -365,7 +375,7 @@ function SecretsSection({ env, node, rows }: { env: NodeEnv; node: NodeId; rows:
                 ? node === SELF_NODE
                   ? <Link to="/sessions/$sessionId" params={{ sessionId: row.session.id }} className="text-xs text-primary underline-offset-2 hover:underline" data-testid="env-secret-scope">{sessionScope(row.session.title, row.session.id)}</Link>
                   : <StatusPill size="sm" label={sessionScope(row.session.title, row.session.id)} data-testid="env-secret-scope" />
-                : <SavedFor space={savedIn(row)} />}
+                : held.view === null ? <SavedFor space={savedIn(row)} /> : <ItemPlace kind="secret" id={secretItem(row)} />}
               {row.session && <StatusPill size="sm" tone={row.session.expired ? "error" : "muted"} label={row.session.expired ? EXPIRED : timeLeft(row.session.expiresAtMs, now)} data-testid="env-secret-expiry" />}
               <HubUsePill hub={row.hub} />
               {env.canWrite && <span className="ml-auto"><RowMenu label={inSpace(ACTIONS_FOR(row.name), savedIn(row))} actions={actions(row)} testId="env-secret-menu" /></span>}
@@ -392,6 +402,7 @@ function SecretsSection({ env, node, rows }: { env: NodeEnv; node: NodeId; rows:
         onConfirm={() => { if (moving !== null) void move(moving, true) }}
         testId="env-secret-move-replace"
       />
+      {menu.dialogs}
     </Section>
   )
 }
@@ -466,21 +477,25 @@ function ForwardedSection({ env, report }: { env: NodeEnv; report: Pick<EnvReply
   )
 }
 
-/** A machine's environment in sections: what the hub lends it, its variables, its secrets, and what it forwards of
- * its own. The hub's own page leaves out the first, as no hub lends to itself. */
-export function EnvSections({ env, node, report }: { env: NodeEnv; node: NodeId; report: EnvReply }) {
-  const secrets: SecretRow[] = [
+/** Every saved secret of a machine, those of General first. */
+export function secretRows(report: EnvReply): SecretRow[] {
+  return [
     ...report.remembered.map((row): SecretRow => ({ name: row.name, scope: "remembered", hub: row.hub })),
     ...report.space_secrets.map((row): SecretRow => ({ name: row.name, scope: { space: row.space }, space: { id: row.space, path: row.path } })),
     ...report.session_secrets.map((row): SecretRow => ({
       name: row.name, scope: { session: row.session_id }, session: { id: row.session_id, title: row.title, expiresAtMs: row.expires_at_ms, expired: row.expired },
     })),
   ]
+}
+
+/** A machine's environment in sections: what the hub lends it, its variables, and what it forwards of its own. The hub's own
+ * page leaves out the first, as no hub lends to itself, and its secrets, which have a page in each space. */
+export function EnvSections({ env, node, report }: { env: NodeEnv; node: NodeId; report: EnvReply }) {
   return (
     <div className="flex flex-col gap-6" data-testid="env-sections">
       {node !== SELF_NODE && <LentSection rows={report.lent} />}
       <VariablesSection env={env} rows={report.set} />
-      <SecretsSection env={env} node={node} rows={secrets} />
+      {node !== SELF_NODE && <SecretsSection env={env} node={node} rows={secretRows(report)} />}
       <ForwardedSection env={env} report={report} />
     </div>
   )

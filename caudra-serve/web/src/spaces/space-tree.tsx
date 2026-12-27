@@ -14,7 +14,7 @@ import { useApp } from "@/store"
 const WHOLE = 1
 const PERCENT = 100
 /** The share of a budget from which its bar warns that little is left. */
-const NEARLY_SPENT = 0.8
+export const NEARLY_SPENT = 0.8
 /** How far the name of the outermost row stands in, and each other row from the one around it, in rem. */
 const EDGE = 0.625
 const INDENT = 1.25
@@ -39,12 +39,12 @@ export function CountPills({ counts: { running, waiting } }: { counts: SpaceCoun
 export const PausedPill = ({ label = PAUSED }: { label?: string }) => <StatusPill size="sm" icon={PauseIcon} label={label} className="h-auto shrink border-border whitespace-normal wrap-anywhere [&>svg]:shrink-0" data-testid="space-paused" />
 
 /** How much of its budget a space spent, as a thin bar. The words beside it say the same. */
-function SpentBar({ share }: { share: number }) {
+export function SpentBar({ share, className = "w-24" }: { share: number; className?: string }) {
   return (
     <Progress
       aria-hidden
       value={Math.min(share, WHOLE) * PERCENT}
-      className="w-24 self-center justify-self-end bg-foreground/10"
+      className={cn("bg-foreground/10", className)}
       indicatorClassName={share >= WHOLE ? "bg-destructive" : share >= NEARLY_SPENT ? "bg-amber-500" : undefined}
     />
   )

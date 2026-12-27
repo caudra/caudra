@@ -31,7 +31,7 @@ export const NO_SUCH_NODE = "No node with this id is paired with this server."
 export const SEARCH_MACHINES = "Search nodes"
 export const CLEAR_SELECTION = "Clear"
 export const selectedCount = (count: number) => `${count} selected`
-export const MESSAGING_ON_NODE = "Show in Messaging"
+export const MESSAGING_ON_NODE = "Show in Agents and topics"
 const SECTION_LINK =
   "flex min-h-9 shrink-0 items-center gap-1.5 border-b-2 border-transparent px-2 text-sm text-muted-foreground hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring pointer-coarse:min-h-11 aria-[current=page]:border-primary aria-[current=page]:font-medium aria-[current=page]:text-foreground"
 const LOADING_SECTION = <p role="status" className="text-sm text-muted-foreground">Loading…</p>

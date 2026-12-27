@@ -7,7 +7,7 @@ import { canonicalNodePath, nodeIdSchema, nodeOf, SELF_NODE, type NodeId } from 
 import { offerUndo, type Notifier } from "@/lib/notifier"
 import { within } from "@/lib/paths"
 import { shared, sharedBy } from "@/lib/share"
-import { groupHolds, groupsHolding, projectGroup, worktreeGroup, type SessionGroup } from "@/projects/api"
+import { groupHolds, groupProject, groupsHolding, projectGroup, worktreeGroup, type SessionGroup } from "@/projects/api"
 import {
   sessionsApi,
   type HeldSession,
@@ -20,6 +20,7 @@ import {
 import { pinOrder } from "@/sessions/organization"
 import { renameSession } from "@/sessions/rename"
 import type { SpaceId } from "@/spaces/api"
+import { within as isWithin } from "@/spaces/model"
 import { inPickedSpace } from "@/spaces/scope"
 import type { AppState } from "@/store"
 import { projectsOf } from "@/store/projects"
@@ -101,8 +102,7 @@ export interface SessionsState {
   /** The project or worktree row the sidebar lists, or every project while
    * none is picked. */
   group: SessionGroup | null
-  /** The space the sidebar lists with the spaces in it, while one is picked
-   * and no row is. Its tabs are those of every project. */
+  /** The space the sidebar lists with the spaces in it, null for all spaces. A row picked beside it is in that space. */
   space: SpaceId | null
   /** The sessions of `group`, or of `space`, listed so far, newest first, once listed. */
   listed: ListedSession[] | null
@@ -122,8 +122,8 @@ export interface SessionsState {
   /** Lists the sessions of `group`, which this tab picks again when it
    * next loads, as does a tab that has picked none. */
   pickProject: (group: SessionGroup | null) => void
-  /** Lists the sessions of `space` as {@link pickProject} does those of a row. */
-  pickSpace: (space: SpaceId) => void
+  /** Lists the sessions of `space`, or of every space for null. A picked row stays picked while `space` holds its project. */
+  pickSpace: (space: SpaceId | null) => void
   /** Picks a row that lists the session `id` when neither the row picked
    * nor its tabs hold it: of those, the one whose tabs showed last, else the
    * innermost, else every project. Without a picked row it changes nothing,
@@ -369,7 +369,10 @@ export function createSessionsSlice({ fetch, storage, tabStorage = storage, setT
     /** The sessions the picked row groups, else those of the picked space, else every session. */
     function listPage(cursor?: string, archived = false): Promise<SessionPage> {
       const { group, space } = get()
-      if (group !== null) return api(group).grouped(group.sessions, cursor, archived)
+      if (group !== null)
+        return api(group)
+          .grouped(group.sessions, cursor, archived)
+          .then((page) => ({ ...page, sessions: page.sessions.filter((row) => inPickedSpace(get(), row)) }))
       if (space !== null) return get().listSessions(cursor, archived, undefined, space)
       return archived ? get().listSessions(cursor, true) : get().listSessions(cursor)
     }
@@ -489,6 +492,21 @@ export function createSessionsSlice({ fetch, storage, tabStorage = storage, setT
       if (search !== null) {
         void get().searchSessions(search.words)
       }
+    }
+
+    /** Whether `space` or a space in it may use the project of the row `group`. */
+    function holdsRow(space: SpaceId, group: SessionGroup): boolean {
+      const { spaces } = get()
+      const project = groupProject(group, projectsOf(get(), nodeOf(group)) ?? [])
+      const held = spaces && isWithin(spaces, space)
+      return held !== null && (project?.spaces ?? []).some((home) => held.has(home))
+    }
+
+    /** The picked space, unless it is gone or `group` is a row outside it. */
+    function keptSpace(group: SessionGroup | null): SpaceId | null {
+      const { space, spaces } = get()
+      if (space === null || (spaces !== null && !spaces.spaces.some(({ id }) => id === space))) return null
+      return group === null || holdsRow(space, group) ? space : null
     }
 
     return {
@@ -612,8 +630,11 @@ export function createSessionsSlice({ fetch, storage, tabStorage = storage, setT
         ])
         if (!rows.some((row) => row.sessions === sessions)) get().pickProject(null)
       },
-      pickProject: (group) => pick(group, null),
-      pickSpace: (space) => pick(null, space),
+      pickProject: (group) => pick(group, keptSpace(group)),
+      pickSpace: (space) => {
+        const { group } = get()
+        pick(group !== null && (space === null || holdsRow(space, group)) ? group : null, space)
+      },
       pickScopeOf: (id) => {
         const { known, sessions } = get()
         const session = Object.hasOwn(known, id) ? known[id] : sessions[id]
@@ -627,7 +648,9 @@ export function createSessionsSlice({ fetch, storage, tabStorage = storage, setT
         if (projects === null || projectsOf(get(), nodeOf(group)) === null) return
         if (nodeOf(group) === node && groupHolds(group, cwd, projects)) return
         const shownAt = (row: SessionGroup) => get().scopeShownAt(row) ?? -Infinity
-        const rows = groupsHolding(cwd, projects)
+        const { space } = get()
+        const rows = groupsHolding(cwd, projects).filter((row) => space === null || holdsRow(space, row))
+        if (rows.length === 0 && space !== null) return
         get().pickProject(rows.reduce<SessionGroup | null>((best, row) => (best === null || shownAt(row) > shownAt(best) ? row : best), null))
       },
       refreshSessions,
