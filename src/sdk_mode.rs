@@ -33,7 +33,7 @@ use caudra_agent::permissions::{
     PermissionAnswer, PermissionLifetime, PermissionManager, PluginRuleStore,
 };
 use caudra_agent::prompt::ResolvedSlots;
-use caudra_agent::prompt::profile::{BUILTIN_PROFILE_NAME, PromptProfileCatalog};
+use caudra_agent::prompt::profile::PromptProfileCatalog;
 use caudra_agent::session::NativeSubscription;
 use caudra_agent::session::changes::ChangeStores;
 use caudra_agent::session::choice::PlanPlace;
@@ -51,6 +51,8 @@ use caudra_agent::{
     goal_kickoff_message,
 };
 use caudra_config::decisions::DecisionsConfig;
+use caudra_config::limits::EffectiveLimits;
+use caudra_config::spaces::SpaceContext;
 use caudra_config::{AutopilotConfig, HooksConfig, ModelPolicy, SnapshotsConfig};
 use caudra_hooks::request::{HookError, HookRequest, HookResponse};
 use caudra_hooks::snapshot::{ArmOrigin, FiringSummary, HookEvent, PauseSource};
@@ -71,7 +73,7 @@ use caudra_storage::autopilot::{
 use caudra_storage::goal_log::{
     GoalEnd, GoalEvaluationOutcome, StoredGoalEvaluation, StoredGoalRecord,
 };
-use caudra_storage::id::{SessionId, SessionRef};
+use caudra_storage::id::{SessionId, SessionRef, SpaceId};
 use caudra_storage::permission_state::PermissionRuleRecord;
 use caudra_storage::sessions::{
     PermissionMode as StoredPermissionMode, SessionDatabase, SessionLease, StoredMode,
@@ -132,6 +134,8 @@ const AUTOPILOT_ENGAGED: &str = "engaged";
 const AUTOPILOT_ENDED: &str = "ended";
 const NO_AUTOPILOT: &str = "none";
 const SESSION_CLOSED: &str = "the session is closed";
+const ID_OF_ANOTHER_SPACE: &str =
+    "a session of another space already has this session ID, so pass another one";
 const HOOK_FIRED_SUBTYPE: &str = "hook_fired";
 const HOOK_NOTICE_SUBTYPE: &str = "hook_notice";
 const HOOK_LIST: &str = "hook_list";
@@ -1438,6 +1442,8 @@ impl SdkWriter {
 
 pub struct SdkParams {
     pub cli: Cli,
+    /// The space the session works in, unless it is stored under another.
+    pub space: SpaceId,
     pub model: Model,
     pub config: AgentConfig,
     pub permissions_config: PermissionsConfig,
@@ -1522,6 +1528,7 @@ impl PromptContext<'_> {
 pub fn run(params: SdkParams) -> Result<()> {
     let SdkParams {
         cli,
+        space,
         model,
         mut config,
         permissions_config,
@@ -1569,6 +1576,10 @@ pub fn run(params: SdkParams) -> Result<()> {
         config.system_prompt_profile.as_deref(),
         system_prompt_override.is_some(),
     )?;
+    let storage = StateDir::resolve().context("resolve state dir")?;
+    let space = enter_space(&storage, session_id.id(), space)?;
+    let model_policy = Arc::new(model_policy.within(&space));
+    let seed_permission_mode = space.default_mode().or(seed_permission_mode);
     let session_permission_mode =
         startup_permission_mode(&cli, requested_permission_mode, session_permission_mode);
     let requested_permission_mode =
@@ -1582,7 +1593,7 @@ pub fn run(params: SdkParams) -> Result<()> {
         Some(&session_id),
     );
 
-    let (mcp_handle, mcp_config_errors) = smol::block_on(mcp::start_connected(&cwd));
+    let (mcp_handle, mcp_config_errors) = smol::block_on(mcp::start_connected(&cwd, &space));
     if !mcp_config_errors.is_empty() {
         eprintln!("MCP config error: {mcp_config_errors}");
     }
@@ -1632,6 +1643,7 @@ pub fn run(params: SdkParams) -> Result<()> {
         stored_system_prompt_profile.as_deref(),
         config.system_prompt_profile.as_deref(),
         system_prompt_override.is_some(),
+        space.shown().limits(),
     )?;
 
     let startup_model = model.clone();
@@ -1650,6 +1662,7 @@ pub fn run(params: SdkParams) -> Result<()> {
         move || shared.lock().unwrap().mode.clone()
     });
     let mut handle = smol::block_on(headless::spawn_persistent_interactive(InteractiveParams {
+        space,
         model,
         config: config.clone(),
         permissions_config,
@@ -1941,6 +1954,16 @@ fn session_permissions(
     }
 }
 
+/// Enters `space` for the session `id`. A saved session works in its own space,
+/// so an ID that one of another space has is refused.
+fn enter_space(storage: &StateDir, id: SessionId, space: SpaceId) -> Result<SpaceContext> {
+    let entered = SpaceContext::enter(storage, Some(id), space)?;
+    if entered.held().space() != space {
+        return Err(eyre!(ID_OF_ANOTHER_SPACE));
+    }
+    Ok(entered)
+}
+
 fn resolve_session(
     cli: &Cli,
     cwd: &str,
@@ -1979,6 +2002,7 @@ fn resolve_session(
                 session.meta.system_prompt_profile.as_deref(),
                 configured_profile,
                 raw_prompt_override,
+                &EffectiveLimits::default(),
             )?;
             let (structured_permission_rules, session_permission_mode) =
                 session_permissions(&session, true);
@@ -2030,29 +2054,6 @@ fn resolve_session(
         });
     }
 
-    let summaries = StoredSession::list(cwd, &storage)?;
-    if cli.continue_session
-        && let Some(summary) = summaries.into_iter().next()
-    {
-        let session_ref = SessionRef::from(summary.id);
-        let session_lease = Arc::new(SessionLease::acquire(&storage, summary.id)?);
-        let session = crate::setup::load_session(summary.id, &storage)?;
-        let history = crate::setup::active_session_history(&session)?;
-        let (structured_permission_rules, session_permission_mode) =
-            session_permissions(&session, false);
-        return Ok(ResolvedSession {
-            session_id: session_ref,
-            session_lease,
-            expected_write_version: session.persisted_write_version(),
-            initial_history: history,
-            structured_permission_rules,
-            session_permission_mode,
-            stored_system_prompt_profile: session.meta.system_prompt_profile.clone(),
-            restored_plan: restored_plan(&session),
-            restored_plan_mode: session.meta.mode == Some(StoredMode::Plan),
-        });
-    }
-
     let session_id = cli_session_id.unwrap_or_else(SessionRef::generate);
     let session_lease = Arc::new(SessionLease::acquire(&storage, session_id.id())?);
     Ok(ResolvedSession {
@@ -2074,6 +2075,7 @@ fn resolve_prompt_profile(
     stored_name: Option<&str>,
     configured_name: Option<&str>,
     raw_prompt_override: bool,
+    limits: &EffectiveLimits,
 ) -> Result<(
     Option<String>,
     Option<Arc<caudra_agent::prompt::profile::SystemPromptProfile>>,
@@ -2081,14 +2083,11 @@ fn resolve_prompt_profile(
     if raw_prompt_override {
         return Ok((None, None));
     }
-    let requested_name = cli_name.or(stored_name).or(configured_name);
+    let name = catalog.starting(cli_name.or(stored_name), configured_name, limits);
     let profile = catalog
-        .resolve(requested_name)
+        .resolve(Some(name))
         .context("resolve system prompt profile")?;
-    Ok((
-        Some(requested_name.unwrap_or(BUILTIN_PROFILE_NAME).to_owned()),
-        profile,
-    ))
+    Ok((Some(name.to_owned()), profile))
 }
 
 /// The permission mode a session starts in: plan when it was resumed in plan, unless a flag
@@ -3585,6 +3584,7 @@ mod tests {
     use caudra_agent::hooks::manager::{HookRuntime, PAUSED_BY_SDK, RuntimeDeps};
     use caudra_agent::hooks::testing::HookFixture;
     use caudra_agent::permissions::PermissionRequest;
+    use caudra_agent::prompt::profile::BUILTIN_PROFILE_NAME;
     use caudra_agent::session::SessionEvents;
     use caudra_agent::session::control::QueueItem;
     use caudra_agent::session::queue::{QueueReceiver, queue};
@@ -3609,6 +3609,7 @@ mod tests {
     use caudra_storage::sessions::{
         StoredDeliveryBackoff, StoredHookControls, StoredUnattendedTurns,
     };
+    use caudra_storage::spaces::GENERAL;
     use caudra_storage::tool_outputs::{ToolOutputRef, ToolOutputStore};
     use caudra_storage::usage_ledger::LedgerPurpose;
     use clap::Parser;
@@ -3857,6 +3858,29 @@ mod tests {
         .unwrap();
         assert!(out.is_empty());
         smol::block_on(tasks.shutdown()).unwrap();
+    }
+
+    #[test]
+    fn a_new_session_takes_no_id_of_another_space() {
+        let temp = TempDir::new().unwrap();
+        let storage = StateDir::from_path(temp.path().to_path_buf());
+        let mut database = SessionDatabase::open_state(&storage).unwrap();
+        let client = database.spaces().made("Client");
+        let mut theirs = StoredSession::new("provider/model", "/repo");
+        theirs.set_space(Some(client));
+        database.save(&theirs, None).unwrap();
+        let entered = |id, space| {
+            enter_space(&storage, id, space)
+                .map(|entered| entered.held().space())
+                .map_err(|refused| refused.to_string())
+        };
+
+        assert_eq!(entered(theirs.id, client), Ok(client));
+        assert_eq!(entered(SessionId::generate(), GENERAL), Ok(GENERAL));
+        assert_eq!(
+            entered(theirs.id, GENERAL),
+            Err(ID_OF_ANOTHER_SPACE.to_owned())
+        );
     }
 
     #[test_case(false; "foreground")]
@@ -4414,6 +4438,7 @@ mod tests {
             Some("missing-stored"),
             Some("missing-config"),
             false,
+            &EffectiveLimits::default(),
         )
         .unwrap();
         assert_eq!(name.as_deref(), Some(BUILTIN_PROFILE_NAME));
@@ -4425,6 +4450,7 @@ mod tests {
             Some("missing-stored"),
             Some("missing-config"),
             true,
+            &EffectiveLimits::default(),
         )
         .unwrap();
         assert!(name.is_none());

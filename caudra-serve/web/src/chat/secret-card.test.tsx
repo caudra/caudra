@@ -3,12 +3,14 @@ import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { hubSecretReply, secretReply, type AskedQuestion, type NativeAnswer } from "@/acp/controls"
-import { HOLDERS_CHANGED, HUB_GONE, HUB_LABEL, KEEP_ON_HUB, notKept, otherHolders, replaceOnHub, switchesFrom } from "@/chat/ask-words"
+import { HOLDERS_CHANGED, HUB_GONE, HUB_LABEL, KEEP_EVERYWHERE, KEEP_ON_HUB, notKept, otherHolders, replaceOnHub, switchesFrom } from "@/chat/ask-words"
 import type { QuestionAsk } from "@/chat/question"
 import { emptySession } from "@/chat/reducer"
 import { HUB_ENV_KEEP_PATH, HUB_ENV_PATH, type HubEntry, type HubEnvReply } from "@/env/api"
 import { SELF_NODE, type NodeId } from "@/lib/node"
+import { GENERAL, type SpaceId } from "@/spaces/api"
 import { testNodeId } from "@/test/ids"
+import { CLIENT, TEST_SPACES, testStatus } from "@/test/spaces"
 import { QuestionCard } from "#web/chat/question-card"
 import { LONE_SEAT, SEAT_SESSION } from "#web/test/seat"
 import { createAppStore, StoreContext } from "@/store"
@@ -68,10 +70,11 @@ async function click(element: HTMLElement | null) {
   await settled()
 }
 
-/** Mounts the secret card of a session on `node`, with `nodes` linked, the hub answering its entries with each of
- * `reads` in turn and writes with `answer`. */
-async function mount({ node = GPU, nodes = [linked(GPU, "gpu", true)], reads = [inventory([])], answer = () => kept(NEW_ID) }: {
+/** Mounts the secret card of a session on `node` in `space`, with `nodes` linked, the hub answering its entries with
+ * each of `reads` in turn and writes with `answer`. */
+async function mount({ node = GPU, space, nodes = [linked(GPU, "gpu", true)], reads = [inventory([])], answer = () => kept(NEW_ID) }: {
   node?: NodeId
+  space?: SpaceId
   nodes?: ReturnType<typeof linked>[]
   reads?: HubEnvReply[]
   answer?: (sent: Sent) => Response
@@ -101,7 +104,10 @@ async function mount({ node = GPU, nodes = [linked(GPU, "gpu", true)], reads = [
     newPromptId: () => crypto.randomUUID(),
     setTimeout: () => () => {},
   })
-  store.setState({ sessions: { [SEAT_SESSION]: emptySession(SEAT_SESSION, null, node) }, nodeListing: { kind: "listed", nodes } } as never)
+  store.setState({
+    sessions: { [SEAT_SESSION]: emptySession(SEAT_SESSION, null, node) }, statuses: { [SEAT_SESSION]: testStatus(SEAT_SESSION, "idle", space) },
+    nodeListing: { kind: "listed", nodes },
+  } as never)
   const question: AskedQuestion = { question: "Deploys need it.", header: "Deploy token", options: [], multiple: false, optional: false, default: [], answer: { kind: "secret", name: NAME } }
   const ask: QuestionAsk = { kind: "question", requestId: 1, nativeId: "q-1", message: "", questions: [question], source: null, subagentId: null }
   const root = createRoot(document.body.appendChild(document.createElement("div")))
@@ -123,16 +129,29 @@ async function keepOnHub() {
   await click(submit())
 }
 
-test.each([
-  ["the hub's own session", SELF_NODE, true],
-  ["a node the hub does not manage", GPU, false],
-])("%s gets no hub choice and the hub's entries are never read", async (_, node, managed) => {
-  const { sent } = await mount({ node, nodes: [linked(GPU, "gpu", managed)] })
+test.each<[string, NodeId, boolean, SpaceId]>([
+  ["the hub's own session", SELF_NODE, true, GENERAL],
+  ["a node the hub does not manage", GPU, false, GENERAL],
+  ["a session outside General", GPU, true, CLIENT],
+])("%s gets no hub choice and the hub's entries are never read", async (_, node, managed, space) => {
+  const { sent } = await mount({ node, space, nodes: [linked(GPU, "gpu", managed)] })
 
   expect(testId("secret-card")).not.toBeNull()
   expect(testId("secret-hub")).toBeNull()
   expect(card().textContent).not.toContain(KEEP_ON_HUB)
   expect(sent).toEqual([])
+})
+
+test.each<[string, string | null, string]>([
+  ["the space of the session, which alone shares what it keeps", CLIENT, `${KEEP_EVERYWHERE} in Client`],
+  ["every session while nobody decided the space of this one", null, KEEP_EVERYWHERE],
+])("a secret is kept for %s", async (_, space, words) => {
+  const { store } = await mount()
+  expect(card().textContent).toContain(KEEP_EVERYWHERE)
+
+  await act(async () => store.setState({ spaces: TEST_SPACES, statuses: { [SEAT_SESSION]: testStatus(SEAT_SESSION, "idle", space) } }))
+
+  expect(card().textContent).toContain(words)
 })
 
 test("a managed node without an entry of the name keeps it in a new entry, labelled with the node's name, and answers its digest", async () => {

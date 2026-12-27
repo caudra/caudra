@@ -16,6 +16,7 @@ use caudra_config::embeddings::{EmbeddingEndpoint, EmbeddingEndpointDef};
 use caudra_config::interpolation::has_reference;
 use caudra_config::named_endpoint::{ApiKey, KeySource, ModelClass};
 use caudra_config::providers::{EndpointTable, PROVIDERS_FILE, ProvidersFile, ProvidersFileError};
+use caudra_config::spaces::Price;
 use caudra_providers::copilot_decisions::decision_sign_in;
 use caudra_providers::endpoint_models::{
     ListedModel, ModelListError, decision_models, embedding_models,
@@ -43,12 +44,17 @@ use sha2::{Digest, Sha256};
 use smol::block_on;
 use thiserror::Error;
 use tracing::{error, info, warn};
+use url::{Host, Url};
+
+use crate::mcp::config::risky_ip;
 
 const SEPARATOR: &[u8] = &[0];
 /// Stands for the model of an endpoint asked for its models before one is
 /// chosen. Nothing sends it.
 const NO_MODEL_YET: &str = "none";
 const SIGNS_IN_MESSAGE: &str = "a GitHub Copilot endpoint takes no key: it sends your Copilot sign-in (caudra auth login copilot)";
+/// How names that only the user's own network answers for end.
+const OWN_NETWORK_SUFFIXES: [&str; 3] = [".internal", ".local", ".localhost"];
 
 #[derive(Debug, Error)]
 pub enum EndpointsError {
@@ -1518,6 +1524,33 @@ fn credential<C: EndpointClass>(source: StorageError) -> EndpointsError {
     EndpointsError::Credential {
         class: C::CLASS,
         source,
+    }
+}
+
+/// Whether anyone knows what a model served at `url` costs, given what the catalog says a token of
+/// it costs.
+pub(crate) fn endpoint_price(cost: Option<f64>, url: &Url) -> Price {
+    match cost {
+        Some(cost) if cost > 0.0 => Price::Known,
+        Some(_) => Price::Free,
+        None if on_own_network(url) => Price::Free,
+        None => Price::Unknown,
+    }
+}
+
+/// Whether `url` leads to the user's own network, where nobody bills for a
+/// model.
+fn on_own_network(url: &Url) -> bool {
+    match url.host() {
+        Some(Host::Domain(name)) => {
+            !name.contains('.')
+                || OWN_NETWORK_SUFFIXES
+                    .iter()
+                    .any(|suffix| name.ends_with(suffix))
+        }
+        Some(Host::Ipv4(address)) => risky_ip(address.into()),
+        Some(Host::Ipv6(address)) => risky_ip(address.into()),
+        None => false,
     }
 }
 

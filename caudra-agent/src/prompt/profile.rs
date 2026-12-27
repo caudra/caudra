@@ -4,6 +4,7 @@ use std::io::Read;
 use std::path::Path;
 use std::sync::{Arc, LazyLock, Mutex};
 
+use caudra_config::limits::{EffectiveLimits, LimitPart};
 use caudra_config::{ModelPolicy, ProfileToolPolicy};
 use caudra_providers::model_registry::Binding;
 use caudra_providers::{
@@ -146,21 +147,34 @@ pub struct TaskProfileBindings {
 }
 
 impl TaskProfileBindings {
+    /// These bindings without the profiles `limits` block, `builtin` among them.
+    #[must_use]
+    pub(crate) fn within(mut self, limits: &EffectiveLimits) -> Self {
+        let names: Vec<_> = self.available.keys().cloned().collect();
+        for name in names.into_iter().chain([Arc::from(BUILTIN_PROFILE_NAME)]) {
+            if let Err(blocked) = limits.check(LimitPart::Profile, &name) {
+                self.available.remove(&name);
+                self.disabled.insert(name, Arc::from(blocked.to_string()));
+            }
+        }
+        self
+    }
+
     pub fn resolve(
         &self,
         name: &str,
     ) -> Result<Option<Arc<SystemPromptProfile>>, PromptProfileSelectionError> {
-        if name == BUILTIN_PROFILE_NAME {
-            return Ok(None);
-        }
-        if let Some(profile) = self.available.get(name) {
-            return Ok(Some(Arc::clone(profile)));
-        }
         if let Some(reason) = self.disabled.get(name) {
             return Err(PromptProfileSelectionError::Unavailable {
                 name: name.to_owned(),
                 reason: reason.to_string(),
             });
+        }
+        if name == BUILTIN_PROFILE_NAME {
+            return Ok(None);
+        }
+        if let Some(profile) = self.available.get(name) {
+            return Ok(Some(Arc::clone(profile)));
         }
         Err(PromptProfileSelectionError::NotFound {
             name: name.to_owned(),
@@ -177,7 +191,7 @@ impl TaskProfileBindings {
         task_tool_summary(
             self.available.values().map(AsRef::as_ref),
             self.available.len(),
-            Some(builtin_description),
+            (!self.disabled.contains_key(BUILTIN_PROFILE_NAME)).then_some(builtin_description),
         )
     }
 
@@ -243,6 +257,25 @@ impl PromptProfileCatalog {
 
     pub fn get(&self, name: &str) -> Option<Arc<SystemPromptProfile>> {
         self.profiles.get(name).cloned()
+    }
+
+    /// The name of the profile a session starts on: the one `chosen` for it, else the
+    /// `configured` one, or the first profile `limits` allow when they block that.
+    pub fn starting<'a>(
+        &'a self,
+        chosen: Option<&'a str>,
+        configured: Option<&'a str>,
+        limits: &EffectiveLimits,
+    ) -> &'a str {
+        let configured = configured.unwrap_or(BUILTIN_PROFILE_NAME);
+        chosen
+            .or_else(|| {
+                [configured, BUILTIN_PROFILE_NAME]
+                    .into_iter()
+                    .chain(self.profiles.keys().map(AsRef::as_ref))
+                    .find(|name| limits.allows(LimitPart::Profile, name))
+            })
+            .unwrap_or(configured)
     }
 
     /// Swaps `profile` for this catalog's copy of it. A profile the catalog
@@ -329,6 +362,7 @@ impl PromptProfileCatalog {
         parent_thinking: &ThinkingConfig,
         model_policy: &ModelPolicy,
         timeouts: Timeouts,
+        limits: &EffectiveLimits,
     ) -> TaskProfileBindings {
         self.bind_tasks_with(|profile| {
             validate_task_profile(
@@ -347,6 +381,7 @@ impl PromptProfileCatalog {
             )
             .inspect_err(|reason| warn_task_profile_once(profile.name(), parent_model, reason))
         })
+        .within(limits)
     }
 
     pub fn bind_for_tasks_for_inspection(
@@ -784,8 +819,10 @@ mod tests {
     use std::process::Command;
 
     use caudra_config::ModelPolicy;
+    use caudra_config::limits::{Level, LevelOwner};
     use caudra_providers::{Model, ThinkingConfig, model_registry};
     use caudra_storage::StateDir;
+    use caudra_storage::spaces::limits::{ItemSet, Limits};
     use caudra_storage::thinking::StoredThinking;
     use tempfile::TempDir;
     use test_case::test_case;
@@ -989,6 +1026,7 @@ mod tests {
             &ThinkingConfig::Off,
             &policy,
             Timeouts::default(),
+            &EffectiveLimits::default(),
         );
 
         assert!(bindings.resolve("plain").unwrap().is_some());
@@ -1007,6 +1045,63 @@ mod tests {
         let summary = bindings.task_tool_summary("Built in");
         assert!(summary.contains("`plain`"));
         assert!(!summary.contains("`blocked`"));
+    }
+
+    /// Limits that allow no profile but `review`.
+    fn only_review() -> EffectiveLimits {
+        let limits = Limits {
+            profiles: Some(ItemSet::Only([REVIEW.to_owned()].into())),
+            ..Limits::default()
+        };
+        let level = Level::new(LevelOwner::Task(WORKER_PROFILE.to_owned()), limits).unwrap();
+        EffectiveLimits::new(vec![Arc::new(level)])
+    }
+
+    /// A catalog of the profiles `plain` and `review`.
+    fn plain_and_review(dir: &TempDir) -> PromptProfileCatalog {
+        let profiles = profile_dir(dir);
+        fs::write(profiles.join("plain.md"), "Plain profile.").unwrap();
+        fs::write(profiles.join(REVIEW_FILE), LOADED_BODY).unwrap();
+        discover(dir.path())
+    }
+
+    #[test]
+    fn task_bindings_leave_out_the_profiles_limits_block() {
+        let dir = TempDir::new().unwrap();
+        let parent = Model::from_spec("anthropic/claude-sonnet-4-6").unwrap();
+        let bindings = plain_and_review(&dir).bind_for_tasks(
+            &parent,
+            &parent,
+            &ThinkingConfig::Off,
+            &ModelPolicy::default(),
+            Timeouts::default(),
+            &only_review(),
+        );
+
+        assert!(bindings.resolve(REVIEW).unwrap().is_some());
+        for blocked in ["plain", BUILTIN_PROFILE_NAME] {
+            let error = bindings.resolve(blocked).unwrap_err().to_string();
+            let reason = format!("blocks the prompt profile {blocked}");
+            assert!(error.contains(&reason), "{error}");
+        }
+        assert_eq!(bindings.task_tool_summary("Built in"), "- `review`");
+    }
+
+    #[test_case(Some("plain"), None, "plain" ; "the_chosen_one_even_when_blocked")]
+    #[test_case(None, Some(REVIEW), REVIEW ; "the_configured_one")]
+    #[test_case(None, Some("plain"), REVIEW ; "an_allowed_one_for_a_blocked_configured_one")]
+    #[test_case(None, None, REVIEW ; "an_allowed_one_for_a_blocked_builtin")]
+    fn a_session_starts_on_a_profile_its_limits_allow(
+        chosen: Option<&str>,
+        configured: Option<&str>,
+        expected: &str,
+    ) {
+        let dir = TempDir::new().unwrap();
+        let catalog = plain_and_review(&dir);
+        assert_eq!(
+            catalog.starting(chosen, configured, &only_review()),
+            expected
+        );
     }
 
     #[test_case(Some("chat"), None, None; "selected_chat_not_parent")]

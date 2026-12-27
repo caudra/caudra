@@ -34,7 +34,7 @@ export const MAX_PROFILE_NAME = 80
 export const FIREWALL_MODES = ["offline", "restricted", "internet"] as const
 const FIREWALL_PROTOCOLS = ["tcp", "udp"] as const
 const FIREWALL_STATUSES = ["live", "next_start", "unknown", "busy", "disabled", "legacy"] as const
-const REASONS = ["offline", "protected_address", "managed_dns", "internet", "rule", "no_matching_rule"] as const
+const REASONS = ["offline", "protected_address", "managed_dns", "denied_host", "internet", "rule", "no_matching_rule"] as const
 
 const ruleSchema = z.object({
   destination: z.string(),
@@ -43,8 +43,9 @@ const ruleSchema = z.object({
   end_port: z.number().optional(),
   subdomains: z.boolean().default(false),
 })
-/** A computer's network access: `Policy` in `caudra-computer/src/firewall.rs`. */
-export const firewallPolicySchema = z.object({ version: z.number(), mode: z.enum(FIREWALL_MODES), rules: z.array(ruleSchema).default([]) })
+/** A computer's network access: `Policy` in `caudra-computer/src/firewall.rs`. Nothing reaches `denied_hosts` or the names
+ * below them, whatever the rules allow. */
+export const firewallPolicySchema = z.object({ version: z.number(), mode: z.enum(FIREWALL_MODES), rules: z.array(ruleSchema).default([]), denied_hosts: z.array(z.string()).optional() })
 /** How one computer's firewall stands: `network_view` in `caudra-computer/src/registry/network.rs`. A computer a shared
  * change failed on names only its ID, name, status and error. */
 const viewSchema = z.object({
@@ -190,6 +191,8 @@ export const MODE_DETAIL: Record<FirewallMode, string> = {
 }
 export const ALLOWED_DESTINATIONS = "Allowed destinations"
 export const NO_DESTINATIONS = "No destinations yet, so nothing is allowed."
+export const BLOCKED_WEBSITES = "Blocked websites"
+export const BLOCKED_WEBSITES_DETAIL = "The firewall blocks these websites in every mode. If you choose a firewall profile, they are dropped unless it blocks them too. To change them, set a JSON policy on the command line, for example with `caudra computer firewall apply`."
 export const DESTINATION = "Destination"
 export const DESTINATION_PLACEHOLDER = "pypi.org or 203.0.113.0/24"
 export const SERVICE = "Service"
@@ -256,7 +259,7 @@ export const NOT_USED = "No computer uses it."
 export const LOADING_FIREWALLS = "Reading firewalls…"
 const STOPPED_FIREWALL = "Changes apply when it starts."
 export const RUNNING_FIREWALL = "Changes apply while it runs."
-export const BUSY_DETAIL = "Another change to this computer is under way. Its firewall shows once that finishes."
+export const BUSY_DETAIL = "Another change to this computer is under way. You can change its firewall once that finishes."
 export const NO_DEVICE = "This computer has no network device. It stays offline, and changing its firewall can't give it one."
 export const LEGACY_DETAIL = "This computer's network was set before firewalls. Choose Offline, Restricted or Internet to manage it here."
 export const UNKNOWN_DETAIL = "Caudra can't confirm which rules are in force. Until it can, you can only block internet access, and the computer can't start with wider access."
@@ -313,6 +316,11 @@ export function serviceText(rule: Pick<FirewallRule, "protocol" | "port" | "end_
 export function destinationText(rule: Pick<FirewallRule, "destination" | "subdomains">): string {
   if (rule.destination === PUBLIC) return "Any public address"
   return rule.subdomains ? `${rule.destination} and subdomains` : rule.destination
+}
+
+/** A host that a policy denies, which goes for the names below it too. */
+export function deniedText(host: string): string {
+  return destinationText({ destination: host, subdomains: true })
 }
 
 function ruleText(rule: FirewallRule): string {
@@ -407,7 +415,7 @@ export function combinePresets(selected: FirewallPreset[]): FirewallPolicy {
 export function selectedPresets(catalog: FirewallPreset[], refs: PresetRef[], policy: FirewallPolicy): FirewallPreset[] | null {
   const selected = catalog.filter((preset) => refs.some((ref) => ref.id === preset.id && ref.version === preset.version))
   if (selected.length !== refs.length || (selected.length > 1 && selected.some((preset) => preset.policy.mode !== "restricted"))) return null
-  return samePolicy(combinePresets(selected), policy) ? selected : null
+  return samePolicy(keepDenied(policy, combinePresets(selected)), policy) ? selected : null
 }
 
 function ruleKey(rule: FirewallRule): string {
@@ -415,13 +423,28 @@ function ruleKey(rule: FirewallRule): string {
 }
 
 export function samePolicy(a: FirewallPolicy, b: FirewallPolicy): boolean {
-  return a.mode === b.mode && a.rules.length === b.rules.length && a.rules.every((rule, index) => ruleKey(rule) === ruleKey(b.rules[index]!))
+  return a.mode === b.mode && a.rules.length === b.rules.length && a.rules.every((rule, index) => ruleKey(rule) === ruleKey(b.rules[index]!)) && deniedOnlyBy(a, b).length === 0 && deniedOnlyBy(b, a).length === 0
+}
+
+/** The hosts that `policy` denies and `other` does not. */
+function deniedOnlyBy(policy: FirewallPolicy | null, other: FirewallPolicy | null): string[] {
+  const denied = other?.denied_hosts ?? []
+  return (policy?.denied_hosts ?? []).filter((host) => !denied.some((held) => host === held || host.endsWith(`.${held}`)))
+}
+
+/** `next` with the hosts `policy` denies, which editing its mode and rules leaves alone. */
+export function keepDenied(policy: FirewallPolicy, next: FirewallPolicy): FirewallPolicy {
+  return policy.denied_hosts === undefined ? next : { ...next, denied_hosts: policy.denied_hosts }
 }
 
 /** What applying `next` changes from `saved`, one line each, empty when nothing changes. */
 export function changeLines(saved: FirewallPolicy | null, next: FirewallPolicy): string[] {
   const mode = saved?.mode === next.mode ? [] : [saved === null ? `Sets ${MODE_LABEL[next.mode]}` : `Changes ${MODE_LABEL[saved.mode]} to ${MODE_LABEL[next.mode]}`]
-  if (next.mode !== "restricted") return mode
+  const websites = [
+    ...deniedOnlyBy(next, saved).map((host) => `Blocks ${deniedText(host)}`),
+    ...deniedOnlyBy(saved, next).map((host) => `Stops blocking ${deniedText(host)}`),
+  ]
+  if (next.mode !== "restricted") return [...mode, ...websites]
   const before = new Set((saved?.mode === "restricted" ? saved.rules : []).map(ruleKey))
   const after = new Set(next.rules.map(ruleKey))
   const kept = saved?.mode === "restricted" ? saved.rules : []
@@ -429,14 +452,21 @@ export function changeLines(saved: FirewallPolicy | null, next: FirewallPolicy):
     ...mode,
     ...next.rules.filter((rule) => !before.has(ruleKey(rule))).map((rule) => `Allows ${ruleText(rule)}`),
     ...kept.filter((rule) => !after.has(ruleKey(rule))).map((rule) => `Stops allowing ${ruleText(rule)}`),
+    ...websites,
   ]
 }
 
 const MODE_RANK: Record<FirewallMode, number> = { offline: 0, restricted: 1, internet: 2 }
 
-/** Whether `next` lets a computer reach anything `before` did not: a wider mode, or a destination no rule allowed. */
+/** The mode that `policy` amounts to, as Restricted without a rule reaches nothing. */
+function reach(policy: FirewallPolicy): FirewallMode {
+  return policy.mode === "restricted" && policy.rules.length === 0 ? "offline" : policy.mode
+}
+
+/** Whether `next` lets a computer reach anything `before` did not: a wider mode, a destination no rule allowed, or a host
+ * it no longer denies. */
 export function widens(before: FirewallPolicy, next: FirewallPolicy): boolean {
-  const reach = (policy: FirewallPolicy) => (policy.mode === "restricted" && policy.rules.length === 0 ? "offline" : policy.mode)
+  if (reach(next) !== "offline" && deniedOnlyBy(before, next).length > 0) return true
   if (reach(next) !== reach(before)) return MODE_RANK[reach(next)] > MODE_RANK[reach(before)]
   return next.mode === "restricted" && next.rules.some((rule) => !before.rules.some((other) => covers(other, rule)))
 }
@@ -445,8 +475,15 @@ function countText(count: number, one: string, many: string): string {
   return `${count} ${count === 1 ? one : many}`
 }
 
-/** What `policy` lets a computer reach, in a sentence. */
+/** What `policy` lets a computer reach, in a few sentences. */
 export function effectiveText(policy: FirewallPolicy): string {
+  const denied = policy.denied_hosts?.length ?? 0
+  if (denied === 0 || reach(policy) === "offline") return allowedText(policy)
+  return `${allowedText(policy)} ${countText(denied, "website stays", "websites stay")} blocked, whatever else is allowed.`
+}
+
+/** What the mode and the rules of `policy` allow. */
+function allowedText(policy: FirewallPolicy): string {
   if (policy.mode === "offline") return "Nothing goes in or out. Its desktop and terminals keep working."
   if (policy.mode === "internet") return "TCP and UDP to any public address, except reserved name service ports. Private networks, cloud metadata and this machine stay blocked."
   if (policy.rules.some((rule) => rule.destination === PUBLIC)) return "Only the listed ports and destinations. Caudra allows DNS lookups for any name."
@@ -590,6 +627,7 @@ const REASON_TEXT: Record<FirewallDecision["reason"], string> = {
   offline: "The computer is offline.",
   protected_address: "Private, local and this machine's addresses are never reachable.",
   managed_dns: "Name lookups go through Caudra, so this port stays closed.",
+  denied_host: "This firewall denies the name, whatever its rules allow.",
   internet: "Internet allows any public address.",
   rule: "",
   no_matching_rule: "No rule allows it.",

@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::{fmt, fs, str};
 
-use caudra_storage::paths;
+use caudra_storage::{paths, present};
 use serde::{Deserialize, Deserializer, Serialize};
 use thiserror::Error;
 use toml_edit::{
@@ -161,7 +161,7 @@ pub struct ProviderForm {
     /// What older clients send for the variable the key comes from: `"X"`
     /// writes `api_key = "{env:X}"`, and `null` or blank drops such a key.
     /// Answers name `X` while the key is exactly `{env:X}`.
-    #[serde(default, deserialize_with = "sent_variable")]
+    #[serde(default, deserialize_with = "present")]
     pub api_key_env: Option<Option<String>>,
     /// Write only: absent or [`HIDDEN_API_KEY`] keeps the key written,
     /// `null` removes it, and blank writes `api_key = ""`, no key.
@@ -182,12 +182,6 @@ pub struct ProviderForm {
 /// A value that was sent, `null` included.
 fn sent<'de, D: Deserializer<'de>>(deserializer: D) -> Result<SentKey, D::Error> {
     Option::deserialize(deserializer).map(|sent| SentKey(Some(sent)))
-}
-
-fn sent_variable<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<Option<String>>, D::Error> {
-    Option::deserialize(deserializer).map(Some)
 }
 
 /// The `api_key` a form sent: `None` when it sent none, `Some(None)` for

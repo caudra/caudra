@@ -7,6 +7,7 @@ import {
   coveredText,
   decisionText,
   draftRule,
+  effectiveText,
   EMPTY_RULE,
   ENTER_DESTINATION,
   firewallApi,
@@ -14,6 +15,7 @@ import {
   FIREWALL_PROTOCOL,
   FIREWALLS_UNREADABLE,
   followerProblem,
+  keepDenied,
   LEGACY_DETAIL,
   networkDetail,
   NO_DEVICE,
@@ -23,8 +25,9 @@ import {
   policyOf,
   PORTS_PROBLEM,
   profileReview,
-  selectedPresets,
   RUNNING_FIREWALL,
+  samePolicy,
+  selectedPresets,
   serviceText,
   typedDestination,
   UNKNOWN_DETAIL,
@@ -43,6 +46,7 @@ const GITHUB: FirewallRule = { destination: "github.com", protocol: "tcp", port:
 const RESTRICTED = policyOf("restricted", [PYPI])
 const DEVELOPMENT = { id: "development", version: 1, name: "Development", policy: { ...RESTRICTED, version: 1 as const } }
 const INTERNET = policyOf("internet", [])
+const DENYING = { ...INTERNET, denied_hosts: ["example.com"] }
 const LOST = "the runtime stopped answering"
 const VIEW: FirewallView = { id: "cmp_dev", name: "dev", boot: 3, revision: 2, profile: null, policy: RESTRICTED, status: "live", error: null }
 
@@ -153,6 +157,23 @@ test("changes name the mode, each added rule and each removed one", () => {
   expect(changeLines(RESTRICTED, INTERNET)).toEqual(["Changes Restricted to Internet"])
 })
 
+test("changes name each website blocked and no longer blocked, but none that a parent covers", () => {
+  expect(changeLines(INTERNET, DENYING)).toEqual(["Blocks example.com and subdomains"])
+  expect(changeLines(DENYING, INTERNET)).toEqual(["Stops blocking example.com and subdomains"])
+  expect(changeLines(DENYING, { ...RESTRICTED, denied_hosts: ["cdn.example.com", "tracker.test"] })).toEqual([
+    "Changes Internet to Restricted",
+    "Allows pypi.org on HTTPS",
+    "Blocks tracker.test and subdomains",
+    "Stops blocking example.com and subdomains",
+  ])
+})
+
+test("what a firewall reaches counts the blocked websites, unless it reaches nothing", () => {
+  expect(effectiveText(DENYING)).toBe(`${effectiveText(INTERNET)} 1 website stays blocked, whatever else is allowed.`)
+  expect(effectiveText({ ...RESTRICTED, denied_hosts: ["cdn.pypi.org", "tracker.test"] })).toBe(`${effectiveText(RESTRICTED)} 2 websites stay blocked, whatever else is allowed.`)
+  for (const closed of [OFFLINE_POLICY, policyOf("restricted", [])]) expect(effectiveText(keepDenied(DENYING, closed))).toBe(effectiveText(closed))
+})
+
 test.each([
   ["offline to empty restricted", OFFLINE_POLICY, policyOf("restricted", []), false],
   ["offline to restricted", OFFLINE_POLICY, RESTRICTED, true],
@@ -161,8 +182,28 @@ test.each([
   ["restricted to internet", RESTRICTED, INTERNET, true],
   ["internet to restricted", INTERNET, RESTRICTED, false],
   ["restricted to offline", RESTRICTED, OFFLINE_POLICY, false],
+  ["a host no longer denied", DENYING, INTERNET, true],
+  ["a host denied besides", INTERNET, DENYING, false],
+  ["a denied host's parent denied", { ...INTERNET, denied_hosts: ["cdn.example.com"] }, DENYING, false],
+  ["a denying firewall taken offline", DENYING, OFFLINE_POLICY, false],
 ])("%s widens access: %p", (_case, before, next, expected) => {
   expect(widens(before, next)).toBe(expected)
+})
+
+test("editing a firewall that denies hosts sends them back with the change", async () => {
+  const view = { ...VIEW, policy: DENYING }
+  const listed = await node(() => Response.json({ protocol: FIREWALL_PROTOCOL, computers: [view], profiles: [] })).list()
+  if (listed.state !== "ready") throw new Error(listed.state)
+  const policy = keepDenied(listed.computers[0]!.policy!, RESTRICTED)
+  let sent: unknown
+  await firewallApi(async (_url, init) => {
+    sent = JSON.parse(String(init?.body))
+    return Response.json({ computers: [view] })
+  }, STORAGE, LINKED).change({ action: "apply", target: { id: VIEW.id, boot: 3, revision: 2 }, policy })
+  expect(sent).toMatchObject({ policy: { mode: "restricted", rules: [PYPI], denied_hosts: ["example.com"] } })
+  expect(samePolicy(policy, RESTRICTED)).toBe(false)
+  expect(keepDenied(RESTRICTED, INTERNET)).toEqual(INTERNET)
+  expect(selectedPresets([DEVELOPMENT], [DEVELOPMENT], policy)).toEqual([DEVELOPMENT])
 })
 
 test.each([

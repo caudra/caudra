@@ -1,3 +1,4 @@
+use caudra_config::limits::Refusal;
 pub(super) use caudra_storage::log::HIDDEN_URL;
 use serde_json::{Map, Value};
 use thiserror::Error;
@@ -68,6 +69,9 @@ pub enum McpError {
 
     #[error("config error: {0}")]
     Config(String),
+
+    #[error(transparent)]
+    Limited(#[from] Refusal),
 
     #[error("write to server {server} failed: {reason}")]
     WriteFailed { server: String, reason: String },
@@ -144,7 +148,8 @@ impl McpError {
                 code: INVALID_PARAMS,
                 ..
             } => ToolFailure::InvalidInput,
-            Self::OAuthRequired { .. }
+            Self::Limited(_)
+            | Self::OAuthRequired { .. }
             | Self::Refused { .. }
             | Self::HubSignedOut { .. }
             | Self::HubUnlent { .. }

@@ -85,6 +85,7 @@ const HOSTED_CALLS: &[(&str, &str, &str)] = &[
 pub struct HostedCall {
     tool: &'static str,
     pub called_as: String,
+    guarded: String,
     answer: Arc<HostedAnswer>,
     run: HostedRun,
     covered: bool,
@@ -103,10 +104,16 @@ impl HostedCall {
         Self {
             tool,
             called_as,
+            guarded: tool.to_owned(),
             answer: Arc::default(),
             run: HostedRun::default(),
             covered: false,
         }
+    }
+
+    /// The same call, which limits and tool guards know as `guarded`.
+    pub fn guarded_as(self, guarded: String) -> Self {
+        Self { guarded, ..self }
     }
 
     /// The same call, made by the `code` run whose calls share `run`.
@@ -133,6 +140,10 @@ impl HostedCall {
 
     pub fn is_for(&self, tool: &str) -> bool {
         self.tool == tool
+    }
+
+    pub fn guarded(&self) -> &str {
+        &self.guarded
     }
 
     pub fn offer(&self, value: Value) {

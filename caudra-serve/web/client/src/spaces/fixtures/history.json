@@ -1,0 +1,52 @@
+{
+  "changes": [
+    {
+      "change": 7,
+      "at_ms": 1793000000000,
+      "actor": "web:Browser",
+      "lines": [
+        "Caudra limits changed"
+      ],
+      "undo": true
+    },
+    {
+      "change": 6,
+      "at_ms": 1793000000000,
+      "actor": "web:Browser",
+      "lines": [
+        "app builds belongs to General, shared with Caudra/Release (use)"
+      ],
+      "undo": true
+    },
+    {
+      "change": 5,
+      "at_ms": 1793000000000,
+      "actor": "web:Browser",
+      "lines": [
+        "Caudra/Release mode changed, paused"
+      ],
+      "undo": true
+    },
+    {
+      "change": 4,
+      "at_ms": 1793000000000,
+      "actor": "web:Browser",
+      "lines": [
+        "Caudra/Release created"
+      ],
+      "undo": false
+    },
+    {
+      "change": 1,
+      "at_ms": 1793000000000,
+      "actor": "web:Browser",
+      "lines": [
+        "Caudra created",
+        "project caudra belongs to Caudra",
+        "memory default belongs to General, shared with Caudra (read)"
+      ],
+      "undo": false
+    }
+  ],
+  "more": false
+}

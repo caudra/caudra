@@ -8,8 +8,9 @@ import { StatusPill, type PillTone } from "#web/components/surfaces/status-pill"
 import { Button } from "#web/components/ui/button"
 import { useNow } from "#web/hooks/use-now"
 import { recipients as listRecipients, type Recipient } from "#web/messaging/memberships"
-import type { MessagingProps } from "#web/messaging/model"
+import { useReadNames, type MessagingProps } from "#web/messaging/model"
 import { stateOf } from "#web/messaging/participants"
+import { useDivided } from "#web/messaging/space-field"
 import { relativeTime } from "@/apps/text"
 import type { InboxSummary, ItemKind } from "@/inbox/api"
 import { summaryCount, type ActionKind } from "@/inbox/model"
@@ -20,6 +21,8 @@ import type { Activity, Machine, Participant, Snapshot } from "@/store/messaging
 export const NEEDS_YOU = "Needs you"
 export const NOTHING_WAITS = "Nothing waits on you."
 export const TO_REVIEW = "To review"
+export const REVIEWS = "Held messages, approvals, commissions and paused work"
+export const REVIEWS_AND_BUDGETS = "Spent budgets, held messages, approvals, commissions and paused work"
 export const UNREAD_REPLIES = "Unread replies"
 export const NOT_DELIVERED = "Not delivered"
 export const FAILED_COMMISSIONS = "Failed commissions"
@@ -68,7 +71,7 @@ const PROBLEM_LABELS: Record<(typeof PROBLEM_STATUSES)[number], string> = {
   failed: "Failed work",
 }
 /** The inbox kinds the owner decides. */
-const DECISION_KINDS: ActionKind[] = ["approval", "commission", "held", "work_review"]
+const DECISION_KINDS: ActionKind[] = ["approval", "budget", "commission", "held", "work_review"]
 const FAILED_KINDS: ActionKind[] = ["commission_failed"]
 /** The inbox kinds that record mail the hub could not deliver, which no decision clears. */
 const PROBLEM_KINDS: ItemKind[] = ["queue_problem", "expired", "dead_lettered"]
@@ -169,12 +172,13 @@ function Row({ icon: Icon, label, detail, count, tone = "muted", aside, onOpen, 
 }
 
 function NeedsYou({ unread, messages, go }: { unread: number; messages: Activity[] } & Pick<MessagingProps, "go">) {
-  const counts = inboxCounts(useApp((state) => state.inboxListing), useApp((state) => state.inboxSummary))
+  const summary = useApp((state) => state.inboxSummary)
+  const counts = inboxCounts(useApp((state) => state.inboxListing), summary)
   const [decisions, failed, undelivered] = [counts.decisions, counts.failed, counts.problems].map(tallyText)
   const problems = problemCounts(messages)
   const rows = [
     decisions && (
-      <Row key="review" icon={InboxIcon} tone="warn" label={TO_REVIEW} detail="Held messages, approvals, commissions and paused work" count={decisions} onOpen={() => go({ view: "inbox" })} testId="overview-review" />
+      <Row key="review" icon={InboxIcon} tone="warn" label={TO_REVIEW} detail={summary?.budget ? REVIEWS_AND_BUDGETS : REVIEWS} count={decisions} onOpen={() => go({ view: "inbox" })} testId="overview-review" />
     ),
     failed && (
       <Row key="failed" icon={CircleAlertIcon} tone="error" label={FAILED_COMMISSIONS} detail="Failed or declined, until you dismiss them" count={failed} onOpen={() => go({ view: "inbox", kind: "commission_failed" })} testId="overview-failed" />
@@ -195,6 +199,8 @@ function NeedsYou({ unread, messages, go }: { unread: number; messages: Activity
 }
 
 function Traffic({ messages, all, now, go }: { messages: Activity[]; all: number; now: number } & Pick<MessagingProps, "go">) {
+  const read = useReadNames()
+  const divided = useDivided()
   const shown = messages.slice(0, RECENT_ROWS)
   const more = (
     <Button variant="ghost" size="sm" className="h-7 text-xs pointer-coarse:min-h-11" onClick={() => go({ view: "activity" })} data-testid="overview-all-activity">
@@ -210,7 +216,7 @@ function Traffic({ messages, all, now, go }: { messages: Activity[]; all: number
         <Rows>
           {shown.map((message) => {
             const attention = message.statuses.filter((status) => statusTone(status) !== "muted").sort((a, b) => Number(statusTone(a) !== "error") - Number(statusTone(b) !== "error"))
-            const target = message.topic ?? KIND_LABELS[message.kind] ?? message.kind
+            const target = read(message.topic ?? (divided ? message.kind : KIND_LABELS[message.kind]) ?? message.kind)
             return (
               <Row
                 key={message.seq}

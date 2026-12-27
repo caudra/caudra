@@ -22,11 +22,14 @@ pub use backend::{
     SelectionSource, backend_status, choices, discover, images_available, resolve_backend, select,
 };
 pub use caudra_models::{ImageModel, ImagePricing};
-pub use pricing::{ImageCost, image_cost, image_entry, image_pricing, price_summary};
+pub use pricing::{
+    ImageCost, image_cost, image_entry, image_pricing, list_price_backend, price_summary,
+};
+pub use responses::chat_cost;
 pub use size::{ImageSize, SizeTier};
 
 use crate::AgentError;
-use crate::model::Billing;
+use crate::model::{Billing, TokenUsage};
 use crate::types::{ImageMediaType, ImageSource};
 
 /// One image to generate, in backend-neutral terms. Adapters map what their
@@ -68,6 +71,8 @@ pub struct ImageUsage {
     /// The units the backend billed, in its model's price unit, when it
     /// states them.
     pub billable_units: Option<f64>,
+    /// What the chat model used that ran the request, on a backend with one.
+    pub chat: TokenUsage,
 }
 
 /// A backend with its credential resolved, ready to send.
@@ -91,10 +96,10 @@ pub async fn generate(
     accepted: &AtomicBool,
 ) -> Result<GeneratedImage, AgentError> {
     match endpoint.wire {
-        ImageWire::Responses => responses::generate(endpoint, request).await,
+        ImageWire::Responses => responses::generate(endpoint, request, accepted).await,
         ImageWire::Openai => openai::generate(endpoint, request, accepted).await,
-        ImageWire::Openrouter => openrouter::generate(endpoint, request).await,
-        ImageWire::Gemini => gemini::generate(endpoint, request).await,
+        ImageWire::Openrouter => openrouter::generate(endpoint, request, accepted).await,
+        ImageWire::Gemini => gemini::generate(endpoint, request, accepted).await,
         ImageWire::Bfl => bfl::generate(endpoint, request, accepted).await,
         ImageWire::Fal => fal::generate(endpoint, request, accepted).await,
     }

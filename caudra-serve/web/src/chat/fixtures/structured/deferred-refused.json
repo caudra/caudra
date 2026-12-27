@@ -1,0 +1,59 @@
+{
+  "output": {
+    "deferred": true,
+    "bytes": 525608,
+    "handle": "d4b2cb4119ab9b66",
+    "refusals": [
+      {
+        "path": [
+          1
+        ],
+        "refusal": {
+          "refusal": "blocked",
+          "part": "tool",
+          "item": "shell",
+          "by": {
+            "space": {
+              "id": "spc_00000000000000000000000002",
+              "name": "General"
+            }
+          }
+        }
+      },
+      {
+        "path": [
+          2,
+          1
+        ],
+        "refusal": {
+          "refusal": "blocked",
+          "part": "tool",
+          "item": "sheet:set",
+          "by": {
+            "space": {
+              "id": "spc_00000000000000000000000002",
+              "name": "General"
+            }
+          }
+        }
+      },
+      {
+        "path": [
+          2,
+          2
+        ],
+        "refusal": {
+          "refusal": "blocked",
+          "part": "tool",
+          "item": "sheet:set",
+          "by": {
+            "space": {
+              "id": "spc_00000000000000000000000002",
+              "name": "General"
+            }
+          }
+        }
+      }
+    ]
+  }
+}

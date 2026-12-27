@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use caudra_config::decisions::FeatureMode;
+use caudra_config::spaces::SpaceContext;
 use caudra_config::{InboundPolicy, MessagingConfig};
 use caudra_providers::{PeerAudience, PeerScreening, PeerScreeningKind};
 use caudra_storage::id::AgentId;
@@ -74,12 +75,13 @@ impl Screened {
         decisions: &Decisions,
     ) -> PeerSession {
         self.host
-            .register_screened(
+            .register_in(
                 descriptor(self.directory.path(), inbound),
                 &MessagingConfig::default(),
                 controls,
                 None,
-                source(decisions),
+                Some(source(decisions)),
+                SpaceContext::detached(),
             )
             .unwrap()
     }
@@ -376,7 +378,7 @@ fn a_restart_admits_kept_mail_under_its_stored_verdict() {
                 .unwrap();
         let (decisions, calls) = screening(directory.path(), ENFORCE, reply);
         let session = host
-            .register_screened(
+            .register_in(
                 super::PeerDescriptor {
                     session_id,
                     ..descriptor(directory.path(), InboundPolicy::Auto)
@@ -384,7 +386,8 @@ fn a_restart_admits_kept_mail_under_its_stored_verdict() {
                 &MessagingConfig::default(),
                 None,
                 Some(&agent),
-                source(&decisions),
+                Some(source(&decisions)),
+                SpaceContext::detached(),
             )
             .unwrap();
         smol::block_on(session.restore_admitted()).unwrap();
@@ -453,7 +456,7 @@ fn a_restart_never_admits_filed_mail_again() {
                 .unwrap();
         let (decisions, _) = screening(directory.path(), ENFORCE, CLEAN);
         let session = host
-            .register_screened(
+            .register_in(
                 super::PeerDescriptor {
                     session_id,
                     ..descriptor(directory.path(), InboundPolicy::Accept)
@@ -461,7 +464,8 @@ fn a_restart_never_admits_filed_mail_again() {
                 &MessagingConfig::default(),
                 None,
                 Some(&agent),
-                source(&decisions),
+                Some(source(&decisions)),
+                SpaceContext::detached(),
             )
             .unwrap();
         smol::block_on(session.restore_admitted()).unwrap();

@@ -1,0 +1,1255 @@
+//! Keeps the file tools of an agent out of what its space does not see. A
+//! project folder is open to the spaces that may use the project. Among
+//! Caudra's own files, notes follow their project or collection, each space
+//! has its own scratch directory, only General sees the configuration, and no
+//! space sees the rest, which holds something of every space. Everything else
+//! is open to every space. A shell runs as the user, so it passes these walls.
+
+use std::cell::{LazyCell, OnceCell};
+use std::collections::HashMap;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use caudra_config::files::CONFIG_FILES;
+use caudra_config::limits::Refusal;
+use caudra_config::spaces::{SpaceContext, SpaceView};
+use caudra_storage::hub_managed::{SKILLS_DIR, hub_managed_dir};
+use caudra_storage::id::SpaceId;
+use caudra_storage::log::file_path;
+use caudra_storage::memory_collections::GLOBAL_DIR;
+use caudra_storage::paths::{
+    cache_dir_path, config_dir_path, data_dir_path, home, incremental_canonicalize, logs_dir_path,
+    scratch_root_path,
+};
+use caudra_storage::permission_state::{BROWSE_DIRECT, BROWSE_RECURSION_ATTRIBUTE};
+use caudra_storage::project_identity::ProjectId;
+use caudra_storage::projects::{PROJECTS_DIR, local_project_id, project_document_dirs, state_root};
+use caudra_storage::secrets::REMEMBERED_SECRETS_DIR;
+use caudra_storage::spaces::{Access, GENERAL, ItemKind};
+use caudra_storage::{SKILL_REFERENCES_DIR, StateDir, ephemeral_root_of, ephemeral_roots_below};
+use caudra_typst::packages::PackageDirs;
+use caudra_typst::templates::TEMPLATES_SUBDIR;
+use thiserror::Error;
+
+use super::structured::is_filesystem_read_kind;
+use super::{
+    PermissionManager, PermissionPolicyError, PermissionResource, PermissionResourceAccess,
+    PermissionResourceKind, normalize_scope_path,
+};
+use crate::agent::INSTRUCTION_FILES;
+use crate::decisions::PERMISSION_QUESTION_FILE;
+use crate::library::LibraryRoots;
+use crate::projects::{
+    BoundFolder, BoundFolders, Folder, GIT_MARKER, MARKER_PATH, ProjectsError, bound_folders,
+    holding, kept_access, session_folders,
+};
+use crate::scratch::PREVIEWS_DIRECTORY;
+use crate::tools::resolve_path;
+use crate::worktree::WORKTREES_DIR;
+
+/// Where Linux shows its processes.
+const PROCESSES: &str = "/proc";
+/// What it shows there of what a process was given and holds, such as the secrets
+/// in the environment of a command another space runs.
+const PROCESS_FILES: [&str; 3] = ["cmdline", "environ", "mem"];
+/// What is in the configuration directory besides [`CONFIG_FILES`].
+const OTHER_CONFIGURATION: [&str; 6] = [
+    INSTRUCTION_FILES[0],
+    PERMISSION_QUESTION_FILE,
+    "lua",
+    "plugin.toml",
+    "providers",
+    "themes",
+];
+
+/// A folder that holds a path, and what the agent may do in it.
+type Holder = (PathBuf, Option<Access>);
+
+#[derive(Debug, Error)]
+enum WallError {
+    #[error("{} is not open to the agents of this space", .0.display())]
+    Closed(PathBuf),
+    #[error("the agents of this space may only read {}", .0.display())]
+    ReadOnly(PathBuf),
+    #[error(
+        "{} holds a folder that is not open to the agents of this space; search a narrower one",
+        .0.display()
+    )]
+    HoldsClosed(PathBuf),
+    #[error(
+        "{} is or holds a folder of another space, so the agents of this space may not change \
+         what makes it a repository or a project",
+        .0.display()
+    )]
+    Claims(PathBuf),
+    #[error(transparent)]
+    Refused(#[from] Refusal),
+    #[error("the projects of this machine could not be read: {0}")]
+    Projects(#[from] ProjectsError),
+    #[error("Caudra's own directories could not be found: {0}")]
+    Directories(#[from] io::Error),
+}
+
+impl PermissionManager {
+    /// Refuses resources that name a path closed to the session's space.
+    pub(crate) fn check_walls(
+        &self,
+        resources: &[PermissionResource],
+    ) -> Result<(), PermissionPolicyError> {
+        let paths: Vec<_> = resources
+            .iter()
+            .filter(|resource| is_filesystem_read_kind(&resource.kind))
+            .collect();
+        let Some(space) = self.space().filter(|_| !paths.is_empty()) else {
+            return Ok(());
+        };
+        let cwd = self.project().cwd.clone();
+        let check = || {
+            let Some(walls) = Walls::around(&space, &self.project_cwd())? else {
+                return Ok(());
+            };
+            paths
+                .into_iter()
+                .try_for_each(|resource| walls.check(resource, &cwd))
+        };
+        check().map_err(|error: WallError| PermissionPolicyError(error.to_string()))
+    }
+
+    /// Whether Caudra keeps what `resources` name beside its notes, as it does the plan of a
+    /// session. A plan in a folder of the user is no more open than what else is there.
+    pub(super) fn is_kept_beside_notes(&self, resources: &[PermissionResource]) -> bool {
+        let space = self.space();
+        let Some(state) = space.as_ref().and_then(SpaceContext::state_dir) else {
+            return true;
+        };
+        let notes = resolved(state.persistent_path()).join(PROJECTS_DIR);
+        let cwd = self.project().cwd.clone();
+        resources
+            .iter()
+            .flat_map(|resource| places(&resource.value, &cwd))
+            .all(|place| place.starts_with(&notes))
+    }
+}
+
+/// Refuses a session of `space` in the canonical `cwd` unless its agents may
+/// change what is in every place its `folder` stands for. A new project there
+/// would open them all.
+pub(crate) fn check_new_folder(
+    space: &SpaceContext,
+    cwd: &Path,
+    folder: &Folder,
+) -> Result<(), PermissionPolicyError> {
+    [cwd, &folder.tree, &folder.state_root]
+        .into_iter()
+        .try_for_each(changeable(space, cwd))
+}
+
+/// Tells which files and directories the agents of `space` that work in `cwd`
+/// may read, for what Caudra gives them from the folders around `cwd` without
+/// a tool call. Refuses them all while that cannot be told.
+pub(crate) fn readable(
+    space: &SpaceContext,
+    cwd: &Path,
+) -> impl Fn(&Path) -> Result<(), PermissionPolicyError> {
+    open_to(space, cwd, true)
+}
+
+/// [`readable`] for what Caudra changes there itself.
+pub(crate) fn changeable(
+    space: &SpaceContext,
+    cwd: &Path,
+) -> impl Fn(&Path) -> Result<(), PermissionPolicyError> {
+    open_to(space, cwd, false)
+}
+
+fn open_to(
+    space: &SpaceContext,
+    cwd: &Path,
+    reading: bool,
+) -> impl Fn(&Path) -> Result<(), PermissionPolicyError> {
+    let walls = LazyCell::new(|| {
+        Walls::around(space, cwd).inspect_err(|error| {
+            tracing::warn!(%error, cwd = %cwd.display(), "could not tell what is open to a space");
+        })
+    });
+    let refusal = |error: &WallError| PermissionPolicyError(error.to_string());
+    move |path| match walls.as_ref().map_err(refusal)? {
+        Some(walls) => walls
+            .check_access(&resolved(path), reading)
+            .map_err(|error| refusal(&error)),
+        None => Ok(()),
+    }
+}
+
+/// The walls around one agent, as they stand now.
+struct Walls {
+    view: Arc<SpaceView>,
+    state: StateDir,
+    folders: BoundFolders,
+    /// Where this machine's sessions work, read once a folder is asked for that
+    /// `folders` does not know. `None` when that failed.
+    worked_in: OnceCell<Option<HashMap<String, PathBuf>>>,
+    /// The id of the folder the agent works in, which its notes and plans are
+    /// kept under, and the project that has them.
+    own: (String, Option<ProjectId>),
+    /// Holds a directory of notes for every folder, named by its id.
+    notes: PathBuf,
+    /// Holds a directory for every memory collection, named like it.
+    collections: PathBuf,
+    /// Hold a directory for every space but General, named by its id.
+    per_space: [PathBuf; 2],
+    /// The other folders Caudra keeps for itself, and those plans while no
+    /// project has them.
+    caudras: Vec<Holder>,
+    /// The folders whose content Caudra offers to the agents of every space.
+    offered: Vec<PathBuf>,
+}
+
+/// The directories Caudra keeps for itself. Some are the same one on Windows.
+struct Directories {
+    config: PathBuf,
+    state: PathBuf,
+    data: PathBuf,
+    cache: PathBuf,
+    logs: PathBuf,
+    scratch: PathBuf,
+}
+
+impl Directories {
+    fn library(&self) -> LibraryRoots {
+        LibraryRoots {
+            config: Some(self.config.clone()),
+            home: home(),
+            hub: None,
+        }
+    }
+
+    /// The directories, and what is in them for more agents than the rest,
+    /// each with what an agent may do there, which `general` tells of what is
+    /// General's. Of two that are the same, the later one counts.
+    fn holders(&self, general: Option<Access>) -> Vec<Holder> {
+        let configuration = CONFIG_FILES
+            .iter()
+            .map(|file| file.name)
+            .chain(OTHER_CONFIGURATION)
+            .map(|name| self.config.join(name))
+            .chain(self.library().profile_dir())
+            .chain([file_path(&self.logs, 0)]);
+        let worktrees = (self.data.join(WORKTREES_DIR), Some(Access::Use));
+        [&self.config, &self.logs, &self.scratch]
+            .map(|root| (root.clone(), general))
+            .into_iter()
+            .chain([&self.state, &self.data, &self.cache].map(|root| (root.clone(), None)))
+            .chain(configuration.map(|file| (file, general)))
+            .chain([worktrees])
+            .collect()
+    }
+
+    fn offered(&self) -> Vec<PathBuf> {
+        let library = self.library();
+        library
+            .skill_dirs()
+            .into_iter()
+            .chain(library.command_dirs())
+            .chain([
+                hub_managed_dir(&self.state).join(SKILLS_DIR),
+                self.state.join(SKILL_REFERENCES_DIR),
+                self.config.join(TEMPLATES_SUBDIR),
+                PackageDirs::standard(&self.cache).cache,
+            ])
+            .map(|folder| resolved(&folder))
+            .collect()
+    }
+}
+
+impl Walls {
+    /// The walls around an agent of `space` that works in the canonical `cwd`.
+    /// `None` while no other space holds anything and nothing limits the agent,
+    /// which could lift its limits with what Caudra keeps for itself.
+    fn around(space: &SpaceContext, cwd: &Path) -> Result<Option<Self>, WallError> {
+        let view = space.current()?;
+        let needed = view.tree().is_divided() || !view.limits().is_empty();
+        let Some(state) = space.state_dir().filter(|_| needed) else {
+            return Ok(None);
+        };
+        let folders = bound_folders(state)?;
+        // Read last: a project that another space makes in between counts as General's.
+        let view = space.current()?;
+        let own = local_project_id(cwd);
+        let keeper = folders.keeper(&own, Some(&state_root(cwd)));
+        let [plans, _] = project_document_dirs(state, cwd);
+        let state_dir = state.clone();
+        let state = resolved(state.persistent_path());
+        let scratch = resolved(&scratch_root_path()?);
+        let general = (view.space() == GENERAL).then_some(Access::Home);
+        let directories = Directories {
+            config: resolved(&config_dir_path()?),
+            state: state.clone(),
+            data: resolved(&data_dir_path()?),
+            cache: resolved(&cache_dir_path()?),
+            logs: resolved(&logs_dir_path()?),
+            scratch: scratch.clone(),
+        };
+        let mut caudras = directories.holders(general);
+        if keeper.is_none() {
+            caudras.push((resolved(&plans), Some(Access::Home)));
+        }
+        Ok(Some(Self {
+            view,
+            state: state_dir,
+            folders,
+            worked_in: OnceCell::new(),
+            own: (own, keeper),
+            notes: state.join(PROJECTS_DIR),
+            collections: state.join(GLOBAL_DIR),
+            per_space: [state.join(REMEMBERED_SECRETS_DIR), scratch],
+            caudras,
+            offered: directories.offered(),
+        }))
+    }
+
+    /// Tools follow either reading of a path, so both places have to be open.
+    fn check(&self, resource: &PermissionResource, cwd: &Path) -> Result<(), WallError> {
+        let [by_text, on_disk] = places(&resource.value, cwd);
+        self.check_path(resource, &by_text)?;
+        match on_disk == by_text {
+            true => Ok(()),
+            false => self.check_path(resource, &on_disk),
+        }
+    }
+
+    fn check_path(&self, resource: &PermissionResource, path: &Path) -> Result<(), WallError> {
+        let reading = matches!(
+            resource.access,
+            Some(
+                PermissionResourceAccess::Read
+                    | PermissionResourceAccess::List
+                    | PermissionResourceAccess::Search
+            )
+        );
+        self.check_access(path, reading)?;
+        let alone = resource.kind == PermissionResourceKind::File
+            || resource
+                .attributes
+                .get(BROWSE_RECURSION_ATTRIBUTE)
+                .is_some_and(|recursion| recursion == BROWSE_DIRECT);
+        if !alone && self.holds_closed(path, reading) {
+            return Err(WallError::HoldsClosed(path.to_path_buf()));
+        }
+        match claimed_by(path) {
+            Some(folder) if !reading && self.takes_over(folder) => {
+                Err(WallError::Claims(folder.to_path_buf()))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn check_access(&self, path: &Path, reading: bool) -> Result<(), WallError> {
+        match self.access(path) {
+            None => Err(WallError::Closed(path.to_path_buf())),
+            Some(Access::Read) if !reading => Err(WallError::ReadOnly(path.to_path_buf())),
+            Some(_) => Ok(()),
+        }
+    }
+
+    /// What the agent may do with `path`. The project folders that hold it
+    /// decide, and those above a folder Caudra keeps for itself say nothing
+    /// about what is in that one. What Caudra offers to every space stays
+    /// readable for all. In General all project folders are open.
+    fn access(&self, path: &Path) -> Option<Access> {
+        if shows_a_process(path) {
+            return None;
+        }
+        let caudras = self.caudras_holder(path);
+        let offered = caudras
+            .as_ref()
+            .is_some_and(|(root, _)| self.offered.contains(root));
+        let around = self.folders.around(path).take_while(|folder| {
+            offered
+                || caudras
+                    .as_ref()
+                    .is_none_or(|(above, _)| folder.root.starts_with(above))
+        });
+        let mut holders = holding(around)
+            .filter(|_| self.view.space() != GENERAL)
+            .peekable();
+        if holders.peek().is_none() {
+            return caudras
+                .as_ref()
+                .map_or(Some(Access::Use), |(_, access)| *access);
+        }
+        holders
+            .filter_map(|folder| self.project_access(folder.project))
+            .min()
+            .or(offered.then_some(Access::Read))
+    }
+
+    /// The nearest holder of `path` among the folders Caudra keeps for itself.
+    fn caudras_holder(&self, path: &Path) -> Option<Holder> {
+        let own = |space: SpaceId| (space == self.view.space()).then_some(Access::Home);
+        let caudras = self
+            .caudras
+            .iter()
+            .filter(|(root, _)| path.starts_with(root));
+        let offered = self
+            .offered
+            .iter()
+            .filter(|root| path.starts_with(root))
+            .map(|root| (root.clone(), own(GENERAL).or(Some(Access::Read))));
+        let ephemeral = ephemeral_root_of(path).map(|root| (root, None));
+        let notes = entry(&self.notes, path).map(|(root, id)| (root, self.notes_access(&id)));
+        let collections = entry(&self.collections, path)
+            .map(|(root, name)| (root, self.view.access(ItemKind::Memory, &name)));
+        let per_space = self
+            .per_space
+            .iter()
+            .filter_map(|shelf| entry(shelf, path))
+            .map(|(root, name)| {
+                // Some file systems take the same name in another case for it.
+                let previews = name.to_uppercase() == PREVIEWS_DIRECTORY.to_uppercase();
+                let access = own(name.parse().unwrap_or(GENERAL));
+                (root, access.filter(|_| !previews))
+            });
+        caudras
+            .cloned()
+            .chain(offered)
+            .chain(ephemeral)
+            .chain(per_space)
+            .chain(notes)
+            .chain(collections)
+            .max_by_key(|(root, _)| root.components().count())
+    }
+
+    fn project_access(&self, project: ProjectId) -> Option<Access> {
+        self.view.access(ItemKind::Project, &project.to_string())
+    }
+
+    /// What the agent may do with what is kept for the folder `local_id`. A
+    /// folder below a marked one has no binding, so only the sessions that work
+    /// there tell where it is.
+    fn notes_access(&self, local_id: &str) -> Option<Access> {
+        let (own, keeper) = &self.own;
+        let keeper = if local_id == own {
+            *keeper
+        } else if self.folders.knows(local_id) {
+            self.folders.keeper(local_id, None)
+        } else {
+            let worked_in = self
+                .worked_in
+                .get_or_init(|| session_folders(&self.state).ok());
+            let place = worked_in.as_ref()?.get(local_id);
+            self.folders.keeper(local_id, place.map(PathBuf::as_path))
+        };
+        kept_access(&self.view, keeper)
+    }
+
+    /// Whether something below `path` is closed to the agent.
+    fn holds_closed(&self, path: &Path, reading: bool) -> bool {
+        let entries = self
+            .per_space
+            .iter()
+            .chain([&self.notes, &self.collections])
+            .filter(|shelf| shelf.starts_with(path))
+            .flat_map(|shelf| fs::read_dir(shelf).into_iter().flatten().flatten())
+            .map(|entry| entry.path());
+        let general = self.view.space() == GENERAL;
+        let projects = self
+            .folders
+            .iter()
+            .filter(|folder| !general && !lets(self.project_access(folder.project), reading))
+            .flat_map(BoundFolder::places);
+        self.caudras
+            .iter()
+            .map(|(root, _)| root)
+            .chain(&self.offered)
+            .cloned()
+            .chain(entries)
+            .chain(ephemeral_roots_below(path))
+            .chain(projects)
+            .filter(|root| root != path && root.starts_with(path))
+            .any(|root| !lets(self.access(&root), reading) && root.exists())
+    }
+
+    /// Whether the agent would take a folder from another space by making
+    /// `folder` a repository or a project: that one or one in it, also while it
+    /// is absent.
+    fn takes_over(&self, folder: &Path) -> bool {
+        self.folders
+            .iter()
+            .flat_map(BoundFolder::places)
+            .filter(|root| root.starts_with(folder))
+            .chain([folder.to_path_buf()])
+            .any(|root| self.is_anothers(&root))
+    }
+
+    /// Whether projects hold `path`, and all of them are of other spaces.
+    fn is_anothers(&self, path: &Path) -> bool {
+        let mut holders = holding(self.folders.around(path)).peekable();
+        holders.peek().is_some()
+            && holders.all(|folder| self.project_access(folder.project) != Some(Access::Home))
+    }
+}
+
+fn shows_a_process(path: &Path) -> bool {
+    path.starts_with(PROCESSES) && PROCESS_FILES.iter().any(|file| path.ends_with(file))
+}
+
+fn lets(access: Option<Access>, reading: bool) -> bool {
+    match access {
+        Some(Access::Home | Access::Use) => true,
+        Some(Access::Read) => reading,
+        None => false,
+    }
+}
+
+/// The outermost folder that a file at `path` makes a repository or a project,
+/// which folders in it then belong to: the one whose `.git` or marker it is in.
+fn claimed_by(path: &Path) -> Option<&Path> {
+    let claims = |folder: &&Path| {
+        path.strip_prefix(folder).is_ok_and(|entry| {
+            let entry = PathBuf::from(entry.as_os_str().to_ascii_lowercase());
+            entry.starts_with(GIT_MARKER) || entry.starts_with(MARKER_PATH)
+        })
+    };
+    path.ancestors().filter(claims).last()
+}
+
+/// Where `named` leads by its text and where on disk, which differ when a `..`
+/// follows a link.
+pub(super) fn places(named: &str, cwd: &Path) -> [PathBuf; 2] {
+    let on_disk = resolve_path(named, cwd).unwrap_or_else(|_| named.to_owned());
+    [normalize_scope_path(named, cwd), on_disk].map(|place| resolved(Path::new(&place)))
+}
+
+/// `path` with its links followed as far as it exists.
+fn resolved(path: &Path) -> PathBuf {
+    incremental_canonicalize(path).unwrap_or_else(|| path.to_path_buf())
+}
+
+/// The entry of `shelf` that `path` is in, with its name.
+fn entry(shelf: &Path, path: &Path) -> Option<(PathBuf, String)> {
+    let name = path.strip_prefix(shelf).ok()?.components().next()?;
+    Some((
+        shelf.join(name),
+        name.as_os_str().to_string_lossy().into_owned(),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::Command;
+
+    use caudra_config::PermissionsConfig;
+    use caudra_storage::auth::now_millis;
+    use caudra_storage::id::SessionId;
+    use caudra_storage::project_registry::{
+        Binding, BindingState, DecidedBy, Decision, LOCAL_NODE, ProjectKind,
+    };
+    use caudra_storage::serve_record::serve_record_path;
+    use caudra_storage::sessions::{LedgerEntry, SessionDatabase, StoredTokenUsage};
+    use caudra_storage::usage_ledger::LedgerPurpose;
+    use tempfile::TempDir;
+    use test_case::test_case;
+
+    use super::PermissionResourceAccess::{List, Read, Search, Write};
+    use super::PermissionResourceKind::{Directory, File};
+    use super::*;
+    use crate::StoredSession;
+    use crate::permissions::enforce::EvaluationContext;
+    use crate::permissions::filesystem_permission_resource;
+    use crate::permissions::tests::{mgr_with, project_read_request};
+    use crate::projects;
+    use crate::spaces::tests::space;
+    use crate::tools::native::plan::PlanAccess;
+    use crate::tools::native::skill::SKILLS_SUBDIR;
+
+    const ACTOR: &str = "test";
+    const NOTE: &str = "notes.md";
+    const COLLECTION: &str = "recipes";
+    const REMOTE: &str = "https://example.test/ours.git";
+    const MODEL: &str = "test/model";
+    const YEAR_MS: u64 = 365 * 24 * 60 * 60 * 1000;
+
+    /// Three spaces that look at the same files: `caudra` holds the project
+    /// in `ours`, and `client` the one in `theirs`, which has a linked
+    /// checkout, and which the user also bound a folder inside `ours` to. In
+    /// `work`, which is nobody's, `client` holds the plain folder `client/api`.
+    struct Fixture {
+        _directory: TempDir,
+        state: StateDir,
+        caudra: SpaceId,
+        client: SpaceId,
+        ours: ProjectId,
+        theirs: ProjectId,
+        base: PathBuf,
+        config: PathBuf,
+        scratch: PathBuf,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            crate::engine::run_in_process();
+            let directory = TempDir::new().unwrap();
+            let base = directory.path().canonicalize().unwrap();
+            let state = StateDir::from_path(base.join("state"));
+            let database = SessionDatabase::open_state(&state).unwrap();
+            let [caudra, client] = ["Caudra", "Client"].map(|name| database.spaces().made(name));
+            let project = |name: &str, space: SpaceId, folders: &[&str]| {
+                let id = database
+                    .project_registry()
+                    .create(name, ProjectKind::Git, LOCAL_NODE, false)
+                    .unwrap()
+                    .id;
+                for folder in folders {
+                    let folder = base.join(folder);
+                    fs::create_dir_all(&folder).unwrap();
+                    git(&folder, &["init", "-q"]);
+                    projects::bind(&state, &folder, id, DecidedBy::Operator).unwrap();
+                }
+                let item = id.to_string();
+                let spaces = database.spaces();
+                spaces
+                    .set_home(ItemKind::Project, &item, space, ACTOR)
+                    .unwrap();
+                id
+            };
+            let ours = project("ours", caudra, &["ours"]);
+            let theirs = project("theirs", client, &["theirs", "ours/inner"]);
+            let api = project("api", client, &[]);
+            let theirs_root = base.join("theirs");
+            let identity = ["-c", "user.name=T", "-c", "user.email=t@example.test"];
+            let commit = ["commit", "-q", "--allow-empty", "-m", "init"];
+            git(&theirs_root, &[identity.as_slice(), &commit].concat());
+            git(
+                &theirs_root,
+                &["worktree", "add", "-q", "--detach", "../linked/theirs"],
+            );
+            for plain in ["plain", "work/notes", "work/client/api"] {
+                fs::create_dir_all(base.join(plain)).unwrap();
+            }
+            projects::bind(
+                &state,
+                &base.join("work/client/api"),
+                api,
+                DecidedBy::Operator,
+            )
+            .unwrap();
+            for unknown in ["ours/vendor", "linked/theirs/vendor"] {
+                let folder = base.join(unknown);
+                fs::create_dir_all(&folder).unwrap();
+                git(&folder, &["init", "-q"]);
+            }
+            database
+                .spaces()
+                .set_home(ItemKind::Memory, COLLECTION, client, ACTOR)
+                .unwrap();
+            for notes in ["ours", "theirs", "plain"] {
+                fs::create_dir_all(state.path().join(notes_of(&base.join(notes)))).unwrap();
+            }
+            Self {
+                _directory: directory,
+                state,
+                caudra,
+                client,
+                ours,
+                theirs,
+                base,
+                config: resolved(&config_dir_path().unwrap()),
+                scratch: resolved(&scratch_root_path().unwrap()),
+            }
+        }
+
+        fn walls(&self, space: SpaceId) -> Walls {
+            self.walls_in("ours", space)
+        }
+
+        fn walls_in(&self, folder: &str, space: SpaceId) -> Walls {
+            let context = SpaceContext::enter(&self.state, None, space).unwrap();
+            Walls::around(&context, &self.base.join(folder))
+                .unwrap()
+                .unwrap()
+        }
+
+        fn share_theirs(&self, access: Option<Access>) {
+            SessionDatabase::open_state(&self.state)
+                .unwrap()
+                .spaces()
+                .share(
+                    ItemKind::Project,
+                    &self.theirs.to_string(),
+                    self.caudra,
+                    access,
+                    ACTOR,
+                )
+                .unwrap();
+        }
+
+        /// The notes of a session that `client` runs in a folder below its plain
+        /// one, which has a marker.
+        fn work_below_a_marker(&self) -> PathBuf {
+            let api = self.base.join("work/client/api");
+            let project = projects::status(&self.state, &api).unwrap().unwrap();
+            let project = project.decision.project.unwrap();
+            projects::write_marker(&api, project, false).unwrap();
+            let docs = api.join("docs");
+            fs::create_dir(&docs).unwrap();
+            let mut session = StoredSession::new(MODEL, docs.to_str().unwrap());
+            session.set_space(Some(self.client));
+            SessionDatabase::open_state(&self.state)
+                .unwrap()
+                .save(&session, None)
+                .unwrap();
+            notes_of(&docs)
+        }
+
+        /// The same notes after the folder with the marker became a repository.
+        fn work_before_a_repository(&self) -> PathBuf {
+            let notes = self.work_below_a_marker();
+            git(&self.base.join("work/client/api"), &["init", "-q"]);
+            notes
+        }
+    }
+
+    fn git(directory: &Path, args: &[&str]) {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(directory)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn notes_of(folder: &Path) -> PathBuf {
+        Path::new(PROJECTS_DIR).join(local_project_id(folder))
+    }
+
+    fn resource(
+        kind: PermissionResourceKind,
+        path: &Path,
+        access: PermissionResourceAccess,
+    ) -> PermissionResource {
+        filesystem_permission_resource(kind, path, access, Path::new("/"))
+    }
+
+    fn read(walls: &Walls, path: &Path) -> Result<(), WallError> {
+        let file = resource(File, path, Read);
+        walls.check(&file, Path::new("/"))
+    }
+
+    fn write(walls: &Walls, path: &Path) -> Result<(), WallError> {
+        let file = resource(File, path, Write);
+        walls.check(&file, Path::new("/"))
+    }
+
+    fn search(walls: &Walls, path: &Path) -> Result<(), WallError> {
+        let folder = resource(Directory, path, Search);
+        walls.check(&folder, Path::new("/"))
+    }
+
+    /// What `[Caudra, Client, General]` may open.
+    #[test_case(|all: &Fixture| all.base.join("ours") => [true, false, true]; "its_project")]
+    #[test_case(|all: &Fixture| all.base.join("ours/new/file.rs") => [true, false, true]; "a_file_to_be_made_in_it")]
+    #[test_case(|all: &Fixture| all.base.join("ours/vendor") => [true, false, true]; "a_repository_in_it_nobody_knows")]
+    #[test_case(|all: &Fixture| all.base.join("ours/inner") => [false, true, true]; "anothers_project_in_it")]
+    #[test_case(|all: &Fixture| all.base.join("theirs") => [false, true, true]; "anothers_project")]
+    #[test_case(|all: &Fixture| all.base.join("linked/theirs") => [false, true, true]; "a_linked_checkout_of_it")]
+    #[test_case(|all: &Fixture| all.base.join("linked/theirs/vendor") => [false, true, true]; "a_repository_in_that_nobody_knows")]
+    #[test_case(|all: &Fixture| all.base.join("plain") => [true, true, true]; "a_folder_without_a_project")]
+    #[test_case(|all: &Fixture| all.state.path().join(notes_of(&all.base.join("ours"))) => [true, false, false]; "its_notes")]
+    #[test_case(|all: &Fixture| all.state.path().join(notes_of(&all.base.join("plain"))) => [false, false, true]; "notes_without_a_project")]
+    #[test_case(|all: &Fixture| all.state.path().join(all.work_below_a_marker()) => [false, true, false]; "notes_of_a_folder_below_a_marked_one")]
+    #[test_case(|all: &Fixture| all.state.path().join(all.work_before_a_repository()) => [false, true, false]; "notes_from_before_a_repository_was_made_around_it")]
+    #[test_case(|all: &Fixture| all.state.path().join(GLOBAL_DIR).join(COLLECTION) => [false, true, false]; "a_collection")]
+    #[test_case(|all: &Fixture| all.state.path().join(REMEMBERED_SECRETS_DIR) => [false, false, true]; "generals_secrets")]
+    #[test_case(|all: &Fixture| all.state.path().join(REMEMBERED_SECRETS_DIR).join(all.client.to_string()) => [false, true, false]; "a_spaces_secrets")]
+    #[test_case(|all: &Fixture| all.state.path().to_path_buf() => [false, false, false]; "the_state_directory")]
+    #[test_case(|_: &Fixture| data_dir_path().unwrap().join("msb") => [false, false, false]; "the_data_directory")]
+    #[test_case(|_: &Fixture| cache_dir_path().unwrap() => [false, false, false]; "the_cache_directory")]
+    #[test_case(|_: &Fixture| data_dir_path().unwrap().join(WORKTREES_DIR) => [true, true, true]; "the_worktrees_in_the_data_directory")]
+    #[test_case(|all: &Fixture| StateDir::ephemeral_beside(&all.state).unwrap().0.path().to_path_buf() => [false, false, false]; "what_an_ephemeral_run_keeps")]
+    #[test_case(|_: &Fixture| logs_dir_path().unwrap() => [false, false, true]; "the_logs")]
+    #[test_case(|all: &Fixture| all.config.clone() => [false, false, true]; "the_configuration")]
+    #[test_case(|all: &Fixture| all.scratch.join(all.caudra.to_string()) => [true, false, false]; "its_scratch")]
+    #[test_case(|all: &Fixture| all.scratch.join("api-quiet-river") => [false, false, true]; "generals_scratch")]
+    #[test_case(|all: &Fixture| all.scratch.join(PREVIEWS_DIRECTORY) => [false, false, false]; "the_pages_the_terminal_opens")]
+    #[test_case(|all: &Fixture| all.scratch.join(PREVIEWS_DIRECTORY.to_uppercase()) => [false, false, false]; "what_may_be_the_same_folder")]
+    fn a_path_opens_to_the_spaces_that_see_its_holder(path: fn(&Fixture) -> PathBuf) -> [bool; 3] {
+        let fixture = Fixture::new();
+        let path = path(&fixture).join(NOTE);
+        [fixture.caudra, fixture.client, GENERAL]
+            .map(|space| read(&fixture.walls(space), &path).is_ok())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test_case("self/environ" => [false, false]; "its_environment")]
+    #[test_case("thread-self/cmdline" => [false, false]; "its_arguments")]
+    #[test_case("cpuinfo" => [true, true]; "nothing_of_a_process")]
+    fn no_space_opens_what_a_process_was_given(file: &str) -> [bool; 2] {
+        let fixture = Fixture::new();
+        let file = Path::new(PROCESSES).join(file);
+        [fixture.caudra, GENERAL].map(|space| read(&fixture.walls(space), &file).is_ok())
+    }
+
+    /// What `[Caudra, Client, a third space]` may open of a folder `inside` one
+    /// of theirs that Caudra matched with a project of the third by itself.
+    #[test_case("ours/new" => [true, false, true]; "a_folder_the_user_bound")]
+    #[test_case("ours/inner/new" => [false, true, true]; "one_inside_that")]
+    #[test_case("plain/new" => [false, false, true]; "a_folder_of_nobody")]
+    fn a_folder_nobody_confirmed_opens_to_those_who_hold_the_one_around_it(
+        inside: &str,
+    ) -> [bool; 3] {
+        let fixture = Fixture::new();
+        let third = space(&fixture.state, "Third");
+        let database = SessionDatabase::open_state(&fixture.state).unwrap();
+        let project = database
+            .project_registry()
+            .create("third", ProjectKind::Folder, LOCAL_NODE, false)
+            .unwrap()
+            .id;
+        database
+            .spaces()
+            .set_home(ItemKind::Project, &project.to_string(), third, ACTOR)
+            .unwrap();
+        let folder = fixture.base.join(inside);
+        fs::create_dir(&folder).unwrap();
+        git(&folder, &["init", "-q"]);
+        projects::bind(&fixture.state, &folder, project, DecidedBy::Auto).unwrap();
+        [fixture.caudra, fixture.client, third]
+            .map(|space| write(&fixture.walls(space), &folder.join(NOTE)).is_ok())
+    }
+
+    fn mark(all: &Fixture, project: ProjectId) {
+        projects::write_marker(&all.base.join("work"), project, false).unwrap();
+    }
+
+    fn give_the_remote_of_ours(all: &Fixture) {
+        let [ours, work] = ["ours", "work"].map(|folder| all.base.join(folder));
+        git(&work, &["init", "-q"]);
+        for repository in [&ours, &work] {
+            git(repository, &["remote", "add", "origin", REMOTE]);
+        }
+        projects::bind(&all.state, &ours, all.ours, DecidedBy::Operator).unwrap();
+    }
+
+    /// Links `work` to the repository in `ours` with files alone.
+    fn link_to_ours(all: &Fixture) {
+        let marker = all.base.join("work/.git");
+        let records = all.base.join("ours/.git/worktrees/work");
+        fs::create_dir_all(&records).unwrap();
+        fs::write(records.join("commondir"), "../..").unwrap();
+        fs::write(records.join("gitdir"), marker.to_str().unwrap()).unwrap();
+        fs::write(marker, format!("gitdir: {}", records.display())).unwrap();
+    }
+
+    #[test_case(|all| mark(all, ProjectId::generate()); "a_marker_with_an_unknown_id")]
+    #[test_case(|all| mark(all, all.ours); "a_marker_with_the_id_of_its_project")]
+    #[test_case(give_the_remote_of_ours; "a_repository_with_the_remote_of_its_project")]
+    #[test_case(link_to_ours; "a_linked_checkout_of_its_repository")]
+    fn an_agent_that_claims_a_folder_does_not_open_what_others_hold_in_it(claim: fn(&Fixture)) {
+        let fixture = Fixture::new();
+        let [work, notes, api] =
+            ["work", "work/notes", "work/client/api"].map(|folder| fixture.base.join(folder));
+        claim(&fixture);
+        projects::find(&fixture.state, &notes, fixture.caudra)
+            .unwrap()
+            .unwrap();
+        let caudra = fixture.walls_in("work/notes", fixture.caudra);
+        write(&caudra, &work.join(NOTE)).unwrap();
+        search(&caudra, &notes).unwrap();
+        assert!(matches!(
+            read(&caudra, &api.join(NOTE)),
+            Err(WallError::Closed(_))
+        ));
+        assert!(matches!(
+            search(&caudra, &work),
+            Err(WallError::HoldsClosed(_))
+        ));
+        let client = fixture.walls_in("work/client/api", fixture.client);
+        write(&client, &api.join(NOTE)).unwrap();
+        assert!(matches!(
+            read(&client, &work.join(NOTE)),
+            Err(WallError::Closed(_))
+        ));
+    }
+
+    /// What `[Caudra, Client, General]` may write while Caudra may use what is
+    /// in `theirs`, and the plain folder of Client is absent.
+    #[test_case("ours/.git/config" => [false, false, false]; "a_repository_that_holds_a_folder_of_another")]
+    #[test_case("theirs/.git/config" => [false, true, false]; "a_repository_open_to_all")]
+    #[test_case("theirs/src/.git" => [false, true, false]; "a_link_to_a_repository_in_it")]
+    #[test_case("theirs/.caudra/project.toml" => [false, true, false]; "its_marker")]
+    #[test_case("theirs/.caudra/caudra.toml" => [true, true, true]; "its_configuration")]
+    #[test_case("work/.git" => [false, true, false]; "a_link_to_a_repository_above_one")]
+    #[test_case("work/.git/HEAD" => [false, true, false]; "a_repository_above_one")]
+    #[test_case("work/client/.GIT/config" => [false, true, false]; "a_repository_in_other_letters")]
+    #[test_case("work/.caudra/project.toml" => [false, true, false]; "a_marker_above_one")]
+    #[test_case("work/.gitignore" => [true, true, true]; "what_git_ignores")]
+    #[test_case("work/notes/.git/HEAD" => [true, true, true]; "a_repository_beside_one")]
+    fn only_the_space_of_a_folder_makes_it_a_repository_or_a_project(file: &str) -> [bool; 3] {
+        let fixture = Fixture::new();
+        fixture.share_theirs(Some(Access::Use));
+        fs::remove_dir_all(fixture.base.join("work/client/api")).unwrap();
+        let file = fixture.base.join(file);
+        read(&fixture.walls(GENERAL), &file).unwrap();
+        [fixture.caudra, fixture.client, GENERAL]
+            .map(|space| write(&fixture.walls(space), &file).is_ok())
+    }
+
+    #[test]
+    fn a_checkout_on_disk_wins_over_an_older_binding_of_its_place() {
+        let fixture = Fixture::new();
+        let [theirs, place] = ["theirs", "plain"].map(|folder| fixture.base.join(folder));
+        projects::bind(&fixture.state, &place, fixture.ours, DecidedBy::Operator).unwrap();
+        read(&fixture.walls(fixture.caudra), &place.join(NOTE)).unwrap();
+        git(&theirs, &["worktree", "add", "-q", "--detach", "../plain"]);
+        assert!(matches!(
+            read(&fixture.walls(fixture.caudra), &place.join(NOTE)),
+            Err(WallError::Closed(_))
+        ));
+    }
+
+    #[test]
+    fn a_folder_without_a_project_opens_its_plans_but_not_its_notes() {
+        let fixture = Fixture::new();
+        let [plans, notes] = project_document_dirs(&fixture.state, &fixture.base.join("plain"));
+        fs::create_dir_all(&notes).unwrap();
+        let caudra = fixture.walls_in("plain", fixture.caudra);
+        write(&caudra, &plans.join(NOTE)).unwrap();
+        let kept = notes.parent().unwrap();
+        for closed in [kept, &notes, &kept.join("graphs")] {
+            assert!(matches!(
+                read(&caudra, &closed.join(NOTE)),
+                Err(WallError::Closed(_))
+            ));
+        }
+        read(&fixture.walls_in("plain", GENERAL), &notes.join(NOTE)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_behind_a_link_has_the_notes_of_the_one_it_leads_to() {
+        let fixture = Fixture::new();
+        let link = fixture.base.join("link");
+        std::os::unix::fs::symlink(fixture.base.join("plain"), &link).unwrap();
+        let manager = mgr_with(PermissionsConfig::default(), link);
+        let [_, notes] = project_document_dirs(&fixture.state, &manager.project_cwd());
+        let note = [resource(File, &notes.join(NOTE), Read)];
+        let open = |space| {
+            manager.enter(&SpaceContext::enter(&fixture.state, None, space).unwrap());
+            manager.check_walls(&note).is_ok()
+        };
+
+        assert_eq!([fixture.caudra, GENERAL].map(open), [false, true]);
+    }
+
+    #[test]
+    fn a_folder_below_a_marked_one_keeps_its_notes_with_the_project() {
+        const BELOW: &str = "plain/docs";
+        let fixture = Fixture::new();
+        let folder = fixture.base.join(BELOW);
+        fs::create_dir_all(&folder).unwrap();
+        projects::write_marker(&fixture.base.join("plain"), fixture.theirs, false).unwrap();
+        projects::bind(&fixture.state, &folder, fixture.theirs, DecidedBy::Operator).unwrap();
+        let documents = project_document_dirs(&fixture.state, &folder);
+        let open = |space| {
+            let walls = fixture.walls_in(BELOW, space);
+            documents
+                .each_ref()
+                .map(|directory| write(&walls, &directory.join(NOTE)).is_ok())
+        };
+
+        assert_eq!(
+            [fixture.client, fixture.caudra, GENERAL].map(open),
+            [[true; 2], [false; 2], [false; 2]]
+        );
+    }
+
+    /// What `[Caudra, General]` may read of the notes of a repository inside
+    /// `ours` that has a project in General, once it is gone and a year later.
+    #[test]
+    fn the_notes_of_a_forgotten_folder_stay_in_general() {
+        let fixture = Fixture::new();
+        let vendor = fixture.base.join("ours/vendor");
+        let note = fixture.state.path().join(notes_of(&vendor)).join(NOTE);
+        let mut database = SessionDatabase::open_state(&fixture.state).unwrap();
+        let session = StoredSession::new(MODEL, vendor.to_str().unwrap());
+        database.save(&session, None).unwrap();
+        let project = database
+            .project_registry()
+            .create("vendor", ProjectKind::Git, LOCAL_NODE, false)
+            .unwrap()
+            .id;
+        projects::bind(&fixture.state, &vendor, project, DecidedBy::Auto).unwrap();
+        fs::remove_dir_all(&vendor).unwrap();
+        let gone = now_millis();
+        let open = |now| {
+            projects::sweep(&fixture.state, now).unwrap();
+            [fixture.caudra, GENERAL].map(|space| read(&fixture.walls(space), &note).is_ok())
+        };
+
+        assert_eq!([gone, gone + YEAR_MS].map(open), [[false, true]; 2]);
+    }
+
+    /// What `[Client, General]` may read of the notes of a folder inside a plain
+    /// one of Client, once it is gone and a year later. It never had a project.
+    #[test]
+    fn the_notes_of_a_forgotten_folder_without_a_project_stay_with_the_one_around_it() {
+        let fixture = Fixture::new();
+        let docs = fixture.base.join("work/client/api/docs");
+        fs::create_dir(&docs).unwrap();
+        let found = projects::find(&fixture.state, &docs, fixture.client).unwrap();
+        let note = fixture.state.path().join(notes_of(&docs)).join(NOTE);
+        fs::remove_dir(&docs).unwrap();
+        let gone = now_millis();
+        let open = |now| {
+            projects::sweep(&fixture.state, now).unwrap();
+            [fixture.client, GENERAL].map(|space| read(&fixture.walls(space), &note).is_ok())
+        };
+
+        assert_eq!(found, None);
+        assert_eq!([gone, gone + YEAR_MS].map(open), [[true, false]; 2]);
+    }
+
+    fn delete(database: &mut SessionDatabase, session: SessionId) {
+        database.delete(session, None).unwrap();
+    }
+
+    fn change_directory(database: &mut SessionDatabase, session: SessionId) {
+        let (mut session, cursor): (StoredSession, _) = database.load_with_cursor(session).unwrap();
+        session.set_cwd("/".to_owned());
+        database.save(&session, Some(&cursor)).unwrap();
+    }
+
+    /// What `[Client, General]` may read of the notes of a folder below a marked
+    /// one of Client, before and after its only session leaves it.
+    #[test_case(delete; "deleted")]
+    #[test_case(change_directory; "working_elsewhere")]
+    fn notes_below_a_marked_folder_stay_in_its_space_without_a_session(
+        leave: fn(&mut SessionDatabase, SessionId),
+    ) {
+        let fixture = Fixture::new();
+        let notes = fixture.work_below_a_marker();
+        let note = fixture.state.path().join(notes).join(NOTE);
+        let mut database = SessionDatabase::open_state(&fixture.state).unwrap();
+        let session = database.local_session_locations().unwrap().remove(0);
+        database
+            .record_usage(&LedgerEntry {
+                bucket_start: 0,
+                provider: MODEL,
+                provider_account: "",
+                model: MODEL,
+                cwd: &session.cwd,
+                purpose: LedgerPurpose::Chat,
+                ephemeral: false,
+                subscription: false,
+                usage: StoredTokenUsage {
+                    input: 1,
+                    ..StoredTokenUsage::default()
+                },
+                cost: None,
+            })
+            .unwrap();
+        let open =
+            || [fixture.client, GENERAL].map(|space| read(&fixture.walls(space), &note).is_ok());
+        let before = open();
+
+        leave(&mut database, session.id);
+
+        assert_eq!([before, open()], [[true, false]; 2]);
+    }
+
+    #[test_case(|library| library.skill_dirs(); "skills")]
+    #[test_case(|library| library.command_dirs(); "commands")]
+    #[test_case(|_| vec![config_dir_path().unwrap().join(TEMPLATES_SUBDIR)]; "document_templates")]
+    #[test_case(|_| vec![PackageDirs::standard(&cache_dir_path().unwrap()).cache]; "typst_packages")]
+    fn a_space_may_read_what_the_user_set_up_and_only_general_changes_it(
+        folders: fn(&LibraryRoots) -> Vec<PathBuf>,
+    ) {
+        let fixture = Fixture::new();
+        let [caudra, general] = [fixture.caudra, GENERAL].map(|space| fixture.walls(space));
+        for folder in folders(&LibraryRoots::discover()) {
+            let file = folder.join(NOTE);
+            read(&caudra, &file).unwrap();
+            assert!(matches!(write(&caudra, &file), Err(WallError::ReadOnly(_))));
+            write(&general, &file).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_project_that_holds_the_global_skills_changes_them_and_all_read_them() {
+        let fixture = Fixture::new();
+        let skills = fixture.base.join("ours/skills");
+        let file = skills.join(NOTE);
+        let walls = |space| Walls {
+            offered: vec![skills.clone()],
+            ..fixture.walls(space)
+        };
+        for space in [fixture.caudra, GENERAL] {
+            write(&walls(space), &file).unwrap();
+        }
+        let client = walls(fixture.client);
+        read(&client, &file).unwrap();
+        assert!(matches!(write(&client, &file), Err(WallError::ReadOnly(_))));
+        assert!(matches!(
+            read(&client, &fixture.base.join("ours").join(NOTE)),
+            Err(WallError::Closed(_))
+        ));
+    }
+
+    /// What `[Caudra, General]` may read on Windows, where Caudra keeps its
+    /// configuration, state, data and logs in one directory.
+    #[test_case(CONFIG_FILES[0].name => [false, true]; "a_configuration_file")]
+    #[test_case(OTHER_CONFIGURATION[5] => [false, true]; "the_themes")]
+    #[test_case("caudra.db" => [false, false]; "the_database")]
+    #[test_case(SKILLS_SUBDIR => [true, true]; "a_skill")]
+    #[test_case(WORKTREES_DIR => [true, true]; "a_worktree")]
+    #[test_case("caudra.log" => [false, true]; "the_log")]
+    fn one_directory_for_everything_opens_only_what_is_named(entry: &str) -> [bool; 2] {
+        let fixture = Fixture::new();
+        let root = fixture.base.join("AppData");
+        [fixture.caudra, GENERAL].map(|space| {
+            let directories = Directories {
+                config: root.clone(),
+                state: root.clone(),
+                data: root.clone(),
+                cache: root.join("cache"),
+                logs: root.clone(),
+                scratch: fixture.scratch.clone(),
+            };
+            let walls = Walls {
+                caudras: directories.holders((space == GENERAL).then_some(Access::Home)),
+                offered: directories.offered(),
+                ..fixture.walls(space)
+            };
+            read(&walls, &root.join(entry)).is_ok()
+        })
+    }
+
+    #[cfg(unix)]
+    #[test_case("ours", "theirs"; "where_the_link_leads")]
+    #[test_case("theirs", "ours"; "where_the_text_leads")]
+    fn a_path_behind_a_link_must_be_open(from: &str, to: &str) {
+        let fixture = Fixture::new();
+        let folder = fixture.base.join(to).join("folder");
+        fs::create_dir(&folder).unwrap();
+        let link = fixture.base.join(from).join("link");
+        std::os::unix::fs::symlink(folder, &link).unwrap();
+        assert!(matches!(
+            read(&fixture.walls(fixture.caudra), &link.join("..").join(NOTE)),
+            Err(WallError::Closed(_))
+        ));
+    }
+
+    #[test]
+    fn a_share_opens_a_folder_as_far_as_it_goes() {
+        let fixture = Fixture::new();
+        let file = fixture.base.join("linked/theirs").join(NOTE);
+        fixture.share_theirs(Some(Access::Read));
+        let caudra = fixture.walls(fixture.caudra);
+        read(&caudra, &file).unwrap();
+        assert!(matches!(write(&caudra, &file), Err(WallError::ReadOnly(_))));
+        fixture.share_theirs(Some(Access::Use));
+        write(&fixture.walls(fixture.caudra), &file).unwrap();
+    }
+
+    #[test_case("ours/vendor", true; "a_folder_in_its_project")]
+    #[test_case("ours", false; "its_project_with_another_in_it")]
+    #[test_case("plain", true; "a_folder_that_holds_nothing")]
+    #[test_case("linked", false; "a_folder_with_a_linked_checkout")]
+    #[test_case("", false; "a_folder_above_everything")]
+    fn a_search_stays_out_of_what_holds_something_closed(folder: &str, open: bool) {
+        let fixture = Fixture::new();
+        let caudra = fixture.walls(fixture.caudra);
+        let folder = fixture.base.join(folder);
+        assert_eq!(search(&caudra, &folder).is_ok(), open);
+        let mut listing = resource(Directory, &folder, List);
+        listing
+            .attributes
+            .insert(BROWSE_RECURSION_ATTRIBUTE.into(), BROWSE_DIRECT.into());
+        caudra.check(&listing, Path::new("/")).unwrap();
+    }
+
+    #[test]
+    fn a_project_in_the_home_folder_claims_nothing_else_there() {
+        let fixture = Fixture::new();
+        let home = resolved(&home().unwrap());
+        SessionDatabase::open_state(&fixture.state)
+            .unwrap()
+            .project_registry()
+            .upsert_binding(&Binding {
+                local_id: local_project_id(&home),
+                decision: Decision {
+                    state: BindingState::Bound,
+                    project: Some(fixture.theirs),
+                    decided_by: Some(DecidedBy::Auto),
+                    candidates: Vec::new(),
+                },
+                fingerprint: "{}".into(),
+                root: home.to_string_lossy().into_owned(),
+                fingerprinted_ms: 0,
+                bound_ms: None,
+                last_seen_ms: 0,
+            })
+            .unwrap();
+        read(&fixture.walls(fixture.caudra), &home.join("no-such-file")).unwrap();
+    }
+
+    #[test]
+    fn yolo_passes_no_wall_but_to_the_sessions_own_plan() {
+        let fixture = Fixture::new();
+        let cwd = fixture.base.join("ours");
+        let config = PermissionsConfig {
+            yolo: true,
+            ..PermissionsConfig::default()
+        };
+        let manager = mgr_with(config, cwd.clone());
+        let policy = |path: &Path, exact_plan| {
+            let request = project_read_request(&cwd, path.to_str().unwrap());
+            let context = EvaluationContext {
+                revision: *manager.context_revision.read().unwrap(),
+                plan_scoped: false,
+                builtin_allows: true,
+                force_prompt: false,
+                forced: false,
+                exact_plan,
+            };
+            manager.current_policy(&request, &context)
+        };
+        let closed = fixture.base.join("theirs").join(NOTE);
+        assert!(policy(&closed, None).unwrap().automatic);
+        manager.enter(&SpaceContext::enter(&fixture.state, None, fixture.caudra).unwrap());
+        assert!(policy(&cwd.join(NOTE), None).unwrap().automatic);
+        assert_eq!(
+            policy(&closed, None).err().unwrap().to_string(),
+            WallError::Closed(closed.clone()).to_string()
+        );
+        assert!(policy(&closed, Some(PlanAccess::Read)).is_err());
+        let [plans, _] = project_document_dirs(&fixture.state, &fixture.base.join("theirs"));
+        assert!(policy(&plans.join(NOTE), None).is_err());
+        assert!(policy(&plans.join(NOTE), Some(PlanAccess::Read)).is_ok());
+
+        fixture.share_theirs(Some(Access::Read));
+        assert!(policy(&closed, None).unwrap().automatic);
+        fixture.share_theirs(None);
+        assert!(policy(&closed, None).is_err());
+    }
+
+    #[test_case("{}" => true; "without_limits")]
+    #[test_case(r#"{"effort":"low"}"# => false; "with_any_limit")]
+    fn general_alone_opens_caudras_own_files_until_it_has_limits(limits: &str) -> bool {
+        let directory = TempDir::new().unwrap();
+        let state = StateDir::from_path(directory.path().join("state"));
+        let context = SpaceContext::enter(&state, None, GENERAL)
+            .and_then(|context| context.with_limits(ACTOR, serde_json::from_str(limits).unwrap()))
+            .unwrap();
+        let walls = Walls::around(&context, directory.path()).unwrap();
+        walls.is_none_or(|walls| read(&walls, &serve_record_path(&state)).is_ok())
+    }
+}

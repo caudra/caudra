@@ -1,22 +1,28 @@
 //! Tells the hub's owner that something waits in the inbox for their
 //! review: mail held by content screening or by its recipient's inbound
-//! policy, a commission awaiting the owner's approval, or group work content
-//! screening paused. A push names what waits by kind and by the agent or
-//! group it concerns, or how many wait, never what anyone wrote.
+//! policy, a commission awaiting the owner's approval, group work content
+//! screening paused, or a space whose budget is spent. A push names what
+//! waits by kind and by the agent, group or space it concerns, or how many
+//! wait, never what anyone wrote.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use caudra_agent::peers::parked_by_screening;
+use caudra_config::spaces::SpentBudget;
 use caudra_storage::StateDir;
 use caudra_storage::agents::AgentRegistry;
-use caudra_storage::id::{AgentId, CommissionId};
+use caudra_storage::id::{AgentId, CommissionId, SpaceId};
 use caudra_storage::mail::{InboxEntry, InboxKind, InboxQuery, MailQueue};
 use caudra_storage::messages::{ListedCommission, WorkItem};
+use jiff::civil::Date;
 use tokio::task;
 
 use super::ledger::Stamp;
 use super::triggers::{Alert, Payload};
+use crate::inbox::Aliases;
 use crate::link::LinkHub;
 
 /// How long the inbox may keep changing before its push goes, so a burst of
@@ -36,6 +42,9 @@ enum Waiting {
     Held(i64),
     Commission(CommissionId),
     Work(String),
+    /// The budget of a space that starts over on a date, so each period
+    /// alerts once.
+    Budget(SpaceId, Date),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -43,13 +52,30 @@ enum Kind {
     Held,
     Commission,
     Work,
+    Budget,
 }
 
-/// What waits, and how a push names it.
+/// What a push says.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Notice {
+    title: String,
+    body: Cow<'static, str>,
+}
+
+impl Notice {
+    fn titled(title: String) -> Self {
+        Self {
+            title,
+            body: Alert::Review.body().into(),
+        }
+    }
+}
+
+/// What waits, and how a push tells of it alone.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Review {
     waiting: Waiting,
-    title: String,
+    notice: Notice,
 }
 
 /// What of one kind waits: the reviews among its newest items read, and
@@ -164,9 +190,9 @@ impl Reviews {
             .is_some_and(|seen| seen.values().all(|seen| seen.empty() == Some(true)))
     }
 
-    /// What waits now: a push's title when anything began to wait since the
-    /// last read. Whatever the owner handled before this read never shows.
-    pub(super) fn read(&mut self, waits: Vec<Waits>) -> Option<String> {
+    /// What waits now: a push when anything began to wait since the last
+    /// read. Whatever the owner handled before this read never shows.
+    pub(super) fn read(&mut self, waits: Vec<Waits>) -> Option<Notice> {
         self.due = None;
         let fresh = self.seen.as_ref().is_some_and(|seen| {
             waits.iter().any(|waits| match seen.get(&waits.kind) {
@@ -193,20 +219,20 @@ impl Reviews {
         let shown: usize = waits.iter().map(Waits::shown).sum();
         let mut reviews = waits.into_iter().flat_map(|waits| waits.reviews);
         Some(match (shown, reviews.next()) {
-            (1, Some(only)) => only.title,
-            _ => format!("{shown} items in your inbox"),
+            (1, Some(only)) => only.notice,
+            _ => Notice::titled(format!("{shown} items in your inbox")),
         })
     }
 }
 
-/// The push for the inbox titled `title`, stamped `stamp`.
-pub(super) fn payload(title: &str, stamp: &Stamp) -> Result<Vec<u8>, serde_json::Error> {
+/// The push for the inbox that says `notice`, stamped `stamp`.
+pub(super) fn payload(notice: &Notice, stamp: &Stamp) -> Result<Vec<u8>, serde_json::Error> {
     serde_json::to_vec(&Payload {
         id: REVIEW_ID.to_owned(),
         detail: None,
-        title: title.to_owned(),
+        title: notice.title.clone(),
         name: None,
-        body: Alert::Review.body(),
+        body: notice.body.clone(),
         url: INBOX_URL.to_owned(),
         quiet: false,
         seq: stamp.seq,
@@ -232,6 +258,7 @@ pub(super) async fn waiting(links: &LinkHub, state_dir: &StateDir) -> Option<Vec
         .inspect_err(|error| tracing::debug!(%error, "could not read paused work for a push"))
         .ok()?;
     let state_dir = state_dir.clone();
+    let budgets = Arc::clone(links.budgets());
     let read = task::spawn_blocking(move || {
         let newest = InboxQuery {
             kinds: vec![InboxKind::Held],
@@ -249,15 +276,20 @@ pub(super) async fn waiting(links: &LinkHub, state_dir: &StateDir) -> Option<Vec
             .inspect_err(|error| tracing::debug!(%error, "could not count held mail for a push"))
             .ok()?;
         let registry = AgentRegistry::open(&state_dir)
-            .inspect_err(|error| tracing::debug!(%error, "could not read aliases for a push"))
+            .inspect_err(|error| tracing::debug!(%error, "could not read agents for a push"))
             .ok()?;
-        Some(reviews((held, held_total), commissions, paused, |agent| {
-            registry
-                .alias_of(&agent)
-                .ok()
-                .flatten()
-                .map(|binding| binding.alias)
-        }))
+        let mut aliases = Aliases::new(&registry)
+            .inspect_err(|error| tracing::debug!(%error, "could not read spaces for a push"))
+            .ok()?;
+        let spent = budgets
+            .waiting()
+            .inspect_err(|error| tracing::debug!(%error, "could not read budgets for a push"))
+            .ok()?;
+        let mut waits = reviews((held, held_total), commissions, paused, |agent| {
+            aliases.of(agent).ok().flatten()
+        });
+        waits.push(spent_budgets(spent));
+        Some(waits)
     });
     read.await.ok().flatten()
 }
@@ -278,21 +310,24 @@ fn reviews(
         .into_iter()
         .map(|entry| Review {
             waiting: Waiting::Held(entry.id),
-            title: format!("Message to {}", named(entry.agent)),
+            notice: Notice::titled(format!("Message to {}", named(entry.agent))),
         })
         .collect();
     let commissions = commissions
         .into_iter()
         .map(|listed| Review {
             waiting: Waiting::Commission(listed.commission.id),
-            title: format!("Commission for {}", named(listed.commission.assignee)),
+            notice: Notice::titled(format!(
+                "Commission for {}",
+                named(listed.commission.assignee)
+            )),
         })
         .collect();
     let paused = paused
         .into_iter()
         .filter(|item| item.reason.as_deref().is_some_and(parked_by_screening))
         .map(|item| Review {
-            title: format!("Work in group {}", item.group),
+            notice: Notice::titled(format!("Work in group {}", item.group)),
             waiting: Waiting::Work(item.name),
         })
         .collect();
@@ -308,6 +343,23 @@ fn reviews(
     ]
 }
 
+/// The budgets that are `spent`, each named by its space and with the date it
+/// starts over on.
+fn spent_budgets(spent: Vec<SpentBudget>) -> Waits {
+    let total = spent.len();
+    let reviews = spent
+        .into_iter()
+        .map(|spent| Review {
+            waiting: Waiting::Budget(spent.space, spent.next),
+            notice: Notice {
+                body: spent.refusal().to_string().into(),
+                title: format!("Budget of {}", spent.name),
+            },
+        })
+        .collect();
+    Waits::of(Kind::Budget, reviews, total, total)
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::{Duration, Instant};
@@ -316,13 +368,18 @@ mod tests {
     use caudra_storage::id::{AgentId, CommissionId};
     use caudra_storage::mail::InboxEntry;
     use caudra_storage::messages::{ListedCommission, WorkItem};
+    use caudra_storage::sessions::SessionDatabase;
+    use caudra_storage::spaces::SpaceSpend;
     use serde_json::{Value, json};
     use test_case::test_case;
 
-    use super::{INBOX_URL, MAX_READ, REVIEW_ID, Reviews, SETTLE, Waits, payload, reviews};
+    use super::{
+        INBOX_URL, Kind, MAX_READ, REVIEW_ID, Reviews, SETTLE, Waiting, Waits, payload, reviews,
+    };
     use crate::push::ledger::Stamp;
     use crate::push::ledger::wire::{ALERT_FIELD, AT, AT_FIELD, SEQ, SEQ_FIELD};
     use crate::push::triggers::REVIEW_BODY;
+    use crate::test_server::{TestServer, set_budget};
 
     const ALIAS: &str = "deployer";
     const GROUP: &str = "ci-triage";
@@ -340,6 +397,10 @@ mod tests {
     const BODY_FIELD: &str = "body";
     const URL_FIELD: &str = "url";
     const REVIEW_ALERT: &str = "review";
+    const SPACE: &str = "Acme";
+    const DAILY_USD: f64 = 20.0;
+    const BUDGET_SPENT: &str =
+        "The space \"Acme\" has spent its budget of $20 a day; it starts over on ";
 
     #[derive(Clone, Copy, Debug)]
     enum Case {
@@ -443,6 +504,50 @@ mod tests {
         assert!(reviews.nothing_waits());
     }
 
+    /// What the hub's inbox reads, a budget told of a day earlier standing in
+    /// for one whose period is over.
+    #[test]
+    fn a_spent_budget_alerts_once_per_period() {
+        let hub = TestServer::start();
+        let database = SessionDatabase::open_state(&hub.state_dir).unwrap();
+        let space = database.spaces().made(SPACE);
+        set_budget(&hub.state_dir, space, DAILY_USD);
+        let spend = || {
+            let spent = SpaceSpend::new(DAILY_USD, 0);
+            database.spaces().charge(space, spent).unwrap();
+        };
+        let read = |reviews: &mut Reviews| {
+            let links = hub.server.links().unwrap();
+            let waits = hub.block_on(super::waiting(links, &hub.state_dir));
+            reviews.read(waits.unwrap())
+        };
+        let mut reviews = Reviews::new(Instant::now());
+        assert_eq!(read(&mut reviews), None);
+
+        spend();
+        let told = read(&mut reviews).unwrap();
+        spend();
+        let still_spent = read(&mut reviews);
+        let seen = reviews.seen.as_mut().unwrap();
+        let budgets = seen.get_mut(&Kind::Budget).unwrap();
+        for waiting in budgets.waiting.drain().collect::<Vec<_>>() {
+            let Waiting::Budget(space, next) = waiting else {
+                panic!("{waiting:?} is no budget");
+            };
+            let last = Waiting::Budget(space, next.yesterday().unwrap());
+            budgets.waiting.insert(last);
+        }
+        let next_period = read(&mut reviews);
+
+        let sent = payload(&told, &Stamp { seq: SEQ, at: AT }).unwrap();
+        let sent: Value = serde_json::from_slice(&sent).unwrap();
+        assert_eq!(sent[TITLE_FIELD], "Budget of Acme");
+        let body = sent[BODY_FIELD].as_str().unwrap();
+        assert!(body.starts_with(BUDGET_SPENT), "{body}");
+        assert_eq!(still_spent, None);
+        assert_eq!(next_period, Some(told));
+    }
+
     #[test]
     fn a_burst_makes_one_alert_once_it_settles() {
         let mut reviews = seeded();
@@ -455,7 +560,7 @@ mod tests {
         let told = reviews.read(reviews_of([ROW, OTHER_ROW], agent));
 
         assert_eq!(due, Some(start + SETTLE));
-        assert_eq!(told.as_deref(), Some("2 items in your inbox"));
+        assert_eq!(told.unwrap().title, "2 items in your inbox");
         assert_eq!(reviews.due(), None);
         assert_eq!(reviews.read(reviews_of([ROW, OTHER_ROW], agent)), None);
     }
@@ -483,7 +588,7 @@ mod tests {
 
         let told = reviews.read(reviews_of([ROW, OTHER_ROW], agent));
 
-        assert_eq!(told.as_deref(), Some("2 items in your inbox"));
+        assert_eq!(told.unwrap().title, "2 items in your inbox");
     }
 
     #[test]
@@ -537,10 +642,9 @@ mod tests {
         let mut reviews = Reviews::new(Instant::now());
         reviews.read(capped(before, before_total, agent));
 
-        assert_eq!(
-            reviews.read(capped(after, after_total, agent)).as_deref(),
-            told
-        );
+        let notice = reviews.read(capped(after, after_total, agent));
+
+        assert_eq!(notice.map(|notice| notice.title).as_deref(), told);
     }
 
     /// The held messages `rows` read of `total`.

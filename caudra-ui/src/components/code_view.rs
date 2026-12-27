@@ -23,7 +23,7 @@ use super::list_picker::truncate_label;
 use super::mcp_card::McpCall;
 use super::tool_display::{
     ACTIVITY_BODY_PAD, ScrollTail, TREE_BRANCH, TREE_GAP, TREE_LAST, TREE_TRUNK, annotation_spans,
-    append_annotation, batch_sigil_style, call_header, compact_args_for, header_spans,
+    answer_text, append_annotation, batch_sigil_style, call_header, compact_args_for, header_spans,
     header_timeout, header_workdir, inflected_header, keeps_clock, label_spans, names_job,
     progress_lines, raw_toggle_label, repeats_tool, report_markdown, report_message,
     returned_result, returned_result_size, scroll_footer_text, subagent_annotation, title,
@@ -1737,7 +1737,7 @@ fn child_body(
         let mut trace = SourceTrace::default();
         trace.record(0, source);
         if let Some(output) = output {
-            let (status, source) = plain_body(&output.as_text(), limits.width);
+            let (status, source) = plain_body(&answer_text(output), limits.width);
             trace.record(lines.len(), source);
             links.rows.extend(LinkMap::none_for(&status).rows);
             lines.extend(status);
@@ -1759,7 +1759,7 @@ fn child_body(
         let Some(output) = output else {
             return tree;
         };
-        let (mut lines, source) = plain_body(&output.as_text(), limits.width);
+        let (mut lines, source) = plain_body(&answer_text(output), limits.width);
         let mut trace = SourceTrace::default();
         trace.record(0, source);
         match tree.source {
@@ -1826,7 +1826,7 @@ fn child_body(
         && !matches!(output, Some(ToolOutput::Tasks(_) | ToolOutput::Peers(_)))
     {
         Some(plain_body(
-            &output.map_or(String::new(), ToolOutput::as_text),
+            &output.map_or(String::new(), answer_text),
             limits.width,
         ))
     } else if let Some(tail) = live.filter(|text| output.is_none() && !text.is_empty()) {

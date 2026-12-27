@@ -33,7 +33,10 @@ import {
   type Signals,
 } from "@/sessions/send-to"
 import type { Source, WorktreeFile } from "@/sessions/source"
+import type { SpaceId } from "@/spaces/api"
+import { candidatePlace } from "@/spaces/place"
 import { TEST_PAGE } from "@/test/page"
+import { CLIENT, RELEASE, TEST_SPACES } from "@/test/spaces"
 import { createAppStore, MAX_SEND_TARGETS, SEND_TARGETS_KEY, type AppState, type AppStore, type TokenStorage } from "@/store"
 import type { AppSessionUser } from "@/apps/api"
 
@@ -196,6 +199,37 @@ test("sessions that need the user or work list under their own groups, and archi
   expect(candidates.map((candidate) => candidate.group)).toEqual(["suggested", "suggested", "suggested", "suggested", "needs", "working"])
 })
 
+test("a candidate names the space of its session, unless that is General, whichever list holds it", () => {
+  const app = store()
+  app.setState({
+    spaces: TEST_SPACES,
+    known: { [CHOSEN.id]: { ...CHOSEN, name: CHOSEN.title, space: CLIENT } },
+    projectTree: [{ ...APP, sessions: [OLDER, { ...VISITED, space: RELEASE }] }],
+  })
+  const found = foundCandidates([{ id: "found", title: "", cwd: ROOT, time: "", snippet: [], space: CLIENT }], false, new Set())
+
+  const places = [...ranked(app.getState(), FILE, SIGNALS), ...found].map((candidate) => [candidate.id, candidatePlace(app.getState(), candidate)])
+
+  expect(Object.fromEntries(places)).toMatchObject({
+    [CHOSEN.id]: { space: "Client", place: APP.name }, [VISITED.id]: { space: "Release" }, [OLDER.id]: { space: null }, found: { space: "Client" },
+  })
+})
+
+test("a candidate whose project moved names the space it is in now, not the one an older list or another machine showed", () => {
+  const listing = (space: SpaceId) => [{ ...APP, sessions: [{ ...CHOSEN, space }] }]
+  const app = store(listing(RELEASE))
+  app.setState({
+    spaces: TEST_SPACES,
+    known: { [CHOSEN.id]: { ...CHOSEN, name: CHOSEN.title, space: CLIENT } },
+    nodeListing: { kind: "listed", nodes: [LINKED_MACHINE] },
+    nodeProjects: { [OTHER_NODE]: listing(CLIENT) },
+  })
+
+  const [candidate] = ranked(app.getState(), FILE, SIGNALS)
+
+  expect(candidatePlace(app.getState(), candidate!).space).toBe("Release")
+})
+
 test("only the leading few suggest themselves, and only the latest that rest are listed", () => {
   const many = Array.from({ length: MAX_SUGGESTED + MAX_FINISHED + 2 }, (_, index) => session(`many-${index}`, index))
   const crowded = { ...APP, sessions: many }
@@ -268,16 +302,31 @@ test("a new session starts where the source is, or in the project used last", ()
   expect(defaultProject(app.getState(), choices)?.root).toBe(OTHER_ROOT)
 })
 
+test.each([
+  ["the project of the picked space, though another was used last", CLIENT, OTHER_ROOT],
+  ["no project while none belongs to the picked space", RELEASE, undefined],
+])("a new session starts in %s", (_, space, expected) => {
+  const linked = `${OTHER_ROOT}-feature`
+  const app = store([APP, { ...OTHER, spaces: [CLIENT], worktrees: [{ id: linked, root: linked, branch: null, main: false, sessions: [session("linked", 9, linked)] }] }])
+  app.getState().rememberProject({ node: SELF_NODE, root: ROOT })
+  app.setState({ spaces: TEST_SPACES, space })
+
+  expect(defaultProject(app.getState(), projectChoices(app.getState()))?.root).toBe(expected)
+})
+
 const FOUND = "found"
 const LINKED_MACHINE = { id: OTHER_NODE, kind: "remote", label: "Lab", online: true, revoked_at: null, instances: [], sessions: { total: 0, offline: 0 } } as unknown as LinkedNode
 
-test("a session chosen from a search stays the target though no list shows it", () => {
-  const app = store()
-  app.getState().rememberTarget(APP_SOURCE, { id: FOUND, title: "Found by search", node: SELF_NODE, cwd: OTHER_ROOT })
+test("a session chosen from a search stays the target in its space though no list shows it, also once the page loads again", () => {
+  const storage = memoryStorage()
+  store([APP, OTHER], storage).getState().rememberTarget(APP_SOURCE, { id: FOUND, title: "Found by search", node: SELF_NODE, cwd: OTHER_ROOT, space: CLIENT })
+  const app = store([APP, OTHER], storage)
+  app.setState({ spaces: TEST_SPACES })
 
   const { candidates, target, lost } = targetCandidates(app.getState(), APP_SOURCE, SIGNALS)
 
   expect(target).toMatchObject({ id: FOUND, title: "Found by search", cwd: OTHER_ROOT, reasons: [CHOSEN_BEFORE] })
+  expect(candidatePlace(app.getState(), target!).space).toBe("Client")
   expect(ids(candidates)[0]).toBe(FOUND)
   expect(lost).toBeNull()
 })

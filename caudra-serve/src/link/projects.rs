@@ -3,28 +3,41 @@
 //! while the hub offers the `projects` feature, and closes it once another
 //! hub manages it or none does. The hub takes one per remote node it
 //! manages: a process sharing the hub's state shares its registry. Both
-//! sides look again every [`RESCAN`], the hub at once on a change this
-//! process makes to its registry, and an operator's decision about a
-//! node's folder goes out on the node's channel as it is made.
+//! sides look again every [`RESCAN`], and at once on a change their process
+//! makes to its registry, as a session in a new folder does. An operator's
+//! decision about a node's folder goes out on the node's channel as it is
+//! made.
+//!
+//! Where both offer the `spaces` feature, the channel also carries the
+//! hub's spaces to the node. They are read after every frame that names a
+//! project and go out ahead of it, so the node knows where each project
+//! belongs before it takes it. The node names none before it has them. What it
+//! ignores while it refuses them comes again on a new channel, which it opens
+//! once they apply.
 
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap};
 use std::io;
+use std::mem::{Discriminant, discriminant};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
+use caudra_agent::memory::sync as memory_sync;
 use caudra_agent::projects::sync::{
     self, HubProjects, NodeProjects, PROJECTS_SYNC_VERSION, ProjectsFrame, ProjectsSyncError,
-    ReportedFolder, read_frame, same_version, write_frame,
+    ReportedFolder, SpacesReport, read_frame, same_version, write_frame,
 };
-use caudra_link::control::{Control, Message, PROJECTS_FEATURE};
+use caudra_config::global_config_path;
+use caudra_link::control::{Control, Message, PROJECTS_FEATURE, SPACES_FEATURE};
 use caudra_link::identity::random_id;
 use caudra_link::{
     Channel, ChannelKind, CloseCode, Link, LinkError, Management, OpenHeader, Responder,
 };
 use caudra_storage::StateDir;
 use caudra_storage::auth::now_millis;
+use caudra_storage::hub_managed::hub_managed_dir;
 use caudra_storage::project_identity::ProjectId;
+use caudra_storage::spaces::{DaySpend, HubTree};
 use futures_lite::future;
 use futures_lite::io::{AsyncRead, AsyncWrite, AsyncWriteExt, split};
 use tokio::sync::{Notify, mpsc, watch};
@@ -33,12 +46,14 @@ use tokio::time::{self, Instant, Interval};
 
 use super::dial::LinkStore;
 use super::{LinkHub, NodeKind, blocking};
+use crate::manage::library::mirror::MirrorLock;
 
 /// How often each side looks for changes made outside this process, such
-/// as a folder a session bound.
+/// as a folder that a session in the terminal bound.
 const RESCAN: Duration = Duration::from_secs(30);
 /// How long a node waits before it opens a channel again after one ended
-/// or the hub refused it, doubling up to [`REOPEN_MAX`].
+/// or the hub refused it, doubling up to [`REOPEN_MAX`] until one lasted
+/// longer than that.
 const REOPEN_FIRST: Duration = Duration::from_secs(1);
 const REOPEN_MAX: Duration = Duration::from_secs(60);
 /// How many frames a hub holds of one node before it reads on.
@@ -51,6 +66,8 @@ const OPEN_ALREADY: &str = "another process of the node syncs its projects";
 const NO_HELLO: &str = "the projects channel did not open with a hello";
 const NO_WELCOME: &str = "the hub did not welcome the projects channel";
 const OUT_OF_TURN: &str = "a projects frame came out of turn";
+const NO_LONGER_MANAGING: &str = "the hub no longer manages this machine";
+const NO_LONGER_REFUSED: &str = "this machine takes the spaces of the hub again";
 
 /// The hub's registry, opened by the first use, and the channel of each
 /// node syncing now, by which an operator's decision reaches it.
@@ -105,11 +122,12 @@ impl Drop for Syncing {
 impl LinkHub {
     /// Serves a `projects` channel node `id` opened, unless the node is this
     /// machine, the hub does not manage it, or another of its processes
-    /// syncs already.
+    /// syncs already. It carries spaces only when the node `takes_spaces`.
     pub(super) async fn open_projects(
         self: Arc<Self>,
         id: String,
         kind: NodeKind,
+        takes_spaces: bool,
         responder: Responder,
         control: Control,
     ) {
@@ -132,7 +150,7 @@ impl LinkHub {
             Err(_) => return,
         };
         match responder.accept().await {
-            Ok(channel) => serve_hub(sync, channel, admitted, control).await,
+            Ok(channel) => serve_hub(sync, channel, admitted, takes_spaces, control).await,
             Err(error) => tracing::debug!(node = %id, %error, "a projects channel did not open"),
         }
     }
@@ -284,17 +302,52 @@ fn ended<T>(ended: &Result<T, ProjectsSyncError>, id: u32, control: &Control) {
     }
 }
 
-async fn serve_hub(sync: Arc<HubProjects>, channel: Channel, admitted: Admitted, control: Control) {
+/// The last frame sent of each kind that replaces the one before it.
+#[derive(Default)]
+struct Latest(HashMap<Discriminant<ProjectsFrame>, ProjectsFrame>);
+
+impl Latest {
+    /// Sends `frame` unless the other side has the same one already.
+    async fn send(
+        &mut self,
+        frame: ProjectsFrame,
+        writer: &mut (impl AsyncWrite + Unpin),
+    ) -> Result<(), ProjectsSyncError> {
+        let kind = discriminant(&frame);
+        if self.0.get(&kind) == Some(&frame) {
+            return Ok(());
+        }
+        write_frame(writer, &frame).await?;
+        self.0.insert(kind, frame);
+        Ok(())
+    }
+}
+
+async fn serve_hub(
+    sync: Arc<HubProjects>,
+    channel: Channel,
+    admitted: Admitted,
+    takes_spaces: bool,
+    control: Control,
+) {
     let id = channel.id();
     let (reader, mut writer) = split(channel);
     let (frames, reading) = incoming(reader);
+    let Admitted {
+        syncing,
+        pushes,
+        close,
+    } = admitted;
     let mut hub = HubChannel {
         sync,
-        node: admitted.syncing.node.clone(),
+        syncing,
+        takes_spaces,
+        answered: false,
         reported: None,
-        sent: None,
+        spaces: Arc::default(),
+        sent: Latest::default(),
     };
-    let serving = hub.serve(frames, admitted.pushes, &admitted.close, &mut writer);
+    let serving = hub.serve(frames, pushes, &close, &mut writer);
     let served = future::or(reading, serving).await;
     ended(&served, id, &control);
 }
@@ -308,11 +361,16 @@ struct Reported {
 /// The hub's end of one node's projects channel.
 struct HubChannel {
     sync: Arc<HubProjects>,
-    node: String,
+    syncing: Syncing,
+    takes_spaces: bool,
+    /// Whether the hub answered an offer of the node, so that the spaces it
+    /// sends have the homes of the node's own projects.
+    answered: bool,
     /// What the node last reported, which what it is sent follows.
     reported: Option<Arc<Reported>>,
-    /// The registry the node was last sent.
-    sent: Option<ProjectsFrame>,
+    /// What the node last said of its spaces.
+    spaces: Arc<SpacesReport>,
+    sent: Latest,
 }
 
 impl HubChannel {
@@ -332,6 +390,7 @@ impl HubChannel {
         };
         write_frame(writer, &welcome).await?;
         let mut changed = sync::changed();
+        self.send_spaces(writer).await?;
         let mut rescans = rescans();
         loop {
             tokio::select! {
@@ -339,13 +398,19 @@ impl HubChannel {
                     Some(frame) => self.receive(frame?, writer).await?,
                     None => return Ok(()),
                 },
-                Some(frame) = pushes.recv() => write_frame(writer, &frame).await?,
+                Some(frame) = pushes.recv() => {
+                    self.send_spaces(writer).await?;
+                    write_frame(writer, &frame).await?;
+                }
                 () = close.notified() => return Ok(()),
                 () = &mut changed => {
                     changed = sync::changed();
                     self.push(writer).await?;
                 }
-                _ = rescans.tick() => self.push(writer).await?,
+                _ = rescans.tick() => {
+                    self.take_homes().await?;
+                    self.push(writer).await?;
+                }
             }
         }
     }
@@ -355,16 +420,19 @@ impl HubChannel {
         frame: ProjectsFrame,
         writer: &mut (impl AsyncWrite + Unpin),
     ) -> Result<(), ProjectsSyncError> {
-        let node = self.node.clone();
+        let node = self.syncing.node.clone();
         match frame {
             ProjectsFrame::Offer { projects } => {
+                let spaces = Arc::clone(&self.spaces);
                 let answers = off(&self.sync, move |sync| {
-                    sync.offer(&node, &projects, now_millis())
+                    sync.offer(&node, &projects, &spaces.projects, now_millis())
                 })
                 .await?;
+                self.send_spaces(writer).await?;
                 for answer in &answers {
                     write_frame(writer, answer).await?;
                 }
+                self.answered = true;
                 Ok(())
             }
             ProjectsFrame::Report { held, folders } => {
@@ -374,39 +442,73 @@ impl HubChannel {
                     sync.report(&node, &reported.held, &reported.folders, now_millis())
                 })
                 .await?;
-                self.send(registry, writer).await
+                self.answer(registry, writer).await
+            }
+            ProjectsFrame::SpacesReport(report) => {
+                self.spaces = Arc::new(report);
+                self.take_homes().await?;
+                self.syncing.links.note_spaces(&node, &self.spaces);
+                Ok(())
+            }
+            ProjectsFrame::Spent { days } => {
+                off(&self.sync, move |sync| sync.take_spent(&node, &days)).await
             }
             _ => Err(ProjectsSyncError::Protocol(OUT_OF_TURN)),
         }
     }
 
-    /// Sends the node the registry again, once it reported and when it
-    /// changed since it was last sent.
+    /// Gives what the node made, and its agents, the spaces it last reported.
+    async fn take_homes(&self) -> Result<(), ProjectsSyncError> {
+        let (node, spaces) = (self.syncing.node.clone(), Arc::clone(&self.spaces));
+        off(&self.sync, move |sync| sync.take_homes(&node, &spaces)).await
+    }
+
+    /// Sends the node the registry and the spaces again when they changed since
+    /// they were last sent, once it reported. A node that refuses the spaces
+    /// ignores the answer to its offer and reports nothing until they apply, so
+    /// it gets those from that answer on.
     async fn push(
         &mut self,
         writer: &mut (impl AsyncWrite + Unpin),
     ) -> Result<(), ProjectsSyncError> {
         let Some(reported) = self.reported.clone() else {
-            return Ok(());
+            return match self.answered {
+                true => self.send_spaces(writer).await,
+                false => Ok(()),
+            };
         };
         let registry = off(&self.sync, move |sync| {
             sync.registry(&reported.held, &reported.folders)
         })
         .await?;
-        self.send(registry, writer).await
+        self.answer(registry, writer).await
     }
 
-    async fn send(
+    async fn answer(
         &mut self,
         registry: ProjectsFrame,
         writer: &mut (impl AsyncWrite + Unpin),
     ) -> Result<(), ProjectsSyncError> {
-        if self.sent.as_ref() == Some(&registry) {
+        self.send_spaces(writer).await?;
+        self.sent.send(registry, writer).await
+    }
+
+    /// Sends the node the spaces and what was spent in them, where they
+    /// changed.
+    async fn send_spaces(
+        &mut self,
+        writer: &mut (impl AsyncWrite + Unpin),
+    ) -> Result<(), ProjectsSyncError> {
+        if !self.takes_spaces {
             return Ok(());
         }
-        write_frame(writer, &registry).await?;
-        self.sent = Some(registry);
-        Ok(())
+        let node = self.syncing.node.clone();
+        let (spaces, spent) = off(&self.sync, move |sync| sync.spaces(&node, now_millis())).await?;
+        self.sent.send(spaces, writer).await?;
+        match spent {
+            Some(spent) => self.sent.send(spent, writer).await,
+            None => Ok(()),
+        }
     }
 }
 
@@ -415,17 +517,16 @@ impl HubChannel {
 /// channel again a while after it ends or the hub refuses it. Never
 /// resolves.
 pub(super) async fn keep_projects(link: &Link, store: &Arc<LinkStore>, hub: &str) -> LinkError {
-    let offered = matches!(
-        link.ready().await,
-        Ok(negotiated) if negotiated.peer.features.contains(PROJECTS_FEATURE)
-    );
-    if offered {
-        keep_in_step(link, store, hub).await;
+    if let Ok(negotiated) = link.ready().await
+        && negotiated.peer.features.contains(PROJECTS_FEATURE)
+    {
+        let takes_spaces = negotiated.selected.features.contains(SPACES_FEATURE);
+        keep_in_step(link, store, hub, takes_spaces).await;
     }
     future::pending().await
 }
 
-async fn keep_in_step(link: &Link, store: &Arc<LinkStore>, hub: &str) {
+async fn keep_in_step(link: &Link, store: &Arc<LinkStore>, hub: &str, takes_spaces: bool) {
     let mut changes = store.management_changes();
     let mut sync = None;
     let mut reopen = REOPEN_FIRST;
@@ -440,10 +541,14 @@ async fn keep_in_step(link: &Link, store: &Arc<LinkStore>, hub: &str) {
         let Some(opened) = opened(&mut sync, store, hub).await else {
             return;
         };
-        match sync_over(link, store, &opened, &mut reopen, &mut changes).await {
+        let opening = Instant::now();
+        match sync_over(link, store, &opened, takes_spaces, &mut changes).await {
             Ok(Synced::Moved) => continue,
             Ok(Synced::Ended) => {}
             Err(error) => tracing::debug!(%hub, %error, "the projects channel to the hub ended"),
+        }
+        if opening.elapsed() > REOPEN_MAX {
+            reopen = REOPEN_FIRST;
         }
         tokio::select! {
             () = time::sleep(reopen) => {}
@@ -472,7 +577,7 @@ async fn opened(
     }
     let state = StateDir::from_path(store.root().to_path_buf());
     let issuer = hub.to_owned();
-    match blocking(move || NodeProjects::open(&state, issuer)).await {
+    match blocking(move || NodeProjects::open(&state, issuer, global_config_path())).await {
         Ok(Ok(opened)) => Some(Arc::clone(sync.insert(Arc::new(opened)))),
         Ok(Err(error)) => {
             tracing::warn!(%hub, %error, "this node merges no projects into its hub");
@@ -491,13 +596,12 @@ enum Synced {
 }
 
 /// Opens a projects channel over `link` and syncs over it until it ends or
-/// `changes` says which hub manages the node may have changed, setting
-/// `reopen` back to its first wait once the hub took it.
+/// `changes` says which hub manages the node may have changed.
 async fn sync_over(
     link: &Link,
-    store: &LinkStore,
+    store: &Arc<LinkStore>,
     sync: &Arc<NodeProjects>,
-    reopen: &mut Duration,
+    takes_spaces: bool,
     changes: &mut watch::Receiver<u64>,
 ) -> Result<Synced, ProjectsSyncError> {
     let request = random_id().map_err(io::Error::other)?;
@@ -508,14 +612,9 @@ async fn sync_over(
     );
     let channel = link.open(header).await.map_err(io::Error::other)?;
     let id = channel.id();
-    *reopen = REOPEN_FIRST;
     let (reader, mut writer) = split(channel);
     let (frames, reading) = incoming(reader);
-    let mut node = NodeChannel {
-        sync: Arc::clone(sync),
-        in_flight: BTreeSet::new(),
-        reported: None,
-    };
+    let mut node = NodeChannel::new(Arc::clone(sync), Arc::clone(store), takes_spaces);
     let served = future::or(
         reading,
         future::or(
@@ -540,13 +639,33 @@ async fn sync_over(
 /// A node's end of its projects channel.
 struct NodeChannel {
     sync: Arc<NodeProjects>,
+    store: Arc<LinkStore>,
+    /// Whether the hub sends its spaces and takes frames about them.
+    takes_spaces: bool,
+    /// The spaces the hub last sent, and what it last said was spent.
+    tree: Option<Arc<HubTree>>,
+    spent: Arc<Vec<DaySpend>>,
+    /// What became of them.
+    installed: Arc<SpacesReport>,
     /// The projects offered and not yet answered.
     in_flight: BTreeSet<ProjectId>,
-    /// The report the hub was last sent.
-    reported: Option<ProjectsFrame>,
+    sent: Latest,
 }
 
 impl NodeChannel {
+    fn new(sync: Arc<NodeProjects>, store: Arc<LinkStore>, takes_spaces: bool) -> Self {
+        Self {
+            sync,
+            store,
+            takes_spaces,
+            tree: None,
+            spent: Arc::default(),
+            installed: Arc::default(),
+            in_flight: BTreeSet::new(),
+            sent: Latest::default(),
+        }
+    }
+
     async fn serve(
         &mut self,
         mut frames: mpsc::Receiver<Result<ProjectsFrame, ProjectsSyncError>>,
@@ -560,6 +679,7 @@ impl NodeChannel {
             return Err(ProjectsSyncError::Protocol(NO_WELCOME));
         };
         same_version(v)?;
+        let mut changed = sync::changed();
         self.wake(writer).await?;
         let mut rescans = rescans();
         loop {
@@ -568,22 +688,40 @@ impl NodeChannel {
                     Some(frame) => self.receive(frame?, writer).await?,
                     None => return Ok(()),
                 },
+                () = &mut changed => {
+                    changed = sync::changed();
+                    self.wake(writer).await?;
+                }
                 _ = rescans.tick() => self.wake(writer).await?,
             }
         }
     }
 
-    /// Offers every project no hub holds yet that is not in flight, then
-    /// reports.
+    /// Whether this machine applied spaces the hub sent on this channel.
+    fn applied(&self) -> bool {
+        self.installed.applied.is_some()
+    }
+
+    /// Offers every project no hub holds yet that is not in flight, once the
+    /// hub heard which space each is in, then reports. Until the spaces of the
+    /// hub are here the report would leave out all but General, and the hub
+    /// forgets a folder that a report leaves out.
     async fn wake(
         &mut self,
         writer: &mut (impl AsyncWrite + Unpin),
     ) -> Result<(), ProjectsSyncError> {
+        if self.takes_spaces && self.tree.is_none() {
+            return Ok(());
+        }
         loop {
-            let skip = self.in_flight.clone();
-            let projects = off(&self.sync, move |sync| sync.offer(&skip)).await?;
+            let (skip, applied) = (self.in_flight.clone(), self.applied());
+            let projects = off(&self.sync, move |sync| sync.offer(&skip, applied)).await?;
+            self.install(writer).await?;
             if projects.is_empty() {
-                break;
+                if applied == self.applied() {
+                    break;
+                }
+                continue;
             }
             self.in_flight
                 .extend(projects.iter().map(|offered| offered.project.id));
@@ -601,13 +739,63 @@ impl NodeChannel {
         if !self.in_flight.is_empty() {
             return Ok(());
         }
-        let report = off(&self.sync, NodeProjects::report).await?;
-        if self.reported.as_ref() == Some(&report) {
+        let applied = self.applied();
+        let report = off(&self.sync, move |sync| sync.report(applied)).await?;
+        self.sent.send(report, writer).await
+    }
+
+    /// Applies what the hub last said of its spaces, also again when this
+    /// machine changed since, and tells it what became of them and what was
+    /// spent here. Fails when they apply after they were refused, because the
+    /// hub sends what this machine ignored meanwhile only on a new channel.
+    async fn install(
+        &mut self,
+        writer: &mut (impl AsyncWrite + Unpin),
+    ) -> Result<(), ProjectsSyncError> {
+        if !self.takes_spaces {
             return Ok(());
         }
-        write_frame(writer, &report).await?;
-        self.reported = Some(report);
-        Ok(())
+        let tree = self.tree.clone();
+        let (hub_spent, last) = (Arc::clone(&self.spent), Arc::clone(&self.installed));
+        let (installed, spent) = self
+            .managed(move |sync| {
+                let installed = sync.install(tree.as_deref(), &hub_spent, &last)?;
+                Ok((installed, sync.spent(now_millis())?))
+            })
+            .await?;
+        if installed.applied != self.installed.applied {
+            memory_sync::tell_changed();
+        }
+        let refused_before = self.installed.refused.is_some();
+        self.installed = Arc::new(installed.clone());
+        self.sent
+            .send(ProjectsFrame::SpacesReport(installed), writer)
+            .await?;
+        if refused_before && self.installed.refused.is_none() {
+            return Err(io::Error::other(NO_LONGER_REFUSED).into());
+        }
+        match spent {
+            Some(spent) => self.sent.send(spent, writer).await,
+            None => Ok(()),
+        }
+    }
+
+    /// Runs `work` while the hub manages this machine, which cannot change
+    /// until it is done.
+    async fn managed<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&NodeProjects) -> Result<T, ProjectsSyncError> + Send + 'static,
+    ) -> Result<T, ProjectsSyncError> {
+        let store = Arc::clone(&self.store);
+        off(&self.sync, move |sync| {
+            let _held =
+                MirrorLock::take(&hub_managed_dir(store.root())).map_err(io::Error::other)?;
+            match store.managers().managing().map_err(io::Error::other)? {
+                Some((hub, _)) if hub == sync.hub() => work(sync),
+                _ => Err(io::Error::other(NO_LONGER_MANAGING).into()),
+            }
+        })
+        .await
     }
 
     async fn receive(
@@ -615,10 +803,58 @@ impl NodeChannel {
         frame: ProjectsFrame,
         writer: &mut (impl AsyncWrite + Unpin),
     ) -> Result<(), ProjectsSyncError> {
-        if let Some(settled) = off(&self.sync, move |sync| sync.take(frame, now_millis())).await? {
-            self.in_flight.remove(&settled);
-            sync::tell_changed();
+        match frame {
+            ProjectsFrame::Spaces(tree) => {
+                self.tree = Some(Arc::new(tree));
+                match self.applied() {
+                    true => self.install(writer).await,
+                    false => self.wake(writer).await,
+                }
+            }
+            ProjectsFrame::Spent { days } => {
+                self.spent = Arc::new(days);
+                self.install(writer).await
+            }
+            frame => {
+                let tree = self.tree.clone();
+                let settled = self
+                    .managed(move |sync| sync.take(&frame, tree.as_deref(), now_millis()))
+                    .await?;
+                if let Some(settled) = settled {
+                    self.in_flight.remove(&settled);
+                    if self.in_flight.is_empty() {
+                        sync::tell_changed();
+                    }
+                }
+                self.report(writer).await
+            }
         }
-        self.report(writer).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use caudra_storage::sessions::SessionDatabase;
+
+    use super::*;
+    use crate::test_server::private_dir;
+
+    const HUB: &str = "hub";
+
+    #[tokio::test]
+    async fn a_hub_that_no_longer_manages_installs_nothing() {
+        let directory = private_dir();
+        let root = directory.path().canonicalize().unwrap();
+        let state = StateDir::from_path(root.clone());
+        let store = Arc::new(LinkStore::open(&root).unwrap());
+        let sync = Arc::new(NodeProjects::open(&state, HUB.to_owned(), None).unwrap());
+
+        let received = NodeChannel::new(sync, store, true)
+            .receive(ProjectsFrame::Spaces(HubTree::default()), &mut Vec::new())
+            .await;
+
+        assert!(received.is_err());
+        let database = SessionDatabase::open_state(&state).unwrap();
+        assert_eq!(database.spaces().managed_by().unwrap(), None);
     }
 }

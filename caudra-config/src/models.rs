@@ -149,9 +149,7 @@ mod tests {
     use super::{
         DEFAULT_SPEED_HALF_LIFE_DAYS, DEFAULT_URL, ModelsConfig, ModelsFileConfig, REFRESH_ENV,
     };
-    use crate::{ENV_FILE, PROJECT_DIR, RawConfig, load_env_files_scoped};
-    use std::fs;
-    use tempfile::TempDir;
+    use crate::RawConfig;
     use test_case::test_case;
 
     #[test_case("https://example.com/models.json", true; "https")]
@@ -191,25 +189,6 @@ mod tests {
         .resolve()
         .unwrap();
         assert_eq!(config.refresh, expected);
-        unsafe {
-            std::env::remove_var(REFRESH_ENV);
-        }
-    }
-
-    #[test]
-    fn project_environment_cannot_enable_refresh() {
-        let dir = TempDir::new().unwrap();
-        let global = dir.path().join("global");
-        let project = dir.path().join(PROJECT_DIR);
-        fs::create_dir_all(&global).unwrap();
-        fs::create_dir_all(&project).unwrap();
-        fs::write(global.join(ENV_FILE), format!("{REFRESH_ENV}=0")).unwrap();
-        fs::write(project.join(ENV_FILE), format!("{REFRESH_ENV}=1")).unwrap();
-        unsafe {
-            std::env::remove_var(REFRESH_ENV);
-        }
-        load_env_files_scoped(dir.path(), Some(&global), true);
-        assert!(!ModelsFileConfig::default().resolve().unwrap().refresh);
         unsafe {
             std::env::remove_var(REFRESH_ENV);
         }

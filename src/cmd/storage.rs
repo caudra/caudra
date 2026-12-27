@@ -6,7 +6,7 @@ use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use caudra_agent::tools::ToolRegistry;
-use caudra_config::{StorageConfig, load_env_files};
+use caudra_config::{StorageConfig, load_global_env_file};
 use caudra_providers::{NOT_BILLED_MARK, format_hit_rate, format_tokens};
 use caudra_storage::StateDir;
 use caudra_storage::id::SessionId;
@@ -487,7 +487,7 @@ fn apply_by_ids(
 
 fn load_storage(cli: &Cli) -> Result<StorageConfig> {
     let cwd = env::current_dir().unwrap_or_else(|_| ".".into());
-    load_env_files(&cwd);
+    load_global_env_file();
     let host = super::cli_plugin_host(cli, Arc::clone(ToolRegistry::global_arc()))?;
     let config = super::load_settings(&host, &cli.startup, &cwd)?
         .into_config_with_plugin_tools(false, &host.tool_names())

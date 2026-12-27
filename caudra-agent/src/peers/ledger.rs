@@ -3,9 +3,10 @@
 //! and their answers. Each names the session it acts for by route, which the
 //! hub attests by the host token of the channel it arrives on.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Weak};
 
 use caudra_config::InboundPolicy;
+use caudra_storage::id::SpaceId;
 use caudra_storage::messages::{
     ChannelSummary, DeliveryRecord, HistoryVersion, StoredMessage, TopicSummary, WorkGroup,
     WorkItem, WorkOutcome, WorkState,
@@ -17,8 +18,8 @@ use tracing::warn;
 use super::commission::{CommissionAnswer, CommissionOp};
 use super::mail::{LedgerFuture, MailFrame, MailLink, encode, fit_list};
 use super::{
-    Attached, NO_HUB, PublishReceipt, Route, SendFailure, SendFailureKind, SkippedWork, WorkAction,
-    lock,
+    HostInner, NO_HUB, PublishReceipt, Route, SendFailure, SendFailureKind, SkippedWork,
+    WorkAction, push_roster,
 };
 
 pub(super) const UNEXPECTED_ANSWER: &str = "The messaging hub's answer does not match the request";
@@ -29,6 +30,8 @@ pub(super) const UNEXPECTED_ANSWER: &str = "The messaging hub's answer does not 
 pub enum WorkOp {
     /// Fails unless every group in `groups` exists.
     Check {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        space: Option<SpaceId>,
         groups: Vec<String>,
     },
     Groups,
@@ -89,6 +92,21 @@ pub enum WorkOp {
     Item {
         work: String,
     },
+}
+
+impl WorkOp {
+    /// Carries the token of a lease, which proves that the hub gave the
+    /// session the work. The hub takes it from a session it no longer lists,
+    /// so a closed session can still return or pause its work.
+    pub(super) fn leased(&self) -> bool {
+        matches!(
+            self,
+            Self::Release { .. }
+                | Self::Renew { .. }
+                | Self::Pause { .. }
+                | Self::Finish { token: Some(_), .. }
+        )
+    }
 }
 
 /// What a member's inbound policy admits, which the hub applies to the work
@@ -345,31 +363,46 @@ pub type Publication = Result<Box<PublishReceipt>, PublishRefusal>;
 /// linked to, for the session `route` names.
 #[derive(Clone)]
 pub(super) struct Ledger {
-    mail: Arc<Mutex<Option<Attached>>>,
+    host: Weak<HostInner>,
     route: String,
 }
 
 impl Ledger {
-    pub(super) fn new(mail: Arc<Mutex<Option<Attached>>>, route: &Route) -> Self {
+    pub(super) fn new(host: &Arc<HostInner>, route: &Route) -> Self {
         Self {
-            mail,
+            host: Arc::downgrade(host),
             route: route.target(),
         }
     }
 
-    fn link(&self) -> Option<Arc<dyn MailLink>> {
-        lock(&self.mail)
-            .as_ref()
-            .map(|attached| Arc::clone(&attached.link))
+    fn request<T: Send + 'static>(
+        &self,
+        send: impl FnOnce(&dyn MailLink, String) -> LedgerFuture<T> + Send + 'static,
+    ) -> LedgerFuture<T> {
+        let Some((link, pushed)) = self.host.upgrade().and_then(|host| host.mail()) else {
+            return Box::pin(future::ready(Err(LedgerFailure::unavailable(NO_HUB))));
+        };
+        let route = self.route.clone();
+        if let Some(pushed) = pushed {
+            let host = self.host.clone();
+            return Box::pin(async move {
+                push_roster(&host, link.as_ref(), &pushed).await;
+                send(link.as_ref(), route).await
+            });
+        }
+        send(link.as_ref(), route)
     }
 
-    /// Sends `op` before this returns, so the hub runs it after whatever
-    /// this host sent earlier.
+    /// Sends an `op` on a lease before this returns, so the hub hears a pause
+    /// before anything the cancelled turn says next. The hub needs no roster
+    /// for it. Any other `op` waits until the hub heard this host's roster.
     pub(super) fn work(&self, op: WorkOp) -> LedgerFuture<WorkAnswer> {
-        match self.link() {
-            Some(link) => link.work(self.route.clone(), op),
-            None => Box::pin(future::ready(Err(LedgerFailure::unavailable(NO_HUB)))),
+        if op.leased()
+            && let Some((link, _)) = self.host.upgrade().and_then(|host| host.mail())
+        {
+            return link.work(self.route.clone(), op);
         }
+        self.request(move |link, route| link.work(route, op))
     }
 
     /// [`Self::work`] for a change that already happened here, whose
@@ -385,21 +418,15 @@ impl Ledger {
     }
 
     pub(super) fn recall(&self, read: HistoryRead) -> LedgerFuture<HistoryAnswer> {
-        match self.link() {
-            Some(link) => link.recall(self.route.clone(), read),
-            None => Box::pin(future::ready(Err(LedgerFailure::unavailable(NO_HUB)))),
-        }
+        self.request(move |link, route| link.recall(route, read))
     }
 
     pub(super) fn commission(&self, op: CommissionOp) -> LedgerFuture<CommissionAnswer> {
-        match self.link() {
-            Some(link) => link.commission(self.route.clone(), op),
-            None => Box::pin(future::ready(Err(LedgerFailure::unavailable(NO_HUB)))),
-        }
+        self.request(move |link, route| link.commission(route, op))
     }
 
     pub(super) fn note(&self, note: HistoryNote) {
-        if let Some(link) = self.link() {
+        if let Some((link, _)) = self.host.upgrade().and_then(|host| host.mail()) {
             link.note(self.route.clone(), note);
         }
     }

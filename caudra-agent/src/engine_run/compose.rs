@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use caudra_config::ModelPolicy;
+use caudra_config::spaces::SpaceContext;
 use caudra_providers::provider::Provider;
 use caudra_providers::{
     AgentError, MIN_THINKING_BUDGET, Message, Model, ModelPurpose, RequestOptions, Timeouts,
@@ -48,6 +49,7 @@ pub(crate) struct SideComposer {
     pub model: Arc<Model>,
     pub timeouts: Timeouts,
     pub model_policy: Arc<ModelPolicy>,
+    pub space: SpaceContext,
     pub cancel: CancelToken,
     pub events: EventSender,
 }
@@ -75,7 +77,7 @@ impl Compose for SideComposer {
             None,
             &self.cancel,
             None,
-            RequestOptions::for_purpose(self.purpose.storage_name()),
+            RequestOptions::for_purpose(self.purpose.storage_name(), &self.space),
             None,
         );
         let response = futures_lite::future::race(request, async {

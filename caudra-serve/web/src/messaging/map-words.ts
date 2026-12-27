@@ -45,6 +45,7 @@ export const NO_RECIPIENTS = "No recipients recorded"
 export const NO_RECIPIENTS_DETAIL = "The history keeps no receipt or work for this message. It may predate receipts, or nothing matched when it was sent."
 export const YOU = "You"
 export const EMPTY_ROUTING = "No sessions, topics or groups on this hub yet."
+export const BROADCASTS_BY_SPACE = "Every session that opts in gets each broadcast from its own space. Yours go to General."
 
 export const KIND_NAMES = {
   machine: "Machine", member: "Session", topic: "Topic", pattern: "Wildcard", broadcast: "Broadcasts", group: "Group",

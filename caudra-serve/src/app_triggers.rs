@@ -3,12 +3,15 @@
 //! sessions a handler commissions.
 //!
 //! The scheduler passes over the apps when the next schedule falls due, when a delivery was
-//! received, and at least every [`POLL_INTERVAL`], so an app published or rolled back in any
-//! process takes effect by its next pass. A pass records what fell due, leases waiting
-//! occurrences, and runs each handler as the trigger, with the grants its publish approved,
-//! recording what fell due again between handlers. A deny or an ask of the user's global
+//! received or a space changed, and at least every [`POLL_INTERVAL`], so an app published or
+//! rolled back in any process takes effect by its next pass. A pass records what fell due,
+//! leases waiting occurrences, and runs each handler as the trigger, with the grants its publish
+//! approved, recording what fell due again between handlers. A deny or an ask of the user's global
 //! permission rules refuses the handler, since no one is there to answer, and the ledger says
-//! which rule. One app or trigger that fails is logged and the others go on. Stopping the server
+//! which rule. While the space of an app is paused, its occurrences settle as skipped. A pass also
+//! tells the inbox when the budgets that are spent changed, and offers the mail queued for agents
+//! again once a space changed or a UTC day began. One app or
+//! trigger that fails is logged and the others go on. Stopping the server
 //! cancels the run in progress; an occurrence it leased and never started is leased again by the
 //! next server.
 //!
@@ -18,10 +21,12 @@
 //! delivery turned away for any reason of the webhook answers the same 404, so the route tells no
 //! one which apps and triggers exist; one that verified and could not be recorded answers 503.
 //!
-//! A commissioned session opens on this server's own ACP host as a page's would, in the
-//! canonical form of a directory under one of the roots the app declares, titled for the app and
-//! the trigger, in Ask mode whatever the default mode, with the handler's prompt as its first user
-//! message. The handler gets the session's id once the prompt went in. When the session's first
+//! A commissioned session opens on this server's own ACP host as a page's would, in the space the
+//! app belongs to and the canonical form of a directory under one of the roots the app declares,
+//! titled for the app and the trigger, in Ask mode whatever the default mode, with the handler's
+//! prompt as its first user message. When that space may not work in the directory, the handler
+//! learns only that no session opened, and the server's log says why. The handler gets the
+//! session's id once the prompt went in. When the session's first
 //! turn ends, the app's `on_commission_finished` runs with how it ended and the text of its last
 //! reply; a commission whose end this server did not see, because it stopped or lost the
 //! session's connection, is recorded as cancelled when the next server starts. A session that
@@ -35,7 +40,9 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+#[cfg(test)]
+use std::pin::pin;
 use std::process;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -48,25 +55,30 @@ use axum::routing::post;
 use axum::{Json, Router};
 use caudra_agent::apps::health::{Dependencies, DependencyStamp};
 use caudra_agent::apps::host::AgentAppHost;
-use caudra_agent::apps::{connections, shared, trigger_policy, web_secrets};
+use caudra_agent::apps::{home_host, refused, shared, trigger_policy};
 use caudra_agent::cancel::CancelToken;
 use caudra_agent::code::apps::trigger_refusal;
+use caudra_agent::spaces::{check_folder, of_session};
 use caudra_apps::health::preflight;
 use caudra_apps::host::StopHandle;
 use caudra_apps::meta::AppMeta;
 use caudra_apps::notify::{PUSH_OFF, QUEUED as NOTICE_QUEUED};
 use caudra_apps::sessions::framed_prompt;
+use caudra_apps::triggers::SPACE_PAUSED;
 use caudra_apps::webhook::{Delivery, MAX_BODY_BYTES, has_envelope};
 use caudra_apps::{
     AppHost, Apps, CommissionFailure, CommissionOutcome, CommissionRequest, ConnectionAnswer,
     ConnectionCall, DecisionCall, EmbeddingCall, EndpointFailure, FailureKind, Fired, HostFailure,
-    HttpAnswer, McpAnswer, McpCall, McpFailure, MessageRequest, NotifyRequest, OutboundRequest,
-    Received, Reply, Revision, Secret, ToolSpec, TriggerPolicy, Unreceived,
+    HttpAnswer, McpAnswer, McpCall, McpFailure, MessageRequest, ModelCall, NotifyRequest,
+    OutboundRequest, Received, Reply, Revision, Secret, ToolSpec, TriggerPolicy, Unreceived,
 };
 use caudra_config::load_global_permissions;
+use caudra_config::spaces::{SpaceContext, SpaceView};
 use caudra_storage::StateDir;
 use caudra_storage::apps::AppBinding;
+use caudra_storage::chains::day_of;
 use caudra_storage::id::SessionId;
+use caudra_storage::spaces::ItemKind;
 use caudra_terminal_host::status::PaneState;
 use futures_lite::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use http::header::RETRY_AFTER;
@@ -234,20 +246,30 @@ impl Commissioner {
         }
     }
 
-    /// Opens the session `request` asks for on behalf of `app`'s `trigger`, and answers its id
-    /// once the prompt went in, recorded in `apps` so the end of its first turn runs the app's
-    /// `on_commission_finished`. Gives up once the request's time is up or `cancel` fires; one
-    /// given up on after `session/new` was sent fails as an unknown outcome. Blocks; never call
-    /// it on the runtime.
+    /// Opens the session `request` asks for on behalf of `app`'s `trigger`, in the app's own
+    /// `space`, and answers its id once the prompt went in, recorded in `apps` so the end of its
+    /// first turn runs the app's `on_commission_finished`. Gives up once the request's time is up
+    /// or `cancel` fires; one given up on after `session/new` was sent fails as an unknown
+    /// outcome. Blocks; never call it on the runtime.
     fn commission(
         &self,
         app: &str,
         trigger: &str,
+        space: &SpaceContext,
         request: CommissionRequest,
         cancel: &CancelToken,
         apps: &Arc<Apps>,
     ) -> Result<String, CommissionFailure> {
         let cwd = admitted_cwd(&request.cwd, &request.roots)?;
+        let closed = || {
+            check_folder(space, &cwd).err().map(|error| {
+                tracing::info!(%app, %trigger, cwd = %cwd.display(), %error, "the space of an app refused the session it commissioned");
+                HostFailure::new(FailureKind::Refused, NOT_OPENED)
+            })
+        };
+        if let Some(failure) = closed() {
+            return Err(failure.into());
+        }
         let slot = Working::take(&self.working).ok_or_else(|| {
             HostFailure::new(
                 FailureKind::Unavailable,
@@ -274,12 +296,20 @@ impl Commissioner {
         let mut stage = Stage::Unsent;
         let deadline = OPEN_TIMEOUT.min(request.timeout);
         let prompt = framed_prompt(&request.prompt, &request.attach);
+        let mut new = json!({
+            "cwd": cwd,
+            "mcpServers": [],
+            "_meta": { "caudra": { "space": space.held().space() } },
+        });
+        if let Some(model) = &request.model {
+            new["_meta"]["caudra"]["model"] = json!(model);
+        }
         let record = |session: &str| {
             apps.commissioned(app, trigger, session)
                 .map_err(|error| error.to_string())
         };
         let opened = self.runtime.block_on(async {
-            let opening = client.open(&prompt, &request.model, &cwd, &title, record, &mut stage);
+            let opening = client.open(new, &title, &prompt, record, &mut stage);
             tokio::select! {
                 opened = tokio::time::timeout(deadline, opening) => {
                     opened.unwrap_or(Err(Stopped::TimedOut))
@@ -291,12 +321,20 @@ impl Commissioner {
         let stopped = match opened {
             Ok(session) => {
                 tracing::info!(%app, %trigger, %session, %cwd, ?model, "an app commissioned a session");
-                self.watch_first_turn(client, session.clone(), slot, Arc::clone(apps));
+                self.watch_first_turn(
+                    client,
+                    app.to_owned(),
+                    session.clone(),
+                    slot,
+                    space.clone(),
+                    Arc::clone(apps),
+                );
                 return Ok(session);
             }
             Err(stopped) => stopped,
         };
         let failure = match (stopped, &stage) {
+            (Stopped::Refused(failure), Stage::Opening) => closed().unwrap_or(failure),
             (Stopped::Refused(failure), _) => failure,
             (_, Stage::Opening | Stage::Prompting(_)) => {
                 HostFailure::new(FailureKind::UnknownOutcome, UNKNOWN_OPENING)
@@ -330,14 +368,17 @@ impl Commissioner {
 
     /// Holds `slot` while the session's first turn runs: until its prompt is answered or the
     /// host asks the session's clients something. Once the prompt is answered, records in `apps`
-    /// how the turn ended, with its last reply. Once the connection is lost, holds `slot` until
-    /// the status feed sees the session do anything but work, and records nothing: the
-    /// commission stays open until the next server starts.
+    /// how the turn ended, as skipped while the space of `app` is paused, with its last reply if
+    /// `app` and the session, which started in `space`, are in one space by then. Once the
+    /// connection is lost, holds `slot` until the status feed sees the session do anything but
+    /// work, and records nothing: the commission stays open until the next server starts.
     fn watch_first_turn(
         &self,
         mut client: Client,
+        app: String,
         session: String,
         slot: Working,
+        space: SpaceContext,
         apps: Arc<Apps>,
     ) {
         let session_id = session.parse::<SessionId>().ok();
@@ -352,7 +393,10 @@ impl Commissioner {
                         drop(slot);
                         let outcome = turn_outcome(&answer);
                         let recorded = task::spawn_blocking(move || {
-                            apps.commission_finished(&session, outcome, Some(&reply), now_ms())
+                            let home = home_now(&space, &app, session_id);
+                            let paused = home.as_ref().and_then(|(home, _)| space_pause(home));
+                            let reply = home.is_some_and(|(_, together)| together).then_some(&reply);
+                            apps.commission_finished(&session, outcome, reply, paused, now_ms())
                                 .inspect_err(|error| tracing::warn!(%session, %error, "could not record the end of a commissioned session's first turn"))
                         })
                         .await;
@@ -373,6 +417,21 @@ impl Commissioner {
             }
         });
     }
+}
+
+/// The space `app` belongs to by now, and whether `session`, which it commissioned from `space`,
+/// works there as well. The user may have moved either of them.
+fn home_now(
+    space: &SpaceContext,
+    app: &str,
+    session: Option<SessionId>,
+) -> Option<(Arc<SpaceView>, bool)> {
+    let state = space.state_dir()?;
+    let home = SpaceContext::enter_home(state, ItemKind::App, app).ok()?;
+    let home = home.held();
+    let works_in = of_session(state, session?, Some(space.held().space())).ok()?;
+    let together = works_in == Some(home.space());
+    Some((home, together))
 }
 
 /// How a turn ended, by the host's answer to its prompt.
@@ -446,15 +505,14 @@ struct Client {
 }
 
 impl Client {
-    /// Opens the session in `cwd`, switches it to Ask, names it, has `record` keep its commission,
-    /// and sends the prompt without waiting for its turn, telling `stage` how far it got. A
-    /// session `record` refused never gets its prompt.
+    /// Opens the session `new` asks for, switches it to Ask, names it, has `record` keep its
+    /// commission, and sends the prompt without waiting for its turn, telling `stage` how far it
+    /// got. A session `record` refused never gets its prompt.
     async fn open(
         &mut self,
-        prompt: &str,
-        model: &Option<String>,
-        cwd: &Path,
+        new: Value,
         title: &str,
+        prompt: &str,
         record: impl FnOnce(&str) -> Result<(), String>,
         stage: &mut Stage,
     ) -> Result<String, Stopped> {
@@ -468,10 +526,6 @@ impl Client {
                     format!("{HOST_GONE}: {refusal}"),
                 ))
             })?;
-        let mut new = json!({ "cwd": cwd, "mcpServers": [] });
-        if let Some(model) = model {
-            new["_meta"] = json!({ "caudra": { "model": model } });
-        }
         *stage = Stage::Opening;
         let opened = self
             .call(NEW_ID, SESSION_NEW, new)
@@ -622,11 +676,20 @@ impl AppHost for TriggerHost<'_> {
     }
 
     fn commission(&self, request: CommissionRequest) -> Result<String, CommissionFailure> {
-        self.commissioner
-            .commission(self.app, self.trigger, request, &self.cancel, self.apps)
+        let space = self.host.space();
+        space.check_running().map_err(refused)?;
+        self.commissioner.commission(
+            self.app,
+            self.trigger,
+            space,
+            request,
+            &self.cancel,
+            self.apps,
+        )
     }
 
     fn message(&self, request: MessageRequest) -> Result<String, HostFailure> {
+        self.host.space().check_running().map_err(refused)?;
         let mail = self
             .mail
             .ok_or_else(|| HostFailure::new(FailureKind::Unavailable, NO_MAIL))?;
@@ -662,6 +725,7 @@ impl AppHost for TriggerHost<'_> {
     }
 
     fn notify(&self, request: NotifyRequest) -> Result<String, HostFailure> {
+        self.host.space().check_running().map_err(refused)?;
         let Some(notices) = self.notices else {
             return Ok(PUSH_OFF.to_owned());
         };
@@ -683,6 +747,10 @@ impl AppHost for TriggerHost<'_> {
         call.origin.runner = self.trigger.to_owned();
         call.origin.handler = true;
         self.host.decide(call)
+    }
+
+    fn structured(&self, call: ModelCall) -> Result<Value, HostFailure> {
+        self.host.structured(call)
     }
 
     fn embed(&self, call: EmbeddingCall) -> Result<Value, EndpointFailure> {
@@ -744,11 +812,13 @@ pub(crate) struct Triggers {
     /// When this server started, unix milliseconds: a schedule missed before it was missed
     /// while no server ran.
     started_at: u64,
-    received: Notify,
+    woken: Notify,
     deliveries: Arc<Semaphore>,
     routes: Mutex<HashMap<String, RouteWindow>>,
     /// What apps depended on at the last pass, which held-back occurrences wait to move.
     stamp: Mutex<Option<DependencyStamp>>,
+    /// The revision of the spaces and the UTC day that queued mail was last offered at.
+    offered: Mutex<Option<(u64, u64)>>,
     /// How many passes ended, which a test waits on for a run to settle.
     #[cfg(test)]
     passes: watch::Sender<u64>,
@@ -768,10 +838,11 @@ impl Triggers {
             notices,
             holder: format!("{HOLDER_PREFIX}{}", process::id()),
             started_at: now_ms(),
-            received: Notify::new(),
+            woken: Notify::new(),
             deliveries: Arc::new(Semaphore::new(MAX_DELIVERIES)),
             routes: Mutex::default(),
             stamp: Mutex::default(),
+            offered: Mutex::default(),
             #[cfg(test)]
             passes: watch::Sender::new(0),
         }
@@ -811,10 +882,21 @@ impl Triggers {
             tokio::select! {
                 () = stop.cancelled() => return,
                 () = tokio::time::sleep(wait) => {}
-                () = self.received.notified() => {}
+                () = self.woken.notified() => {}
                 () = self.commissioner.ended.notified() => {}
             }
         }
+    }
+
+    /// Starts the next pass now, because something that waited may go on.
+    pub(crate) fn wake(&self) {
+        self.woken.notify_one();
+    }
+
+    /// Whether [`Self::wake`] was called since the last pass or the last time this was asked.
+    #[cfg(test)]
+    pub(crate) fn was_woken(&self) -> bool {
+        pin!(self.woken.notified()).enable()
     }
 
     /// Records every commission no server saw end as cancelled. Blocks.
@@ -839,6 +921,14 @@ impl Triggers {
     /// Records what fell due at `now_ms` and runs a batch of what waits, recording what fell due
     /// again after each handler, on a clock that moves on from `now_ms`. Blocks.
     pub(crate) fn pass(&self, now_ms: u64, cancel: &CancelToken) -> Pass {
+        if let Some(mail) = &self.mail {
+            if let Err(error) = mail.budgets.tell() {
+                tracing::warn!(%error, "could not read the spent budgets for the inbox");
+            }
+            if let Err(error) = self.offer_on_change(mail, now_ms) {
+                tracing::warn!(%error, "could not offer the mail agents wait for again");
+            }
+        }
         let apps = match shared(&self.state_dir) {
             Ok(apps) => apps,
             Err(error) => {
@@ -868,20 +958,22 @@ impl Triggers {
             if cancel.is_cancelled() {
                 break;
             }
-            let host = TriggerHost {
-                host: AgentAppHost::new(
-                    web_secrets(),
-                    Some(connections(&self.state_dir)),
-                    cancel.clone(),
-                )
-                .serving_in(Some(self.state_dir.clone())),
-                apps: &apps,
-                commissioner: &self.commissioner,
-                mail: self.mail.as_deref(),
-                notices: self.notices.as_ref(),
-                cancel: cancel.clone(),
-                app: &occurrence.app,
-                trigger: &occurrence.trigger,
+            let (app, trigger, key) = (&occurrence.app, &occurrence.trigger, &occurrence.key);
+            let host = match home_host(&self.state_dir, app, cancel.clone()) {
+                Ok(host) => TriggerHost {
+                    host,
+                    apps: &apps,
+                    commissioner: &self.commissioner,
+                    mail: self.mail.as_deref(),
+                    notices: self.notices.as_ref(),
+                    cancel: cancel.clone(),
+                    app,
+                    trigger,
+                },
+                Err(error) => {
+                    tracing::warn!(%app, %trigger, occurrence = %key, %error, "the space of an app did not open for its trigger");
+                    continue;
+                }
             };
             let denied = |spec: &ToolSpec, event: &Value| {
                 trigger_refusal(load_global_permissions(), &occurrence.app, spec, event)
@@ -890,8 +982,11 @@ impl Triggers {
                 let context = dependencies.context(clock(), apps.stalled_after());
                 preflight(meta, revision, bindings, &context)
             };
-            let (app, trigger, key) = (&occurrence.app, &occurrence.trigger, &occurrence.key);
-            match apps.fire(occurrence, &self.holder, &policy, &host, &denied, &ready) {
+            let fired = match space_pause(&host.host.space().held()) {
+                Some(paused) => apps.skip(occurrence, &self.holder, paused),
+                None => apps.fire(occurrence, &self.holder, &policy, &host, &denied, &ready),
+            };
+            match fired {
                 Ok(Fired::Ran(invocation)) => {
                     tracing::info!(%app, %trigger, occurrence = %key, run = %invocation.run, "an app's trigger ran");
                 }
@@ -944,6 +1039,27 @@ impl Triggers {
                 tracing::warn!(%error, "could not release the apps' occurrences that wait on a dependency");
             }
         }
+    }
+
+    /// Offers the mail queued for every agent again at the first pass and once the spaces or the
+    /// UTC day moved, since the pause or the budget that held it may be over. Any other pass
+    /// offers what [`MailRouter::offer_again`] does.
+    fn offer_on_change(&self, mail: &MailIngress, now_ms: u64) -> Result<(), String> {
+        let spaces = (mail.budgets.spaces())
+            .and_then(SpaceContext::current)
+            .map_err(|error| error.to_string())?;
+        let now = Some((spaces.tree().revision(), day_of(now_ms)));
+        let mut offered = self.offered.lock().unwrap_or_else(PoisonError::into_inner);
+        let drains = if *offered == now {
+            mail.router.offer_again()?
+        } else {
+            mail.router.offer_waiting()?
+        };
+        if let Some(drains) = drains {
+            self.commissioner.runtime.spawn(drains);
+        }
+        *offered = now;
+        Ok(())
     }
 
     /// Records the schedules due at `now_ms`, logging each app or trigger that could not be.
@@ -1009,8 +1125,8 @@ impl Triggers {
         window.deliveries <= ROUTE_DELIVERIES
     }
 
-    /// Verifies a delivery to `app`'s webhook trigger `trigger` and records it, or answers
-    /// `None` when the apps did not open. Blocks.
+    /// Verifies a delivery to `app`'s webhook trigger `trigger` and records it, as skipped while
+    /// the space of the app is paused, or answers `None` when the apps did not open. Blocks.
     fn receive(
         &self,
         app: &str,
@@ -1020,9 +1136,18 @@ impl Triggers {
         let apps = shared(&self.state_dir)
             .inspect_err(|error| tracing::error!(%app, %trigger, %error, "the apps did not open for a webhook"))
             .ok()?;
-        let host = AgentAppHost::new(web_secrets(), None, CancelToken::none());
-        Some(apps.receive_webhook(app, trigger, delivery, &trigger_policy(), &host))
+        let host = home_host(&self.state_dir, app, CancelToken::none())
+            .inspect_err(|error| tracing::error!(%app, %trigger, %error, "the space of an app did not open for its webhook"))
+            .ok()?;
+        let policy = trigger_policy();
+        let paused = space_pause(&host.space().held());
+        Some(apps.receive_webhook(app, trigger, delivery, &policy, &host, paused))
     }
+}
+
+/// Why no trigger of an app runs now, while the `space` the app belongs to is paused.
+fn space_pause(space: &SpaceView) -> Option<&'static str> {
+    space.check_running().is_err().then_some(SPACE_PAUSED)
 }
 
 /// The route webhook deliveries arrive on, which no device credential opens.
@@ -1031,7 +1156,7 @@ pub(crate) fn webhook_routes() -> Router<Arc<AppState>> {
 }
 
 /// `POST /apps/webhooks/{app}/{trigger}`: 202 once the delivery is recorded to run, or was before,
-/// or recorded as skipped while the trigger is paused;
+/// or recorded as skipped while the trigger or the app's space is paused;
 /// 429 past the route's rate or the trigger's runs; 503 when no slot is free, or a delivery that
 /// verified could not be recorded; 413 past [`MAX_BODY_BYTES`]; 404 for anything else.
 async fn webhook(
@@ -1074,7 +1199,7 @@ async fn webhook(
     match received {
         Ok(Some(Ok(Received::Accepted(key)))) => {
             tracing::info!(%app, %trigger, occurrence = %key, "an app's webhook was delivered");
-            triggers.received.notify_one();
+            triggers.wake();
             (StatusCode::ACCEPTED, Json(json!({ "occurrence": key }))).into_response()
         }
         Ok(Some(Ok(Received::Duplicate(key)))) => (
@@ -1083,7 +1208,7 @@ async fn webhook(
         )
             .into_response(),
         Ok(Some(Ok(Received::Paused(key)))) => {
-            tracing::info!(%app, %trigger, occurrence = %key, "an app's paused trigger skipped a webhook");
+            tracing::info!(%app, %trigger, occurrence = %key, "an app's webhook was skipped: its trigger or its space is paused");
             (
                 StatusCode::ACCEPTED,
                 Json(json!({ "occurrence": key, "paused": true })),
@@ -1146,6 +1271,7 @@ pub(crate) fn now_ms() -> u64 {
 mod tests {
     use std::env;
     use std::fs;
+    use std::mem;
     #[cfg(unix)]
     use std::os::unix::fs::symlink as link_dir;
     #[cfg(windows)]
@@ -1156,28 +1282,44 @@ mod tests {
     use std::thread;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+    use axum::Router;
     use axum::response::IntoResponse;
-    use caudra_agent::AgentMode;
+    use axum::routing::post;
     use caudra_agent::apps::mcp::{DISCOVERY_TIMEOUT, install, stub_pool};
-    use caudra_agent::apps::shared;
+    use caudra_agent::apps::{home_host, shared};
     use caudra_agent::cancel::CancelToken;
     use caudra_agent::code::apps::TRIGGER_ASKED;
+    use caudra_agent::engine::run_in_process;
     use caudra_agent::peers::{PeerDescriptor, PeerHost, STATUS_HELD, STATUS_QUEUED};
+    use caudra_agent::projects;
+    use caudra_agent::{AgentMode, StoredSession};
     use caudra_apps::bindings::{Holder, mcp_binding, session_binding};
     use caudra_apps::meta::McpRole;
     use caudra_apps::sessions::framed_prompt;
     use caudra_apps::testing::TEST_MESSAGE_STATUS;
     use caudra_apps::webhook::{
-        HUB_SIGNATURE_HEADER, REPLAY_WINDOW_MS, SIGNATURE_HEADER, TIMESTAMP_HEADER,
+        Delivery, HUB_SIGNATURE_HEADER, REPLAY_WINDOW_MS, SIGNATURE_HEADER, TIMESTAMP_HEADER,
         caudra_signature, hub_signature,
     };
-    use caudra_apps::{Apps, Bundle, CommissionFailure, CommissionRequest, FailureKind};
+    use caudra_apps::{
+        AppHost, Apps, Bundle, CommissionFailure, CommissionOutcome, CommissionRequest,
+        FailureKind, HostFailure, MessageRequest, NotifyRequest, Received,
+    };
     use caudra_config::InboundPolicy;
+    use caudra_config::embeddings::{EMBEDDINGS_PATH, EmbeddingEndpointDef};
     use caudra_config::global_config_dir;
+    use caudra_config::providers::ProvidersFile;
+    use caudra_config::spaces::SpaceContext;
     use caudra_storage::StateDir;
-    use caudra_storage::apps::{Principal, RunRecord, RunStatus};
-    use caudra_storage::id::SessionId;
-    use caudra_storage::sessions::{PermissionMode, StoredInboundPolicy, StoredPeerControls};
+    use caudra_storage::apps::{OccurrenceKind, OccurrenceStatus, Principal, RunRecord, RunStatus};
+    use caudra_storage::embeddings::ACTIVE_EMBEDDING_ENDPOINT;
+    use caudra_storage::id::{SessionId, SpaceId};
+    use caudra_storage::project_registry::{DecidedBy, LOCAL_NODE, ProjectKind};
+    use caudra_storage::secrets::save_remembered_secret;
+    use caudra_storage::sessions::{
+        PermissionMode, SessionDatabase, StoredInboundPolicy, StoredPeerControls,
+    };
+    use caudra_storage::spaces::{GENERAL, ItemKind, scoped};
     use caudra_terminal_host::status::PaneState;
     use futures_lite::future;
     use futures_lite::io::{AsyncBufReadExt, AsyncWriteExt};
@@ -1186,6 +1328,7 @@ mod tests {
     use serde_json::{Value, json};
     use tempfile::TempDir;
     use test_case::test_case;
+    use tokio::net::TcpListener;
     use tokio::runtime::Runtime;
     use tokio::time;
 
@@ -1194,8 +1337,8 @@ mod tests {
         MAX_WORKING_COMMISSIONS, NO_CWD, NO_WEBHOOK, NOT_OPENED, NOT_PROMPTED, NOT_RECORDED,
         NOTICE_QUEUED, OPEN_TIMED_OUT, OUTSIDE_ROOTS, PERMISSIONS_OPTION, PUSH_OFF,
         ROUTE_DELIVERIES, ROUTE_LIMITED, ROUTE_WINDOW, SESSION_DELETE, SESSION_NEW, SESSION_PROMPT,
-        SESSION_RENAME, SET_CONFIG_OPTION, STOPPED, Triggers, UNKNOWN_OPENING, Unadmitted, Working,
-        now_ms,
+        SESSION_RENAME, SET_CONFIG_OPTION, SPACE_PAUSED, STOPPED, TriggerHost, Triggers,
+        UNKNOWN_OPENING, Unadmitted, Working, now_ms,
     };
     use crate::events::{Activity, StatusFeed};
     use crate::push::{AppNotice, AppNotices, NoticeTitle};
@@ -1207,6 +1350,10 @@ mod tests {
     const APP: &str = "ticker";
     const OPENER: &str = "opener";
     const APP_FILE: &str = "app.ts";
+    const HOME: &str = "Company";
+    const HOME_PAUSED: &str = r#"The space "Company" is paused"#;
+    const PROJECT: &str = "api";
+    const ACTOR: &str = "test";
     const HOURLY: &str = "hourly";
     const PUSHED: &str = "pushed";
     const HUB: &str = "hub";
@@ -1270,6 +1417,9 @@ mod tests {
     const LINEAR: &str = "linear";
     const LIST_ISSUES: &str = "list_issues";
     const ISSUE: &str = "PROJ-1 Fix reconnect";
+    const JUDGE: &str = "judge";
+    const EMBEDDER: &str = "embedder";
+    const LOOPBACK: &str = "127.0.0.1:0";
     const READER_SOURCE: &str = r#"export const meta = {
   name: "reader",
   description: "Reads the issues every hour.",
@@ -1351,6 +1501,44 @@ export async function on_hub(event: WebhookEvent, ctx: AppContext) {
   await ctx.state.put("hub", event.body);
 }
 "#;
+    const JUDGE_SOURCE: &str = r#"export const meta = {
+  name: "ticker",
+  description: "Has main embedded and judged every hour.",
+  tools: {
+    noop: { description: "Does nothing.", input: { type: "object" }, read_only: true },
+  },
+  triggers: { hourly: { schedule: { cron: "0 * * * *", timezone: "UTC" } } },
+  uses: { embeddings: true, models: true },
+};
+
+export async function noop(_input: {}, _ctx: AppContext) {}
+
+export async function on_hourly(_event: ScheduleEvent, ctx: AppContext) {
+  await ctx.embeddings.embed(["main"]);
+  await ctx.models.structured({ model: "judge/judge", input: "main", schema: { type: "object" } });
+}
+"#;
+    /// What an Anthropic model streams that answers with an empty object.
+    const VERDICT: &str = r#"event: message_start
+data: {"message": {"usage": {"input_tokens": 90}}}
+
+event: content_block_start
+data: {"index": 0, "content_block": {"type": "text"}}
+
+event: content_block_delta
+data: {"index": 0, "delta": {"type": "text_delta", "text": "{}"}}
+
+event: message_delta
+data: {"delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 10}}
+
+event: message_stop
+data: {}
+
+"#;
+    const VERDICT_TOKENS: u64 = 100;
+    const VECTOR: &str = r#"{"data": [{"embedding": [1.0]}], "usage": {"prompt_tokens": 7}}"#;
+    const VECTOR_TOKENS: u64 = 7;
+
     /// The app a fake commissioner opens sessions for, installed so its commissions record.
     const COMMISSIONER_SOURCE: &str = r#"export const meta = {
   name: "ticker",
@@ -1580,8 +1768,20 @@ export async function on_commission_finished(event: CommissionFinishedEvent, ctx
     }
 
     fn commission(fake: &Fake, request: CommissionRequest) -> Result<String, CommissionFailure> {
+        let home = SpaceContext::enter_home(&fake.state_dir(), ItemKind::App, APP).unwrap();
+        let cancel = CancelToken::none();
         fake.commissioner
-            .commission(APP, HOURLY, request, &CancelToken::none(), &fake.apps)
+            .commission(APP, HOURLY, &home, request, &cancel, &fake.apps)
+    }
+
+    /// Moves the app [`APP`] from General to a new space.
+    fn move_out(state: &StateDir) -> SpaceId {
+        run_in_process();
+        let database = SessionDatabase::open_state(state).unwrap();
+        let spaces = database.spaces();
+        let home = spaces.made(HOME);
+        spaces.set_home(ItemKind::App, APP, home, ACTOR).unwrap();
+        home
     }
 
     /// The next `count` requests the host heard, or a failed test once it hears no more.
@@ -1644,7 +1844,10 @@ export async function on_commission_finished(event: CommissionFinishedEvent, ctx
             unreachable!();
         };
         assert_eq!(new["params"]["cwd"], json!(fs::canonicalize(&cwd).unwrap()));
-        assert_eq!(new["params"]["_meta"]["caudra"]["model"], MODEL);
+        assert_eq!(
+            new["params"]["_meta"]["caudra"],
+            json!({ "space": GENERAL, "model": MODEL })
+        );
         assert_eq!(mode["params"]["configId"], PERMISSIONS_OPTION);
         assert_eq!(mode["params"]["value"], ASK_MODE);
         assert_eq!(rename["params"]["title"], format!("{APP} · {HOURLY}"));
@@ -1655,6 +1858,60 @@ export async function on_commission_finished(event: CommissionFinishedEvent, ctx
         for request in [mode, rename, prompt] {
             assert_eq!(request["params"]["sessionId"], session);
         }
+    }
+
+    #[test]
+    fn a_commission_opens_in_the_apps_home() {
+        let runtime = Runtime::new().unwrap();
+        let (root, cwd) = rooted();
+        let fake = fake(&runtime, Script::default());
+        let home = move_out(&fake.state_dir());
+
+        commission(&fake, request(&cwd, root.path(), None)).unwrap();
+
+        let opened = &requests(&fake.hearing, 2)[1];
+        assert_eq!(
+            opened["params"]["_meta"]["caudra"],
+            json!({ "space": home })
+        );
+    }
+
+    #[test_case(false ; "before_the_host_is_asked")]
+    #[test_case(true ; "by_the_host")]
+    fn a_refused_commission_names_no_project_or_space(asks_the_host: bool) {
+        let runtime = Runtime::new().unwrap();
+        let (root, cwd) = rooted();
+        let refusing = Script {
+            refused: Some(SESSION_NEW),
+            ..Script::default()
+        };
+        let mut fake = fake(&runtime, refusing);
+        let state = fake.state_dir();
+        move_out(&state);
+        let folder = cwd.clone();
+        let close = move || {
+            let project = SessionDatabase::open_state(&state)
+                .unwrap()
+                .project_registry()
+                .create(PROJECT, ProjectKind::Folder, LOCAL_NODE, false)
+                .unwrap()
+                .id;
+            projects::bind(&state, &folder, project, DecidedBy::Operator).unwrap();
+        };
+        if asks_the_host {
+            let connect = mem::replace(&mut fake.commissioner.connect, Box::new(|_, _, _| false));
+            fake.commissioner.connect = Box::new(move |input, output, controller| {
+                close();
+                connect(input, output, controller)
+            });
+        } else {
+            close();
+        }
+
+        let refused = commission(&fake, request(&cwd, root.path(), None)).unwrap_err();
+
+        assert_eq!(refused.failure.kind, FailureKind::Refused);
+        assert_eq!(refused.failure.message, NOT_OPENED);
     }
 
     /// Where a commission asks a session to open, beside its root.
@@ -1746,6 +2003,7 @@ export async function on_commission_finished(event: CommissionFinishedEvent, ctx
             .commission(
                 UNINSTALLED,
                 HOURLY,
+                &SpaceContext::detached(),
                 request(&cwd, root.path(), None),
                 &CancelToken::none(),
                 &fake.apps,
@@ -1844,6 +2102,7 @@ export async function on_commission_finished(event: CommissionFinishedEvent, ctx
                 let commissioned = fake.commissioner.commission(
                     APP,
                     HOURLY,
+                    &SpaceContext::detached(),
                     CommissionRequest {
                         timeout,
                         ..request(&cwd, root.path(), None)
@@ -2017,6 +2276,7 @@ export async function on_commission_finished(event: CommissionFinishedEvent, ctx
         install(&state_dir, Arc::clone(&pool));
         let server = pool
             .server(
+                &SpaceContext::detached(),
                 LINEAR,
                 Instant::now() + DISCOVERY_TIMEOUT,
                 &CancelToken::none(),
@@ -2152,6 +2412,15 @@ export async function on_commission_finished(event: CommissionFinishedEvent, ctx
         assert_eq!(statuses, [RunStatus::Failed]);
     }
 
+    /// Waits until the end of a commissioned session's first turn is recorded.
+    fn await_end(runtime: &Runtime, triggers: &Triggers) {
+        runtime
+            .block_on(async {
+                time::timeout(HEARING_TIMEOUT, triggers.commissioner.ended.notified()).await
+            })
+            .expect(UNRECORDED);
+    }
+
     /// The logs of the app's finished handler's runs, after a pass that runs them.
     fn finished_logs(triggers: &Triggers, apps: &Apps, at: u64) -> Vec<String> {
         triggers.pass(at, &CancelToken::none());
@@ -2166,8 +2435,11 @@ export async function on_commission_finished(event: CommissionFinishedEvent, ctx
             .collect()
     }
 
-    #[test]
-    fn the_end_of_a_commissioned_sessions_first_turn_runs_the_apps_handler_with_its_reply() {
+    #[test_case(true ; "in_the_space_of_the_app")]
+    #[test_case(false ; "but_not_from_another_space")]
+    fn the_end_of_a_commissioned_sessions_first_turn_runs_the_apps_handler_with_its_reply(
+        together: bool,
+    ) {
         let runtime = Runtime::new().unwrap();
         let (root, _) = rooted();
         let fake = fake(
@@ -2180,24 +2452,28 @@ export async function on_commission_finished(event: CommissionFinishedEvent, ctx
         let source = FINISHER_SOURCE.replace(ROOT_MARK, &root.path().to_string_lossy());
         fake.apps.publish(&bundle(&source), None, &[]).unwrap();
         let (state_dir, apps) = (fake.state_dir(), Arc::clone(&fake.apps));
+        if !together {
+            run_in_process();
+            let database = SessionDatabase::open_state(&state_dir).unwrap();
+            let mut moved = StoredSession::new(MODEL, WORK_DIR);
+            moved.id = fake.session;
+            moved.set_space(Some(database.spaces().made(HOME)));
+            moved.save(&state_dir).unwrap();
+        }
         let triggers = Triggers::new(state_dir, fake.commissioner, None, None);
         let at = mid_hour();
 
         triggers.pass(at, &CancelToken::none());
-        runtime
-            .block_on(async {
-                time::timeout(HEARING_TIMEOUT, triggers.commissioner.ended.notified()).await
-            })
-            .expect(UNRECORDED);
+        await_end(&runtime, &triggers);
         let logs = finished_logs(&triggers, &apps, at);
 
         let [logs] = &logs[..] else {
             panic!("{RAN_ONCE}: {logs:?}");
         };
-        assert!(
-            logs.contains(&format!("{HOURLY} completed {REPLY_HEAD}{REPLY_TAIL}")),
-            "{logs}"
-        );
+        assert!(logs.contains(&format!("{HOURLY} completed")), "{logs}");
+        let reply = format!("{HOURLY} completed {REPLY_HEAD}{REPLY_TAIL}");
+        assert_eq!(logs.contains(&reply), together, "{logs}");
+        assert_eq!(logs.contains(REPLY_HEAD), together, "{logs}");
         assert!(!logs.contains(EARLIER_TEXT), "{logs}");
         assert_eq!(finished_logs(&triggers, &apps, at).len(), 1, "{RAN_ONCE}");
     }
@@ -2238,6 +2514,238 @@ export async function on_commission_finished(event: CommissionFinishedEvent, ctx
             None,
         );
         (state, triggers)
+    }
+
+    /// Moves the ticker out of General like [`move_out`], to a space with its webhooks' secret.
+    fn move_out_with_secret(state: &StateDir) -> SpaceId {
+        let home = move_out(state);
+        save_remembered_secret(state, &scoped(home, SECRET_NAME), SECRET_VALUE).unwrap();
+        home
+    }
+
+    fn set_paused(state: &StateDir, space: SpaceId, paused: bool) {
+        let database = SessionDatabase::open_state(state).unwrap();
+        let spaces = database.spaces();
+        spaces.changed(space, |space| space.paused = paused);
+    }
+
+    /// What a trigger's handler asks its host for that reaches past the app.
+    enum Act {
+        Commission,
+        Message,
+        Notify,
+    }
+
+    #[test_case(Act::Commission ; "commission")]
+    #[test_case(Act::Message ; "message")]
+    #[test_case(Act::Notify ; "notify")]
+    fn a_running_handler_acts_no_more_once_its_space_is_paused(act: Act) {
+        let runtime = Runtime::new().unwrap();
+        let (root, cwd) = rooted();
+        let (_state, triggers) = triggers_without_apps(&runtime);
+        let home = move_out(&triggers.state_dir);
+        let host = TriggerHost {
+            host: home_host(&triggers.state_dir, APP, CancelToken::none()).unwrap(),
+            apps: &shared(&triggers.state_dir).unwrap(),
+            commissioner: &triggers.commissioner,
+            mail: None,
+            notices: None,
+            cancel: CancelToken::none(),
+            app: APP,
+            trigger: HOURLY,
+        };
+        set_paused(&triggers.state_dir, home, true);
+
+        let refused = match act {
+            Act::Commission => {
+                let request = request(&cwd, root.path(), None);
+                host.commission(request).unwrap_err().failure
+            }
+            Act::Message => host
+                .message(MessageRequest {
+                    target: format!("@{RECIPIENT}"),
+                    session: SessionId::generate().to_string(),
+                    text: BELL_TEXT.to_owned(),
+                    timeout: TIME_LEFT,
+                })
+                .unwrap_err(),
+            Act::Notify => host
+                .notify(NotifyRequest {
+                    title: None,
+                    text: BELL_TEXT.to_owned(),
+                })
+                .unwrap_err(),
+        };
+
+        assert_eq!(refused, HostFailure::new(FailureKind::Refused, HOME_PAUSED));
+    }
+
+    #[test_case(SOURCE, HOURLY, OccurrenceKind::Schedule ; "schedule")]
+    #[test_case(SOURCE, HUB, OccurrenceKind::Webhook ; "webhook")]
+    #[test_case(FINISHER_SOURCE, HOURLY, OccurrenceKind::Commission ; "commission")]
+    fn a_paused_space_skips_its_apps_triggers(source: &str, trigger: &str, kind: OccurrenceKind) {
+        let runtime = Runtime::new().unwrap();
+        let (root, _) = rooted();
+        let (_state, triggers) = triggers_without_apps(&runtime);
+        let apps = shared(&triggers.state_dir).unwrap();
+        let source = source
+            .replace(FINISHER, APP)
+            .replace(ROOT_MARK, &root.path().to_string_lossy());
+        apps.publish(&bundle(&source), None, &[]).unwrap();
+        let home = move_out_with_secret(&triggers.state_dir);
+        set_paused(&triggers.state_dir, home, true);
+
+        match kind {
+            OccurrenceKind::Schedule => {}
+            OccurrenceKind::Webhook => {
+                let signature = hub_signature(SECRET_VALUE.as_bytes(), BODY.as_bytes()).unwrap();
+                let delivery = Delivery {
+                    method: Method::POST.as_str(),
+                    path: SIGNED_PATH,
+                    headers: &[(HUB_SIGNATURE_HEADER.to_owned(), signature)],
+                    body: BODY.as_bytes(),
+                    received_at: now_ms(),
+                };
+                let received = triggers.receive(APP, trigger, &delivery).unwrap();
+                assert!(matches!(received, Ok(Received::Paused(_))), "{received:?}");
+            }
+            OccurrenceKind::Commission => {
+                let session = SessionId::generate().to_string();
+                apps.commissioned(APP, trigger, &session).unwrap();
+                let completed = CommissionOutcome::Completed;
+                apps.commission_finished(&session, completed, None, None, now_ms())
+                    .unwrap();
+            }
+        }
+        let passed_at = mid_hour();
+        triggers.pass(passed_at, &CancelToken::none());
+        set_paused(&triggers.state_dir, home, false);
+        triggers.pass(passed_at, &CancelToken::none());
+
+        let paused: Vec<_> = apps
+            .occurrences(APP, trigger, None, PAGE)
+            .unwrap()
+            .into_iter()
+            .filter(|occurrence| occurrence.kind == kind)
+            .filter(|occurrence| occurrence.detail.as_deref() == Some(SPACE_PAUSED))
+            .map(|occurrence| occurrence.status)
+            .collect();
+        assert_eq!(paused, [OccurrenceStatus::Skipped]);
+        assert_eq!(trigger_runs(&apps, APP), []);
+    }
+
+    #[test]
+    fn a_commission_that_ends_during_a_pause_never_runs_its_handler() {
+        let runtime = Runtime::new().unwrap();
+        let (root, _) = rooted();
+        let mut fake = fake(
+            &runtime,
+            Script {
+                turn: Turn::Ends,
+                ..Script::default()
+            },
+        );
+        let source = FINISHER_SOURCE.replace(ROOT_MARK, &root.path().to_string_lossy());
+        fake.apps.publish(&bundle(&source), None, &[]).unwrap();
+        let (state, apps) = (fake.state_dir(), Arc::clone(&fake.apps));
+        let home = move_out(&state);
+        (SessionDatabase::open_state(&state).unwrap().spaces())
+            .set_home(ItemKind::App, FINISHER, home, ACTOR)
+            .unwrap();
+        let connect = mem::replace(&mut fake.commissioner.connect, Box::new(|_, _, _| false));
+        let paused = state.clone();
+        fake.commissioner.connect = Box::new(move |input, output, controller| {
+            set_paused(&paused, home, true);
+            connect(input, output, controller)
+        });
+        let triggers = Triggers::new(state, fake.commissioner, None, None);
+        let at = mid_hour();
+
+        triggers.pass(at, &CancelToken::none());
+        await_end(&runtime, &triggers);
+        set_paused(&triggers.state_dir, home, false);
+
+        assert!(finished_logs(&triggers, &apps, at).is_empty());
+        let ended = (apps
+            .occurrences(FINISHER, HOURLY, None, PAGE)
+            .unwrap()
+            .into_iter())
+        .find(|occurrence| occurrence.kind == OccurrenceKind::Commission)
+        .unwrap();
+        assert_eq!(
+            (ended.status, ended.detail.as_deref()),
+            (OccurrenceStatus::Skipped, Some(SPACE_PAUSED))
+        );
+    }
+
+    #[test]
+    fn a_trigger_of_another_space_still_runs() {
+        let runtime = Runtime::new().unwrap();
+        let (_state, triggers) = triggers_without_apps(&runtime);
+        let apps = shared(&triggers.state_dir).unwrap();
+        for source in [SOURCE, BELL_SOURCE] {
+            apps.publish(&bundle(source), None, &[]).unwrap();
+        }
+        let home = move_out(&triggers.state_dir);
+        set_paused(&triggers.state_dir, home, true);
+
+        triggers.pass(now_ms() + 2 * HOUR_MS, &CancelToken::none());
+
+        let [paused, running] = [APP, BELL].map(|app| trigger_runs(&apps, app).len());
+        assert_eq!([paused, running], [0, 1]);
+    }
+
+    #[test]
+    fn the_space_of_an_app_pays_for_the_models_its_trigger_asks() {
+        if env::var_os(OWN_CONFIG_ENV).is_none() {
+            return in_own_config(thread::current().name().unwrap(), &[]);
+        }
+        let runtime = Runtime::new().unwrap();
+        let listener = runtime.block_on(TcpListener::bind(LOOPBACK)).unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let judge = json!({
+            "protocol": "anthropic",
+            "base_url": base_url,
+            "api_key": "",
+            "discover_models": false,
+        });
+        let judge = serde_json::from_value(judge).unwrap();
+        let embedder = json!({"protocol": "openai", "base_url": base_url, "model": EMBEDDER});
+        let embedder: EmbeddingEndpointDef = serde_json::from_value(embedder).unwrap();
+        let mut providers = ProvidersFile::load().unwrap();
+        providers.upsert(JUDGE.to_owned(), judge).unwrap();
+        providers.upsert_endpoint(EMBEDDER, &embedder).unwrap();
+        providers.save().unwrap();
+        let model = Router::new()
+            .route(EMBEDDINGS_PATH, post(|| async { VECTOR }))
+            .fallback(|| async { VERDICT });
+        runtime.spawn(async { axum::serve(listener, model).await });
+        let (_state, triggers) = triggers_without_apps(&runtime);
+        let apps = shared(&triggers.state_dir).unwrap();
+        apps.publish(&bundle(JUDGE_SOURCE), None, &[]).unwrap();
+        ACTIVE_EMBEDDING_ENDPOINT
+            .persist(&triggers.state_dir, Some(EMBEDDER))
+            .unwrap();
+        let home = move_out(&triggers.state_dir);
+
+        triggers.pass(mid_hour(), &CancelToken::none());
+
+        let runs = trigger_runs(&apps, APP);
+        let [run] = &runs[..] else {
+            panic!("{RUN_AS_TRIGGER}: {runs:?}");
+        };
+        assert_eq!(run.status, RunStatus::Completed, "{:?}", run.outcome);
+        let database = SessionDatabase::open_state(&triggers.state_dir).unwrap();
+        let spent = |space| {
+            let every_day = 0..u32::MAX.into();
+            let spend = database.spaces().spend(&[space].into(), every_day);
+            spend.unwrap().tokens
+        };
+        assert_eq!(
+            [home, GENERAL].map(spent),
+            [VECTOR_TOKENS + VERDICT_TOKENS, 0]
+        );
+        println!("{OWN_CONFIG_DONE}");
     }
 
     fn signed_headers() -> Vec<(String, String)> {
@@ -2429,6 +2937,32 @@ export async function on_commission_finished(event: CommissionFinishedEvent, ctx
         assert_eq!(first.get("duplicate"), None);
         assert_eq!(again["duplicate"], true);
         println!("{OWN_CONFIG_DONE}");
+    }
+
+    #[test]
+    fn a_webhook_verifies_with_the_homes_secret() {
+        let server = hooked();
+        let path = format!("/apps/webhooks/{APP}/{PUSHED}");
+        let status = || deliver(&server, &path, Signing::Caudra(SECRET_VALUE)).0;
+        assert_eq!(status(), StatusCode::NOT_FOUND);
+
+        move_out_with_secret(&server.state_dir);
+
+        assert_eq!(status(), StatusCode::ACCEPTED);
+    }
+
+    #[test]
+    fn a_webhook_to_an_app_of_a_paused_space_is_answered_as_skipped() {
+        let server = hooked();
+        let home = move_out_with_secret(&server.state_dir);
+        set_paused(&server.state_dir, home, true);
+        let path = format!("/apps/webhooks/{APP}/{PUSHED}");
+
+        let (status, answer) = deliver(&server, &path, Signing::Caudra(SECRET_VALUE));
+
+        assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+        let answer: Value = serde_json::from_str(&answer).unwrap();
+        assert_eq!(answer["paused"], true);
     }
 
     #[test_case("/apps/webhooks/nobody/pushed", Signing::Caudra(SECRET_VALUE) ; "unknown_app")]

@@ -659,7 +659,11 @@ async fn aimed(
         let Some(frame) = &met.frame else {
             return Ok((met, locus));
         };
-        let entering = frames::answering(frames::enter(browser, tab, &locus, frame));
+        let entering = frames::answering(async {
+            let inner = frames::enter(browser, tab, &locus, frame).await?;
+            frames::admitted(browser, tab, &inner).await?;
+            Ok(inner)
+        });
         locus = unpaused(browser, tab, Box::pin(entering)).await?;
     }
 }

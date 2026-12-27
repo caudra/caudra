@@ -43,14 +43,14 @@ use caudra_providers::endpoint_models::ListedModel;
 use caudra_providers::endpoint_usage::EndpointOwnership;
 use caudra_providers::provider::{provider_known, usage_provider_name};
 use caudra_providers::provider_accounts::hub::lent_endpoints;
-use caudra_storage::StateDir;
 use caudra_storage::active_endpoint::EndpointSelection;
 use caudra_storage::endpoint_usage::UsageClass;
 use caudra_storage::provider_accounts::list_provider_accounts;
+use caudra_storage::{StateDir, present};
 use futures_lite::future;
 use http::{HeaderMap, StatusCode};
 use serde::de::{DeserializeOwned, IgnoredAny};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::task;
 use url::Url;
@@ -352,7 +352,7 @@ struct Draft {
     preset: Option<IgnoredAny>,
     /// The provider its spend counts under, `null` or blank to infer it.
     /// Absent keeps the saved one, as a client that predates the field sends.
-    #[serde(default, deserialize_with = "sent")]
+    #[serde(default, deserialize_with = "present")]
     usage_provider: Option<Option<String>>,
 }
 
@@ -371,21 +371,12 @@ impl Draft {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Activate {
-    #[serde(deserialize_with = "present")]
+    /// Must be sent, as `null` for none.
+    #[serde(deserialize_with = "Option::deserialize")]
     active: Option<String>,
     /// Whether `active` names the node's own or the hub's.
     #[serde(default)]
     source: EndpointSource,
-}
-
-/// An `Option` that must be sent, as `null` when it is `None`.
-fn present<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
-    Option::deserialize(deserializer)
-}
-
-/// A field that was sent, as `null` when it is `None`.
-fn sent<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Option<String>>, D::Error> {
-    Option::deserialize(deserializer).map(Some)
 }
 
 #[derive(Serialize)]

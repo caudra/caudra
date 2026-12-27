@@ -66,13 +66,13 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 @Composable
-internal fun Inbox(client: ServerClient, server: Server, open: (Approval) -> Boolean, onBack: () -> Unit) {
+internal fun Inbox(client: ServerClient, server: Server, open: (Approval) -> Boolean, openSpaces: () -> Unit, onBack: () -> Unit) {
     Surface(Modifier.fillMaxSize()) {
         key(server.id, client) {
             val api = remember { InboxApi(client, server) }
             var queue by rememberSaveable { mutableStateOf(Queue.Inbox) }
             Column(Modifier.fillMaxSize().safeDrawingPadding()) {
-                key(queue) { Listing(api, server.name, queue, { queue = it }, open, onBack) }
+                key(queue) { Listing(api, server.name, queue, { queue = it }, open, openSpaces, onBack) }
             }
         }
     }
@@ -93,8 +93,11 @@ private fun Header(title: String, server: String, back: () -> Unit, refresh: (()
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun Listing(api: InboxApi, server: String, queue: Queue, switch: (Queue) -> Unit, open: (Approval) -> Boolean, back: () -> Unit) {
+private fun Listing(
+    api: InboxApi, server: String, queue: Queue, switch: (Queue) -> Unit, open: (Approval) -> Boolean, openSpaces: () -> Unit, back: () -> Unit,
+) {
     val lifecycle by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
+    val scope = rememberCoroutineScope()
     val scroll = rememberLazyListState()
     var page by remember { mutableStateOf<Page?>(null) }
     var selected by remember { mutableStateOf<Entry?>(null) }
@@ -144,6 +147,22 @@ private fun Listing(api: InboxApi, server: String, queue: Queue, switch: (Queue)
         reload()
     }
 
+    fun putOff(budget: SpentBudget) {
+        notice = null
+        loading = true
+        scope.launch {
+            notice = try {
+                withContext(Dispatchers.Default) { api.putOff(budget) }
+                "The work waits until the budget starts over."
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                error.decisionFailure()
+            }
+            reload()
+        }
+    }
+
     BackHandler(onBack = back)
     Header("Inbox", server, back, ::refreshList)
     Row(Modifier.padding(horizontal = 20.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -173,9 +192,10 @@ private fun Listing(api: InboxApi, server: String, queue: Queue, switch: (Queue)
                         style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
                 }
                 items(rows) { row ->
-                    InboxRow(row, enabled = !loading) {
+                    InboxRow(row, enabled = !loading, ::putOff) {
                         notice = null
-                        if (row.kind != Kind.APPROVAL) selected = row
+                        if (row.kind == Kind.BUDGET) openSpaces()
+                        else if (row.kind != Kind.APPROVAL) selected = row
                         else if (row.approval == null || !open(row.approval)) {
                             notice = "This request changed or is no longer available."
                             reload()
@@ -192,24 +212,29 @@ private fun Listing(api: InboxApi, server: String, queue: Queue, switch: (Queue)
 }
 
 @Composable
-private fun InboxRow(entry: Entry, enabled: Boolean, open: () -> Unit) {
-    Row(Modifier.fillMaxWidth().clickable(enabled = enabled, onClick = open,
-        onClickLabel = if (entry.approval != null) "Open session" else null).padding(horizontal = 20.dp, vertical = 14.dp),
+private fun InboxRow(entry: Entry, enabled: Boolean, putOff: (SpentBudget) -> Unit, open: () -> Unit) {
+    val spent = entry.kind == Kind.BUDGET
+    val label = if (spent) "Open spaces" else if (entry.approval != null) "Open session" else null
+    Row(Modifier.fillMaxWidth().clickable(enabled = enabled, onClick = open, onClickLabel = label).padding(horizontal = 20.dp, vertical = 14.dp),
         verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
             Text(entry.title, style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
             entry.subtitle?.let { Text(it, style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis) }
             entry.preview?.let { Text(previewText(it), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 2, overflow = TextOverflow.Ellipsis) }
+                maxLines = if (spent) Int.MAX_VALUE else 2, overflow = TextOverflow.Ellipsis) }
             entry.created?.let { Text(DateUtils.getRelativeTimeSpanString(it).toString(), style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant) }
+            entry.budget?.let { OutlinedButton(onClick = { putOff(it) }, enabled = enabled) { Text(it.later) } }
         }
-        if (entry.approval != null) Text("Open session", Modifier.weight(0.65f, fill = false).padding(start = 8.dp),
+        if (label != null) Text(label, Modifier.weight(0.65f, fill = false).padding(start = 8.dp),
             color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelLarge)
         else Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
     }
     HorizontalDivider(Modifier.padding(horizontal = 20.dp), color = MaterialTheme.colorScheme.outlineVariant)
 }
+
+private fun Exception.decisionFailure() =
+    if (this is ServerError) failure() else "Could not confirm the decision. Check the inbox before trying again."
 
 @Composable
 private fun Details(api: InboxApi, server: String, entry: Entry, close: () -> Unit, refresh: (String?) -> Unit) {
@@ -277,8 +302,7 @@ private fun Details(api: InboxApi, server: String, entry: Entry, close: () -> Un
                         throw cancelled
                     } catch (error: Exception) {
                         review = null
-                        failure = if (error is ServerError) error.failure()
-                        else "Could not confirm the decision. Check the inbox before trying again."
+                        failure = error.decisionFailure()
                     } finally {
                         sending = false
                     }

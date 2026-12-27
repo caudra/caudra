@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use axum::Json;
 use axum::extract::Request;
 use axum::response::{IntoResponse, Response};
 use caudra_config::LinkService;
@@ -451,6 +452,8 @@ struct TestNode {
     store: Option<Arc<LinkStore>>,
     live_policy: Option<LiveNodePolicy>,
     kind: ProcessKind,
+    /// What the node changes of its hello.
+    says: fn(&mut Hello),
 }
 
 impl TestNode {
@@ -458,6 +461,12 @@ impl TestNode {
     /// `caudra node` does, so it hears the provider accounts its hub lends.
     fn with_store(mut self) -> Self {
         self.store = Some(Arc::new(LinkStore::open(self.root()).unwrap()));
+        self
+    }
+
+    /// The node saying of itself what `says` changes.
+    fn saying(mut self, says: fn(&mut Hello)) -> Self {
+        self.says = says;
         self
     }
 
@@ -619,6 +628,7 @@ impl TestNode {
             store: None,
             live_policy: None,
             kind: ProcessKind::Headless,
+            says: |_| {},
         }
     }
 
@@ -699,7 +709,7 @@ impl TestNode {
             .managing_hub(now_ms())?
             .filter(|(managing, _)| pin.as_ref().is_some_and(|pin| pin.id == *managing))
             .map(|(_, enrollment)| enrollment.tenure().clone());
-        let options = LinkOptions {
+        let mut options = LinkOptions {
             addresses: Vec::new(),
             hello: Hello {
                 link_versions,
@@ -725,6 +735,7 @@ impl TestNode {
             link_epoch: Counter(FIRST_EPOCH),
             authorize: Arc::new(|_| Ok(())),
         };
+        (self.says)(&mut options.hello);
         let (link, driver) = Link::start(session, options)?;
         let driven = self.runtime.spawn(driver);
         let told = link.clone();
@@ -1016,8 +1027,8 @@ fn answer(request: &Value) -> Vec<Value> {
 
 /// A node that answers every request with no content, counts the requests
 /// for each path, and keeps the headers of the last one for
-/// [`PROBED_PATH`]. A gated one answers only as the test adds permits, and
-/// an accepting one answers `202 Accepted`.
+/// [`PROBED_PATH`]. A gated one answers only as the test adds permits, an
+/// accepting one answers `202 Accepted`, and a listing one its projects.
 #[derive(Default)]
 struct Probe(Mutex<Probed>);
 
@@ -1028,6 +1039,7 @@ struct Probed {
     asked: BTreeMap<String, usize>,
     gate: Option<Arc<Semaphore>>,
     accepting: bool,
+    projects: Option<Value>,
     /// The session each ACP client the node took was kept to, in order.
     acp_sessions: Vec<Option<SessionId>>,
 }
@@ -1036,6 +1048,12 @@ impl Probe {
     fn accepting() -> Arc<Self> {
         let probe = Self::default();
         probe.probed().accepting = true;
+        Arc::new(probe)
+    }
+
+    fn listing(projects: Value) -> Arc<Self> {
+        let probe = Self::default();
+        probe.probed().projects = Some(projects);
         Arc::new(probe)
     }
 
@@ -1087,6 +1105,7 @@ impl Node for Probe {
                 .and_then(|caller| caller.principal.as_ref())
                 .and_then(Principal::acting);
         }
+        let projects = probed.projects.clone().filter(|_| path == PROJECTS_PATH);
         *probed.asked.entry(path).or_default() += 1;
         let gate = probed.gate.clone();
         let status = if probed.accepting {
@@ -1098,7 +1117,10 @@ impl Node for Probe {
             if let Some(gate) = gate {
                 drop(gate.acquire().await);
             }
-            status.into_response()
+            match projects {
+                Some(projects) => Json(projects).into_response(),
+                None => status.into_response(),
+            }
         }
         .boxed()
     }
@@ -2568,16 +2590,19 @@ fn announce_title(hub: &LinkHub, node: &str, kind: NodeKind, session: SessionId)
         offline: false,
         saved: false,
         epoch: ANNOUNCED_TENURE,
+        space: None,
     };
     hub.linked().insert(
         node.to_owned(),
         LinkedNode {
             kind,
+            label: node.to_owned(),
             scopes: Scope::all(),
             instances: Vec::new(),
             sessions: BTreeMap::from([(session, announced)]),
             watched: Watched::default(),
             management: Management::Operational,
+            spaces: Default::default(),
         },
     );
 }
@@ -2820,6 +2845,7 @@ mod node_tuis;
 mod projects;
 mod quic;
 mod relay;
+mod spaces;
 mod stalled_disk;
 #[cfg(unix)]
 mod tui_links;

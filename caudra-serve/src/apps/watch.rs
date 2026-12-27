@@ -142,10 +142,7 @@ impl HealthWatch {
         dependencies: &Dependencies,
         only: Option<&BTreeSet<String>>,
     ) -> Result<BTreeMap<String, Assessment>, InvokeError> {
-        let mut installed = apps.installed()?;
-        if let Some(only) = only {
-            installed.retain(|app| only.contains(&app.meta.name));
-        }
+        let installed = apps.installed(|name| only.is_none_or(|only| only.contains(name)))?;
         assessments(apps, &installed, dependencies, now_ms())
     }
 

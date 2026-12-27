@@ -423,6 +423,14 @@ impl App {
             ) {
                 return actions;
             }
+        } else if self.spaces_modal.is_open() {
+            if let Some(actions) = self.route_overlay_mouse(
+                event,
+                |app, event| app.spaces_modal.handle_mouse(event),
+                |app, action| app.handle_spaces_action(action),
+            ) {
+                return actions;
+            }
         } else if self.memory_inspector.is_open() {
             if let Some(actions) = self.route_overlay_mouse(
                 event,
@@ -1423,6 +1431,11 @@ impl App {
                 self.open_link_modal();
                 Vec::new()
             }
+            StatusBarHitTarget::Space => {
+                self.clear_control_hovers();
+                self.open_spaces();
+                Vec::new()
+            }
             StatusBarHitTarget::Decisions => {
                 self.clear_control_hovers();
                 self.execute_decisions();
@@ -1647,6 +1660,7 @@ impl App {
         });
         dismiss!(self.shell_modal);
         dismiss!(self.computers_modal);
+        dismiss!(self.spaces_modal);
         dismiss!(self.session_picker);
 
         None

@@ -19,7 +19,7 @@ use zip::{CompressionMethod, ZipWriter};
 
 use super::files::hash;
 use super::{Access, ApiError, run};
-use crate::browser::ExportError;
+use crate::browser::{ExportError, export_drawing};
 use crate::lifetime::Lifetime;
 use crate::node::NodeState;
 use crate::projects::project_id;
@@ -94,10 +94,8 @@ pub(super) async fn export(
         Ok((slot, drawing, project))
     })
     .await?;
-    let exported = state
-        .projects
-        .browsers()
-        .export_drawing(&slot, &project, &drawing, options)
+    let browsers = state.projects.browsers();
+    let exported = export_drawing(&slot, browsers.supervisor(&project), &drawing, options)
         .await
         .map_err(refused)?;
     let Download {

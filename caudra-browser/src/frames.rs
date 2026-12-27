@@ -401,18 +401,27 @@ pub(crate) async fn locate(
         .flatten()
         .ok_or_else(gone)?;
     let mut locus = Locus::page(browser, tab)?;
-    let mut doc = String::new();
     for step in path {
         locus = enter(browser, tab, &locus, &step.element).await?;
         locus.number = Some(step.number);
-        if locus.frame != step.frame {
+        if locus.frame != step.frame || admitted(browser, tab, &locus).await?.doc != step.doc {
             return Err(gone());
         }
-        doc = step.doc;
     }
-    match page(browser, &locus).await?.doc == doc {
-        true => Ok(locus),
-        false => Err(gone()),
+    Ok(locus)
+}
+
+/// The document of frame `locus`, refused when the policy tab `tab` is held to would not let it
+/// load: one from before the policy, or from the time the user controlled the tab.
+pub(crate) async fn admitted(
+    browser: &Browser,
+    tab: &str,
+    locus: &Locus,
+) -> Result<Page, BrowserError> {
+    let page = page(browser, locus).await?;
+    match browser.refusal(tab, &page.url) {
+        Some(reason) => Err(BrowserError::Refused(reason)),
+        None => Ok(page),
     }
 }
 

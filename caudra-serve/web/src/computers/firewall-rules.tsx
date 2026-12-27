@@ -11,6 +11,8 @@ import {
   ALLOWED,
   ALLOWED_DESTINATIONS,
   BLOCKED,
+  BLOCKED_WEBSITES,
+  BLOCKED_WEBSITES_DETAIL,
   CHECK,
   CHECK_HINT,
   CHECK_LABEL,
@@ -20,6 +22,7 @@ import {
   CHECKING,
   coveredText,
   decisionText,
+  deniedText,
   DESTINATION,
   DESTINATION_PLACEHOLDER,
   destinationText,
@@ -27,6 +30,7 @@ import {
   effectiveText,
   EMPTY_RULE,
   FIREWALL_MODES,
+  keepDenied,
   LIMITS,
   LIMITS_TITLE,
   MAX_RULES,
@@ -131,6 +135,22 @@ export function RuleList({ rules, remove, disabled }: { rules: FirewallRule[]; r
         </li>
       ))}
     </ul>
+  )
+}
+
+/** The websites that a policy denies by name. Nothing here changes them. */
+function BlockedWebsites({ hosts }: { hosts: string[] }) {
+  const id = useId()
+  return (
+    <section aria-labelledby={id} className="flex flex-col gap-2" data-testid="firewall-blocked-websites">
+      <div className="flex flex-col">
+        <h3 id={id} className="text-sm font-medium">{BLOCKED_WEBSITES}</h3>
+        <p className="text-xs text-muted-foreground"><ServerText message={BLOCKED_WEBSITES_DETAIL} /></p>
+      </div>
+      <ul aria-labelledby={id} className="flex max-h-36 flex-col gap-1 overflow-y-auto rounded-lg border px-2.5 py-2 font-mono text-xs break-all">
+        {hosts.map((host) => <li key={host}>{deniedText(host)}</li>)}
+      </ul>
+    </section>
   )
 }
 
@@ -368,7 +388,8 @@ export function PolicyEditor({ node, policy, edit, disabled, presets, offered }:
   const presetCatalog = offered ?? (catalog?.state === "ready" ? catalog.presets : undefined)
   const [selected, setSelected] = useState<PresetRef[]>([])
   const [rules, setRules] = useState(policy.rules)
-  const change: EditPolicy = (next, refs = []) => {
+  const change: EditPolicy = (chosen, refs = []) => {
+    const next = keepDenied(policy, chosen)
     if (refs.length) setRules(next.rules)
     if (presets) edit?.(next, refs)
     else {
@@ -395,6 +416,7 @@ export function PolicyEditor({ node, policy, edit, disabled, presets, offered }:
           {edit && <RuleForm node={node} rules={policy.rules} add={setAll} disabled={disabled} />}
         </section>
       )}
+      {!!policy.denied_hosts?.length && <BlockedWebsites hosts={policy.denied_hosts} />}
     </>
   )
 }

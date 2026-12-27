@@ -28,6 +28,9 @@ import { Sheet, SheetBody, SheetContent, SheetFooter } from "#web/components/ui/
 import type { PanelSheet } from "#web/devices/devices-panel"
 import { formatTime } from "@/devices/text"
 import { useFocusReturn } from "#web/hooks/use-focus-return"
+import { SPACE, SpaceField, TOKEN_SPACE } from "#web/messaging/space-field"
+import { spaceOf } from "@/spaces/model"
+import { placeInSpace } from "@/spaces/text"
 import { failureText, useApp, webhooksOn } from "@/store"
 import type { CreatedMailToken, MailToken, NewMailToken, TokenPolicy } from "@/webhooks/api"
 import { changeOf, formOf, limitsText, parseForm, type TokenForm } from "#web/webhooks/model"
@@ -48,7 +51,7 @@ export const POLICIES: Record<TokenPolicy, { badge: string; choice: string }> = 
   accept: { badge: "Inbound policy decides", choice: "Let the recipient's inbound policy decide" },
 }
 const SCOPES_HINT = "Separate with spaces or commas."
-const SELECT = "h-9 rounded-md border bg-background px-2 pointer-coarse:min-h-11"
+const SELECT = "h-9 w-full min-w-0 rounded-md border bg-background px-2 pointer-coarse:min-h-11"
 
 function listText(items: string[]): string {
   return items.length > 0 ? items.join(", ") : "None"
@@ -151,6 +154,7 @@ function TokenEditor({
             <Field label="Label" note="Recipients see this as the sender name." problem={problems.label}>
               <Input value={form.label} onChange={(event) => edit({ label: event.target.value })} aria-invalid={problems.label !== undefined} />
             </Field>
+            {creating && <SpaceField value={form.space} onChange={(space) => edit({ space })} hint={TOKEN_SPACE} testId="webhook-space" />}
             <Field label="Messaging names" note={SCOPES_HINT}>
               <Input value={form.aliases} placeholder="@ci-watcher" onChange={(event) => edit({ aliases: event.target.value })} aria-invalid={problems.scopes !== undefined} />
             </Field>
@@ -274,6 +278,7 @@ function Standing({ token }: { token: MailToken }) {
 function TokenCard({ token, onDetails }: { token: MailToken; onDetails: () => void }) {
   const [editing, setEditing] = useState(false)
   const [revoking, setRevoking] = useState(false)
+  const used = useApp((state) => placeInSpace(state.spaces, token.scopes.space, lastUsed(token)))
   const live = token.revoked_ms === null
   const actions: RowAction[] = [
     ...(live ? [{ label: "Edit", icon: PencilIcon, onSelect: () => setEditing(true), movesFocus: true, testId: "edit-webhook" }] : []),
@@ -296,7 +301,7 @@ function TokenCard({ token, onDetails }: { token: MailToken; onDetails: () => vo
               <LockIcon aria-hidden className="size-3" />
             </span>
           )}
-          <span data-testid="webhook-used">{lastUsed(token)}</span>
+          <span data-testid="webhook-used">{used}</span>
         </>
       }
       menu={<RowMenu label={`Actions for ${token.label}`} actions={actions} />}
@@ -314,6 +319,7 @@ function TokenCard({ token, onDetails }: { token: MailToken; onDetails: () => vo
 /** What a token may reach, its limits and its history, with its revocation. */
 function TokenDetails({ token, onOpenChange }: { token: MailToken | undefined; onOpenChange: (open: boolean) => void }) {
   const returnFocus = useFocusReturn(token !== undefined)
+  const space = useApp(({ spaces }) => spaces && token?.scopes.space && spaceOf(spaces, token.scopes.space)?.path)
   return (
     <Dialog open={token !== undefined} onOpenChange={onOpenChange}>
       <DialogContent className="sm:max-w-md" onCloseAutoFocus={returnFocus} data-testid="webhook-details">
@@ -330,6 +336,7 @@ function TokenDetails({ token, onOpenChange }: { token: MailToken | undefined; o
               <CopyValue icon={FingerprintIcon} value={token.id} what="Token ID" label="Copy the token ID" testId="webhook-id" />
               <DetailSection title="Reach">
                 <DetailList testId="webhook-scopes">
+                  {space && <DetailRow name={SPACE}>{space}</DetailRow>}
                   <DetailRow name="Names">{listText(token.scopes.aliases)}</DetailRow>
                   <DetailRow name="Topics">{listText(token.scopes.topics)}</DetailRow>
                   <DetailRow name="Policy">{POLICIES[token.policy].choice}</DetailRow>

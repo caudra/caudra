@@ -130,6 +130,7 @@ async fn compact(
             options: RequestOptions {
                 purpose: Some(LedgerPurpose::Compaction.storage_name()),
                 cross: None,
+                space: Some(base.space.clone()),
                 output: None,
                 ..last.opts.clone()
             },
@@ -143,6 +144,7 @@ async fn compact(
         history,
         event_tx,
         &base.config,
+        &base.space,
         extractor.as_ref(),
         retention,
         cache,
@@ -196,6 +198,7 @@ async fn compact(
     });
     let reminders = StandingState {
         environment: refreshed.environment.as_deref(),
+        space: &base.space.shown(),
         instructions: refreshed.instructions.as_deref(),
         memory: refreshed.memory.as_deref(),
         configuration: refreshed.configuration.as_deref(),

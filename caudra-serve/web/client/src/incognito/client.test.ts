@@ -4,6 +4,7 @@ import { NO_PREFILL } from "@/chat/prefill"
 import { itemsOf } from "@/chat/reducer"
 import { createIncognito } from "@/incognito/client"
 import { SELF_NODE } from "@/lib/node"
+import { RELEASE } from "@/test/spaces"
 import { Listeners, type Socket } from "@/transport/socket"
 
 const PLACE = { node: SELF_NODE, cwd: "/project" }
@@ -115,6 +116,17 @@ test("only complete exchanges cross turns and they never enter storage or the pu
   chats.close(id)
   second.message({ type: "done", answer: REPLY })
   expect(chats.getState()).toEqual({})
+})
+
+test("every turn asks for the space the chat was started in", async () => {
+  const { chats, opened } = setup()
+  const id = chats.start({ ...PLACE, space: RELEASE, text: SECRET })
+  const first = await opened()
+  first.message({ type: "done", answer: REPLY })
+  chats.draft(id, FOLLOW_UP)
+  chats.send(id)
+  const second = await opened()
+  expect([...first.sent, ...second.sent]).toMatchObject([{ question: SECRET, space: RELEASE }, { question: FOLLOW_UP, space: RELEASE }])
 })
 
 test("disconnect interrupts without replay and late frames cannot overwrite another turn", async () => {

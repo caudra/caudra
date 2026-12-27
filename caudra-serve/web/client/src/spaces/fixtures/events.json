@@ -1,0 +1,58 @@
+{
+  "projects": {
+    "node": "self",
+    "tree": [
+      {
+        "id": "AhgOwokYc1H7hdkeie6fIA",
+        "root": "/work/caudra",
+        "name": "caudra",
+        "worktrees": null,
+        "sessions": [],
+        "spaces": [
+          "spc_01kd0000000000000000000001",
+          "spc_01kd0000000000000000000002"
+        ]
+      }
+    ]
+  },
+  "snapshot": [
+    {
+      "session": "ses_01kd0000000000000000000004",
+      "node": "self",
+      "state": "working",
+      "subagents": [],
+      "more": 0,
+      "shells": 0,
+      "mode": "build",
+      "holder": "server",
+      "saved": true
+    },
+    {
+      "session": "ses_01kd0000000000000000000005",
+      "node": "self",
+      "state": "working",
+      "subagents": [],
+      "more": 0,
+      "shells": 0,
+      "mode": "build",
+      "holder": "server",
+      "saved": true,
+      "space": "spc_01kd0000000000000000000001"
+    },
+    {
+      "session": "ses_01kd0000000000000000000006",
+      "node": "self",
+      "state": "working",
+      "subagents": [],
+      "more": 0,
+      "shells": 0,
+      "mode": "build",
+      "holder": "server",
+      "saved": true,
+      "space": null
+    }
+  ],
+  "spaces": {
+    "revision": 4
+  }
+}

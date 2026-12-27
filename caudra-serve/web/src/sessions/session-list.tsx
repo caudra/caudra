@@ -1,6 +1,7 @@
 import { CheckCheckIcon, SearchIcon, XIcon } from "lucide-react"
 import { cn } from "cn"
 import { Fragment, lazy, Suspense, useCallback, useLayoutEffect, useRef, useState, type DragEvent, type FormEvent, type KeyboardEvent, type ReactNode } from "react"
+import { useShallow } from "zustand/react/shallow"
 
 import { Button } from "#web/components/ui/button"
 import { Input } from "#web/components/ui/input"
@@ -28,6 +29,8 @@ import {
 import { RECENT_SHELF, SHELF_CLOSED, SHELF_KEY, SHELF_OPEN } from "#web/sessions/shelves"
 import { useOrganized } from "@/sessions/use-organized"
 import { inScope } from "#web/home/model"
+import { SpaceLine } from "#web/spaces/space-line"
+import { pickedHome, pickedName, sessionPlace } from "@/spaces/place"
 import { useApp } from "@/store"
 
 const ArchivedRows = lazy(() => import("#web/sessions/archived"))
@@ -49,6 +52,8 @@ const HEADING =
 const SEARCHING = "Searching…"
 export const INDEXING = "Indexing messages…"
 const LISTING = "Listing sessions…"
+
+export const noSessionsIn = (space: string) => `No sessions in ${space} yet.`
 
 export function noMatches(words: string): string {
   return `No sessions match “${words}”.`
@@ -123,6 +128,7 @@ export function Snippet({ segments }: { segments: Segment[] }) {
 function MatchRow({ match }: { match: SessionMatch }) {
   const open = useApp((state) => state.open)
   const active = useApp((state) => state.activeSessionId === match.id)
+  const { space, place } = useApp(useShallow((state) => sessionPlace(state, match, state.space ?? pickedHome(state))))
   return (
     <SidebarMenuItem>
       <SidebarMenuButton
@@ -133,6 +139,7 @@ function MatchRow({ match }: { match: SessionMatch }) {
         data-session-id={match.id}
       >
         <span className="w-full truncate">{match.title}</span>
+        {space !== null && <SpaceLine space={space} rest={place} className="w-full text-xs text-muted-foreground" data-testid="match-place" />}
         <Snippet segments={match.snippet} />
       </SidebarMenuButton>
     </SidebarMenuItem>
@@ -513,13 +520,16 @@ function ArchivedSessions() {
 
 /** The newest sessions of the picked scope, a page at a time, or what a
  * search found. A page can hold none of the scope's sessions and still
- * not be the last, so the list is empty only once no page is left. */
+ * not be the last, so the list is empty only once no page is left. An empty
+ * space still lists what waits on the user or works in the others. */
 export function SessionList() {
   const listed = useApp((state) => state.listed)
-  const group = useApp((state) => state.group?.sessions ?? "all")
+  const scope = useApp((state) => state.group?.sessions ?? state.space ?? "all")
+  const space = useApp(pickedName)
   const searching = useApp((state) => state.search !== null)
   const listError = useApp((state) => state.listError)
   const more = useApp((state) => state.nextCursor !== null)
+  const empty = listed?.length === 0 && !more
   return (
     <SidebarGroup>
       {searching && <SidebarGroupLabel>{SEARCH_LABEL}</SidebarGroupLabel>}
@@ -530,12 +540,13 @@ export function SessionList() {
           <Note text={listError} testId="list-error" />
         ) : listed === null ? (
           <Note text={LISTING} />
-        ) : listed.length === 0 && !more ? (
-          <Note text={NO_SESSIONS} />
         ) : (
-          <OrganizedSessions />
+          <>
+            {(!empty || space !== null) && <OrganizedSessions />}
+            {empty && (space === null ? <Note text={NO_SESSIONS} /> : <div className="mt-3"><Note text={noSessionsIn(space)} /></div>)}
+          </>
         )}
-        {!searching && <ArchivedSessions key={group} />}
+        {!searching && <ArchivedSessions key={scope} />}
       </SidebarGroupContent>
     </SidebarGroup>
   )

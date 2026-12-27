@@ -9,8 +9,9 @@
 //! hub keeps in memory as each holder's status.
 //!
 //! Once its hub no longer manages it, as after a hand-over, a removal or a
-//! revocation, the node empties its hub-managed directory. A link that only
-//! dropped keeps it.
+//! revocation, the node empties its hub-managed directory and pauses the
+//! spaces that hub gave it, all but General. A link that only dropped changes
+//! neither.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{self, ErrorKind};
@@ -21,14 +22,16 @@ use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use caudra_agent::secrets::scope::hand_over_leftovers;
+use caudra_config::global_config_path;
 use caudra_link::control::{Control, LIBRARY_FEATURE, Message};
 use caudra_link::identity::{Locator, random_id};
-use caudra_link::{
-    Channel, ChannelKind, CloseCode, Link, LinkError, Management, OpenHeader, Responder,
-};
-use caudra_storage::hub_managed::hub_managed_dir;
+use caudra_link::{Channel, ChannelKind, CloseCode, Link, LinkError, OpenHeader, Responder};
+use caudra_storage::StateDir;
 #[cfg(caudra_computers)]
-use caudra_storage::{StateDir, computers::ComputerStore, sessions::SESSIONS_DB_FILE};
+use caudra_storage::computers::ComputerStore;
+use caudra_storage::hub_managed::hub_managed_dir;
+use caudra_storage::sessions::{SESSIONS_DB_FILE, SessionDatabase};
 use futures_lite::future;
 use futures_lite::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, split};
 use serde::{Deserialize, Serialize};
@@ -434,11 +437,7 @@ impl LinkHub {
         if kind == NodeKind::Local {
             return Err(SHARES_STATE);
         }
-        let managed = self
-            .linked()
-            .get(id)
-            .is_some_and(|node| node.management == Management::Managing);
-        if !managed {
+        if !self.manages(id) {
             return Err(NOT_MANAGED);
         }
         if !self.library_sync.syncing().insert(id.to_owned()) {
@@ -794,7 +793,9 @@ pub(super) fn changing_management<T>(
 /// Empties `root` unless its manifest reads and names the hub that manages
 /// the node, or this machine's own hub while none manages it: a root with
 /// no readable manifest, as a sync cut short or a newer build leaves, holds
-/// nothing a hub may keep.
+/// nothing a hub may keep. The spaces another hub gave the node are released,
+/// as [`caudra_storage::spaces::Spaces::release`] says, and the secrets of the
+/// spaces a hub deleted go to their heirs.
 fn settle_locked(
     store: &LinkStore,
     root: &Path,
@@ -805,9 +806,22 @@ fn settle_locked(
         .managing()?
         .map(|(hub, enrollment)| (hub, enrollment.tenure().clone()));
     let managing_hub = managing.as_ref().map(|(hub, _)| hub.as_str());
-    #[cfg(caudra_computers)]
     if store.root().join(SESSIONS_DB_FILE).is_file() {
         let state = StateDir::from_path(store.root().to_owned());
+        match SessionDatabase::open_state(&state) {
+            Ok(database) => {
+                if let Err(error) = database.spaces().release(managing_hub) {
+                    tracing::warn!(%error, "could not release the spaces of a hub that no longer manages this machine");
+                }
+                if let Some(config) = global_config_path() {
+                    hand_over_leftovers(&database, &config);
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, "could not open the spaces of this machine");
+            }
+        }
+        #[cfg(caudra_computers)]
         match ComputerStore::open(&state) {
             Ok(mut computers) => {
                 if let Err(error) = computers.detach_unmanaged(SELF_NODE, managing_hub) {

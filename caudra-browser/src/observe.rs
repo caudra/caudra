@@ -20,6 +20,7 @@ use url::Url;
 use crate::codrive::RunControl;
 use crate::frames::{self, Frame, Locus, Page, allowed_origin};
 use crate::marks::{self, Image};
+use crate::policy::{self, RequestPolicy};
 use crate::tabs::Browser;
 use crate::wire::Dialog;
 use crate::{BrowserError, agent};
@@ -216,6 +217,8 @@ pub(crate) struct Lens<'a> {
     pub since: Option<(&'a Scans, &'a [Element])>,
     /// The origins a frame may be of for the observation to read it, any when `None`.
     pub origins: Option<&'a [String]>,
+    /// Leaves out the frames it would not let load.
+    pub policy: Option<&'a dyn RequestPolicy>,
 }
 
 /// How an observation's elements stand against an earlier one's, which its bound on elements
@@ -414,13 +417,9 @@ pub(crate) async fn observe(
     tab: &str,
     marks: bool,
     crops: &[String],
-    origins: Option<&[String]>,
+    lens: &Lens<'_>,
 ) -> Result<Observation, BrowserError> {
-    let lens = Lens {
-        origins,
-        ..Lens::default()
-    };
-    observing(browser, tab, marks, crops, &lens)
+    observing(browser, tab, marks, crops, lens)
         .await
         .map(|observed| observed.observation)
 }
@@ -431,7 +430,12 @@ pub(crate) async fn observe_through(
     tab: &str,
     lens: &Lens<'_>,
 ) -> Result<Observed, BrowserError> {
-    observing(browser, tab, false, &[], lens).await
+    let policy = browser.with_tab(tab, |tab| tab.policy().cloned()).flatten();
+    let lens = Lens {
+        policy: policy.as_deref(),
+        ..*lens
+    };
+    observing(browser, tab, false, &[], &lens).await
 }
 
 /// Runs the agent script's `observe` in document `locus`, last read as frame number `number`.
@@ -481,9 +485,11 @@ async fn read_frame(
         if scan.origin == NO_ORIGIN {
             scan.origin.clone_from(&holder.scan.origin);
         }
+        let blocked = |policy| policy::refusal(policy, &scan.url).is_some();
         let refused = lens
             .origins
-            .is_some_and(|origins| !allowed_origin(&scan.origin, origins));
+            .is_some_and(|origins| !allowed_origin(&scan.origin, origins))
+            || lens.policy.is_some_and(blocked);
         if scan.barred || refused {
             return Ok(Err(Unread::Barred {
                 origin: scan.origin,

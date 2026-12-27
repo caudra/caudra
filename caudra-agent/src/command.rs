@@ -3,12 +3,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use caudra_config::SkillPacks;
+use caudra_config::spaces::SpaceContext;
 use caudra_storage::hub_managed::{self, HUB_SCOPE};
 use caudra_storage::paths;
 use serde::Deserialize;
 use tracing::{debug, warn};
 
 use crate::library::LibraryRoots;
+use crate::permissions::{PermissionPolicyError, readable};
 
 /// Tier lists, highest priority first. The first directory that exists is the
 /// only one read, so a Caudra directory shuts out the compatibility ones.
@@ -112,12 +114,23 @@ impl CustomCommand {
         self.accepts_args
     }
 
-    /// Empty `args` leave no trailing space or blank line behind the placeholder.
-    pub fn render(&self, args: &str) -> String {
-        self.content
+    /// The prompt it stands for. Empty `args` leave no trailing space or blank
+    /// line behind the placeholder. One from a project folder is refused while
+    /// the agents of `space` that work in `cwd` may not read it.
+    pub fn render(
+        &self,
+        args: &str,
+        space: &SpaceContext,
+        cwd: &Path,
+    ) -> Result<String, PermissionPolicyError> {
+        if let (CommandScope::Project, CommandSource::Local(path)) = (&self.scope, &self.source) {
+            readable(space, cwd)(path)?;
+        }
+        Ok(self
+            .content
             .replace(ARGUMENTS_PLACEHOLDER, args)
             .trim_end()
-            .to_owned()
+            .to_owned())
     }
 }
 
@@ -374,7 +387,8 @@ mod tests {
         assert_eq!(names, [USER_COMMAND, HUB_COMMAND]);
         let hub_command = &commands[1];
         assert_eq!(hub_command.scope, CommandScope::Hub);
-        assert_eq!(hub_command.render(RENDER_ARGS), HUB_RENDERED);
+        let rendered = hub_command.render(RENDER_ARGS, &SpaceContext::detached(), cwd.path());
+        assert_eq!(rendered.unwrap(), HUB_RENDERED);
     }
 
     #[test]

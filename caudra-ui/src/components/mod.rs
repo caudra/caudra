@@ -70,6 +70,7 @@ pub(crate) mod providers_modal;
 pub(crate) mod question_form;
 pub(crate) mod queue_actions;
 pub mod queue_panel;
+mod read_list;
 pub(crate) mod request_wait;
 pub(crate) mod review;
 pub(crate) mod rewind_picker;
@@ -82,6 +83,7 @@ pub(crate) mod settings_modal;
 pub(crate) mod shell_modal;
 pub(crate) mod side_transcript;
 pub(crate) mod skills_modal;
+pub(crate) mod spaces_modal;
 pub(crate) mod split_layout;
 pub(crate) mod stash_picker;
 pub mod status_bar;
@@ -126,6 +128,7 @@ use caudra_agent::{
 };
 use caudra_config::{FeatureMode, InboundPolicy};
 use caudra_providers::copilot_auth::CopilotIdentity;
+pub(crate) use caudra_providers::format_integer;
 use caudra_providers::model_registry::Binding;
 use caudra_providers::provider_accounts::Reroute;
 use caudra_providers::{
@@ -178,7 +181,6 @@ pub(crate) const SHADOW_MARKER: &str = "shadow · ";
 pub(crate) const PATH_MATCH_THREADS: Option<usize> = Some(4);
 /// Threads of a fuzzy matcher over a short list, such as the commands.
 pub(crate) const SHORT_LIST_MATCH_THREADS: Option<usize> = Some(1);
-const DIGIT_GROUP: usize = 3;
 /// Opens what Caudra itself tells the model, as against what a task reports.
 const REMINDER_OPEN: &str = "<system-reminder>";
 /// Columns a modal pans per key press. Roughly one column of a token table, so
@@ -794,19 +796,6 @@ pub(crate) fn apportion(weights: &[u64], cells: usize) -> Vec<usize> {
         result[index] = result[index].saturating_add(1);
     }
     result
-}
-
-pub(crate) fn format_integer(value: u64) -> String {
-    let digits = value.to_string();
-    let separators = digits.len().saturating_sub(1) / DIGIT_GROUP;
-    let mut grouped = String::with_capacity(digits.len().saturating_add(separators));
-    for (index, digit) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index).is_multiple_of(DIGIT_GROUP) {
-            grouped.push(',');
-        }
-        grouped.push(digit);
-    }
-    grouped
 }
 
 pub(crate) fn format_usize(value: usize) -> String {

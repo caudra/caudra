@@ -14,9 +14,10 @@ use axum::body::{Body, to_bytes};
 use axum::extract::Request;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use caudra_agent::StoredSession;
 use caudra_agent::tools::native::computer::wire::{
-    AGENT_PATH, AgentCall, AgentReply, AgentRequest, ExecReply, PROTOCOL_VERSION, PointerButton,
-    ScreenshotReply, TransferMode,
+    AGENT_PATH, AgentCall, AgentReply, AgentRequest, ExecReply, PointerButton, ScreenshotReply,
+    TransferMode,
 };
 use caudra_browser::codrive::RunEvent;
 use caudra_computer::backend::{Command, ImageInfo};
@@ -30,8 +31,9 @@ use caudra_link::NodeIdentity;
 use caudra_link::control::ProcessKind;
 use caudra_storage::StateDir;
 use caudra_storage::computers::{ComputerNode, ComputerRecord, ComputerStore};
-use caudra_storage::id::{ComputerId, NodeId, SessionId};
-use caudra_storage::sessions::PermissionMode;
+use caudra_storage::id::{ComputerId, NodeId, SessionId, SpaceId};
+use caudra_storage::sessions::{PermissionMode, SessionDatabase};
+use caudra_storage::spaces::{Access, GENERAL, ItemKind};
 use futures_util::StreamExt;
 use http::{Method, StatusCode};
 use serde_json::{Value, json};
@@ -40,12 +42,16 @@ use tokio::sync::Notify;
 use tokio::time;
 use tokio_tungstenite::tungstenite::Message;
 
+use super::hub_provider_accounts::managed;
+use super::spaces::{NEVER_APPLIED, database, knows_no_spaces};
 use super::{
-    ID_FIELD, LinkStore, Linked, NEVER_ECHOED, POLL, StatusStream, TICKET_FIELD, TestNode, WAIT,
-    echoes, eventually, link_hub,
+    ID_FIELD, LinkStore, Linked, MODEL, NEVER_ECHOED, POLL, StatusStream, TICKET_FIELD, TestNode,
+    WAIT, echoes, eventually, link_hub,
 };
 use crate::acp_socket::{NODE_FIELD, TICKET_PROTOCOL_PREFIX};
+use crate::auth::UNKNOWN_SPACE;
 use crate::computer_reach::{LINKED_UNREACHABLE, forwarded};
+use crate::computers::space_tests::from_space;
 use crate::computers::transfers::settle::ATTENTION;
 use crate::computers::transfers::{HUB_ONLY, PATH as TRANSFERS, PLAN, REFUSED_SETTLE, SETTLEMENT};
 use crate::computers::{
@@ -79,6 +85,8 @@ const IMAGE_USER: &str = "ubuntu";
 const GUEST_HOME: &str = "/home/ubuntu";
 const VNC_PORT: &str = "5901";
 const SESSION: &str = "ses_01h455vb4pex5vsknk084sn02q";
+const SPACE: &str = "Release";
+const OWNER: &str = "test";
 const RUN: &str = "crn_save-notes";
 const OTHER_RUN: &str = "crn_other";
 const GOAL: &str = "save the notes";
@@ -98,6 +106,8 @@ const DESKTOP_STREAM_PROTOCOL: u64 = 6;
 const TERMINAL_ID_PLACEHOLDER: &str = "{id}";
 const NEVER_HELLO: &str = "the desktop never said hello";
 const NEVER_ACKED: &str = "the hub did not acknowledge the removed computer";
+const NEVER_PLACED: &str = "the hub never heard which space the computer is in";
+const NEVER_SETTLED: &str = "the source never settled";
 pub(in crate::link) const ARCHIVE: [u8; 32] = [7; 32];
 pub(in crate::link) const REPLACEMENT: [u8; 32] = [9; 32];
 const MORE_CPUS: u32 = 16;
@@ -177,19 +187,22 @@ fn removed_computer(
     let computer = ComputerId::generate();
     let now = now_ms();
     store
-        .insert(&ComputerRecord {
-            id: computer,
-            name: NAME.into(),
-            backend: "fake".into(),
-            image_ref: IMAGE.into(),
-            image_digest: None,
-            project: None,
-            created_by: "user".into(),
-            created_ms: now,
-            used_ms: now,
-            desktop_port: None,
-            settings: "{}".into(),
-        })
+        .insert(
+            &ComputerRecord {
+                id: computer,
+                name: NAME.into(),
+                backend: "fake".into(),
+                image_ref: IMAGE.into(),
+                image_digest: None,
+                project: None,
+                created_by: "user".into(),
+                created_ms: now,
+                used_ms: now,
+                desktop_port: None,
+                settings: "{}".into(),
+            },
+            GENERAL,
+        )
         .unwrap();
     let lifecycle = store.lifecycle(computer).unwrap().unwrap();
     let binding = ComputerBinding {
@@ -317,17 +330,8 @@ fn created_as(linked: &Linked, name: &str) -> Value {
 
 fn call(request: AgentRequest) -> AgentCall {
     AgentCall {
-        version: PROTOCOL_VERSION,
         session: Some(SESSION.to_owned()),
-        user: false,
-        computer: None,
-        boot: None,
-        review: None,
-        control: None,
-        lease: None,
-        node: None,
-        apps: None,
-        request,
+        ..from_space(GENERAL, request)
     }
 }
 
@@ -349,6 +353,148 @@ fn agent(linked: &Linked, via: Via, request: AgentRequest) -> Result<Value, Stri
         )),
     };
     reply.into()
+}
+
+/// What the node answers `request` of the user at the hub's command line.
+fn user(linked: &Linked, request: AgentRequest) -> Result<Value, String> {
+    let secret = linked.rig.hub.server.secret().expose();
+    let call = AgentCall {
+        user: true,
+        session: None,
+        ..call(request)
+    };
+    replied(&posted_as(linked, secret, &call)).into()
+}
+
+fn node_state(linked: &Linked) -> StateDir {
+    StateDir::from_path(linked.node.root().to_owned())
+}
+
+/// A new space on the linked machine, next to General.
+fn space(linked: &Linked) -> SpaceId {
+    space_in(&node_state(linked))
+}
+
+/// A new space on the hub, next to General.
+fn hub_space(linked: &Linked) -> SpaceId {
+    space_in(&linked.rig.hub.state_dir)
+}
+
+fn space_in(state: &StateDir) -> SpaceId {
+    let database = SessionDatabase::open_state(state).unwrap();
+    database.spaces().made(SPACE)
+}
+
+/// A machine with computers that has the spaces of its hub, and one of them.
+fn following() -> (Linked, SpaceId) {
+    let (node, _) = computing_node();
+    let linked = managed(node.with_store());
+    let space = hub_space(&linked);
+    let machine = database(linked.node.root());
+    eventually(NEVER_APPLIED, || {
+        machine.spaces().tree().unwrap().get(space).is_some()
+    });
+    (linked, space)
+}
+
+/// The ID of a session of the hub stored under `space`.
+fn stored(linked: &Linked, space: SpaceId) -> String {
+    let mut session = StoredSession::new(MODEL, env!("CARGO_MANIFEST_DIR"));
+    session.set_space(Some(space));
+    session.save(&linked.rig.hub.state_dir).unwrap();
+    session.id.to_string()
+}
+
+/// What the hub says of `computer`: its space, and what the spaces it is shared with may do.
+fn held(hub: &SessionDatabase, computer: &str) -> (SpaceId, Vec<(SpaceId, Access)>) {
+    let tree = hub.spaces().tree().unwrap();
+    (
+        tree.home(ItemKind::Computer, computer),
+        tree.shares(ItemKind::Computer, computer).collect(),
+    )
+}
+
+/// Creates computer [`NAME`] on the machine and gives it to `space` on the hub, which shares it
+/// with General.
+fn lent(linked: &Linked, hub: &SessionDatabase, space: SpaceId) -> Value {
+    let made = created(linked);
+    let id = made[ID_FIELD].as_str().unwrap();
+    let spaces = hub.spaces();
+    spaces
+        .set_home(ItemKind::Computer, id, space, OWNER)
+        .unwrap();
+    spaces
+        .share(ItemKind::Computer, id, GENERAL, Some(Access::Use), OWNER)
+        .unwrap();
+    made
+}
+
+/// The machine counts the call in the space of the hub's agent, once it has that space as well. A
+/// session of its own with the same ID, as a copied state directory brings along, says nothing
+/// about that agent.
+#[test]
+fn linked_call_keeps_space() {
+    let (linked, _service) = computing();
+    let state = node_state(&linked);
+    let space = space(&linked);
+    let mut same_id = StoredSession::new(MODEL, env!("CARGO_MANIFEST_DIR"));
+    same_id.id = SESSION.parse().unwrap();
+    same_id.set_space(Some(GENERAL));
+    same_id.save(&state).unwrap();
+
+    assert_eq!(
+        create_in(&linked, SpaceId::generate()),
+        Err(UNKNOWN_SPACE.to_owned())
+    );
+    let made = create_in(&linked, space).unwrap();
+    let store = ComputerStore::open(&state).unwrap();
+    assert_eq!(store.space(id_of(&made)).unwrap(), space);
+}
+
+/// The hub gives a space every computer the user names, also one of a machine that does not apply
+/// the spaces of the hub. No agent of the hub reaches that machine's computers then, only the user.
+#[test_case(false; "that_nobody_manages")]
+#[test_case(true; "with_spaces_of_its_own")]
+fn an_agent_of_general_finds_no_computer_of_a_space_on_a_machine(own_spaces: bool) {
+    let (node, _) = computing_node();
+    let linked = if own_spaces {
+        space_in(&StateDir::from_path(node.root().to_owned()));
+        managed(node.with_store())
+    } else {
+        Linked::start_with(node)
+    };
+    let made = created(&linked);
+    let id = made[ID_FIELD].as_str().unwrap();
+    database(linked.rig.hub.state_dir.persistent_path())
+        .spaces()
+        .set_home(ItemKind::Computer, id, hub_space(&linked), OWNER)
+        .unwrap();
+    let get = || AgentRequest::Get {
+        name: NAME.to_owned(),
+    };
+
+    let found = [Via::Session, Via::CommandLine].map(|via| agent(&linked, via, get()));
+    let by_user = user(&linked, get()).unwrap();
+
+    let node = linked.rig.node(&linked.id).unwrap();
+    let blocked = node["spaces"]["blocked"].as_str().unwrap();
+    assert_eq!(found, [Err(blocked.to_owned()), Err(blocked.to_owned())]);
+    assert_eq!(by_user[ID_FIELD], id);
+}
+
+/// Creates computer [`NAME`] on the machine for an agent of the hub that works in `space`.
+fn create_in(linked: &Linked, space: SpaceId) -> Result<Value, String> {
+    let call = AgentCall {
+        session: Some(SESSION.to_owned()),
+        ..from_space(space, create())
+    };
+    let hub = &linked.rig.hub;
+    hub.block_on(forwarded(&hub.server.state().nodes, &linked.id, call))
+        .into()
+}
+
+fn id_of(computer: &Value) -> ComputerId {
+    serde_json::from_value(computer[ID_FIELD].clone()).unwrap()
 }
 
 /// What the node answers `request` posted through the hub with its secret by a process that
@@ -603,6 +749,154 @@ fn transfer_running_computer(mode: &str, status: &str) {
             assert_eq!(listed(&linked)[0][STATE_FIELD], RUNNING);
         }
     }
+}
+
+/// What the user changes before the source is gone stands, although the transfer repeats its end.
+#[test]
+fn a_moved_computer_keeps_home_and_shares() {
+    let (linked, space) = following();
+    let hub = database(linked.rig.hub.state_dir.persistent_path());
+    let made = lent(&linked, &hub, space);
+    let transfers = &linked.rig.hub.server.state().transfers;
+    transfers.refuse_settle.store(true, Ordering::Relaxed);
+    let path = start_transfer(&linked, transfer_body(&linked, &made, "move"));
+    assert_eq!(transfer_result(&linked, &path)["status"], "failed");
+    let target = targets(&linked);
+    let copy = target[0][ID_FIELD].as_str().unwrap();
+    assert_eq!(held(&hub, copy), (space, vec![(GENERAL, Access::Use)]));
+
+    hub.spaces()
+        .share(ItemKind::Computer, copy, GENERAL, None, OWNER)
+        .unwrap();
+    transfers.refuse_settle.store(false, Ordering::Relaxed);
+    transfers.retry_settlements();
+
+    eventually(NEVER_SETTLED, || listed(&linked) == json!([]));
+    assert_eq!(held(&hub, copy), (space, Vec::new()));
+}
+
+#[test]
+fn a_copy_gets_the_home_alone() {
+    let (linked, space) = following();
+    let hub = database(linked.rig.hub.state_dir.persistent_path());
+    let made = lent(&linked, &hub, space);
+
+    let body = transfer_body(&linked, &made, "copy");
+    let copy = transfer_result(&linked, &start_transfer(&linked, body));
+
+    assert_eq!(copy["status"], "copied", "{copy}");
+    let copy = copy[ID_FIELD].as_str().unwrap();
+    assert_eq!(held(&hub, copy), (space, Vec::new()));
+}
+
+fn transfer_plan(names: Vec<String>, to: &str) -> AgentRequest {
+    AgentRequest::TransferPlan {
+        names,
+        to: to.to_owned(),
+        mode: TransferMode::Move,
+        template_mode: None,
+    }
+}
+
+#[test]
+fn a_new_remote_computer_is_never_in_general() {
+    let (linked, space) = following();
+    let hub = database(linked.rig.hub.state_dir.persistent_path());
+    let [outsider, insider] = [GENERAL, space].map(|space| stored(&linked, space));
+    let plan = |session: &str| {
+        let names = vec![format!("{}:{NAME}", linked.id)];
+        hub_call(&linked, Some(session), transfer_plan(names, SELF_NODE))
+    };
+    let made = create_in(&linked, space).unwrap();
+    let made = made[ID_FIELD].as_str().unwrap();
+
+    eventually(NEVER_PLACED, || {
+        assert!(plan(&outsider).is_err());
+        held(&hub, made).0 == space
+    });
+
+    assert!(plan(&outsider).is_err());
+    plan(&insider).unwrap();
+}
+
+/// Once its source is gone, only the copy tells which space the computer is in.
+#[test]
+fn an_agent_of_a_space_hears_how_the_move_of_its_computer_ended() {
+    let (linked, space) = following();
+    let session = stored(&linked, space);
+    let asked = |request| hub_call(&linked, Some(&session), request).unwrap();
+    asked(create());
+    let names = vec![NAME.to_owned()];
+    let plan = asked(transfer_plan(names.clone(), &linked.id));
+
+    let ended = asked(AgentRequest::Transfer {
+        names,
+        to: linked.id.clone(),
+        mode: TransferMode::Move,
+        template_mode: None,
+        plan,
+        names_map: BTreeMap::new(),
+        wait_sec: None,
+    });
+
+    let result = &ended["items"][0]["result"];
+    assert_eq!(result["status"], "moved", "{ended}");
+    let machine = ComputerStore::open(&node_state(&linked)).unwrap();
+    assert_eq!(machine.space(id_of(result)).unwrap(), space);
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Unfit {
+    Source,
+    Target,
+    /// The hub has no spaces, and the machine keeps the computer in one of its own.
+    OwnSpace,
+}
+
+#[test_case(Unfit::Source; "as_the_source")]
+#[test_case(Unfit::Target; "as_the_target")]
+#[test_case(Unfit::OwnSpace; "with_a_space_only_it_knows")]
+fn a_machine_that_cannot_enforce_is_skipped(unfit: Unfit) {
+    let (node, _) = computing_node();
+    let linked = Linked::start_with(node.saying(knows_no_spaces));
+    let label = linked.rig.node(&linked.id).unwrap()["label"].clone();
+    let label = label.as_str().unwrap();
+    let there = unfit != Unfit::Target;
+    let made = match there {
+        true => created(&linked),
+        false => hub_call(&linked, None, create()).unwrap(),
+    };
+    let reason = match unfit {
+        Unfit::Source | Unfit::Target => {
+            hub_space(&linked);
+            format!(
+                "Update Caudra on {label} so that agents can work there. Its version does not know spaces and limits."
+            )
+        }
+        Unfit::OwnSpace => {
+            let id = made[ID_FIELD].as_str().unwrap();
+            database(linked.node.root())
+                .spaces()
+                .set_home(ItemKind::Computer, id, space(&linked), OWNER)
+                .unwrap();
+            format!(
+                "This computer belongs to a space that only {label} knows. Move it to General on {label} first."
+            )
+        }
+    };
+    let (from, to) = match there {
+        true => (linked.id.as_str(), SELF_NODE),
+        false => (SELF_NODE, linked.id.as_str()),
+    };
+    let mut body = json!({"items":[{"node":from, "id":made[ID_FIELD]}], "to":to, "mode":"move"});
+
+    let reply = linked.rig.send(Method::POST, PLAN, Some(body.clone()));
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    body["plan"] = json_of(&reply);
+    assert_eq!(body["plan"]["skipped"][0][REASON_FIELD], reason);
+
+    let result = transfer_result(&linked, &start_transfer(&linked, body));
+    assert_eq!(result, json!({"status":"skipped", "reason":reason}));
 }
 
 #[test]
@@ -1189,19 +1483,7 @@ fn a_linked_node_keeps_drafts_private_and_refuses_a_stale_seal() {
 #[test]
 fn a_linked_user_can_keep_a_disposable_but_a_session_cannot_change_its_firewall() {
     let (linked, _service) = computing();
-    let user = |request| -> Result<Value, String> {
-        let call = AgentCall {
-            user: true,
-            session: None,
-            ..call(request)
-        };
-        replied(&posted_as(
-            &linked,
-            linked.rig.hub.server.secret().expose(),
-            &call,
-        ))
-        .into()
-    };
+    let user = |request| user(&linked, request);
     let images = user(AgentRequest::Images).unwrap();
     let base = images
         .as_array()

@@ -39,7 +39,8 @@ Each stream starts with server information and a snapshot of all open sessions.
 | After the snapshot | `nodes` | [Node details](#node-events) for every node that changed since server startup. Omitted if none changed. |
 | After the snapshot | [Node lists](#node-lists) | Current lists for the server and linked nodes |
 | After the lists | `devices` | A clock such as `{"clock": 4}`. Later events advance it on browser sign-in, sign-out, expiry, or mobile push registration or removal. An open [Devices](/docs/serve/sign-in/#devices) list refreshes on each change. |
-| Last | `inbox` | The [inbox](/docs/messaging/web/#the-inbox) version, such as `{"version": 2}`, sent only when the server routes mail. Later events advance it when the inbox may have changed, and the page reads what it shows of the inbox again. |
+| After the devices | `inbox` | The [inbox](/docs/messaging/web/#the-inbox) version, such as `{"version": 2}`, sent only when the server routes mail. Later events advance it when the inbox may have changed, and the page reads what it shows of the inbox again. |
+| Last | `spaces` | The revision of the [spaces](/docs/spaces/), such as `{"revision": 12}`, sent only once you use spaces. Later events advance it when a space, its limits or what it holds changes, and the page reads the spaces again. |
 
 ## Node events
 
@@ -53,6 +54,7 @@ A `node` event updates `GET /api/nodes` results without polling whenever a node 
 | `instances` | Process metadata and policies per instance, as in `GET /api/nodes` |
 | `management` | `"managing"`, `"operational"`, or `"opted_out"` once the server holds the node |
 | `"incompatible": true` | The last link attempt used an incompatible link protocol version. |
+| `spaces` | How the node follows the hub's spaces, as in [`GET /api/nodes`](/docs/serve/node-api/#list-nodes). Omitted while spaces are not in use. |
 
 ## Node lists
 
@@ -60,7 +62,7 @@ After `snapshot` and on each change, list events identify the server as `"self"`
 
 | Event | Example | When it changes |
 | --- | --- | --- |
-| `projects` | `{"node": "self", "tree": […]}` | Project or worktree added or removed, or session opened outside existing projects. The tree matches `GET /api/n/self/projects`. Linked nodes include every process's projects with `instance` naming the source. |
+| `projects` | `{"node": "self", "tree": […]}` | Project or worktree added or removed, or session opened outside existing projects. The tree matches `GET /api/n/self/projects`. Linked nodes include every process's projects with `instance` naming the source. Once you have a second [space](/docs/spaces/), `spaces` on a project lists the ID of its own space, then those it is shared with. A folder that belongs to no project has none. |
 | `terminals` | `{"node": "self", "terminals": […]}` | Terminal starts, exits, or closes. Matches `GET /api/n/self/terminals`. |
 | `sessions` | `{"node": "self", "clock": 3}` | Creation, rename, pin, archive, deletion, or save ahead of another session. Opening, closing, changing holders, or going private also advances the clock. The page then lists the sessions again. |
 | `board` | `{"node": "self", "repository": "…", "clock": 7}` | The repository's [board](/docs/board/) changes. |
@@ -81,7 +83,7 @@ A sidebar row shows the first applicable status in this order, including for TUI
 | `Failed` | Nobody has viewed the failed last turn. |
 | `Done` | A turn finished while you viewed another session and you have not reopened it. This browser remembers across reloads. `Mark all as read` under `Done` clears the status. |
 
-Only `Needs you` rows name the status at the end. `Stopping` appears there after the server closes a session until it stops. Switching sessions keeps their streams attached.
+Only `Action required` rows name the status at the end. `Stopping` appears there after the server closes a session until it stops. Switching sessions keeps their streams attached.
 
 ### Open a subagent or shell command
 
@@ -118,6 +120,7 @@ After `snapshot`, each changed session gets a `status` event such as `{"session"
 | `holder` | `"terminal"` for a TUI, `"server"` otherwise, or `null` when closed everywhere. `"stopping": true` marks a server-closed session still stopping. |
 | `held_by` | For a [linked process](/docs/serve/nodes/), `{"node": "…", "instance": "…", "kind": "tui", "pid": …, "tenure": …}`. `kind` is `"tui"`, `"headless"`, or `"server"`. `tenure` increases on takeover by another process behind the same instance, such as another TUI of a `caudra node`. |
 | `"offline": true` | The process disconnected. Sessions stay listed because they can still run there. |
+| `space` | ID of the session's [space](/docs/spaces/). Absent for `General` and until you use spaces. `null` if no space is decided yet, or if the server does not know the space the node named. |
 | `subagents` | Each has `{"id": "…", "name": "…", "started_at_ms": …}` plus `"background"` when the holder reports whether it runs in the background. |
 | `stall` | Why a model provider does not answer, such as `{"provider": "OpenAI", "cause": "spent", "until_ms": …, "subagent": {"id": "…", "name": "…"}, "more": 0}`. `cause` is `"spent"` or `"failing"`. `until_ms` is when the quota resets, if the provider said so. `subagent` is absent when the main agent waits, and `more` counts the other subagents that wait. Omitted when nothing stalls and for TUI sessions. |
 | `shells` | Running command count including background commands. Omitted when unreported, for example by an older process. |

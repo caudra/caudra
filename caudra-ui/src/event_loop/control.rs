@@ -27,6 +27,7 @@ use caudra_agent::session::restore_guard::SiblingHold;
 use caudra_agent::session::transition::Swap;
 use caudra_agent::tools::native::plan::PlanTarget;
 use caudra_agent::{AgentInput, PromptAdmission, QueueItemId, SettingsChange};
+use caudra_config::limits::LimitPart;
 use caudra_providers::provider::from_model;
 use caudra_providers::{HistoryItem, Model, ThinkingConfig};
 use caudra_storage::id::SessionId;
@@ -722,7 +723,7 @@ impl SessionRuntime {
                 let change = (|| {
                     let route = model
                         .map(|spec| {
-                            ctx.resolve_model(&spec)
+                            ctx.resolve_model(&spec, &self.app.model_policy)
                                 .map(|(model, provider)| (provider, model))
                         })
                         .transpose()?;
@@ -870,7 +871,7 @@ impl SessionRuntime {
         select: fn(&mut App, &Model),
         ctx: &SpawnCtx,
     ) -> Result<(), String> {
-        let (new_model, provider) = ctx.resolve_model(spec)?;
+        let (new_model, provider) = ctx.resolve_model(spec, &self.app.model_policy)?;
         let replaced = self.handles.model_slot.load().model.spec();
         let app = &mut self.app;
         let thinking = app.state.thinking.clone();
@@ -1387,7 +1388,7 @@ impl SessionRuntime {
 
     fn loaded_model(&self, loaded: &LoadedSession, ctx: &SpawnCtx) -> Option<Arc<ModelSlot>> {
         if loaded.model_spec != self.handles.model_slot.load().model.spec()
-            && ctx.model_policy.allows(&loaded.model_spec)
+            && self.app.model_policy.allows(&loaded.model_spec)
             && let Ok(mut model) = Model::from_spec(&loaded.model_spec)
             && let Ok(provider) = from_model(&mut model, ctx.timeouts)
         {
@@ -1450,7 +1451,8 @@ impl SessionRuntime {
     }
 
     /// Whether switching to the profile `name` changes anything, refused
-    /// while the profile is fixed or the session busy.
+    /// while the profile is fixed, blocked in the space of a session of this
+    /// process, or the session busy.
     pub(super) fn profile_switch_needed(
         &self,
         name: &str,
@@ -1461,6 +1463,12 @@ impl SessionRuntime {
         }
         if ctx.prompt_profile_override.is_some() {
             return Err(ControlError::Failed(PROFILE_FIXED.into()));
+        }
+        if self.remote.is_none() {
+            self.app
+                .permissions
+                .check_space(LimitPart::Profile, name)
+                .map_err(|refusal| ControlError::Failed(refusal.to_string()))?;
         }
         if !self.quiescent() {
             return Err(ControlError::Failed(PROFILE_BUSY.into()));
@@ -1486,17 +1494,16 @@ impl SessionRuntime {
                 if !self.profile_switch_needed(&name, ctx)? {
                     return Ok(self.unchanged());
                 }
+                let on_host = Transition::Profile {
+                    name: name.clone(),
+                    profile: profile.clone(),
+                };
+                let opened = self.handles.ask_host(on_host, &self.app)?;
                 self.app.state.system_prompt_profile_name.clone_from(&name);
                 self.app.state.system_prompt_profile.clone_from(&profile);
                 self.app.invalidate_permission_authority();
                 self.app.checkpoint_now();
-                let receipt = self.take_transition(
-                    Swap::Profile(profile.clone()),
-                    Transition::Profile {
-                        name: name.clone(),
-                        profile,
-                    },
-                )?;
+                let receipt = self.take_transition(opened, Swap::Profile(profile))?;
                 self.app.flash(format!("System prompt: {name}"));
                 Ok(receipt)
             }
@@ -1553,22 +1560,12 @@ impl SessionRuntime {
                     cwd: cwd.clone(),
                     permissions: permissions.clone(),
                 }));
+                let opened = self.handles.ask_host(on_host, &self.app)?;
                 self.app.install_working_directory(&cwd, permissions);
                 self.app.checkpoint_now();
-                let mcp = ctx.mcp_for(&cwd);
-                self.handles.mcp_handle.clone_from(&mcp.handle);
-                self.handles.mcp_config_errors = mcp.errors();
-                self.app.adopt_mcp_reader(self.handles.mcp_reader());
-                self.app.set_mcp_config_errors(mcp.errors());
-                let receipt = self.take_transition(
-                    Swap::Local {
-                        cwd,
-                        mcp: Some(mcp.handle.clone()),
-                    },
-                    on_host,
-                );
-                self.mcp = mcp;
-                receipt
+                let _until_moved = self.take_servers(ctx.mcp_for(&cwd, &self.space()));
+                let mcp = Some(self.mcp.handle.clone());
+                self.take_transition(opened, Swap::Local { cwd, mcp })
             }
         }
     }
@@ -1652,14 +1649,20 @@ impl SessionRuntime {
         Ok(None)
     }
 
-    /// Moves the session at a new boundary: it takes `swap` up in process, and a copy's host
-    /// takes `on_host` up as it resolves it.
+    /// Follows the boundary the session's host `opened`, or else has the session take `swap` up
+    /// at a new one.
     fn take_transition(
         &mut self,
+        opened: Option<TransitionReceipt>,
         swap: Swap,
-        on_host: Transition,
     ) -> Result<TransitionReceipt, ControlError> {
-        self.open_transition(|handles, app| handles.transition_or_ask_host(swap, on_host, app))
+        self.open_transition(|handles, app| match opened {
+            Some(receipt) => {
+                handles.follow_boundary(&receipt, app);
+                Ok(receipt)
+            }
+            None => handles.transition(swap, app),
+        })
     }
 
     /// Opens a transition's boundary through `open`, at which the session
@@ -1788,7 +1791,7 @@ mod tests {
         SubagentInfo, steering_queue,
     };
     use caudra_config::mcp::DEFAULT_TIMEOUT_MS;
-    use caudra_config::{ModelPolicy, PermissionsConfig};
+    use caudra_config::{ModelPolicy, ModelRefusal, PermissionsConfig};
     use caudra_hooks::request::{HookRequest, SessionSignal};
     use caudra_providers::provider::{BoxFuture, Provider};
     use caudra_providers::{
@@ -1847,9 +1850,9 @@ mod tests {
     use crate::event_loop::restore_hold::RestoreHoldRequest;
     use crate::event_loop::root_mcp::RootMcp;
     use crate::event_loop::tests::{
-        drive_while, holds_a_key, idle_runtime_configured, idle_runtime_tripwired,
-        idle_runtime_with_context, quiet_event_loop, stored_runtime_prepared, tripwire_writer,
-        undrawn_terminal,
+        ANTHROPIC_KEY_ENV, drive_while, holds_a_key, idle_runtime_configured,
+        idle_runtime_tripwired, idle_runtime_with_context, quiet_event_loop,
+        stored_runtime_prepared, tripwire_writer, undrawn_terminal,
     };
     use crate::event_loop::{
         CWD_BUSY_ERR, EventLoop, GeneratedTitle, Handoff, Landing, PendingRelocation,
@@ -1979,7 +1982,6 @@ mod tests {
     const MODEL_CONTROL_CHILD: &str = "CAUDRA_TEST_UNFOCUSED_MODEL_CONTROL";
     const MODEL_CONTROL_TEST: &str = "event_loop::control::tests::a_controller_changes_the_unfocused_session_not_the_native_composer";
     const LOCAL_MODEL_HOST: &str = "http://127.0.0.1:1";
-    const ANTHROPIC_KEY_ENV: &str = "ANTHROPIC_API_KEY";
     const PICK_TEST: &str = "event_loop::control::tests::a_pick_never_waits_on_the_state_database";
     const REOPEN_TEST: &str =
         "event_loop::control::tests::a_runtime_tab_reopens_on_a_pick_no_run_took";
@@ -2283,8 +2285,9 @@ mod tests {
 
     #[test]
     fn model_control_refusal_leaves_selection_and_shared_slot_unchanged() {
-        let (mut runtime, mut ctx) = idle_runtime_with_context();
-        ctx.model_policy = Arc::new(ModelPolicy::new(&[], &[CONTROLLED_MODEL.into()]).unwrap());
+        let (mut runtime, ctx) = idle_runtime_with_context();
+        runtime.app.model_policy =
+            Arc::new(ModelPolicy::new(&[], &[CONTROLLED_MODEL.into()]).unwrap());
         let before = runtime.app.model_state();
         let slot = ctx.model_slot.load_full();
         let error = runtime
@@ -2299,10 +2302,8 @@ mod tests {
             .unwrap();
         assert!(matches!(
             error,
-            ControlError::Failed(reason) if reason == format!(
-                "{}: {CONTROLLED_MODEL}",
-                crate::event_loop::MODEL_POLICY_ERR
-            )
+            ControlError::Failed(reason)
+                if reason == ModelRefusal::Settings(CONTROLLED_MODEL.into()).to_string()
         ));
         assert_eq!(runtime.app.model_state(), before);
         assert!(Arc::ptr_eq(&ctx.model_slot.load_full(), &slot));
@@ -5095,7 +5096,7 @@ mod tests {
         let destination = destination.path().canonicalize().unwrap();
         let previous = Arc::downgrade(&runtime.mcp);
         if process_moves {
-            ctx.mcp = ctx.mcp_for(&destination);
+            ctx.mcp = ctx.mcp_for(&destination, &runtime.mcp.space);
         }
 
         runtime
@@ -5111,7 +5112,9 @@ mod tests {
             )
             .unwrap();
 
-        let servers = ctx.root_mcps.acquire(&destination, |_| unreachable!());
+        let servers =
+            ctx.root_mcps
+                .acquire(&destination, &runtime.mcp.space, |_, _| unreachable!());
         assert!(Arc::ptr_eq(&runtime.mcp, &servers));
         assert_eq!(Arc::ptr_eq(&ctx.mcp, &servers), process_moves);
         assert_eq!(previous.upgrade().is_none(), process_moves);
@@ -5128,17 +5131,20 @@ mod tests {
             timeout: DEFAULT_TIMEOUT_MS,
             transport: RawTransport::Stdio(RawStdioFields {
                 command: Vec::new(),
-                environment: HashMap::new(),
+                ..RawStdioFields::default()
             }),
         };
-        let mcp = start_with_config(McpConfig {
+        let config = McpConfig {
             mcp: HashMap::from([(MCP_SERVER.to_owned(), disabled)]),
             ..McpConfig::default()
-        })
-        .unwrap();
-        let _servers = ctx.root_mcps.acquire(&destination, |root| {
-            RootMcp::new(Some(mcp.clone()), McpConfigErrors::new(root.to_path_buf()))
-        });
+        };
+        let mcp = start_with_config(config, &runtime.mcp.space).unwrap();
+        let _servers = ctx
+            .root_mcps
+            .acquire(&destination, &runtime.mcp.space, |root, space| {
+                let errors = McpConfigErrors::new(root.to_path_buf());
+                RootMcp::new(Some(mcp.clone()), errors, space)
+            });
 
         runtime
             .control(

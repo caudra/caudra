@@ -13,7 +13,9 @@ use thiserror::Error;
 
 use super::chart::{ChartError, Charts, DrawOptions, draw_with};
 use super::check::{Checked, ModelInput, check, file_name, split_rules};
-use super::from_chart::{ChartFile, chart_to_spec, compare_charts, drawn_back, module_name};
+use super::from_chart::{
+    ChartFile, chart_to_spec, check_module, compare_charts, drawn_back, module_name,
+};
 use super::mapping::{Mapping, scaffold};
 use super::publish::{CHECKS, Inputs, Named, WorkFolder, refuse_foreign};
 use super::second::{Role, SecondModel, listed_breaks};
@@ -513,7 +515,8 @@ pub fn writes(argv: &[String]) -> bool {
 /// The files a run of `argv` reads and the folders it writes in. `SPEC.tla` reads the spec, its
 /// config, and its view, and writes in the output folder and the folder that holds it. The others
 /// write in the input's folder, where `from-chart` writes the spec and `from-spec` a new mapping,
-/// and in the output folder.
+/// in the output folder, and in the one of `--map`. `from-spec` also reads every file its options
+/// name, and the config beside its second model.
 pub fn touched(argv: &[String]) -> Vec<Touched> {
     let args = match parse(argv) {
         Ok(Parsed::Run(args)) => args,
@@ -546,8 +549,21 @@ pub fn touched(argv: &[String]) -> Vec<Touched> {
         .value(OUT)
         .map(str::to_owned)
         .or_else(|| name.map(|name| beside(input, &format!("{name}{OUT_SUFFIX}"))));
-    iter::once(Touched::Writes(folder))
-        .chain(out.map(Touched::Writes))
+    let second = args.value(FIXED).or(args.value(AGAINST));
+    let second_config = args
+        .value(FIXED_CONFIG)
+        .or(args.value(AGAINST_CONFIG))
+        .map(str::to_owned)
+        .or_else(|| second.map(cfg_of));
+    let map = args.value(MAP);
+    let writes = iter::once(folder).chain(map.map(folder_of)).chain(out);
+    [Some(input), args.value(CONFIG), map, second]
+        .into_iter()
+        .flatten()
+        .map(str::to_owned)
+        .chain(second_config)
+        .map(Touched::Reads)
+        .chain(writes.map(Touched::Writes))
         .collect()
 }
 
@@ -915,11 +931,10 @@ fn from_spec(host: &dyn Host, args: &Args, report: &mut Report) -> Result<i32, C
 fn from_chart(host: &dyn Host, args: &Args, report: &mut Report) -> Result<i32, CannotFinish> {
     let input = args.input();
     let name = match args.value(MODULE) {
-        Some(module) => module.to_owned(),
-        None => {
-            module_name(Path::new(input)).map_err(|error| CannotFinish::new(error.to_string()))?
-        }
-    };
+        Some(module) => check_module(module).map(|()| module.to_owned()),
+        None => module_name(Path::new(input)),
+    }
+    .map_err(|error| CannotFinish::new(error.to_string()))?;
     let chart_file = named(host, input);
     let spec = beside(input, &format!("{name}{SPEC_EXTENSION}"));
     let cfg = cfg_of(&spec);
@@ -1474,6 +1489,7 @@ mod tests {
     #[test_case(&[FROM_SPEC, SYNC_SPEC, FIXED, SYNC_SPEC], "needs its own file and module name, such as SyncFixed.tla"; "the fix needs its own module")]
     #[test_case(&[FROM_SPEC, SYNC_SPEC, EXPECT_BROKEN, "Nope"], "--expect-broken Nope: not a rule in Sync.cfg"; "an expected rule must exist")]
     #[test_case(&[FROM_SPEC, "Missing.tla"], "Missing.tla does not exist"; "the spec must exist")]
+    #[test_case(&[FROM_CHART, "sync.mmd", MODULE, "../Sync"], "../Sync is not a TLA+ module name"; "a module is no path")]
     #[test_case(&[FROM_SPEC, SYNC_SPEC, OUT], "--out needs a value"; "a flag needs its value")]
     #[test_case(&[FROM_SPEC, SYNC_SPEC, "--frobnicate"], "unknown argument --frobnicate"; "an unknown flag is refused")]
     fn a_bad_command_line_cannot_finish(words: &[&str], message: &str) {
@@ -1512,12 +1528,24 @@ mod tests {
         assert_eq!(writes(&argv(words)), expected);
     }
 
-    #[test_case(&[FROM_SPEC, "specs/Pay.tla"], &[Touched::Writes("specs".into()), Touched::Writes("specs/Pay-statechart".into())]; "from spec writes beside the spec")]
-    #[test_case(&[FROM_SPEC, "Pay.tla", OUT, "/tmp/out"], &[Touched::Writes(".".into()), Touched::Writes("/tmp/out".into())]; "out names the output folder")]
-    #[test_case(&[FROM_CHART, "charts/sync.mmd"], &[Touched::Writes("charts".into()), Touched::Writes("charts/Sync-statechart".into())]; "from chart names its module")]
-    #[test_case(&[COMPARE, "a.mmd", "b.mmd"], &[Touched::Reads("a.mmd".into()), Touched::Reads("b.mmd".into())]; "compare reads both charts")]
-    #[test_case(&["specs/Pay.tla", "--view", "pay.mjs"], &[Touched::Reads("specs/Pay.tla".into()), Touched::Reads("specs/Pay.cfg".into()), Touched::Reads("pay.mjs".into()), Touched::Writes("specs".into()), Touched::Writes("specs/Pay-chart".into())]; "a spec reads its config and view and writes beside itself")]
-    fn calls_name_what_they_touch(words: &[&str], expected: &[Touched]) {
-        assert_eq!(touched(&argv(words)), expected);
+    #[test_case(&[FROM_SPEC, "specs/Pay.tla"], &["specs/Pay.tla"], &["specs", "specs/Pay-statechart"]; "from spec writes beside the spec")]
+    #[test_case(&[FROM_SPEC, "Pay.tla", OUT, "/tmp/out"], &["Pay.tla"], &[".", "/tmp/out"]; "out names the output folder")]
+    #[test_case(&[FROM_SPEC, "Pay.tla", CONFIG, "a/Pay.cfg", MAP, "b/pay.mjs"], &["Pay.tla", "a/Pay.cfg", "b/pay.mjs"], &[".", "b", "Pay-statechart"]; "from spec writes a new mapping where it is named")]
+    #[test_case(&[FROM_SPEC, "Pay.tla", FIXED, "a/Fix.tla"], &["Pay.tla", "a/Fix.tla", "a/Fix.cfg"], &[".", "Pay-statechart"]; "from spec reads the fix and the config beside it")]
+    #[test_case(&[FROM_SPEC, "Pay.tla", FIXED, "a/Fix.tla", FIXED_CONFIG, "b/Fix.cfg"], &["Pay.tla", "a/Fix.tla", "b/Fix.cfg"], &[".", "Pay-statechart"]; "from spec reads the config of the fix")]
+    #[test_case(&[FROM_SPEC, "Pay.tla", AGAINST, "a/Agreed.tla"], &["Pay.tla", "a/Agreed.tla", "a/Agreed.cfg"], &[".", "Pay-statechart"]; "from spec reads what it compares with")]
+    #[test_case(&[FROM_SPEC, "Pay.tla", AGAINST, "a/Agreed.tla", AGAINST_CONFIG, "b/Agreed.cfg"], &["Pay.tla", "a/Agreed.tla", "b/Agreed.cfg"], &[".", "Pay-statechart"]; "from spec reads the config of that")]
+    #[test_case(&[FROM_CHART, "charts/sync.mmd"], &["charts/sync.mmd"], &["charts", "charts/Sync-statechart"]; "from chart names its module")]
+    #[test_case(&[COMPARE, "a.mmd", "b.mmd"], &["a.mmd", "b.mmd"], &[]; "compare reads both charts")]
+    #[test_case(&["specs/Pay.tla", "--view", "pay.mjs"], &["specs/Pay.tla", "specs/Pay.cfg", "pay.mjs"], &["specs", "specs/Pay-chart"]; "a spec reads its config and view and writes beside itself")]
+    fn calls_name_what_they_touch(words: &[&str], reads: &[&str], writes: &[&str]) {
+        let reads = reads.iter().map(|file| Touched::Reads((*file).into()));
+        let writes = writes
+            .iter()
+            .map(|folder| Touched::Writes((*folder).into()));
+        assert_eq!(
+            touched(&argv(words)),
+            reads.chain(writes).collect::<Vec<_>>()
+        );
     }
 }

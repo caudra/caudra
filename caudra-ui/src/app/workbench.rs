@@ -14,7 +14,10 @@ use caudra_agent::ToolDoneEvent;
 use caudra_agent::permissions::VerifiedLocalSourceLocator;
 use caudra_agent::scratch;
 use caudra_agent::tools::native::plan::{PlanTarget, PlanWriteResult};
+use caudra_config::spaces::SpaceView;
+use caudra_storage::id::SpaceId;
 use caudra_storage::projects::project_document_dirs;
+use caudra_storage::spaces::GENERAL;
 use caudra_workbench::{DocumentKey, HostMount, TabLabel};
 
 use super::tasks::MAIN_TASK_ID;
@@ -36,12 +39,13 @@ const PLANS_MOUNT: &str = "Plans";
 const MEMORIES_MOUNT: &str = "Memories";
 const SCRATCH_MOUNT: &str = "Scratch";
 /// What the workbench's Caudra section was last worked out for: the session
-/// files its plans and the directory keys its notes. Scratch is the temp
-/// directory set at startup, which neither moves.
+/// files its plans, the directory keys its notes and the space its scratch
+/// directory.
 #[derive(PartialEq, Eq)]
 pub(super) struct MountScope {
     session: String,
     cwd: String,
+    space: SpaceId,
 }
 
 impl App {
@@ -145,11 +149,17 @@ impl App {
         let scope = MountScope {
             session: self.state.session.id.to_string(),
             cwd: self.state.session.cwd.clone(),
+            space: self
+                .space
+                .get()
+                .map(SpaceView::space)
+                .or(self.state.session.space())
+                .unwrap_or(GENERAL),
         };
         if self.workbench_mounts.as_ref() == Some(&scope) {
             return false;
         }
-        let mounts = self.caudra_mounts();
+        let mounts = self.caudra_mounts(scope.space);
         self.workbench.set_caudra_mounts(mounts);
         self.workbench_mounts = Some(scope);
         true
@@ -157,13 +167,13 @@ impl App {
 
     /// The config directory, then the session's plans and notes as plain
     /// folders, beside the scratch directory its tools were told to use.
-    fn caudra_mounts(&self) -> Vec<HostMount> {
+    fn caudra_mounts(&self, space: SpaceId) -> Vec<HostMount> {
         let config = caudra_storage::paths::config_dir_path()
             .ok()
             .map(|root| mount(CONFIG_MOUNT, root, false));
         let [plans, notes] =
             project_document_dirs(&self.storage, Path::new(&self.state.session.cwd));
-        let scratch = scratch::local_dir().map(|root| mount(SCRATCH_MOUNT, root, false));
+        let scratch = scratch::local_dir(space).map(|root| mount(SCRATCH_MOUNT, root, false));
         config
             .into_iter()
             .chain([
@@ -326,8 +336,10 @@ mod tests {
     };
     use caudra_config::{Effect, PermissionRule, PermissionsConfig, ToolKey};
 
+    use caudra_storage::id::SpaceId;
     use caudra_storage::plans::PlanFile;
     use caudra_storage::projects::project_document_dirs;
+    use caudra_storage::spaces::GENERAL;
     use caudra_workbench::{Layout as WorkbenchLayout, Workbench, keys as workbench_keys};
     use crossterm::event::KeyCode;
     use tempfile::TempDir;
@@ -1032,7 +1044,7 @@ mod tests {
             app.state.session_mut().cwd = elsewhere.path().to_string_lossy().into_owned();
         }
 
-        let mounts = app.caudra_mounts();
+        let mounts = app.caudra_mounts(GENERAL);
 
         let cwd = Path::new(&app.state.session.cwd);
         let [plans, notes] = project_document_dirs(&app.storage, cwd);
@@ -1063,5 +1075,10 @@ mod tests {
         assert!(!app.sync_workbench_mounts(), "{MOUNTS_REREAD}");
         app.state.session_mut().cwd = elsewhere.path().to_string_lossy().into_owned();
         assert!(app.sync_workbench_mounts(), "{WRONG_MOUNTS}");
+        let space = SpaceId::generate();
+        app.state.session_mut().set_space(Some(space));
+        assert!(app.sync_workbench_mounts(), "{WRONG_MOUNTS}");
+        let mounted = app.workbench_mounts.as_ref().map(|scope| scope.space);
+        assert_eq!(mounted, Some(space));
     }
 }

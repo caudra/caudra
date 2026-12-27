@@ -212,6 +212,7 @@ async fn send(
             max_body_bytes: input.max_body_bytes,
             cancellation: cancellation.clone(),
             private: Arc::clone(&private),
+            hop_check: input.hop_check.clone(),
         })
         .await
         .map_err(|error| map_http_error(error, input.timeout_seconds, named))?;
@@ -513,6 +514,7 @@ fn map_http_error(error: WebHttpError, timeout_seconds: u64, target: &Url) -> We
         WebHttpError::Cancelled => WebfetchError::Aborted,
         WebHttpError::Timeout => WebfetchError::timed_out(timeout_seconds),
         WebHttpError::Rejected(message) => WebfetchError::Denied(input::blocked(message)),
+        WebHttpError::HopRefused(reason) => WebfetchError::Denied(reason),
         WebHttpError::NonPublicTarget { message, redirect } => WebfetchError::PrivateTarget {
             message: input::blocked(message),
             redirected: redirect.is_some(),

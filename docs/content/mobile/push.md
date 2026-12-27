@@ -44,12 +44,14 @@ Session alerts cover the server and its [linked processes](/docs/serve/nodes/). 
 
 `Waits for your review` means the hub's [inbox](/docs/messaging/web/#the-inbox-in-the-web-ui) has a new item, such as a held message, a commission to approve, or group work that content screening paused. The alert names the agent or group, or counts the items, without showing the text. Tap it to open the app's [inbox](/docs/mobile/#inbox).
 
+A spent [budget](/docs/spaces/limits/#set-a-budget) also waits in the inbox. Its alert names the space and says when the budget starts over. Raise the budget for good, or let the work wait until the budget starts over.
+
 - When a turn ends while subagents or shell commands still run in the background, the finished notification waits until the last of them ends. If a new turn starts first, that turn's own end sends it.
 - If a linked session goes offline while the notification waits, the server keeps it for up to 15 minutes.
 - The server skips session alerts while the app is connected, except when a session you follow finishes or fails. You can receive that alert as soon as you put the app in the background.
 - Tap a session alert to open the chat.
 
-The public Android lock screen alert shows the session title, or `Caudra session` if there is none, and a generic message. A summary shows only counts. After you unlock, the app can use the first line of the prompt to name an untitled session. Expand the alert to see the command or question.
+The public Android lock screen alert shows the session title, or `Caudra session` if there is none, and a generic message. A summary shows only counts. The alert of a spent budget shows the space and the amount there too. After you unlock, the app can use the first line of the prompt to name an untitled session. Expand the alert to see the command or question.
 
 ## Answer from a notification
 

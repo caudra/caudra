@@ -4,6 +4,7 @@ import type { AskAnswer, DeliveryNotice, RequestRefusalKind } from "@/acp/connec
 import type { ChatPlacement } from "@/center/model"
 import type { CancelOutcome, GoalState, PlanChoice, QueuedDelivery, QuestionResolved } from "@/acp/controls"
 import type { SignInRefusal, SubagentReport } from "@/acp/meta"
+import type { ProjectQuestion } from "@/acp/project-question"
 import type { StructuredNotification } from "@/acp/structured"
 import type { TaskOutput, TaskReport } from "@/acp/tasks"
 import type { StartMode } from "@/acp/wire"
@@ -17,6 +18,8 @@ import type { Draft } from "@/composer/draft"
 import type { NodeId } from "@/lib/node"
 import type { SessionPage } from "@/sessions/meta"
 import type { SocketTarget } from "@/nodes/routing"
+import type { SpaceId } from "@/spaces/api"
+import type { Refusal } from "@/spaces/refusal"
 import type { Task, TaskRun, TranscriptPage } from "@/orchestration/model"
 
 /** What went wrong, as plain data: the message names the server's reason,
@@ -29,6 +32,9 @@ export interface Failure {
   /** The server's reason alone, without the message around it. */
   details?: string
   signInRefused?: SignInRefusal
+  limitRefused?: Refusal
+  /** What the server asks before it starts the session. */
+  confirmProject?: ProjectQuestion
   signedOut?: boolean
 }
 
@@ -52,7 +58,9 @@ export type Intent =
   | { type: "OpenedSession"; listed: OpenTarget; placement: ChatPlacement }
   | { type: "OpenedInBackground"; listed: OpenTarget }
   | { type: "Resumed"; sessionId: string | null; node?: NodeId }
-  | { type: "StartedNewSession"; request: string; cwd: string; model?: string; mode?: StartMode; node: NodeId; placement: ChatPlacement }
+  | { type: "StartedNewSession"; request: string; cwd: string; model?: string; mode?: StartMode; space?: SpaceId; node: NodeId; placement: ChatPlacement }
+  /** Gives up a start that waits for an answer about its folder. */
+  | { type: "CancelledStart"; request: string }
   | { type: "SentPrompt"; sessionId: string; promptId: string; messageId: string; text: string; content: ContentBlock[]; draft?: Draft }
   /** Edit on a prompt waiting to go out: it waits no more, and its draft goes back to the composer. */
   | { type: "EditedHeld"; messageId: string }
@@ -120,7 +128,7 @@ export type Inbound = Over &
     | { type: "QuestionResolved"; resolved: QuestionResolved }
     | { type: "PermissionResolved"; resolved: Omit<QuestionResolved, "status"> }
     | { type: "TurnStarted"; sessionId: string; promptId: string | null }
-    | { type: "TurnEnded"; sessionId: string; promptId: string | null; stopReason: string | null; error: string | null; signInRefused?: SignInRefusal }
+    | { type: "TurnEnded"; sessionId: string; promptId: string | null; stopReason: string | null; error: string | null; signInRefused?: SignInRefusal; limitRefused?: Refusal }
     | { type: "RunSeen"; sessionId: string; runId: number }
     | { type: "RevertPending"; sessionId: string; pending: boolean }
     | { type: "GoalStateChanged"; sessionId: string; state: GoalState }
@@ -157,7 +165,8 @@ export type Result =
   | (Over & { type: "CancelFailed"; sessionId: string; error: Failure })
   | { type: "NewSessionAnswered"; request: string; sessionId: string; configOptions: SessionConfigOption[]; meta: unknown }
   | { type: "NewSessionFailed"; request: string; channel: number; error: Failure }
-  | { type: "NewSessionRetry"; request: string }
+  /** `space` is the one the person chose where the start waited for an answer about its folder. */
+  | { type: "NewSessionRetry"; request: string; space?: SpaceId }
   | { type: "CloseAnswered"; request: string; sessionId: string }
   | { type: "CloseFailed"; request: string; error: string }
   | { type: "OptionAnswered"; request: string; sessionId: string; configOptions: SessionConfigOption[]; meta: unknown }

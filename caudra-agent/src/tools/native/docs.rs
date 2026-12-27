@@ -10,6 +10,7 @@ use std::borrow::Cow;
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{ErrorKind, Read};
+use std::iter;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -176,6 +177,9 @@ impl DocsCall {
     async fn files(&self, ctx: &ToolContext) -> Result<&Files, ToolError> {
         if let Some(files) = self.files.get() {
             return Ok(files);
+        }
+        for named in iter::once(&self.raw).chain(&self.out) {
+            ctx.check_open(named).await?;
         }
         let (raw, out, cwd) = (
             self.raw.clone(),

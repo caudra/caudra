@@ -11,7 +11,9 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use caudra_providers::{Message, PeerAssignment};
+use caudra_storage::id::SpaceId;
 use caudra_storage::messages::{WorkGroup, WorkItem, WorkOutcome, WorkState};
+use caudra_storage::spaces::GENERAL;
 use event_listener::{Event, EventListener};
 use serde::{Deserialize, Serialize};
 use smol::Timer;
@@ -629,6 +631,7 @@ impl PeerSession {
             }
         }
         let checked = self.ledger().work(WorkOp::Check {
+            space: None,
             groups: vec![name.clone()],
         });
         picked(checked.await, |answer| {
@@ -1166,10 +1169,11 @@ impl PeerSession {
 }
 
 impl PeerHost {
-    /// Fails unless every group in `groups` exists, so a session never waits
-    /// on a group nobody created.
-    pub async fn check_groups(&self, groups: &[String]) -> Result<(), String> {
+    /// Fails unless every group in `groups` exists in `space`, so a session
+    /// never waits on a group nobody created.
+    pub async fn check_groups(&self, groups: &[String], space: SpaceId) -> Result<(), String> {
         let checked = self.0.ledger()?.work(WorkOp::Check {
+            space: (space != GENERAL).then_some(space),
             groups: groups.to_vec(),
         });
         picked(checked.await, |answer| {
@@ -1217,6 +1221,7 @@ pub(crate) mod unix_tests {
     use std::time::Duration;
 
     use caudra_config::decisions::FeatureMode;
+    use caudra_config::spaces::SpaceContext;
     use caudra_config::{InboundPolicy, MessagingConfig};
     use caudra_hooks::event::WorkOutcome as ReportedOutcome;
     use caudra_providers::{PeerAssignment, PeerAudience, PeerScreeningKind};
@@ -1226,6 +1231,7 @@ pub(crate) mod unix_tests {
         NewMessage, WorkItem, WorkOutcome, WorkRefusal, WorkState, Worker,
     };
     use caudra_storage::sessions::StoredPeerControls;
+    use caudra_storage::spaces::GENERAL;
     use futures_lite::future;
     use tempfile::TempDir;
     use test_case::test_case;
@@ -1565,6 +1571,19 @@ pub(crate) mod unix_tests {
     }
 
     #[test]
+    fn a_pause_on_another_machine_is_queued_before_it_is_awaited() {
+        smol::block_on(async {
+            let shared = SharedHub::new().await;
+            let worker = shared.member(WORKING);
+            let work = publish(&shared.publisher).await;
+            start(&worker).await;
+            let pause = worker.request_pause();
+            assert_eq!(item(&worker, &work).await.state, WorkState::Pausing);
+            pause.await.unwrap();
+        });
+    }
+
+    #[test]
     fn a_pause_for_a_cancel_never_waits_on_the_history() {
         smol::block_on(async {
             let held = held_work().await;
@@ -1690,7 +1709,7 @@ pub(crate) mod unix_tests {
         decisions: &Decisions,
         topics: &[&str],
     ) -> PeerSession {
-        host.register_screened(
+        host.register_in(
             descriptor(cwd, InboundPolicy::Auto),
             &MessagingConfig::default(),
             Some(StoredPeerControls {
@@ -1699,7 +1718,8 @@ pub(crate) mod unix_tests {
                 ..StoredPeerControls::default()
             }),
             None,
-            source(decisions),
+            Some(source(decisions)),
+            SpaceContext::detached(),
         )
         .unwrap()
     }
@@ -1865,9 +1885,9 @@ pub(crate) mod unix_tests {
         smol::block_on(async {
             let (directory, host, publisher) = grouped().await;
             let worker = member(&host, directory.path(), InboundPolicy::Auto);
-            host.check_groups(&[GROUP.into()]).await.unwrap();
+            host.check_groups(&[GROUP.into()], GENERAL).await.unwrap();
             let missing = host
-                .check_groups(&[GROUP.into(), MISSING_GROUP.into()])
+                .check_groups(&[GROUP.into(), MISSING_GROUP.into()], GENERAL)
                 .await
                 .unwrap_err();
             assert!(missing.contains(MISSING_GROUP), "{missing}");

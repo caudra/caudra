@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
+use caudra_agent::projects::sync::tell_changed;
 use caudra_browser::codrive::Waiting;
 use caudra_computer::archive::{self, file_name};
 #[cfg(debug_assertions)]
@@ -449,6 +450,16 @@ impl ComputerService {
         Ok(computers)
     }
 
+    /// The registry, if this machine runs computers and keeps their templates. `None` also while
+    /// the kernel is missing.
+    pub(crate) async fn with_templates(&self) -> Result<Option<Arc<Computers>>, ComputerRefusal> {
+        match self.computers().await {
+            Ok(computers) => Ok(computers.supports_templates().then_some(computers)),
+            Err(ComputerRefusal::RuntimeMissing) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     async fn backend(&self) -> Result<Arc<dyn ComputerBackend>, ComputerRefusal> {
         #[cfg(debug_assertions)]
         if let Some(fake) = &self.fake {
@@ -545,6 +556,7 @@ impl ComputerService {
             seen.templates = templates;
             seen.firewalls = firewalls;
             self.changes.computers();
+            tell_changed();
         }
     }
 

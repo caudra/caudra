@@ -11,6 +11,7 @@ import type { Draft } from "@/composer/draft"
 import type { NodeId } from "@/lib/node"
 import type { SocketTarget } from "@/nodes/routing"
 import type { Failure, Msg } from "@/chat/machine/messages"
+import type { SpaceId } from "@/spaces/api"
 
 /** Names the socket an effect runs over. */
 interface Over {
@@ -48,13 +49,13 @@ export type Effect =
   | { type: "AnswerAsk"; requestId: RequestId; answer: AskAnswer }
   | (Over & { type: "ReadChildPage"; sessionId: string; subagentId: string; read: PageRead })
   | (Over & { type: "ListTasks"; sessionId: string })
-  | (Over & { type: "NewSession"; request: string; cwd: string; model?: string; mode?: StartMode })
+  | (Over & { type: "NewSession"; request: string; cwd: string; model?: string; mode?: StartMode; space?: SpaceId })
   | (Over & { type: "CloseSession"; request: string; sessionId: string })
   | (Over & { type: "SetOption"; request: string; sessionId: string; configId: string; value: string })
   | { type: "LeaseReady"; lease: string; channel: number }
   | { type: "LeaseFailed"; lease: string; error: Failure }
-  /** `option` answers a `ChangedOption` request. */
-  | { type: "Done"; request: string; error?: string; option?: OptionOutcome; session?: string }
+  /** `option` answers a `ChangedOption` request. `cancelled` marks a start the person gave up. */
+  | { type: "Done"; request: string; error?: string; option?: OptionOutcome; session?: string; cancelled?: true }
   | { type: "Held"; sessionId: string; count: number }
   | { type: "ReceiveSessionMeta"; sessionId: string; meta: unknown }
   | { type: "SeeRun"; sessionId: string; runId: number | null }

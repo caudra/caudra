@@ -3,15 +3,16 @@
 //! source, so this crate never depends on the server.
 //!
 //! A shell command receives a lent value below everything the machine sets itself: `pass`,
-//! `set`, its secrets and the variables Workcell forces all win over it.
+//! `set`, its secrets and the variables Workcell forces all win over it. Only the agents of
+//! General receive any.
 
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::sync::{Arc, PoisonError, RwLock};
 
 use caudra_config::shell_env::is_forwarded;
-use caudra_storage::StateDir;
-use caudra_storage::secrets::is_remembered_secret;
+use caudra_storage::id::SpaceId;
+use caudra_storage::spaces::GENERAL;
 use event_listener::{Event, EventListener};
 use serde::Serialize;
 use workcell_tool_contract::shell_env::EnvPattern;
@@ -150,7 +151,8 @@ pub struct OwnValues<'a> {
     pub set: &'a BTreeMap<String, String>,
     /// Whether Caudra sees a host variable a pattern could forward.
     pub visible: &'a dyn Fn(&str) -> bool,
-    pub state_dir: Option<&'a StateDir>,
+    /// Whether a name in `set` is a remembered secret.
+    pub remembered: &'a dyn Fn(&str) -> bool,
     pub secrets: Option<&'a SessionSecrets>,
 }
 
@@ -172,6 +174,15 @@ impl HubLayer {
         match source {
             Some(source) => Self::new(source.lent(), source.hub_choices()),
             None => Self::default(),
+        }
+    }
+
+    /// What reaches the shell commands of `space`.
+    pub fn for_space(space: SpaceId) -> Self {
+        if space == GENERAL {
+            Self::current()
+        } else {
+            Self::default()
         }
     }
 
@@ -265,10 +276,7 @@ impl HubLayer {
             return Some(OwnSource::Secret);
         }
         if self.sets(own.set, name) {
-            let remembered = !self.choices.contains_key(name)
-                && own
-                    .state_dir
-                    .is_some_and(|state_dir| is_remembered_secret(state_dir, name));
+            let remembered = !self.choices.contains_key(name) && (own.remembered)(name);
             return Some(match remembered {
                 true => OwnSource::Secret,
                 false => OwnSource::Set,

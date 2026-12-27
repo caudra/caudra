@@ -14,6 +14,7 @@ use caudra_agent::session::control::{
 };
 use caudra_agent::worktree::git::{Git, GitError};
 use caudra_agent::{CancelToken, CancelTrigger};
+use caudra_config::spaces::SpaceContext;
 use caudra_providers::model::Model;
 use caudra_providers::provider::{Provider, from_model_async};
 use caudra_providers::{AgentError, Timeouts};
@@ -143,6 +144,7 @@ impl Composing {
 struct Job {
     cwd: PathBuf,
     model: Model,
+    space: SpaceContext,
     timeouts: Timeouts,
     request: Compose,
 }
@@ -157,6 +159,7 @@ impl Job {
         let Self {
             cwd,
             mut model,
+            space,
             timeouts,
             request,
         } = self;
@@ -168,7 +171,7 @@ impl Job {
         let provider = from_model_async(&mut model, timeouts)
             .await
             .map_err(|error| agent_failure(&error.to_string()))?;
-        composed(&*provider, &model, &input, cancel, control).await
+        composed(&*provider, &model, &space, &input, cancel, control).await
     }
 }
 
@@ -187,6 +190,7 @@ impl Server {
         let job = Job {
             cwd: state.cwd.clone(),
             model: state.model.clone(),
+            space: state.space.clone(),
             timeouts: self.params.timeouts,
             request,
         };
@@ -294,11 +298,12 @@ fn git_failure(error: GitError) -> AcpError {
 async fn composed(
     provider: &dyn Provider,
     model: &Model,
+    space: &SpaceContext,
     input: &ComposeInput,
     cancel: &CancelToken,
     control: &dyn SessionControl,
 ) -> Result<Composed, AcpError> {
-    let outcome = compose::compose(provider, model, input, cancel)
+    let outcome = compose::compose(provider, model, space, input, cancel)
         .await
         .map_err(|error| match error {
             AgentError::Cancelled => request_cancelled(),
@@ -508,6 +513,7 @@ mod tests {
         let result = smol::block_on(composed(
             &Answering(answer),
             &model,
+            &SpaceContext::detached(),
             &input,
             &CancelToken::none(),
             &control,

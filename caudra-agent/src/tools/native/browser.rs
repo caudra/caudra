@@ -24,6 +24,7 @@ use caudra_browser::network::Filter;
 use caudra_browser::prerender::NetworkRules;
 use caudra_browser::upload::{MAX_UPLOAD_BYTES, NO_FILES};
 use caudra_browser::wire::UploadFile;
+use caudra_config::spaces::SpaceContext;
 use caudra_storage::usage_ledger::LedgerPurpose;
 use futures_lite::future;
 use serde::de::DeserializeOwned;
@@ -45,8 +46,8 @@ use crate::engine_run::{Clock, SideComposer, Sleep};
 use crate::permissions::{PermissionResourceAccess, PermissionResourceKind, PermissionRisk};
 use crate::scratch;
 use crate::tools::registry::{
-    BoxFuture, ExecFuture, HeaderFuture, HeaderResult, ParseError, PermissionIntent,
-    PermissionScopes, Tool, ToolEffect, ToolError, ToolExecResult, ToolFailure, ToolInvocation,
+    BoxFuture, ExecFuture, HeaderFuture, HeaderResult, ParseError, PermissionIntent, Tool,
+    ToolEffect, ToolError, ToolExecResult, ToolFailure, ToolInvocation,
 };
 use crate::tools::schema::{ParamKind, ParamSchema, Property, to_json_schema, validate};
 use crate::tools::{DescriptionContext, ToolAudience, ToolContext, resolve_path};
@@ -821,10 +822,11 @@ struct BrowserCall {
 }
 
 impl BrowserCall {
-    /// Where in the project the call writes a file, which only a screenshot and a save do.
-    fn writes(&self) -> Option<&str> {
+    /// The file the call writes, which only a screenshot and a save do. A relative path starts at
+    /// `cwd`.
+    fn written(&self, cwd: &Path) -> Option<PathBuf> {
         match &self.request {
-            Request::Screenshot { path, .. } | Request::Save { path, .. } => Some(path),
+            Request::Screenshot { path, .. } | Request::Save { path, .. } => Some(cwd.join(path)),
             Request::Agent(_) | Request::Read(_) | Request::Upload(_) | Request::Run { .. } => None,
         }
     }
@@ -850,37 +852,27 @@ impl ToolInvocation for BrowserCall {
         }
     }
 
-    fn permission_scopes<'a>(
-        &'a self,
-        _ctx: &'a ToolContext,
-    ) -> BoxFuture<'a, Option<PermissionScopes>> {
-        Box::pin(std::future::ready(
-            self.writes()
-                .map(|path| PermissionScopes::single(path.to_owned())),
-        ))
-    }
-
-    /// Asks to read each file an upload sends, as the file tools ask, at the risk of a write since
-    /// the page can send it anywhere.
+    /// Asks to write the file a screenshot or a save writes, and to read each file an upload sends,
+    /// as the file tools ask. An upload asks at the risk of a write, since the page can send the
+    /// file anywhere.
     fn preflight<'a>(
         &'a self,
         ctx: &'a ToolContext,
     ) -> BoxFuture<'a, Result<Option<PermissionIntent>, ToolError>> {
         Box::pin(async move {
-            let Request::Upload(upload) = &self.request else {
-                return Ok(None);
+            let cwd = ctx.permissions.project_cwd();
+            let written = self.written(&cwd);
+            let accesses: Vec<(&Path, PermissionResourceAccess)> = match (&written, &self.request) {
+                (Some(path), _) => vec![(path.as_path(), PermissionResourceAccess::Write)],
+                (None, Request::Upload(upload)) => upload
+                    .local(ctx)
+                    .await?
+                    .iter()
+                    .map(|path| (path.as_path(), PermissionResourceAccess::Read))
+                    .collect(),
+                _ => return Ok(None),
             };
-            let accesses: Vec<(&Path, PermissionResourceAccess)> = upload
-                .local(ctx)
-                .await?
-                .iter()
-                .map(|path| (path.as_path(), PermissionResourceAccess::Read))
-                .collect();
-            let mut intent = filesystem_intent(
-                PermissionResourceKind::File,
-                &accesses,
-                &ctx.permissions.project_cwd(),
-            );
+            let mut intent = filesystem_intent(PermissionResourceKind::File, &accesses, &cwd);
             intent.risk = PermissionRisk::High;
             Ok(Some(intent))
         })
@@ -895,9 +887,7 @@ impl ToolInvocation for BrowserCall {
 
     fn execute<'a>(self: Box<Self>, ctx: &'a ToolContext) -> ExecFuture<'a> {
         Box::pin(async move {
-            let written = self
-                .writes()
-                .map(|path| ctx.permissions.project_cwd().join(path));
+            let written = self.written(&ctx.permissions.project_cwd());
             let answer = match self.request {
                 Request::Agent(request @ AgentRequest::Observe { .. }) => {
                     observe(ctx, request).await
@@ -1022,6 +1012,7 @@ fn agent_call(ctx: &ToolContext, request: AgentRequest) -> AgentCall {
         version: AGENT_PROTOCOL_VERSION,
         directory: ctx.permissions.project_cwd(),
         session: ctx.session_id.as_ref().map(ToString::to_string),
+        space: ctx.space.caller(),
         request,
     }
 }
@@ -1149,13 +1140,16 @@ async fn wait(ctx: &ToolContext, held: Held, run: Option<String>) -> Result<Task
             hold: held.hold,
         },
     );
+    let space = ctx.space.clone();
     let card = scope
         .admit_browser_wait(
             metadata,
             &ctx.subagent_history,
             &ctx.cancel,
             ctx.deadline,
-            move |cancel, _| await_hand_back(reach, call, run, cancel, call_id, Arc::new(Sleep)),
+            move |cancel, _| {
+                await_hand_back(reach, call, space, run, cancel, call_id, Arc::new(Sleep))
+            },
         )
         .await
         .map_err(|error| format!("{NO_WAIT}: {error}"))?;
@@ -1169,9 +1163,11 @@ async fn wait(ctx: &ToolContext, held: Held, run: Option<String>) -> Result<Task
 /// goes on as a wait for the hold that started. `run` is the run to resume when the hold does not
 /// name one. A server it cannot reach it asks again after a pause that doubles each time, until
 /// [`MAX_WAIT_FAILURES`] in a row. Cancelled, it tells the server the session no longer waits.
+/// Each time it asks from `space` as that stands then.
 async fn await_hand_back(
     reach: Arc<dyn BrowserReach>,
     mut call: AgentCall,
+    space: SpaceContext,
     run: Option<String>,
     cancel: CancelToken,
     call_id: String,
@@ -1182,6 +1178,7 @@ async fn await_hand_back(
     };
     let mut failures = 0;
     loop {
+        call.space = space.caller();
         let Ok(reply) = cancel.race(reach.call(call.clone())).await else {
             forget(&*reach, &call, &*clock).await;
             return cancelled(call_id);
@@ -1300,13 +1297,18 @@ pub fn page_renderer(ctx: &ToolContext) -> Option<Arc<dyn PageRenderer>> {
     unavailable().is_none().then(|| {
         Arc::new(Prerenderer {
             directory: ctx.permissions.project_cwd(),
+            session: ctx.session_id.as_ref().map(ToString::to_string),
+            space: ctx.space.clone(),
         }) as Arc<dyn PageRenderer>
     })
 }
 
-/// Renders pages in a throwaway context of the browser of the project at `directory`.
+/// Renders pages for `session` in a throwaway context of the browser of the project at
+/// `directory`.
 struct Prerenderer {
     directory: PathBuf,
+    session: Option<String>,
+    space: SpaceContext,
 }
 
 #[async_trait]
@@ -1316,7 +1318,8 @@ impl PageRenderer for Prerenderer {
         let call = AgentCall {
             version: AGENT_PROTOCOL_VERSION,
             directory: self.directory.clone(),
-            session: None,
+            session: self.session.clone(),
+            space: self.space.caller(),
             request: AgentRequest::Prerender {
                 url: request.url.to_string(),
                 rules: NetworkRules {
@@ -1363,6 +1366,7 @@ async fn drive(ctx: &ToolContext, spec: RunSpec, once: bool) -> Result<Value, Ag
             model: Arc::clone(&ctx.chat_model),
             timeouts: ctx.timeouts,
             model_policy: Arc::clone(&ctx.model_policy),
+            space: ctx.space.clone(),
             cancel: ctx.cancel.clone(),
             events: ctx.event_tx.clone(),
         }),
@@ -1373,6 +1377,7 @@ async fn drive(ctx: &ToolContext, spec: RunSpec, once: bool) -> Result<Value, Ag
         }),
         configured: ctx.config.browser.driver.unwrap_or_default(),
         session: ctx.session_id.as_ref().map(ToString::to_string),
+        space: ctx.space.clone(),
         clock: Arc::new(Sleep),
     };
     let answer = driver.call(spec, once).await;
@@ -1476,7 +1481,7 @@ async fn observe(ctx: &ToolContext, request: AgentRequest) -> Result<Value, Agen
     if observed.get(MARKS_FIELD).is_none() && observed.get(CROPS_FIELD).is_none() {
         return Ok(observed);
     }
-    let directory = scratch::local_dir()
+    let directory = scratch::local_dir(ctx.space.shown().space())
         .ok_or(NO_LOCAL_SCRATCH)?
         .join(IMAGES_DIRECTORY);
     Ok(smol::unblock(move || save_images(observed, &directory)).await?)
@@ -1783,21 +1788,29 @@ mod tests {
     use caudra_browser::emulation::{BAD_NETWORK, Cache, NetworkSetting, Preset};
     use caudra_browser::network::{StatusClass, StatusFilter};
     use caudra_browser::routes::Fulfill;
+    use caudra_config::spaces::CallerSpace;
+    use caudra_config::{Effect, PermissionRule, ToolKey};
     use caudra_storage::StateDir;
     use caudra_storage::background::JobKind;
     use caudra_storage::id::{SessionId, SessionRef};
+    use caudra_storage::sessions::PermissionMode;
+    use caudra_storage::spaces::GENERAL;
 
     use super::testing::{installed, installed_answering};
     use super::*;
+    use crate::agent::tool_dispatch::{self, Emit};
     use crate::background::BackgroundTasks;
     use crate::code::hosted::HostedCall;
     use crate::code::module::HostModule;
     use crate::code::tool_module::ToolModule;
-    use crate::tools::test_support::stub_ctx;
+    use crate::permissions::filesystem_permission_resource;
+    use crate::spaces::tests::space;
+    use crate::tools::test_support::{stub_ctx, stub_ctx_in};
     use crate::{AgentMode, StoredSession};
 
     const NO_SERVER: &str = "no server runs";
     const SHOT_FILE: &str = "shots/page.png";
+    const SECRETS_FILE: &str = ".env";
     const UPLOAD_SELECTOR: &str = "#resume";
     const UPLOAD_NAME: &str = "resume.pdf";
     const UPLOAD_BYTES: &[u8] = b"%PDF-1.7 \xff\xfe";
@@ -2107,6 +2120,7 @@ mod tests {
         let done = smol::block_on(await_hand_back(
             Arc::clone(&fake) as Arc<dyn BrowserReach>,
             call,
+            SpaceContext::detached(),
             None,
             CancelToken::none(),
             CALL.to_owned(),
@@ -2130,6 +2144,7 @@ mod tests {
             version: AGENT_PROTOCOL_VERSION,
             directory: PathBuf::new(),
             session: None,
+            space: CallerSpace::default(),
             request: AgentRequest::AwaitHandBack {
                 tab: TAB.to_owned(),
                 hold: HOLD.to_owned(),
@@ -2156,6 +2171,7 @@ mod tests {
         let done = smol::block_on(await_hand_back(
             reach,
             await_call(),
+            SpaceContext::detached(),
             Some(RUN.to_owned()),
             CancelToken::none(),
             CALL.to_owned(),
@@ -2188,6 +2204,7 @@ mod tests {
         let mut waiting = Box::pin(await_hand_back(
             reach,
             await_call(),
+            SpaceContext::detached(),
             None,
             cancel,
             CALL.to_owned(),
@@ -2231,6 +2248,7 @@ mod tests {
         let done = smol::block_on(await_hand_back(
             Arc::clone(&fake) as Arc<dyn BrowserReach>,
             await_call(),
+            SpaceContext::detached(),
             None,
             CancelToken::none(),
             CALL.to_owned(),
@@ -2374,16 +2392,68 @@ mod tests {
     #[test_case(json!({"action": "save", "download": GUID, "path": SAVED_FILE}), Some(SAVED_FILE) ; "save")]
     #[test_case(json!({"action": "save", "download": CAPTURE, "path": PROFILE_FILE}), Some(PROFILE_FILE) ; "save_of_a_capture")]
     #[test_case(json!({"action": "read", "download": GUID}), None ; "read")]
-    fn a_call_asks_for_the_path_it_writes(input: Value, scope: Option<&str>) {
+    fn a_call_asks_to_write_the_file_it_writes(input: Value, file: Option<&str>) {
         let ctx = served_ctx();
         let call = BrowserTool.parse(&input).unwrap();
 
-        let scopes = smol::block_on(call.permission_scopes(&ctx));
+        let intent = smol::block_on(call.preflight(&ctx)).unwrap();
 
-        assert_eq!(
-            scopes.map(|scopes| scopes.scopes),
-            scope.map(|scope| vec![scope.to_owned()])
+        let cwd = ctx.permissions.project_cwd();
+        let written = |file| {
+            vec![filesystem_permission_resource(
+                PermissionResourceKind::File,
+                &cwd.join(file),
+                PermissionResourceAccess::Write,
+                &cwd,
+            )]
+        };
+        assert_eq!(intent.map(|intent| intent.resources), file.map(written));
+    }
+
+    fn browser_allowed() -> Vec<PermissionRule> {
+        vec![PermissionRule {
+            tool: ToolKey::native(NAME),
+            scope: None,
+            effect: Effect::Allow,
+        }]
+    }
+
+    #[test_case(SHOT_FILE, PermissionMode::Auto, Vec::new(), true ; "auto_saves_it")]
+    #[test_case(SHOT_FILE, PermissionMode::Ask, browser_allowed(), true ; "a_rule_for_the_browser_covers_it")]
+    #[test_case(SHOT_FILE, PermissionMode::Ask, Vec::new(), false ; "without_a_rule_it_asks")]
+    #[test_case(SECRETS_FILE, PermissionMode::Auto, browser_allowed(), false ; "a_protected_file_asks")]
+    fn a_screenshot_into_the_scratch_directory_asks_as_one_into_the_project(
+        file: &str,
+        mode: PermissionMode,
+        rules: Vec<PermissionRule>,
+        saved: bool,
+    ) {
+        let project = TempDir::new().unwrap();
+        let scratch = TempDir::new_in(scratch::permission_root().unwrap()).unwrap();
+        let (_fake, _turn) = installed(
+            None,
+            AgentReply::Ok(json!({"tab": TAB, PNG_FIELD: STANDARD.encode(PNG)})),
         );
+
+        for directory in [&scratch, &project] {
+            let path = directory.path().join(file);
+            let mut ctx = stub_ctx_in(project.path(), rules.clone());
+            super::super::register(&ctx.registry).unwrap();
+            ctx.permissions.set_session_mode(Some(mode.clone()));
+            ctx.hosted = Some(HostedCall::new(NAME, CALLED_AS.to_owned()));
+
+            let done = smol::block_on(tool_dispatch::run(
+                &ctx.registry,
+                None,
+                CALL.to_owned(),
+                NAME,
+                &json!({"action": "screenshot", "path": path}),
+                &ctx,
+                Emit::Silent,
+            ));
+
+            assert_eq!(path.exists(), saved, "{}", done.output.as_text());
+        }
     }
 
     #[test]
@@ -2814,6 +2884,33 @@ mod tests {
             (fs::read(marks).unwrap(), fs::read(crop).unwrap()),
             (PNG_BYTES.to_vec(), JPEG_BYTES.to_vec())
         );
+    }
+
+    #[test]
+    fn scratch_and_media_are_space_private() {
+        let temp = TempDir::new().unwrap();
+        let state = StateDir::from_path(temp.path().join("state"));
+        let [ours, theirs] = [PROFILE, TAB_NAME].map(|name| space(&state, name));
+        let marks = json!({ MIME_FIELD: "image/png", DATA_FIELD: STANDARD.encode(PNG_BYTES) });
+        let observed = AgentReply::Ok(json!({ "tab": TAB, MARKS_FIELD: marks }));
+        let (_fake, _turn) = installed(None, observed);
+        let ctx_in = |space| {
+            let mut ctx = stub_ctx_in(temp.path(), Vec::new());
+            ctx.space = SpaceContext::enter(&state, None, space).unwrap();
+            ctx.permissions.enter(&ctx.space);
+            ctx
+        };
+        let hosted = HostedCall::new(NAME, CALLED_AS.to_owned());
+        let mut ctx = ctx_in(ours);
+        ctx.hosted = Some(hosted.clone());
+        let observe = json!({"action": "observe", "marks": true});
+
+        smol::block_on(BrowserTool.parse(&observe).unwrap().execute(&ctx));
+
+        let saved = hosted.take().unwrap();
+        let marks = saved[MARKS_FIELD][PATH_FIELD].as_str().unwrap();
+        let opens = |space| smol::block_on(ctx_in(space).check_open(marks)).is_ok();
+        assert_eq!([ours, theirs, GENERAL].map(opens), [true, false, false]);
     }
 
     /// A one-page PDF that shows `words`.

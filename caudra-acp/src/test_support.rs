@@ -18,6 +18,7 @@ use caudra_agent::mcp::call::{ElicitMode, ElicitRequest};
 use caudra_agent::permissions::{
     EngineFlag, PermissionAdvisory, PermissionManager, PermissionRequest,
 };
+pub(crate) use caudra_agent::projects::{CLIENT_SPACE, client_space};
 use caudra_agent::session::control::{
     Controller, QueueControl, QueueItem, QueueRemoval, SessionRequest, VacateHook, VacateRequest,
 };
@@ -31,6 +32,7 @@ use caudra_agent::{
     QueueItemId, SteeringQueue, SteeringQueueReceiver, StoredSession, SubagentInfo, steering_queue,
 };
 use caudra_config::ModelPolicy;
+use caudra_config::spaces::SpaceContext;
 use caudra_providers::model::Model;
 use caudra_providers::provider::{BoxFuture, Provider};
 use caudra_providers::{
@@ -108,6 +110,7 @@ pub(crate) const GUARD_PANICKED: &str = "plugin host panicked as it stopped";
 /// Where the web client's tests read the session payloads the server sends.
 const SESSION_FIXTURES: &str = "../caudra-serve/web/src/sessions/fixtures/acp";
 const CHAT_FIXTURES: &str = "../caudra-serve/web/src/chat/fixtures/acp";
+const SPACES_FIXTURES: &str = "../caudra-serve/web/client/src/spaces/fixtures";
 /// Set to `1`, rewrites the web client's fixtures instead of checking them.
 const BLESS: &str = "CAUDRA_ACP_BLESS";
 /// Stand for the ids every test makes up anew, in a fixture.
@@ -422,6 +425,11 @@ pub(crate) fn web_fixture(name: &str, value: &Value) {
 /// [`web_fixture`] for the payloads the chat panes read.
 pub(crate) fn chat_fixture(name: &str, value: &Value) {
     fixture(CHAT_FIXTURES, name, value);
+}
+
+/// [`web_fixture`] for what the client reads about spaces.
+pub(crate) fn spaces_fixture(name: &str, value: &Value) {
+    fixture(SPACES_FIXTURES, name, value);
 }
 
 fn fixture(dir: &str, name: &str, value: &Value) {
@@ -924,6 +932,7 @@ impl TestServer {
             outbound: self.server.outbound.session(),
             cwd: PathBuf::new(),
             runtime: Default::default(),
+            space: SpaceContext::detached(),
             model_policy: Arc::new(ModelPolicy::default()),
             btw: Btw::default(),
             composing: Composing::default(),

@@ -18,6 +18,9 @@ pub enum NetError {
         /// Why it was refused.
         source: UrlPolicyError,
     },
+    /// The host's [`HopCheck`](crate::HopCheck) refused the hop.
+    #[error("{0}")]
+    HopRefused(String),
     /// The request body exceeds [`MAX_REQUEST_BODY_BYTES`]. Nothing was sent.
     #[error(
         "request body of {length} bytes exceeds the {limit}-byte limit",

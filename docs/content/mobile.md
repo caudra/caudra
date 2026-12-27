@@ -292,6 +292,12 @@ Tap the hub name, then `Settings` to change notifications, terminal text size, o
 
 Open `Archived sessions` to find sessions you archived.
 
+### Spaces
+
+Once the hub has [spaces](/docs/spaces/), `Spaces` in the hub menu shows what each one spent. You can pause or resume a space and raise its budget there. When a space blocks a tool, the card has a button that allows it. A chat works in the space of its folder's project.
+
+A spent [budget](/docs/spaces/limits/#set-a-budget) waits in the [inbox](#inbox). Tap it to open `Spaces` and raise the budget there, or tap `Continue tomorrow`, `Continue next week` or `Continue next month` to let the work wait until the budget starts over.
+
 ### Approve a call
 
 For questions, choose an answer or tap `Write another answer`. `Add note` lets you include context for the agent. The buttons stay at the bottom as you scroll. If you skip an optional question, `Review answers` shows what you left blank before you send.

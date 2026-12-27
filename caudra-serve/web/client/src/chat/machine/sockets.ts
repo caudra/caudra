@@ -1,7 +1,7 @@
-import { SELF_NODE } from "@/lib/node"
+import { SELF_NODE, type NodeId } from "@/lib/node"
 import { sessionTarget, type SocketTarget } from "@/nodes/routing"
 import type { ChatModel, LinkModel, World } from "@/chat/machine/model"
-import { endedFor, keyOf, type Ctx } from "@/chat/machine/ctx"
+import { changeNodeChat, endedFor, keyOf, type Ctx } from "@/chat/machine/ctx"
 import { dropLink, openSocket } from "@/chat/machine/links"
 
 /** How many sessions shown last keep their linked sockets open once hidden. */
@@ -22,6 +22,11 @@ export function routable(m: ChatModel, world: World, target: SocketTarget, pastE
   if (listing?.kind !== "listed") return true
   const node = listing.nodes.find((candidate) => candidate.id === target.node)
   return node !== undefined && node.revoked_at === null && node.online
+}
+
+/** Whether `node` holds no sessions for the server until it applies its spaces. */
+function blocked({ nodeListing }: World, node: NodeId): boolean {
+  return nodeListing?.kind === "listed" && nodeListing.nodes.some(({ id, spaces }) => id === node && spaces != null && spaces.blocked !== null)
 }
 
 /** Whether `sessionId` has work the page waits on: a running turn, a
@@ -54,7 +59,8 @@ function needsOwnSocket(m: ChatModel, world: World, sessionId: string): boolean 
 
 /** The sockets the page needs now, by key: the server's own while signed
  * in, once opened until signed out, or while showing a session; each linked
- * session's own that it needs; and each request's. */
+ * session's own that it needs, a new one only on a machine that holds
+ * sessions; and each request's. */
 export function wantedSockets(m: ChatModel, world: World): Map<string, SocketTarget> {
   const wanted = new Map<string, SocketTarget>()
   const keepsOwn = world.connection === "online" || (m.links[SELF_NODE] !== undefined && world.connection !== "signed-out")
@@ -62,7 +68,9 @@ export function wantedSockets(m: ChatModel, world: World): Map<string, SocketTar
   for (const sessionId in m.sessions) {
     const target = sessionTarget(m, sessionId)
     if (target.node !== SELF_NODE && !needsOwnSocket(m, world, sessionId)) continue
-    if (routable(m, world, target)) wanted.set(keyOf(target), target)
+    const key = keyOf(target)
+    if (m.links[key]?.channel == null && blocked(world, target.node)) continue
+    if (routable(m, world, target)) wanted.set(key, target)
   }
   for (const id in m.leases) {
     const { key, target } = m.leases[id]!
@@ -80,10 +88,20 @@ function waitsForListing(link: LinkModel, world: World): boolean {
   return link.off !== null && link.off.listing === world.nodeListing
 }
 
+/** Takes back the refusal of each machine that does not apply the server's
+ * spaces, as it is not for good: the machine holds sessions again once it does. */
+function excuseBlocked(ctx: Ctx) {
+  for (const key in ctx.m.links) {
+    const { target } = ctx.m.links[key]!
+    if (ctx.m.nodeChats[key]?.ended === "refused" && blocked(ctx.world, target.node)) changeNodeChat(ctx, target, { ended: null })
+  }
+}
+
 /** Opens each wanted socket that is neither open, opening, waiting to
  * reconnect, nor waiting for the hub to list anew, and closes each socket
  * no longer wanted. */
 export function reconcileSockets(ctx: Ctx) {
+  excuseBlocked(ctx)
   const wanted = wantedSockets(ctx.m, ctx.world)
   for (const [key, target] of wanted) {
     const link = ctx.m.links[key]

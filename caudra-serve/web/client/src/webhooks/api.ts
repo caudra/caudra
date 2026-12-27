@@ -23,6 +23,8 @@ const policySchema = z.enum(["hold", "accept"])
 const scopesSchema = z.object({
   aliases: z.array(z.string()).default([]),
   topics: z.array(z.string()).default([]),
+  /** Where the names and topics are, left out for General. */
+  space: z.string().optional(),
 })
 
 const mailTokenSchema = z.object({

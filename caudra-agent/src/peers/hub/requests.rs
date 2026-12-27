@@ -13,6 +13,7 @@ use caudra_storage::messages::{
     RequestNamespace, Reserved, SCRIPT_PRINCIPAL, STALE_ATTEMPT_MS, check_request_key,
 };
 pub use caudra_storage::messages::{INVALID_REQUEST_KEY, MAX_REQUEST_KEY_BYTES};
+use caudra_storage::spaces::GENERAL;
 use serde::{Deserialize, Serialize};
 
 use super::super::{
@@ -436,13 +437,8 @@ impl<S: MailStore> RouterState<S> {
         sender: &PeerInfo,
         hook: Option<&str>,
     ) -> Result<String, String> {
-        let alias = self
-            .owners
-            .iter()
-            .find(|(_, owner)| owner.endpoint == endpoint && owner.session == sender.session_id)
-            .map(|(alias, _)| alias.clone());
         let mut agent = None;
-        if let Some(alias) = alias
+        if let Some(alias) = self.held_alias(endpoint, sender)
             && let Some(pin) = self.store.pin(&alias)?
             && self
                 .store
@@ -472,10 +468,16 @@ impl ExternalSender {
     pub(super) fn key_principal(&self, label: &str) -> String {
         match &self.token {
             Some(token) => token_principal(token),
-            None => format!(
-                "{SCRIPT_PRINCIPAL}{}{PRINCIPAL_NODE_SEPARATOR}{label}",
-                self.node.id
-            ),
+            None => {
+                let script = format!(
+                    "{SCRIPT_PRINCIPAL}{}{PRINCIPAL_NODE_SEPARATOR}{label}",
+                    self.node.id
+                );
+                match self.viewer {
+                    Some(space) if space != GENERAL => format!("{space}/{script}"),
+                    _ => script,
+                }
+            }
         }
     }
 }

@@ -3,6 +3,8 @@ use std::path::Path;
 
 use agent_client_protocol_schema::v1::{Error as AcpError, ErrorCode, SessionId};
 use caudra_agent::session::control::ControlError;
+use caudra_agent::spaces::EnterError;
+use caudra_config::limits::Refusal;
 use caudra_providers::UserFailure;
 use caudra_providers::provider_accounts::RefusedProviderAccount;
 use serde::de::DeserializeOwned;
@@ -44,7 +46,9 @@ pub(crate) const DATA_PROVIDER: &str = "provider";
 pub(crate) const DATA_PROVIDER_ACCOUNT: &str = "providerAccount";
 pub(crate) const DATA_HUB_PROVIDER_ACCOUNT: &str = "hubProviderAccount";
 pub(crate) const DATA_RENEWABLE: &str = "renewable";
+pub(crate) const DATA_REFUSAL: &str = "refusal";
 pub(crate) const SIGN_IN_REFUSED_KIND: &str = "signInRefused";
+pub(crate) const LIMIT_REFUSED_KIND: &str = "limitRefused";
 pub(crate) const RATE_LIMIT_KIND: &str = "rate_limit";
 pub(crate) const PLAN_CHOICE_NEEDED: &str = "the prompt would run in Plan behind work running outside Plan; send it again with _meta.caudra.planChoice \"queue\" to run it next or \"stop\" to stop that work";
 pub(crate) const PLAN_CHOICE_KIND: &str = "planChoice";
@@ -58,6 +62,7 @@ pub(crate) const OBSERVING_KIND: &str = "observing";
 pub(crate) const PRIVATE_SESSION: &str =
     "the session is private on its host, so it cannot be observed";
 pub(crate) const PRIVATE_SESSION_KIND: &str = "private";
+pub(crate) const CONFIRM_PROJECT_KIND: &str = "confirmProject";
 
 pub(crate) fn json_str(e: &(impl Display + ?Sized)) -> Value {
     Value::String(e.to_string())
@@ -101,6 +106,19 @@ pub(crate) fn sign_in_refused(refused: Option<&RefusedProviderAccount>) -> AcpEr
     described(ErrorCode::AuthRequired, AUTH_REQUIRED_DETAILS, data)
 }
 
+/// A turn that ended on a `refusal`, which a client can offer to lift.
+pub(crate) fn limit_refused(text: &str, refusal: &Refusal) -> AcpError {
+    described(
+        ErrorCode::InternalError,
+        text,
+        json!({
+            DATA_DETAILS: text,
+            DATA_KIND: LIMIT_REFUSED_KIND,
+            DATA_REFUSAL: refusal,
+        }),
+    )
+}
+
 /// A failure the agent or its provider reported, coded for what the client
 /// can do about it: sign in again, wait out a rate limit, or neither.
 pub(crate) fn agent_failure(text: &str) -> AcpError {
@@ -126,6 +144,29 @@ pub(crate) fn invalid_target(text: &str) -> AcpError {
         ErrorCode::InvalidParams,
         text,
         json!({ DATA_DETAILS: text }),
+    )
+}
+
+/// Why a session cannot work in its space, with what to ask the user where Caudra only guessed
+/// the project of its folder.
+pub(crate) fn not_entered(error: &EnterError) -> AcpError {
+    let EnterError::Unconfirmed(guess) = error else {
+        return invalid_params(error);
+    };
+    let text = guess.commands();
+    let (otherwise, otherwise_path) = &guess.otherwise;
+    described(
+        ErrorCode::InvalidParams,
+        &text,
+        json!({
+            DATA_DETAILS: text,
+            DATA_KIND: CONFIRM_PROJECT_KIND,
+            "folder": guess.folder.to_string_lossy(),
+            "localId": guess.local_id,
+            "project": { "id": guess.project, "name": guess.name },
+            "space": { "id": guess.space, "path": guess.home },
+            "otherwise": { "id": otherwise, "path": otherwise_path },
+        }),
     )
 }
 
@@ -314,14 +355,21 @@ pub(crate) fn parse_params<T: DeserializeOwned>(raw: &Value) -> Result<T, AcpErr
 
 #[cfg(test)]
 mod tests {
+    use std::iter;
+
     use caudra_agent::headless::RewindError;
     use caudra_agent::session::anchor::AnchorError;
+    use caudra_config::limits::{Blocked, LevelOwner, LimitPart, ModelUse};
     use caudra_providers::HistoryProjectionError;
-    use caudra_storage::id::MessageId;
+    use caudra_storage::id::{MessageId, SpaceId};
+    use caudra_storage::spaces::limits::{BlockedCall, Budget, BudgetPeriod};
+    use caudra_storage::spaces::{ALL_SPACES, GENERAL};
+    use jiff::civil::date;
     use test_case::test_case;
 
     use super::*;
     use crate::native::WireControlError;
+    use crate::test_support::{OFFLINE_SPEC, spaces_fixture};
 
     const LOGIN_MISSING: &str = "no saved credentials for 'xai' — run `caudra auth login xai`";
     const REJECTED: &str =
@@ -330,6 +378,8 @@ mod tests {
     const BROKEN: &str = "server error (500): upstream exploded";
     const AUTH_REQUIRED_WIRE_CODE: i32 = -32000;
     const UNKNOWN_CALL: &str = "call-missing";
+    const DOLLARS: f64 = 2.5;
+    const TOKENS: u64 = 200_000;
 
     #[test_case(LOGIN_MISSING, ErrorCode::AuthRequired, None ; "missing_credentials_ask_for_sign_in")]
     #[test_case(REJECTED, ErrorCode::AuthRequired, None ; "rejected_credentials_ask_for_sign_in")]
@@ -360,6 +410,107 @@ mod tests {
 
         assert_eq!((in_process.code, across.code), (code, code));
         assert_eq!(across.message, in_process.message);
+    }
+
+    fn space(id: SpaceId, name: &str) -> LevelOwner {
+        LevelOwner::Space {
+            id,
+            name: name.to_owned(),
+        }
+    }
+
+    fn general() -> LevelOwner {
+        space(GENERAL, "General")
+    }
+
+    fn blocked(part: LimitPart, item: &str) -> Refusal {
+        Refusal::Blocked(Blocked {
+            part,
+            item: item.to_owned(),
+            by: general(),
+        })
+    }
+
+    fn blocked_model(model_use: ModelUse) -> Refusal {
+        blocked(LimitPart::Model(model_use), OFFLINE_SPEC)
+    }
+
+    fn spent(usd: Option<f64>, tokens: Option<u64>) -> Refusal {
+        Refusal::Spent {
+            by: LevelOwner::Task("scout".to_owned()),
+            budget: Budget {
+                usd,
+                tokens,
+                per: BudgetPeriod::Week,
+            },
+            next: date(2026, 11, 2),
+        }
+    }
+
+    /// The refusal the fixture tells after `told`. It matches without a wildcard, so a new kind or
+    /// part of refusal does not compile until it has its place in the row.
+    fn after(told: &Refusal) -> Option<Refusal> {
+        Some(match told {
+            Refusal::Blocked(Blocked { part, .. }) => match part {
+                LimitPart::Tool => blocked(LimitPart::Website, "example.com"),
+                LimitPart::Website => blocked_model(ModelUse::Chat),
+                LimitPart::Model(ModelUse::Chat) => blocked_model(ModelUse::Decision),
+                LimitPart::Model(ModelUse::Decision) => blocked_model(ModelUse::Embedding),
+                LimitPart::Model(ModelUse::Embedding) => blocked_model(ModelUse::Image),
+                LimitPart::Model(ModelUse::Image) => {
+                    blocked(LimitPart::ProviderAccount, "openai:work")
+                }
+                LimitPart::ProviderAccount => blocked(LimitPart::Profile, "reviewer"),
+                LimitPart::Profile => blocked(LimitPart::Skill, "deploy"),
+                LimitPart::Skill => blocked(LimitPart::McpServer, "github"),
+                LimitPart::McpServer => blocked(LimitPart::Connection, "jira:alice"),
+                LimitPart::Connection => blocked(LimitPart::Repository, "caudra/caudra"),
+                LimitPart::Repository => Refusal::BlockedCall {
+                    call: BlockedCall {
+                        tool: "shell".to_owned(),
+                        scope: "git push *".to_owned(),
+                    },
+                    by: space(ALL_SPACES, "All spaces"),
+                },
+            },
+            Refusal::BlockedCall { .. } => Refusal::Unnamed {
+                part: LimitPart::Repository,
+                by: LevelOwner::Agent("reviewer".to_owned()),
+            },
+            Refusal::Unnamed { .. } => Refusal::Paused { by: general() },
+            Refusal::Paused { .. } => spent(Some(DOLLARS), Some(TOKENS)),
+            Refusal::Spent { budget, .. } => match (budget.usd, budget.tokens) {
+                (Some(_), Some(_)) => spent(Some(DOLLARS), None),
+                (Some(_), None) => spent(None, Some(TOKENS)),
+                (None, _) => Refusal::Unpriced {
+                    by: general(),
+                    model: OFFLINE_SPEC.to_owned(),
+                },
+            },
+            Refusal::Unpriced { .. } => Refusal::Gone,
+            Refusal::Gone => Refusal::Unreadable {
+                error: "database is locked".to_owned(),
+            },
+            Refusal::Unreadable { .. } => return None,
+        })
+    }
+
+    /// What the web client parses: each kind of refusal, every part of the limits, every owner of
+    /// a limit, and a budget with both amounts or either one.
+    #[test]
+    fn a_refused_turn_speaks_what_the_web_client_reads() {
+        let told = iter::successors(Some(blocked(LimitPart::Tool, "shell")), after)
+            .map(|refusal| {
+                let sentence = refusal.to_string();
+                let error = limit_refused(&sentence, &refusal);
+                assert_eq!(error.message, sentence);
+                let mut data = error.data.unwrap();
+                assert_eq!(data[DATA_DETAILS], sentence);
+                assert_eq!(data[DATA_KIND], LIMIT_REFUSED_KIND);
+                data[DATA_REFUSAL].take()
+            })
+            .collect();
+        spaces_fixture("refusals", &Value::Array(told));
     }
 
     /// Clients read the number, not the name: -32000 is what starts sign-in.

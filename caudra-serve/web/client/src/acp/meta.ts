@@ -4,6 +4,10 @@
  * Orca's Caudra dialect; anything malformed reads as absent.
  */
 
+import { z } from "zod"
+
+import { refusalSchema, type Refusal } from "@/spaces/refusal"
+
 type Json = Record<string, unknown>
 
 const MS_PER_SECOND = 1000
@@ -155,12 +159,20 @@ export function signInRefusal(error: { code?: unknown; data?: unknown } | null):
   return { account: { provider, name, renewable: data?.renewable === true, ...(hubName === null ? {} : { hubName }) } }
 }
 
+const limitRefusedSchema = z.object({ kind: z.literal("limitRefused"), refusal: refusalSchema })
+
+/** What the limits of a session refused, as the data of a JSON-RPC error says it, or undefined for any other error. */
+export function limitRefusal(error: { data?: unknown } | null): Refusal | undefined {
+  return limitRefusedSchema.safeParse(error?.data).data?.refusal
+}
+
 export interface TurnNotice {
   sessionId: string
   promptId: string | null
   stopReason: string | null
   error: string | null
   signInRefused?: SignInRefusal
+  limitRefused?: Refusal
 }
 
 export function turnNotice(params: unknown): TurnNotice | null {
@@ -171,12 +183,14 @@ export function turnNotice(params: unknown): TurnNotice | null {
   }
   const error = notice?.error
   const signInRefused = signInRefusal(record(error))
+  const limitRefused = limitRefusal(record(error))
   return {
     sessionId,
     promptId: text(notice?.promptId),
     stopReason: text(notice?.stopReason),
     error: text(error) ?? text(record(error)?.message),
     ...(signInRefused && { signInRefused }),
+    ...(limitRefused && { limitRefused }),
   }
 }
 

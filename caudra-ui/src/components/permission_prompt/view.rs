@@ -5,6 +5,7 @@ use caudra_agent::permissions::{
     PermissionCaution, PermissionLifetime, PermissionRequest, PermissionResourceAccess,
     PermissionResourceKind, PermissionRowGrant, PromptReason, grade_command_pattern,
 };
+use caudra_agent::spaces::owner::block_command;
 use caudra_agent::tools::native::plan;
 use caudra_config::ToolKey;
 use caudra_grab::grab_scope;
@@ -872,7 +873,7 @@ impl PermissionPrompt {
             let lines = numbered(index, style, highlighted, label, &[], body.width, t);
             body.control(target, lines, highlighted);
             if choice == Choice::Deny && self.state == PromptState::Guidance {
-                self.field_line(body, GUIDANCE_PLACEHOLDER, NUMBER_INDENT, t);
+                self.guidance_lines(body, t);
             }
         }
         self.pending_lines(body, t);
@@ -972,6 +973,22 @@ impl PermissionPrompt {
                 format!("{NO_POINTER}+ {allowed} {ALREADY_ALLOWED}"),
                 t.tool_dim,
             )]);
+        }
+    }
+
+    /// The field for the guidance, and what blocks every call of the tool.
+    fn guidance_lines(&self, body: &mut Body, t: &Theme) {
+        self.field_line(body, GUIDANCE_PLACEHOLDER, NUMBER_INDENT, t);
+        let request = self.current();
+        let block = request.and_then(|request| request.presentation.space_block.as_ref());
+        if let Some(block) = block
+            && let Some(command) = block_command(block)
+        {
+            let line = format!(
+                "To block {} for the whole space {}, run: {command}",
+                block.tool, block.path
+            );
+            body.push(indented(NUMBER_INDENT, &line, t.tool_dim, body.width));
         }
     }
 
@@ -1208,7 +1225,7 @@ impl PermissionPrompt {
             );
             body.control(target, lines, highlighted);
             if *choice == ReviewChoice::Deny && self.state == PromptState::Guidance {
-                self.field_line(body, GUIDANCE_PLACEHOLDER, NUMBER_INDENT, t);
+                self.guidance_lines(body, t);
             }
         }
         self.pending_lines(body, t);
@@ -1577,7 +1594,7 @@ pub(super) mod tests {
         OPACITY_ATTRIBUTE, PermissionAdvisory, PermissionAuthorityProfile, PermissionExecutorKind,
         PermissionLifetime, PermissionPreview, PermissionRequest, PermissionResource,
         PermissionResourceAccess, PermissionResourceKind, PermissionRisk, PermissionSubject,
-        PromptReason, ResourceCoverage, RuleOrigin, ScriptLanguage, ShellOpacity,
+        PromptReason, ResourceCoverage, RuleOrigin, ScriptLanguage, ShellOpacity, SpaceBlock,
         StructuredPermissionEffect, mcp_permission_intent,
     };
     use caudra_agent::tools::native;
@@ -1585,6 +1602,7 @@ pub(super) mod tests {
     use caudra_agent::tools::{PermissionIntent, PermissionScopes};
     use caudra_agent::{McpCallFacts, McpServerKind};
     use caudra_config::ToolKey;
+    use caudra_storage::spaces::GENERAL;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -2436,6 +2454,31 @@ pub(super) mod tests {
         ] {
             assert!(text.contains(phrase), "{phrase}\n{text}");
         }
+    }
+
+    #[test_case(false; "in_the_prompt")]
+    #[test_case(true; "in_the_review_of_a_batch")]
+    fn after_a_no_the_prompt_says_how_to_block_the_tool(review: bool) {
+        let mut request = batch_request();
+        request.presentation.space_block = Some(SpaceBlock {
+            space: GENERAL,
+            path: "Caudra/Release".into(),
+            tool: "shell".into(),
+        });
+        let mut prompt = prompt_for(request);
+        if review {
+            prompt.open_step_through();
+            prompt.go_to_page(None);
+        }
+        let to_block_it = format!(
+            "To block shell for the whole space Caudra/Release, run: caudra space block {GENERAL} tools shell"
+        );
+        let shown = |prompt: &mut PermissionPrompt| prose(prompt, ROOMY_WIDTH, ROOMY_HEIGHT);
+        assert!(!shown(&mut prompt).contains(&to_block_it));
+
+        prompt.open_guidance();
+
+        assert!(shown(&mut prompt).contains(&to_block_it));
     }
 
     #[test]

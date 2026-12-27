@@ -12,8 +12,9 @@ import { failureText, type Fetch, type TokenStorage } from "@/store/shell"
 /** The nodes the hub listed, or why it links none now. */
 export type NodeListing = { kind: "listed"; nodes: LinkedNode[] } | { kind: "unavailable"; reason: string }
 
-/** How a linked node that holds a session reaches the page, worst first. */
-export type Reach = "revoked" | LinkEnd | "reconnecting" | "offline" | "paused" | "online"
+/** How a linked node that holds a session reaches the page, worst first. One that is `blocked` holds no sessions until
+ * it applies the server's spaces, as `spacesRefusal` says. */
+export type Reach = "revoked" | LinkEnd | "offline" | "blocked" | "reconnecting" | "paused" | "online"
 
 /** The machine a session or panel works on: its name, and how it reaches the page. */
 export interface Machine {
@@ -43,10 +44,10 @@ function listedNode(state: Pick<NodesState, "nodeListing">, node: NodeId): Linke
   return listedNodes(state).find((linked) => linked.id === node)
 }
 
-/** `node` as `presence` tells it: linked or not, managed or not, and revoked once told so. */
+/** `node` as `presence` tells it: linked or not, managed or not, how far it follows the spaces, and revoked once told so. */
 function heardNode(node: LinkedNode, presence: NodePresence | undefined): LinkedNode {
   if (presence === undefined) return node
-  const heard = { ...node, online: presence.online, instances: presence.instances, incompatible: presence.incompatible === true, revoked_at: presence.revoked ? (node.revoked_at ?? Date.now()) : node.revoked_at }
+  const heard = { ...node, online: presence.online, instances: presence.instances, incompatible: presence.incompatible === true, spaces: presence.spaces, revoked_at: presence.revoked ? (node.revoked_at ?? Date.now()) : node.revoked_at }
   if (presence.management === undefined) return heard
   return { ...heard, managed: presence.management === "managing", no_manage: presence.management === "opted_out" }
 }
@@ -103,6 +104,14 @@ export function projectNode(state: Pick<NodesState, "nodeListing">, node: NodeId
   return isLocalNode(state, node) ? SELF_NODE : node
 }
 
+/** Whether the spaces of this server hold on `node`. A machine that does not apply them now may have spaces of its own,
+ * whose General has the same id as the server's. */
+export function followsSpaces(state: Pick<NodesState, "nodeListing">, node: NodeId): boolean {
+  if (projectNode(state, node) === SELF_NODE) return true
+  const machine = listedNode(state, node)
+  return machine !== undefined && machine.online && machine.spaces?.blocked === null
+}
+
 /** The paired machines whose projects the page lists: those linked now. */
 export function linkedMachines(state: Pick<NodesState, "nodeListing">): LinkedNode[] {
   return remoteMachines(state).filter((node) => node.online)
@@ -126,9 +135,15 @@ export function servesTerminals(node: LinkedNode): boolean {
   return node.instances.some(({ policy }) => policy.services.includes(TERMINAL_SERVICE))
 }
 
+/** Why `node` holds no sessions while this server uses spaces, or null when it does. */
+export function spacesRefusal(state: Pick<NodesState, "nodeListing">, node: NodeId): string | null {
+  return listedNode(state, node)?.spaces?.blocked ?? null
+}
+
 /** Why `node` starts no session for this server now, or null when it does. */
 export function newSessionRefusal(node: LinkedNode): string | null {
   if (!node.online) return OFFLINE
+  if (node.spaces?.blocked) return node.spaces.blocked
   const policies = node.instances.map(({ policy }) => policy)
   if (policies.length === 0) return NO_INSTANCE
   if (policies.every((policy) => policy.paused)) return PAUSED
@@ -199,6 +214,7 @@ function reachOf(state: AppState, node: NodeId, sessionId: string | null): Reach
   if (chat?.ended) return chat.ended
   if (listed?.online === false && listed.incompatible === true) return "version"
   if ((sessionId !== null && state.statuses[sessionId]?.offline) || listed?.online === false) return "offline"
+  if (sessionId !== null && chat?.connection !== "open" && spacesRefusal(state, node) !== null) return "blocked"
   if (chat?.connection === "reconnecting" || chat?.connection === "connecting") return "reconnecting"
   if (instancePolicy(listed, sessionId === null ? undefined : state.statuses[sessionId]?.held_by?.instance)?.paused) return "paused"
   return "online"

@@ -85,6 +85,7 @@ pub mod provider_accounts;
 pub mod provider_rename;
 pub mod remote_content;
 pub mod retention;
+mod scope;
 #[path = "sessions/script_runs.rs"]
 pub mod script_runs;
 pub mod script_source;
@@ -94,6 +95,7 @@ pub mod serve_record;
 pub mod sessions;
 pub mod shell_history;
 pub mod shell_runs;
+pub mod spaces;
 pub mod speed_samples;
 #[cfg(unix)]
 mod stale_ephemeral;
@@ -118,9 +120,7 @@ pub mod workspace_binding;
 pub mod worktree_origins;
 pub mod worktrees;
 
-pub use words::{
-    DESCRIPTIVE_ID_MAX_LEN, DescriptiveIdCandidates, derived_phrase, random_task_id,
-};
+pub use words::{DESCRIPTIVE_ID_MAX_LEN, DescriptiveIdCandidates, derived_phrase, random_task_id};
 
 pub use sessions::{
     INSTANCES_LOCK_FILE, InstanceHold, InstanceLock, NodeLock, ServeLock, hold_instance,
@@ -130,7 +130,9 @@ pub use sessions::{
 
 #[cfg(unix)]
 use rustix::process::getuid;
+use serde::{Deserialize, Deserializer};
 use std::env;
+use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::mem;
@@ -155,6 +157,8 @@ const RENAME_ATTEMPTS: usize = 20;
 const NUL_IN_PATH: &str = "path contains an embedded NUL";
 const XDG_RUNTIME_DIR_ENV: &str = "XDG_RUNTIME_DIR";
 const EPHEMERAL_DIR_PREFIX: &str = "caudra-ephemeral";
+/// Where a skill's long reference is written out for the model to read.
+pub const SKILL_REFERENCES_DIR: &str = "docs";
 /// Held locked in an ephemeral root by the run that made it, for as long as
 /// that run lives.
 #[cfg(unix)]
@@ -167,6 +171,7 @@ const SESSION_ARTIFACT_LOCK_FILE: &str = "caudra.db.artifacts.lock";
 /// How long a bounded state-lock wait sleeps between attempts. `flock`
 /// grants no queue and no fairness, so a waiter polls rather than blocks.
 const STATE_LOCK_POLL: Duration = Duration::from_millis(20);
+const DIGIT_GROUP: usize = 3;
 
 /// Where state lives. Normally one directory. An ephemeral run splits it:
 /// session data goes to a volatile root removed at exit, while credentials,
@@ -227,6 +232,33 @@ fn ephemeral_parent() -> PathBuf {
         .map(PathBuf::from)
         .filter(|path| path.is_absolute() && path.is_dir())
         .unwrap_or_else(env::temp_dir)
+}
+
+/// The volatile root the canonical `path` is in, of this process's ephemeral
+/// run or of another one.
+pub fn ephemeral_root_of(path: &Path) -> Option<PathBuf> {
+    let parent = paths::incremental_canonicalize(&ephemeral_parent())?;
+    let name = path.strip_prefix(&parent).ok()?.components().next()?;
+    names_ephemeral_root(name.as_os_str()).then(|| parent.join(name))
+}
+
+/// The volatile roots below the canonical folder `path`, of every ephemeral run
+/// on this machine.
+pub fn ephemeral_roots_below(path: &Path) -> Vec<PathBuf> {
+    paths::incremental_canonicalize(&ephemeral_parent())
+        .filter(|parent| parent.starts_with(path))
+        .and_then(|parent| fs::read_dir(parent).ok())
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| names_ephemeral_root(&entry.file_name()))
+        .map(|entry| entry.path())
+        .collect()
+}
+
+fn names_ephemeral_root(name: &OsStr) -> bool {
+    name.to_str()
+        .is_some_and(|name| name.starts_with(EPHEMERAL_DIR_PREFIX))
 }
 
 pub struct SessionArtifactLock {
@@ -831,6 +863,28 @@ pub fn now_epoch() -> u64 {
         .as_secs()
 }
 
+/// A whole number in full, such as `1,830,000`.
+pub fn format_integer(value: u64) -> String {
+    let digits = value.to_string();
+    let separators = digits.len().saturating_sub(1) / DIGIT_GROUP;
+    let mut grouped = String::with_capacity(digits.len().saturating_add(separators));
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index).is_multiple_of(DIGIT_GROUP) {
+            grouped.push(',');
+        }
+        grouped.push(digit);
+    }
+    grouped
+}
+
+/// Reads a field that was sent, as `Some(None)` when it holds `null`. With
+/// `#[serde(default)]` it is `None` when left out.
+pub fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Option<T>>, D::Error> {
+    Option::deserialize(deserializer).map(Some)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1009,6 +1063,21 @@ mod tests {
 
         drop(guard);
         assert!(!volatile.exists());
+    }
+
+    #[test]
+    fn an_ephemeral_root_is_found_from_above_and_from_inside() {
+        let persistent_root = tempfile::tempdir().unwrap();
+        let persistent = StateDir::from_path(persistent_root.path().to_path_buf());
+        let (state_dir, _guard) = StateDir::ephemeral_beside(&persistent).unwrap();
+        let root = fs::canonicalize(state_dir.path()).unwrap();
+
+        assert_eq!(
+            ephemeral_root_of(&root.join(TOOL_OUTPUT)),
+            Some(root.clone())
+        );
+        assert!(ephemeral_roots_below(root.parent().unwrap()).contains(&root));
+        assert_eq!(ephemeral_roots_below(&root), Vec::<PathBuf>::new());
     }
 
     /// macOS keeps its temp directory below `/var -> /private/var`.

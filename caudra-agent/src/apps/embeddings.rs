@@ -10,6 +10,7 @@ use caudra_apps::{
 use caudra_config::embeddings::EmbeddingEndpoint;
 use caudra_config::named_endpoint::ApiKey;
 use caudra_config::providers::ProvidersConfig;
+use caudra_config::spaces::SpaceContext;
 use caudra_providers::embeddings::EmbeddingError;
 use caudra_storage::StateDir;
 use caudra_storage::endpoint_usage::UsageClass;
@@ -53,17 +54,19 @@ pub fn readiness(state: &StateDir) -> EndpointReadiness {
     endpoints::readiness(state, UsageClass::Embeddings, resolved)
 }
 
-/// Asks `call` of the endpoint active in `state`, remembering whether it refused its key. Blocks.
+/// Asks `call` in `space` of the endpoint active in `state`, remembering whether it refused its
+/// key. Blocks.
 pub(crate) fn embed(
     state: &StateDir,
+    space: &SpaceContext,
     call: EmbeddingCall,
     cancel: &CancelToken,
 ) -> Result<Value, EndpointFailure> {
     let (endpoint, key) = script::active_endpoint(state, ProvidersConfig::load)
         .map_err(|error| refused(error.into()))?;
     let print = print(&endpoint, key.as_ref());
-    let embedder =
-        Embedder::new(endpoint, key.as_ref()).map_err(|error| refused(CallError::Failed(error)))?;
+    let embedder = Embedder::new(endpoint, key.as_ref(), space)
+        .map_err(|error| refused(CallError::Failed(error)))?;
     let spent = Mutex::default();
     let answer = ask(&embedder, &call, &spent, cancel);
     book(
@@ -137,7 +140,8 @@ fn book(state: &StateDir, spent: Vec<Spent>) {
 
 fn refused(error: CallError) -> EndpointFailure {
     let message = error.to_string();
-    let status = match &error {
+    let status = match error {
+        CallError::Refused(refusal) => return super::refused(refusal).into(),
         CallError::Type(_) | CallError::Value(_) => {
             return HostFailure::new(FailureKind::InvalidArgument, message).into();
         }
@@ -150,7 +154,7 @@ fn refused(error: CallError) -> EndpointFailure {
         CallError::Failed(EmbeddingError::Timeout(_)) => {
             return HostFailure::new(FailureKind::Timeout, message).into();
         }
-        CallError::Failed(EmbeddingError::Http { status, .. }) => *status,
+        CallError::Failed(EmbeddingError::Http { status, .. }) => status,
         CallError::Setup(_) | CallError::Failed(_) | CallError::Cancelled => {
             return HostFailure::new(FailureKind::Unavailable, message).into();
         }
@@ -172,10 +176,11 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
-    use crate::embeddings::testing::{REFUSED_TEXT, Server, TOKENS_PER_TEXT, active_state};
+    use crate::embeddings::testing::{REFUSED_TEXT, SPEC, Server, TOKENS_PER_TEXT, active_state};
 
     const TIMEOUT: Duration = Duration::from_secs(30);
     const NOT_FOUND: u16 = 404;
+    const LEVEL: &str = "scout";
 
     fn by_length(text: &str) -> Vec<f32> {
         vec![1.0, text.len() as f32]
@@ -190,9 +195,16 @@ mod tests {
     }
 
     fn asked(call: &EmbeddingCall) -> (Result<Value, EndpointFailure>, Vec<Spent>) {
+        asked_in(&SpaceContext::detached(), call)
+    }
+
+    fn asked_in(
+        space: &SpaceContext,
+        call: &EmbeddingCall,
+    ) -> (Result<Value, EndpointFailure>, Vec<Spent>) {
         let server = Server::start(by_length);
         let (_dir, state) = active_state();
-        let embedder = Embedder::active(&state, || server.providers()).unwrap();
+        let embedder = Embedder::active(&state, || server.providers(), space).unwrap();
         let spent = Mutex::default();
         let answer = ask(&embedder, call, &spent, &CancelToken::none());
         (answer, spent.into_inner().unwrap())
@@ -227,6 +239,19 @@ mod tests {
             json!({ "texts": [REFUSED_TEXT] }),
         ));
         assert_eq!(answer.unwrap_err().cause, Some(EndpointCause::Budget));
+    }
+
+    /// Without a cause, the app's health stays what the endpoint last made it.
+    #[test]
+    fn a_refusal_of_the_space_is_no_fault_of_the_endpoint() {
+        let limits = json!({ "models": { "embeddings": { "except": [SPEC] } } });
+        let space = SpaceContext::detached()
+            .with_limits(LEVEL, serde_json::from_value(limits).unwrap())
+            .unwrap();
+        let call = call(EmbeddingKind::Embed, json!({ "texts": ["a"] }));
+        let failed = asked_in(&space, &call).0.unwrap_err();
+        assert_eq!(failed.failure.kind, FailureKind::Refused);
+        assert_eq!(failed.cause, None);
     }
 
     #[test]

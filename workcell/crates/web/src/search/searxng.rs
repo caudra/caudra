@@ -137,6 +137,7 @@ async fn search(
             max_body_bytes: MAX_RESPONSE_BYTES,
             cancellation: cancellation.clone(),
             private: Arc::default(),
+            hop_check: None,
         },
     )
     .await

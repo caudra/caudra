@@ -173,6 +173,7 @@ With ChatGPT sign-in on GPT-6.2 and GPT-6.3, Caudra sends its own mode changes a
 | --- | --- |
 | Environment | Session start and changes to date, working directory, or model |
 | Mode | First message after switching between `Plan` and `Build` |
+| [Space](/docs/spaces/limits/#what-an-agent-sees) | First message in a space other than `General`, or in `General` with limits, and after the space or its limits change |
 | [Instructions](#instruction-files) | First message after an edit or addition, with a withdrawal if you undo it |
 | [Memory](/docs/memory/#when-the-view-changes) | First message after an external note change, with a withdrawal when the view refreshes |
 | [Configuration](/docs/configuration/#what-the-model-is-told) | First message after an edit changes tools or the system prompt, with a withdrawal when they match again |

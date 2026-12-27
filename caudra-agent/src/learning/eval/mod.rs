@@ -26,6 +26,7 @@ use std::env;
 use std::path::PathBuf;
 
 use caudra_config::LearningTarget;
+use caudra_config::spaces::SpaceContext;
 use caudra_providers::provider::provider_for_slug;
 use caudra_providers::{ContentBlock, Message, Model, RequestOptions, Timeouts};
 use caudra_storage::history_search::{HistoryRef, HistoryStream};
@@ -348,7 +349,11 @@ async fn replay(model: &Model, case: &Case, digest: &Digest) -> Result<Report, S
             SYSTEM,
             &tools,
             &events,
-            RequestOptions::for_purpose(LedgerPurpose::Learning.storage_name()).clamped(model),
+            RequestOptions::for_purpose(
+                LedgerPurpose::Learning.storage_name(),
+                &SpaceContext::detached(),
+            )
+            .clamped(model),
             None,
         )
         .await

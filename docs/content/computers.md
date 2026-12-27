@@ -33,7 +33,7 @@ A [`caudra node`](/docs/serve/nodes/) on a supported Mac or Linux machine runs c
 
 Once a machine is linked, the **Computers** page lists each machine's computers under its name, and **New computer** asks which machine to use when more than one has its kernel. When a machine goes offline, the page keeps its last list, marked **Offline**, and offers no actions on it until the machine links again. A computer's details page on that machine shows what it was created with, as last listed, and nothing more.
 
-A session on the server reaches a linked machine's computers when a `computer` call names the machine's id from the **Nodes** page in its `node` option. The session that asks keeps its own permission prompts and grants. A session on a `caudra node` reaches only that machine's computers. When `caudra serve` runs from the same state directory on that machine, the server runs its computers, and the node refuses the hub's computer calls.
+A session on the server reaches a linked machine's computers when a `computer` call names the machine's id from the **Nodes** page in its `node` option. While the hub uses spaces, limits or pauses, the machine must [apply them](/docs/spaces/#spaces-on-linked-machines). The session that asks keeps its own permission prompts and grants. A session on a `caudra node` reaches only that machine's computers. When `caudra serve` runs from the same state directory on that machine, the server runs its computers, and the node refuses the hub's computer calls.
 
 ## Create a computer
 
@@ -288,7 +288,7 @@ How an update treats each computer:
 - A stopped computer starts for its update and stops again afterwards. A running computer keeps running. Caudra updates as many computers at once as `max_running` in [`[computers]`](/docs/configuration/#computers) leaves room for.
 - Caudra runs the upgrade from the machine as root, so it works while [administrator access](#administrator-access) is restricted. The computer's user still cannot become root.
 - Caudra reads `/etc/os-release` and uses apt, dnf, apk or pacman. Then it runs the computer's [upgrade scripts](#update-tools-with-scripts). It skips a computer that has neither. A computer with nothing to upgrade shows `Up to date`, and its template publishes no version.
-- For an `Offline` or `Restricted` [firewall](#change-a-firewall), Caudra adds the distribution's package mirrors to the allowed destinations during the update. It knows the mirrors for Ubuntu and Kali and skips systems with other package mirrors behind these firewalls.
+- For an `Offline` or `Restricted` [firewall](#change-a-firewall), Caudra adds the distribution's package mirrors to the allowed destinations during the update. It knows the mirrors for Ubuntu and Kali and skips systems with other package mirrors behind these firewalls. If an agent starts the update and its space or the space of the computer [limits websites](/docs/spaces/computers/#websites-a-computer-can-reach), Caudra adds no mirrors and skips a computer whose firewall blocks them.
 - If you block internet access during an update, the block stays in place. If Caudra exits during the update, temporary access can last until Caudra checks the running computer again or the computer restarts.
 - Behind such a firewall, Kali downloads from `kali.download`, which the `Kali updates` preset allows, instead of the redirector in the image's sources.
 - Disposables and computers created with `--network none` are skipped.
@@ -359,6 +359,7 @@ How a transfer treats each computer:
 - A linked computer keeps only its `/home`. The new machine gets a [mirror](#mirror-a-template-on-another-machine) of its template first, and the computer keeps the version it was on.
 - A computer that uses a [hub profile](#hub-firewall-profiles) uses the new machine's copy of it. When the hub hasn't given that machine the profile, or its copy has other rules, the computer keeps the rules it had as its own, and the review says why. A computer on a machine's own profile always keeps the rules as its own.
 - Caudra sends what a disk holds, not its size. A home of 8 GiB that holds 200 MB sends about 200 MB and takes about 200 MB on the new machine.
+- While your hub uses [spaces, limits or pauses](/docs/spaces/#spaces-on-linked-machines), a transfer skips a computer when its machine or the new one does not apply them. The review says what to change.
 - A move skips a computer that [runs sessions](/docs/computers/sessions/), because its connection to the hub and its sessions cannot move. You can copy it. The copy keeps the projects and files, and starts with Caudra turned off.
 - Disposables and template drafts are skipped. Copy a template from the **Templates** tab instead.
 - A transfer between two linked machines passes through the hub, so it may be slower. The review marks those computers.
@@ -424,6 +425,8 @@ Each row shows the computer's state, image and creator. `Open desktop` appears w
 ## Agents
 
 The agent can use `computer.images({ published: true })` to find published versions. With approval, `computer.create` can pin a linked computer to a version or start a disposable for that session. Both start offline. Only you can edit a draft, publish a version other than through an [update](#update-computers), change administrator access, clone disks, keep a disposable or widen its firewall.
+
+Agents of a [space](/docs/spaces/computers/) see only the computers that belong to it or are shared with it. Once you have a second space, only you can update a computer that is linked to a template.
 
 The agent drives computers with the `computer` module of [`code`](/docs/code/#modules). `exec` runs a command to its end and returns its output, filtered as `shell` output is. `terminal` opens a shell the agent types into with `send` and reads with `since` or `screen`. `read`, `write`, `upload`, and `download` move files in and out as the image's user. `update` [upgrades the packages](#update-computers) of computers the agent names, and `update_plan` shows what it would do first. `transfer` [moves or copies](#move-and-copy-computers) them to another machine after `transfer_plan`. `await help("computer")` returns every call with its signature.
 

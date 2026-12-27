@@ -27,6 +27,7 @@ import {
   type ChatStep,
 } from "@/chat/machine/fixtures"
 import { itemsOf } from "@/chat/reducer"
+import { CLIENT } from "@/test/spaces"
 
 const OLD_RUN = 1
 const NEW_RUN = 2
@@ -165,15 +166,15 @@ test("a prompt during a turn steers it, showing nothing until the server echoes 
   )
 })
 
-test("a new session the instance cannot start yet is asked for again, then shows", () => {
+test("a new session the instance cannot start yet is asked for again in its space, then shows", () => {
   chatStory(
     given(),
-    message({ type: "StartedNewSession", request: START, cwd: DIR, node: SELF, placement: "tab" }),
+    message({ type: "StartedNewSession", request: START, cwd: DIR, node: SELF, placement: "tab", space: CLIENT }),
     opens(SELF),
     effects.ignore("SetServerFeatures"),
     effects.resolve("NewSession", ({ channel }) => ({ type: "NewSessionFailed", request: START, channel, error: { code: TRY_AGAIN, message: "busy" } })),
     effects.resolve("StartTimer", ({ then }) => then, { id: `start:${START}`, ms: tryAgainDelay(1) }),
-    effects.resolve("NewSession", () => ({ type: "NewSessionAnswered", request: START, sessionId: NEW_SESSION, configOptions: [], meta: undefined }), { cwd: DIR }),
+    effects.resolve("NewSession", () => ({ type: "NewSessionAnswered", request: START, sessionId: NEW_SESSION, configOptions: [], meta: undefined }), { cwd: DIR, space: CLIENT }),
     effects.expectExact([
       { type: "ReceiveSessionMeta", sessionId: NEW_SESSION, meta: undefined },
       { type: "ShowSession", sessionId: NEW_SESSION, placement: "tab" },
@@ -402,18 +403,22 @@ test.each([
   expect(final.chatError).toBeNull()
 })
 
-const SIGN_IN_REFUSED = { account: { provider: "anthropic", name: "work", renewable: true } }
-
-test.each<[string, ChatStep]>([
-  ["the tab that sent the prompt", message({ type: "PromptFailed", key: SELF, channel: 1, sessionId: SESSION, promptId: "p1", steer: false, queued: false, error: { message: REFUSED, signInRefused: SIGN_IN_REFUSED } })],
-  ["every other tab", message({ type: "TurnEnded", key: SELF, channel: 1, sessionId: SESSION, promptId: "p1", stopReason: null, error: REFUSED, signInRefused: SIGN_IN_REFUSED })],
-])("a turn a provider refused the sign-in of names the account on its error in %s", (_name, ended) => {
-  chatStory(
-    given(),
-    ...selfReady(),
-    message({ type: "TurnStarted", key: SELF, channel: 1, sessionId: SESSION, promptId: "p1" }),
-    ended,
-    effects.ignore("ScheduleFlush", "EndRun"),
-    model((current) => expect(itemsOf(current.sessions[SESSION]!).at(-1)).toMatchObject({ type: "notice", text: REFUSED, ended: "error", signInRefused: SIGN_IN_REFUSED }))
-  )
+test.each([
+  ["whose sign-in a provider refused names the account", { signInRefused: { account: { provider: "anthropic", name: "work", renewable: true } } }],
+  ["that a limit refused names the limit", { limitRefused: { refusal: "paused", by: { space: { id: "spc_release", name: "Release" } } } }],
+] as const)("a turn %s on its error, in the tab that sent the prompt and in every other", (_name, refused) => {
+  const ends = [
+    message({ type: "PromptFailed", key: SELF, channel: 1, sessionId: SESSION, promptId: "p1", steer: false, queued: false, error: { message: REFUSED, ...refused } }),
+    message({ type: "TurnEnded", key: SELF, channel: 1, sessionId: SESSION, promptId: "p1", stopReason: null, error: REFUSED, ...refused }),
+  ]
+  for (const ended of ends) {
+    chatStory(
+      given(),
+      ...selfReady(),
+      message({ type: "TurnStarted", key: SELF, channel: 1, sessionId: SESSION, promptId: "p1" }),
+      ended,
+      effects.ignore("ScheduleFlush", "EndRun"),
+      model((current) => expect(itemsOf(current.sessions[SESSION]!).at(-1)).toMatchObject({ type: "notice", text: REFUSED, ended: "error", ...refused }))
+    )
+  }
 })

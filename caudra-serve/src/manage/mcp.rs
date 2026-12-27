@@ -26,8 +26,8 @@ use axum::{Extension, Json, Router};
 use caudra_agent::mcp::McpCommand;
 use caudra_agent::mcp::config::{
     McpConfigSource, McpServerStatus, OauthClientConfig, RawHttpFields, RawServerConfig,
-    RawStdioFields, RawTransport, parse_server, read_config, requires_project_trust,
-    resolve_url_addresses, safe_review_url, security_digest, transport_kind,
+    RawStdioFields, RawTransport, Reviewed, parse_server, read_config, requires_project_trust,
+    resolve_url_addresses, safe_review_url, transport_kind,
 };
 use caudra_agent::mcp::file::{
     McpFile, McpFileError, OauthEdit, Secret, ServerEdit, TransportEdit,
@@ -35,20 +35,20 @@ use caudra_agent::mcp::file::{
 use caudra_agent::mcp::oauth::{
     AuthTarget, FinishError, PendingAuth, RedirectError, begin, paste_redirect_uri, shown_issuer,
 };
-use caudra_config::PROJECT_DIR;
 use caudra_config::atomic_file::AtomicFileError;
+use caudra_config::files::ENV;
 use caudra_config::interpolation::{holds_reference, is_whole_reference};
 use caudra_config::mcp::{DEFAULT_TIMEOUT_MS, MCP_FILE};
 use caudra_config::migration::MigrationError;
 use caudra_config::settings::Applies;
+use caudra_config::{PROJECT_DIR, env_file_vars};
 use caudra_link::identity::random_id;
 use caudra_providers::provider_accounts::hub::{LentMcp, lent_mcp};
 use caudra_storage::auth::{McpServerName, delete_mcp_auth, load_mcp_auth};
-use caudra_storage::mcp_trust::is_project_trusted;
-use caudra_storage::{StateDir, StorageError};
+use caudra_storage::{StateDir, StorageError, present};
 use futures_lite::future;
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 use tokio::runtime::Handle;
 use tokio::task;
 use tokio::time;
@@ -397,13 +397,6 @@ struct OauthDraft {
     callback_path: Option<String>,
     #[serde(default)]
     callback_hostname: Option<String>,
-}
-
-/// A field that was sent, as `null` when it is `None`.
-fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<Option<T>>, D::Error> {
-    Option::deserialize(deserializer).map(Some)
 }
 
 #[derive(Deserialize)]
@@ -959,7 +952,8 @@ fn project_servers(projects: &Projects, storage: &StateDir) -> (Vec<ProjectListe
 }
 
 fn project_listed(projects: &Projects, storage: &StateDir, root: &Path) -> Option<ProjectListed> {
-    let path = root.join(PROJECT_DIR).join(MCP_FILE);
+    let directory = root.join(PROJECT_DIR);
+    let path = directory.join(MCP_FILE);
     if let Err(error) = fs::symlink_metadata(&path)
         && error.kind() == ErrorKind::NotFound
     {
@@ -978,10 +972,19 @@ fn project_listed(projects: &Projects, storage: &StateDir, root: &Path) -> Optio
         listed.problem = Some(OUTSIDE_ROOTS_PROBLEM);
         return Some(listed);
     };
-    let Ok(servers) = McpFile::load(&path).and_then(|file| file.servers()) else {
+    let Ok(mut servers) = McpFile::load(&path).and_then(|file| file.servers()) else {
         listed.problem = Some(UNREADABLE_PROBLEM);
         return Some(listed);
     };
+    let reads_env = projects
+        .roots()
+        .is_none_or(|roots| roots.holds(&directory.join(ENV.name)));
+    if reads_env {
+        let env = env_file_vars(&directory);
+        servers
+            .values_mut()
+            .for_each(|server| server.set_project_env(&env));
+    }
     let canonical = root.canonicalize().ok();
     listed.servers = servers
         .iter()
@@ -998,7 +1001,9 @@ fn project_server(
 ) -> ProjectServer {
     let trusted = || {
         root.is_some_and(|root| {
-            is_project_trusted(storage, root, name, &security_digest(server)).unwrap_or(false)
+            Reviewed::of(server)
+                .is_trusted(storage, root, name)
+                .unwrap_or(false)
         })
     };
     let trust = if requires_project_trust(&server.transport) {
@@ -1018,7 +1023,7 @@ fn project_server(
         RawTransport::Stdio(stdio) => (
             Some(command_summary(&stdio.command)),
             None,
-            sorted_names(&stdio.environment),
+            stdio.environment_names(),
             Vec::new(),
         ),
         RawTransport::Http(http) => (
@@ -1398,6 +1403,7 @@ fn checked(edit: &ServerEdit) -> RawServerConfig {
         } => RawTransport::Stdio(RawStdioFields {
             command: command.clone(),
             environment: values(environment),
+            ..RawStdioFields::default()
         }),
         TransportEdit::Http {
             url,
@@ -2010,11 +2016,14 @@ mod tests {
     use std::sync::Arc;
     use std::thread;
 
-    use caudra_agent::mcp::config::{RawHttpFields, RawServerConfig, RawTransport};
+    use caudra_agent::mcp::config::{
+        RawHttpFields, RawServerConfig, RawStdioFields, RawTransport, Reviewed,
+    };
     use caudra_agent::mcp::oauth::FinishError;
     use caudra_agent::mcp::{McpCommand, McpServerSet, listening_handle};
     use caudra_config::PROJECT_DIR;
     use caudra_config::config_file::CONFIG_FILE;
+    use caudra_config::files::ENV;
     use caudra_config::mcp::{DEFAULT_TIMEOUT_MS, MCP_FILE, MCP_VERSION};
     use caudra_providers::provider_accounts::hub::{LentMcp, LentMcpAuth, LentMcpServer};
     use caudra_storage::StateDir;
@@ -2060,6 +2069,7 @@ mod tests {
     const HTTP: &str = "remote";
     const COMMAND: &str = "docs-server";
     const OTHER_COMMAND: &str = "other-server";
+    const ENV_KEY: &str = "ENV_TOKEN";
     const REMOTE_URL: &str = "https://mcp.example.com/mcp";
     const URL_MARK: &str = "hub-mark";
     const URL_FILE: &str = "url";
@@ -2529,6 +2539,11 @@ mod tests {
         fs::create_dir_all(project_file.parent().unwrap()).unwrap();
         let project = format!("version = {MCP_VERSION}\n{}", stdio_server());
         fs::write(&project_file, &project).unwrap();
+        fs::write(
+            project_file.with_file_name(ENV.name),
+            format!("{ENV_KEY}={CANARY}\n"),
+        )
+        .unwrap();
         let added = node.send(Method::POST, PROJECTS_PATH, None, json!({ "path": root }));
         assert!(added.status.is_success(), "{}", added.body);
 
@@ -2540,7 +2555,7 @@ mod tests {
         assert_eq!(project_servers[0]["trust"], "untrusted");
         assert_eq!(
             project_servers[0]["environment"],
-            json!(["HOME_DIR", "TOKEN"])
+            json!([ENV_KEY, "HOME_DIR", "TOKEN"])
         );
         assert!(!listed.to_string().contains(CANARY), "{listed}");
         assert_eq!(saved.status, StatusCode::CREATED, "{}", saved.body);
@@ -3309,6 +3324,35 @@ mod tests {
         let listed = project_server(HTTP, &server, &storage, None);
 
         assert_eq!(serde_json::to_value(listed.trust).unwrap(), trust);
+    }
+
+    #[test]
+    fn a_project_server_shows_whether_the_names_in_its_env_are_trusted() {
+        let directory = TempDir::new().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let storage = StateDir::from_path(root.join("state"));
+        let mut server = RawServerConfig {
+            enabled: true,
+            timeout: DEFAULT_TIMEOUT_MS,
+            transport: RawTransport::Stdio(RawStdioFields {
+                command: vec![OTHER_COMMAND.to_owned()],
+                ..RawStdioFields::default()
+            }),
+        };
+        let trust = |server: &RawServerConfig| {
+            serde_json::to_value(project_server(STDIO, server, &storage, Some(&root)).trust)
+                .unwrap()
+        };
+        let grant = |server: &RawServerConfig| {
+            Reviewed::of(server).trust(&storage, &root, STDIO).unwrap();
+        };
+
+        grant(&server);
+        assert_eq!(trust(&server), "trusted");
+        server.set_project_env(&HashMap::from([(ENV_KEY.to_owned(), CANARY.to_owned())]));
+        assert_eq!(trust(&server), "untrusted");
+        grant(&server);
+        assert_eq!(trust(&server), "trusted");
     }
 
     fn refused_kind(begun: Result<Beginning, Refusal>) -> Option<&'static str> {

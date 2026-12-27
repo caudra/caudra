@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::mem;
 use std::ops::Range;
@@ -50,6 +51,7 @@ use caudra_agent::{
     AgentInput, AgentMode, Envelope, History, ImageMediaType, ImageSource, McpPromptRef, Message,
 };
 use caudra_config::ModelPolicy;
+use caudra_config::spaces::SpaceContext;
 use caudra_hooks::request::SessionSignal;
 use caudra_hooks::snapshot::{HookEvent, PauseSource};
 use caudra_providers::model::Model;
@@ -83,7 +85,8 @@ use crate::commands::{CommandCatalog, Invocation};
 use crate::compose::Composing;
 use crate::dispatch::ext_response;
 use crate::errors::{
-    STOP_FAILED_KIND, agent_failure, invalid_params, invalid_target, session_ended, sign_in_refused,
+    STOP_FAILED_KIND, agent_failure, invalid_params, invalid_target, limit_refused, session_ended,
+    sign_in_refused,
 };
 use crate::goal_state::GoalWatch;
 use crate::methods::SessionSettings;
@@ -208,7 +211,8 @@ pub(crate) struct SessionState {
     /// Resolves the relative paths an `@` mention names in a prompt.
     pub(crate) cwd: PathBuf,
     pub(crate) runtime: SessionView,
-    /// What the builtin skills this session loads tailor their text to.
+    pub(crate) space: SpaceContext,
+    /// What the session may run on, within its space.
     pub(crate) model_policy: Arc<ModelPolicy>,
     pub(crate) btw: Btw,
     pub(crate) composing: Composing,
@@ -336,9 +340,20 @@ impl SessionState {
     }
 
     pub(crate) fn config_options(&self, model_specs: &[String]) -> Vec<SessionConfigOption> {
+        let model_specs = if self.model_policy.is_restrictive() {
+            Cow::Owned(
+                model_specs
+                    .iter()
+                    .filter(|spec| self.model_policy.allows(spec))
+                    .cloned()
+                    .collect(),
+            )
+        } else {
+            Cow::Borrowed(model_specs)
+        };
         methods::config_options(&SessionSettings {
             model: &self.model,
-            model_specs,
+            model_specs: &model_specs,
             thinking: &self.thinking,
             fast: self.fast,
             mode_id: self.mode_id(),
@@ -430,6 +445,8 @@ impl SessionState {
     fn catalog(&self) -> CommandCatalog {
         CommandCatalog::of(
             &self.runtime.registry,
+            &self.space,
+            &self.cwd,
             self.mcp.current().as_ref(),
             Arc::clone(&self.runtime.custom_commands),
         )
@@ -495,7 +512,10 @@ impl SessionState {
                 return Ok(Submission::Continue(Box::new(input)));
             }
             Some(Invocation::Custom { command, args }) => {
-                rendered = Some(command.render(args));
+                let text = command
+                    .render(args, &self.space, &self.cwd)
+                    .map_err(|refusal| invalid_params(&refusal.to_string()))?;
+                rendered = Some(text);
                 (Vec::new(), None)
             }
             Some(Invocation::Skill(name)) => {
@@ -503,6 +523,7 @@ impl SessionState {
                     model_policy: Arc::clone(&self.model_policy),
                     task_model_choice: self.runtime.config.task_model_choice,
                     root: self.cwd.clone(),
+                    space: Some(self.space.clone()),
                 };
                 let body = skill::load(&self.runtime.registry, name, &serve)
                     .map_err(|error| invalid_params(&error))?;
@@ -1787,7 +1808,13 @@ impl EventPump {
                     if answers {
                         drain_deadline = None;
                         turn_run = None;
-                        turn.answer(TurnEnd::Failed(agent_failure(&message)));
+                        let refusal = permissions
+                            .space()
+                            .and_then(|space| space.refusal_in(&message));
+                        turn.answer(TurnEnd::Failed(match refusal {
+                            Some(refusal) => limit_refused(&message, &refusal),
+                            None => agent_failure(&message),
+                        }));
                     }
                     continue;
                 }
@@ -3000,6 +3027,7 @@ mod tests {
                         name: SECRET_NAME.into(),
                         placeholder: None,
                         replaces: false,
+                        space: None,
                     },
                     ..AskedQuestion::default()
                 },

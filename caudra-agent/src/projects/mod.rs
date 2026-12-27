@@ -7,6 +7,7 @@
 //! block on the database and on git, so callers keep them off async
 //! executors.
 
+mod holders;
 mod manage;
 mod marker;
 pub mod matching;
@@ -14,33 +15,44 @@ pub mod operator;
 mod resolve;
 pub mod sync;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use caudra_config::ProjectsConfig;
+use caudra_config::limits::Refusal;
 use caudra_config::projects::AUTO_BIND_DEFAULT;
+use caudra_config::spaces::SpaceContext;
 use caudra_files::fs::confined;
 use caudra_files::scm::fingerprint::{Fingerprint, FingerprintKind, fingerprint};
 use caudra_storage::auth::now_millis;
+use caudra_storage::checkout::{self, Checkout};
+use caudra_storage::id::SpaceId;
 use caudra_storage::paths::canonicalize_clean;
 use caudra_storage::project_identity::{ProjectId, ProjectMatch, ProjectResolver, Subpath};
 use caudra_storage::project_registry::{
     Binding, BindingState, DecidedBy, Decision, LOCAL_NODE, ProjectKind, ProjectRegistry,
     ProjectRegistryError,
 };
-use caudra_storage::projects::{local_project_id, project_root, state_root};
+use caudra_storage::projects::{
+    self as stored, AdoptReport, local_project_id, project_id, project_root, state_root,
+};
 use caudra_storage::sessions::{SessionDatabase, SessionError};
+use caudra_storage::spaces::Access;
 use caudra_storage::{StateClass, StateDir};
 use thiserror::Error;
 use tracing::warn;
 
+pub use holders::BoundFolders;
+pub(crate) use holders::{BoundFolder, current_access, holding, keeper_home, kept_access};
 pub use manage::{
     FolderStatus, ListedProject, NamedProject, ProjectList, ProjectStatus, bind_named, list,
     lookup, merge, rename, show,
 };
 pub use marker::{MARKER_PATH, write_marker};
 
+#[cfg(debug_assertions)]
+use crate::engine::run_in_process;
 use matching::evidence;
 use resolve::Resolver;
 
@@ -50,13 +62,15 @@ const HOUR_MS: u64 = 60 * 60 * 1000;
 const TOUCH_AFTER_MS: u64 = HOUR_MS;
 /// How old a folder's fingerprint gets before a lookup takes it again.
 const RECHECK_AFTER_MS: u64 = 24 * HOUR_MS;
-/// How long an absent folder is kept before it is forgotten.
+/// How long an absent folder of General is kept before it is forgotten.
 const PRUNE_AFTER_MS: u64 = 90 * 24 * HOUR_MS;
 /// The issuer of a project first known from a checkout's marker.
 const MARKER_ISSUER: &str = "marker";
 /// The revision of a project taken under an id issued elsewhere.
 const ADOPTED_REVISION: u64 = 1;
-const GIT_MARKER: &str = ".git";
+pub(crate) const GIT_MARKER: &str = ".git";
+#[cfg(debug_assertions)]
+pub const CLIENT_SPACE: &str = "Client";
 const UNKNOWN_NAME: &str = "no project named";
 const AMBIGUOUS_NAME: &str = "more than one project is named";
 const CHOOSE_ID: &str = "choose an id";
@@ -74,6 +88,8 @@ pub enum ProjectsError {
     Registry(#[from] ProjectRegistryError),
     #[error(transparent)]
     Storage(#[from] SessionError),
+    #[error(transparent)]
+    Space(#[from] Refusal),
     #[error("the folder's fingerprint could not be encoded: {0}")]
     Fingerprint(#[from] serde_json::Error),
     #[error("{MARKER_PATH}: {0}")]
@@ -111,14 +127,25 @@ pub fn shared(state: &StateDir) -> Arc<dyn ProjectResolver> {
     kept(state)
 }
 
-/// Resolves the folder a session starts in, so the registry knows it even
-/// when nothing else asks, binding as `config` says. Blocks.
+/// `cwd`'s project as [`shared`] answers it, or why it cannot be told, for a
+/// caller that must not take the one for the other. Blocks.
+pub(crate) fn find(
+    state: &StateDir,
+    cwd: &Path,
+    space: SpaceId,
+) -> Result<Option<ProjectMatch>, ProjectsError> {
+    kept(state).find(&Folder::of(cwd), space, now_millis())
+}
+
+/// Resolves the folder a session of `space` starts in, so the registry knows
+/// it even when nothing else asks, binding as `config` says. Blocks.
 pub fn resolve_session(
     state: &StateDir,
     config: &ProjectsConfig,
     cwd: &Path,
+    space: SpaceId,
 ) -> Option<ProjectMatch> {
-    resolver(state, config).project_for(cwd)
+    resolver(state, config).project_for(cwd, space)
 }
 
 /// The kept resolver for `state`, made on first use after a sweep of the
@@ -139,8 +166,8 @@ fn kept(state: &StateDir) -> Arc<Resolver> {
     Arc::clone(resolver)
 }
 
-/// Marks absent the folders whose checkout is gone, and forgets the absent
-/// ones not seen for 90 days.
+/// Marks absent the folders whose checkout is gone, and forgets those absent
+/// for 90 days while no project belongs to another space.
 pub fn sweep(state: &StateDir, now: u64) -> Result<(), ProjectsError> {
     sweep_registry(&open(state)?.project_registry(), now)
 }
@@ -154,6 +181,23 @@ pub fn bind(
     by: DecidedBy,
 ) -> Result<ProjectMatch, ProjectsError> {
     bind_with_marker(state, cwd, project, by, None)
+}
+
+/// Makes the space [`CLIENT_SPACE`] with a project of that name, which `folder` is bound to, for
+/// tests: no session of another space may work in `folder` then.
+#[cfg(debug_assertions)]
+pub fn client_space(state: &StateDir, folder: &Path) -> SpaceId {
+    run_in_process();
+    let database = open(state).unwrap();
+    let space = database.spaces().made(CLIENT_SPACE);
+    let registry = database.project_registry();
+    let project = registry
+        .create(CLIENT_SPACE, ProjectKind::Folder, LOCAL_NODE, false)
+        .unwrap()
+        .id;
+    registry.place(project, space).unwrap();
+    bind(state, folder, project, DecidedBy::Operator).unwrap();
+    space
 }
 
 fn bind_with_marker(
@@ -200,6 +244,67 @@ pub fn status(state: &StateDir, cwd: &Path) -> Result<Option<Binding>, ProjectsE
     Ok(open(state)?
         .project_registry()
         .binding(&Folder::of(cwd).local_id)?)
+}
+
+/// Every folder of this machine that Caudra knows, without deciding anything.
+pub(crate) fn bound_folders(state: &StateDir) -> Result<BoundFolders, ProjectsError> {
+    kept(state).with_registry(|registry| Ok(BoundFolders::read(registry)?))
+}
+
+/// What a session of `space` at `cwd` may do with what follows the project of
+/// its folder, such as the browser profile there. Blocks.
+pub fn folder_access(
+    state: &StateDir,
+    cwd: &Path,
+    space: &SpaceContext,
+) -> Result<Option<Access>, ProjectsError> {
+    current_access(space, || {
+        Ok(bound_folders(state)?.keeper_at(cwd, &local_project_id(cwd)))
+    })
+}
+
+/// Where the sessions of this machine work or once spent something, by the id
+/// their notes are kept under and by the one they were kept under before a
+/// repository was made around the folder.
+pub(crate) fn session_folders(state: &StateDir) -> Result<HashMap<String, PathBuf>, ProjectsError> {
+    let database = open(state)?;
+    let sessions = database.local_session_locations()?.into_iter();
+    let folders: BTreeSet<_> = sessions
+        .map(|session| session.cwd)
+        .chain(database.recorded_places()?.into_keys())
+        .collect();
+    let places = |folder: String| {
+        let folder = Path::new(&folder);
+        let place = canonicalize_clean(folder);
+        [
+            (local_project_id(folder), state_root(&place)),
+            (project_id(folder), place),
+        ]
+    };
+    Ok(folders.into_iter().flat_map(places).collect())
+}
+
+/// Imports the notes and plans the linked checkout at `cwd` kept before it
+/// shared those of its repository, once. Those of another space stay where they
+/// are: an agent can write the files that link a folder to its own repository.
+/// Blocks.
+pub fn adopt_checkout_state(state: &StateDir, cwd: &Path) -> Result<AdoptReport, ProjectsError> {
+    let Some(linked) = checkout::discover(cwd).filter(Checkout::is_linked) else {
+        return Ok(AdoptReport::default());
+    };
+    let database = open(state)?;
+    let read = || BoundFolders::read(&database.project_registry());
+    let (folders, tree) = BoundFolders::with_spaces(&database.spaces(), read)?;
+    if tree.is_divided() {
+        let home = |local_id: &str, place: &Path| {
+            keeper_home(&tree, folders.keeper(local_id, Some(place)))
+        };
+        let own = home(&project_id(&project_root(cwd)), &linked.root);
+        if own != home(&local_project_id(cwd), &linked.main_root) {
+            return Ok(AdoptReport::default());
+        }
+    }
+    Ok(stored::adopt_checkout_state(state, cwd).map_err(SessionError::from)?)
 }
 
 fn open(state: &StateDir) -> Result<SessionDatabase, SessionError> {
@@ -259,13 +364,13 @@ fn project_kind(fingerprint: &Fingerprint) -> ProjectKind {
 }
 
 /// A working directory as binding sees it.
-struct Folder {
+pub(crate) struct Folder {
     /// The checkout the directory is in, which the fingerprint and the
     /// marker come from.
-    tree: PathBuf,
+    pub(crate) tree: PathBuf,
     /// Where the checkout's state lives: a linked worktree's main checkout.
-    state_root: PathBuf,
-    local_id: String,
+    pub(crate) state_root: PathBuf,
+    pub(crate) local_id: String,
     subpath: Subpath,
 }
 
@@ -280,7 +385,7 @@ impl Folder {
     /// `cwd` with its path made canonical, so every spelling of a folder
     /// lands on one binding. A directory without a repository above it
     /// belongs to the nearest marked directory it is in, if any.
-    fn of(cwd: &Path) -> Self {
+    pub(crate) fn of(cwd: &Path) -> Self {
         let cwd = canonicalize_clean(cwd);
         let root = project_root(&cwd);
         let plain = root == cwd && !cwd.join(GIT_MARKER).exists();
@@ -348,28 +453,62 @@ fn subpath(cwd: &Path, tree: &Path) -> Subpath {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
     use std::fs;
     use std::process::Command;
     use std::sync::Barrier;
     use std::thread;
 
-    use caudra_storage::project_registry::ProjectRecord;
+    use caudra_config::config_file::CONFIG_FILE;
+    use caudra_storage::board::NewCard;
+    use caudra_storage::id::SessionId;
+    use caudra_storage::project_registry::{EvidenceKind, NodeBinding, ProjectRecord};
+    use caudra_storage::projects::project_document_dirs;
+    use caudra_storage::secrets::{
+        list_remembered_secrets, load_remembered_secret, save_remembered_secret,
+    };
+    use caudra_storage::sessions::{LedgerEntry, SESSIONS_DB_FILE, StoredTokenUsage};
+    use caudra_storage::spaces::{GENERAL, HubTree, ItemKind, SpaceError, scoped};
+    use caudra_storage::state::hold_alone;
+    use caudra_storage::usage_ledger::LedgerPurpose;
+    use event_listener::Listener;
     use tempfile::TempDir;
     use test_case::test_case;
 
+    use super::sync::{HubProjects, NodeProjects, ProjectsFrame, SpacesReport, changed};
     use super::*;
+    use crate::StoredSession;
+    use crate::code::board::repository_key;
+    use crate::memory::collections::tests::shown_in;
+    use crate::spaces::check_folder;
+    use crate::spaces::owner::{self, Edit};
+    use crate::spaces::tests::space;
 
+    const ACTOR: &str = "test";
+    const HUB: &str = "node_hub";
+    const MACHINE: &str = "node_machine";
+    const MODEL: &str = "test/model";
     const REMOTE_URL: &str = "https://github.com/owner/repo.git";
+    const RENAMED_URL: &str = "https://github.com/owner/renamed.git";
     const STATE: &str = "state";
     const FIRST: &str = "first";
     const SECOND: &str = "second";
+    const THIRD: &str = "third";
     const WORKTREE: &str = "worktree";
+    const REMOVED: &str = "removed";
     const PLAIN: &str = "plain";
     const NESTED: &str = "services/billing";
     const NESTED_SUBPATH: &str = "services/billing/";
     const SOURCE: &str = "src";
     const SOURCE_SUBPATH: &str = "src/";
     const NAME: &str = "repo";
+    const NOTES: &str = "notes";
+    const OWNER: &str = "owner";
+    const NOTE: &str = "note.md";
+    const SECRET: &str = "GH_TOKEN";
+    const HEIRS_SECRET: &str = "HCLOUD_TOKEN";
+    const VALUE: &str = "secret-canary-4711";
+    const HEIRS_VALUE: &str = "secret-canary-0815";
     const START: u64 = 1_000_000;
     const SAME_PROJECT: &str = "both checkouts must bind to one project";
     const ONE_PROJECT: &str = "concurrent first lookups must create exactly one project";
@@ -413,11 +552,17 @@ mod tests {
             path
         }
 
-        fn repository(&self, name: &str) -> PathBuf {
+        /// A repository with a remote and no commit.
+        fn unborn(&self, name: &str) -> PathBuf {
             let root = self.folder(name);
             git(&root, &["init", "-q"]);
-            git(&root, &["commit", "-q", "--allow-empty", "-m", "init"]);
             git(&root, &["remote", "add", "origin", REMOTE_URL]);
+            root
+        }
+
+        fn repository(&self, name: &str) -> PathBuf {
+            let root = self.unborn(name);
+            git(&root, &["commit", "-q", "--allow-empty", "-m", "init"]);
             root
         }
 
@@ -433,12 +578,77 @@ mod tests {
             status(&self.state, cwd).unwrap().unwrap()
         }
 
+        fn worktree_of(&self, main: &Path, name: &str) -> PathBuf {
+            let worktree = self.base.join(name);
+            let path = worktree.to_str().unwrap();
+            git(main, &["worktree", "add", "-q", "--detach", path]);
+            worktree
+        }
+
+        /// A session of General in `cwd` that spent nothing, so no place is recorded for it.
+        fn unused_session_in(&self, cwd: &Path) -> SessionId {
+            let mut session = StoredSession::new(MODEL, cwd.to_str().unwrap());
+            session.set_space(Some(GENERAL));
+            open(&self.state).unwrap().save(&session, None).unwrap();
+            session.id
+        }
+
+        /// A session of General that worked in `cwd` and spent something.
+        fn session_in(&self, cwd: &Path) -> SessionId {
+            let session = self.unused_session_in(cwd);
+            open(&self.state)
+                .unwrap()
+                .record_usage(&LedgerEntry {
+                    bucket_start: 0,
+                    provider: MODEL,
+                    provider_account: "",
+                    model: MODEL,
+                    cwd: cwd.to_str().unwrap(),
+                    purpose: LedgerPurpose::Chat,
+                    ephemeral: false,
+                    subscription: false,
+                    usage: StoredTokenUsage {
+                        input: 1,
+                        ..StoredTokenUsage::default()
+                    },
+                    cost: None,
+                })
+                .unwrap();
+            session
+        }
+
+        fn hub_state(&self) -> StateDir {
+            StateDir::from_path(self.base.join(HUB))
+        }
+
+        fn space_of(&self, session: SessionId) -> Option<SpaceId> {
+            let database = open(&self.state).unwrap();
+            database.spaces().session_space(session).unwrap()
+        }
+
+        fn home_of(&self, project: ProjectId) -> SpaceId {
+            let database = open(&self.state).unwrap();
+            database.project_registry().home(project).unwrap()
+        }
+
         fn projects(&self) -> Vec<ProjectRecord> {
             open(&self.state)
                 .unwrap()
                 .project_registry()
                 .list()
                 .unwrap()
+        }
+
+        /// How many root commits and remotes `project` is known by.
+        fn known_by(&self, project: ProjectId) -> [usize; 2] {
+            let database = open(&self.state).unwrap();
+            let known = database.project_registry().evidence(project).unwrap();
+            [EvidenceKind::Root, EvidenceKind::Remote].map(|kind| {
+                known
+                    .iter()
+                    .filter(|record| record.evidence.kind == kind)
+                    .count()
+            })
         }
 
         fn create_project(&self) -> ProjectId {
@@ -449,6 +659,25 @@ mod tests {
                 .unwrap()
                 .id
         }
+    }
+
+    /// Moves `project` to `space` as the user does.
+    fn move_to_space(state: &StateDir, project: ProjectId, space: SpaceId) {
+        move_together(state, &[project], space);
+    }
+
+    fn move_together(state: &StateDir, projects: &[ProjectId], space: SpaceId) {
+        let expected = open(state).unwrap().spaces().revision().unwrap();
+        let config = state.path().with_file_name(CONFIG_FILE);
+        let items = projects.iter();
+        let edit = Edit::Hold {
+            space,
+            items: items
+                .map(|id| (ItemKind::Project, id.to_string()))
+                .collect(),
+            access: Some(Access::Home),
+        };
+        owner::edit(state, &config, expected, edit, ACTOR, true).unwrap();
     }
 
     #[test_case(true ; "id")]
@@ -486,16 +715,128 @@ mod tests {
         assert!(status.success(), "git {args:?}");
     }
 
+    fn rebind(fixture: &Fixture, folder: &Path) {
+        let other = fixture.create_project();
+        bind(&fixture.state, folder, other, DecidedBy::Auto).unwrap();
+    }
+
+    fn confirm(fixture: &Fixture, folder: &Path) {
+        let project = fixture.binding(folder).decision.project.unwrap();
+        bind(&fixture.state, folder, project, DecidedBy::Operator).unwrap();
+    }
+
+    fn refuse(fixture: &Fixture, folder: &Path) {
+        unbind(&fixture.state, folder).unwrap();
+    }
+
+    fn change_state(fixture: &Fixture, folder: &Path, state: BindingState) {
+        let Binding {
+            local_id, decision, ..
+        } = fixture.binding(folder);
+        let database = open(&fixture.state).unwrap();
+        let registry = database.project_registry();
+        let decision = Decision { state, ..decision };
+        registry.set_state(&local_id, &decision, START).unwrap();
+    }
+
+    fn merge_away(fixture: &Fixture, folder: &Path) {
+        let project = fixture.binding(folder).decision.project.unwrap();
+        merge(&fixture.state, project, fixture.create_project()).unwrap();
+    }
+
+    /// Stores that [`MACHINE`] reported the `folder` in its root, which is its id
+    /// too.
+    fn report(fixture: &Fixture, folder: &str, decision: Decision) {
+        let folder = NodeBinding {
+            node: MACHINE.to_owned(),
+            local_id: folder.to_owned(),
+            decision,
+            display_path: format!("/{folder}"),
+            updated_ms: START,
+        };
+        let database = open(&fixture.state).unwrap();
+        let registry = database.project_registry();
+        registry.upsert_node_binding(&folder).unwrap();
+    }
+
+    #[test_case(|_, _| (), true ; "that_still_stands")]
+    #[test_case(|fixture, folder| change_state(fixture, folder, BindingState::Stale), true ; "whose_files_say_otherwise")]
+    #[test_case(merge_away, true ; "whose_project_merged_into_another")]
+    #[test_case(rebind, false ; "replaced_by_another")]
+    #[test_case(confirm, false ; "the_user_confirmed")]
+    #[test_case(refuse, false ; "the_user_refused")]
+    fn an_answer_settles_only_the_match_it_is_about(meanwhile: fn(&Fixture, &Path), stands: bool) {
+        for belongs in [true, false] {
+            let fixture = Fixture::new();
+            let folder = fixture.folder(FIRST);
+            let guess = fixture.create_project();
+            bind(&fixture.state, &folder, guess, DecidedBy::Auto).unwrap();
+            meanwhile(&fixture, &folder);
+            let Binding {
+                local_id, decision, ..
+            } = fixture.binding(&folder);
+            report(&fixture, PLAIN, decision.clone());
+
+            let settled = operator::answer_folder(&fixture.state, &local_id, guess, belongs);
+            let on_a_node = operator::node_folder_guessed(&fixture.state, MACHINE, PLAIN, guess);
+
+            let expected = match (stands, belongs) {
+                (true, true) => bound(decision.project.unwrap(), DecidedBy::Operator),
+                (true, false) => refused(),
+                (false, _) => decision,
+            };
+            assert_eq!([settled.unwrap(), on_a_node.unwrap()], [stands; 2]);
+            assert_eq!(fixture.binding(&folder).decision, expected);
+        }
+    }
+
+    /// The folder of a bare repository has another id than its checkouts.
+    #[test_case("repo.git" ; "beside_them")]
+    #[test_case("repo/.bare" ; "around_them")]
+    fn an_answer_reaches_the_checkouts_of_a_bare_repository(bare: &str) {
+        let fixture = Fixture::new();
+        let source = fixture.repository(FIRST);
+        let clone = ["clone", "-q", "--bare", source.to_str().unwrap(), bare];
+        git(&fixture.base, &clone);
+        let checkout = fixture.worktree_of(&fixture.base.join(bare), WORKTREE);
+        let guess = fixture.create_project();
+        bind(&fixture.state, &checkout, guess, DecidedBy::Auto).unwrap();
+
+        let local_id = local_project_id(&checkout);
+        let settled = operator::answer_folder(&fixture.state, &local_id, guess, true).unwrap();
+
+        assert!(settled);
+        assert!(fixture.binding(&checkout).decision.decided_by == Some(DecidedBy::Operator));
+    }
+
+    #[test]
+    fn a_folder_is_generals_until_a_session_binds_it() {
+        let fixture = Fixture::new();
+        let folder = fixture.repository(FIRST);
+        let other = space(&fixture.state, NAME);
+        let spaces =
+            [GENERAL, other].map(|space| SpaceContext::enter(&fixture.state, None, space).unwrap());
+        let access = || {
+            let of = |space| folder_access(&fixture.state, &folder, space).unwrap();
+            spaces.each_ref().map(of)
+        };
+        assert_eq!(access(), [Some(Access::Home), None]);
+
+        resolve_session(&fixture.state, &ProjectsConfig::default(), &folder, other).unwrap();
+
+        assert_eq!(access(), [None, Some(Access::Home)]);
+    }
+
     #[test_case(true, true ; "auto_bind_binds")]
     #[test_case(false, false ; "auto_bind_off_only_suggests")]
     fn a_session_start_resolves_its_folder_for_every_later_lookup(auto_bind: bool, binds: bool) {
         let fixture = Fixture::new();
         let first = fixture.repository(FIRST);
         let second = fixture.clone_of(&first, SECOND);
-        let created = resolve_session(&fixture.state, &ProjectsConfig::default(), &first);
+        let created = resolve_session(&fixture.state, &ProjectsConfig::default(), &first, GENERAL);
         let config = ProjectsConfig { auto_bind };
 
-        let joined = resolve_session(&fixture.state, &config, &second);
+        let joined = resolve_session(&fixture.state, &config, &second, GENERAL);
 
         let [project] = fixture.projects().try_into().expect(FILLED);
         assert_eq!(
@@ -507,7 +848,9 @@ mod tests {
         let memory = crate::memory::visibility::session_resolver(&fixture.state);
         assert!(Arc::ptr_eq(&memory, &shared(&fixture.state)), "{KEPT}");
         assert_eq!(
-            memory.project_for(&first).map(|found| found.project),
+            memory
+                .project_for(&first, GENERAL)
+                .map(|found| found.project),
             Some(project.id)
         );
     }
@@ -519,8 +862,8 @@ mod tests {
         let second = fixture.clone_of(&first, SECOND);
         let resolver = fixture.resolver(true);
 
-        let one = resolver.project_at(&first, START).unwrap();
-        let two = resolver.project_at(&second, START).unwrap();
+        let one = resolver.project_at(&first, GENERAL, START).unwrap();
+        let two = resolver.project_at(&second, GENERAL, START).unwrap();
 
         assert_eq!(one.project, two.project, "{SAME_PROJECT}");
         assert!(!one.confirmed && !two.confirmed, "{UNCONFIRMED}");
@@ -538,28 +881,436 @@ mod tests {
     fn a_linked_worktree_shares_its_main_binding_with_its_own_subpath() {
         let fixture = Fixture::new();
         let main = fixture.repository(FIRST);
-        let worktree = fixture.base.join(WORKTREE);
-        git(
-            &main,
-            &[
-                "worktree",
-                "add",
-                "-q",
-                "--detach",
-                worktree.to_str().unwrap(),
-            ],
-        );
+        let worktree = fixture.worktree_of(&main, WORKTREE);
         let nested = worktree.join(SOURCE);
         fs::create_dir_all(&nested).unwrap();
         let resolver = fixture.resolver(true);
 
-        let from_main = resolver.project_at(&main, START).unwrap();
-        let from_worktree = resolver.project_at(&nested, START).unwrap();
+        let from_main = resolver.project_at(&main, GENERAL, START).unwrap();
+        let from_worktree = resolver.project_at(&nested, GENERAL, START).unwrap();
 
         assert_eq!(local_project_id(&nested), local_project_id(&main));
         assert_eq!(from_worktree.project, from_main.project, "{SAME_PROJECT}");
         assert_eq!(from_worktree.subpath.as_str(), SOURCE_SUBPATH);
         assert_eq!(fixture.projects().len(), 1);
+    }
+
+    #[test]
+    fn a_project_moves_with_the_sessions_of_its_space_in_all_its_folders() {
+        let fixture = Fixture::new();
+        let main = fixture.repository(FIRST);
+        let worktree = fixture.worktree_of(&main, WORKTREE);
+        let removed = fixture.worktree_of(&main, REMOVED);
+        let plain = fixture.folder(PLAIN);
+        let resolver = shared(&fixture.state);
+        let found = resolver.project_for(&main, GENERAL).unwrap();
+        assert!(!found.confirmed, "{UNCONFIRMED}");
+        let moving = [&main, &worktree, &removed].map(|cwd| fixture.session_in(cwd));
+        let staying = fixture.session_in(&plain);
+        let guest = fixture.session_in(&main);
+        git(&main, &["worktree", "remove", removed.to_str().unwrap()]);
+
+        let database = open(&fixture.state).unwrap();
+        let [space, elsewhere] = [NAME, SECOND].map(|name| space(&fixture.state, name));
+        let guests = [guest];
+        let spaces = database.spaces();
+        assert_eq!(spaces.move_sessions(&guests, elsewhere, ACTOR).unwrap(), 1);
+        move_to_space(&fixture.state, found.project, space);
+
+        assert_eq!(moving.map(|id| fixture.space_of(id)), [Some(space); 3]);
+        assert_eq!(fixture.space_of(staying), Some(GENERAL));
+        assert_eq!(fixture.space_of(guest), Some(elsewhere));
+        assert!(resolver.project_for(&main, GENERAL).unwrap().confirmed);
+        let tree = spaces.tree().unwrap();
+        assert_eq!(
+            tree.home(ItemKind::Project, &found.project.to_string()),
+            space
+        );
+    }
+
+    #[test_case(DecidedBy::Operator ; "the_user_bound")]
+    #[test_case(DecidedBy::Auto ; "the_move_confirms")]
+    fn a_project_moves_with_the_sessions_of_the_folders_inside_one(by: DecidedBy) {
+        let fixture = Fixture::new();
+        let folder = fixture.folder(PLAIN);
+        let session = fixture.session_in(&fixture.folder(&format!("{PLAIN}/{SOURCE}")));
+        let project = fixture.create_project();
+        bind(&fixture.state, &folder, project, by).unwrap();
+        let space = space(&fixture.state, NAME);
+
+        move_to_space(&fixture.state, project, space);
+
+        assert_eq!(fixture.space_of(session), Some(space));
+    }
+
+    #[test]
+    fn a_folder_the_user_bound_below_a_marker_keeps_its_sessions() {
+        let fixture = Fixture::new();
+        let outer = fixture.folder(PLAIN);
+        let inner = fixture.folder(&format!("{PLAIN}/{SOURCE}"));
+        let [inside, around] = [(); 2].map(|()| fixture.create_project());
+        bind(&fixture.state, &inner, inside, DecidedBy::Operator).unwrap();
+        write_marker(&outer, around, false).unwrap();
+        let marked = shared(&fixture.state).project_for(&outer, GENERAL);
+        assert_eq!(marked.unwrap().project, around);
+        let sessions = [&inner, &outer].map(|cwd| fixture.unused_session_in(cwd));
+        let [first, second] = [NAME, SECOND].map(|name| space(&fixture.state, name));
+        let homes = || sessions.map(|session| fixture.space_of(session).unwrap());
+
+        move_to_space(&fixture.state, around, first);
+        assert_eq!(homes(), [GENERAL, first]);
+
+        move_to_space(&fixture.state, inside, second);
+        assert_eq!(homes(), [second, first]);
+    }
+
+    /// A session of General, the project it worked on and the one that has its
+    /// folder since, both in General.
+    type WorkedOn = (SessionId, [ProjectId; 2]);
+
+    /// The session worked in a repository inside `outer`, which `lose` ends.
+    fn in_a_lost_repository(fixture: &Fixture, outer: &Path, lose: fn(&Path)) -> WorkedOn {
+        let name = outer.join(SECOND);
+        let inner = fixture.repository(name.to_str().unwrap());
+        let projects = [inner.as_path(), outer].map(|folder| matched(fixture, folder, GENERAL));
+        let session = fixture.session_in(&inner);
+        lose(&inner);
+        (session, projects)
+    }
+
+    fn remove(repository: &Path) {
+        fs::remove_dir_all(repository).unwrap();
+    }
+
+    fn in_a_folder_that_became_a_repository(fixture: &Fixture) -> WorkedOn {
+        let worked_on = matched(fixture, &fixture.repository(FIRST), GENERAL);
+        let name = format!("{FIRST}/{SECOND}");
+        let session = fixture.session_in(&fixture.folder(&name));
+        let since = matched(fixture, &fixture.repository(&name), GENERAL);
+        (session, [worked_on, since])
+    }
+
+    /// An agent can write that marker.
+    fn in_a_lost_repository_below_a_marker(fixture: &Fixture) -> WorkedOn {
+        let outer = fixture.folder(PLAIN);
+        let worked = in_a_lost_repository(fixture, &outer, remove);
+        write_marker(&outer, worked.1[1], false).unwrap();
+        worked
+    }
+
+    /// The user moves only the project that has the folder of the session since.
+    #[test_case(|fixture| in_a_lost_repository(fixture, &fixture.repository(FIRST), remove) ; "in_a_repository_that_is_gone")]
+    #[test_case(|fixture| in_a_lost_repository(fixture, &fixture.repository(FIRST), |inner| remove(&inner.join(GIT_MARKER))) ; "in_a_folder_that_is_no_repository_anymore")]
+    #[test_case(in_a_lost_repository_below_a_marker ; "in_a_repository_that_is_gone_below_a_marker")]
+    #[test_case(in_a_folder_that_became_a_repository ; "in_a_folder_that_became_a_repository")]
+    fn a_session_stays_with_the_project_it_worked_on(worked: fn(&Fixture) -> WorkedOn) {
+        let fixture = Fixture::new();
+        let (session, [worked_on, since]) = worked(&fixture);
+        let space = space(&fixture.state, NAME);
+
+        move_to_space(&fixture.state, since, space);
+
+        assert_eq!(fixture.home_of(worked_on), GENERAL);
+        assert_eq!(fixture.space_of(session), Some(GENERAL));
+    }
+
+    #[test]
+    fn a_session_goes_with_the_project_it_worked_on_when_both_move() {
+        let fixture = Fixture::new();
+        let (session, projects) = in_a_folder_that_became_a_repository(&fixture);
+        let space = space(&fixture.state, NAME);
+
+        move_together(&fixture.state, &[projects[1], projects[0]], space);
+
+        assert_eq!(fixture.space_of(session), Some(space));
+    }
+
+    #[test_case(Fixture::folder ; "a_folder")]
+    #[test_case(|fixture, name| fixture.worktree_of(&fixture.repository(FIRST), name) ; "a_linked_checkout")]
+    fn a_move_confirms_no_folder_that_holds_one_of_another_space(
+        place: fn(&Fixture, &str) -> PathBuf,
+    ) {
+        let fixture = Fixture::new();
+        let outer = fixture.folder(&format!("{PLAIN}/{SOURCE}"));
+        let inner = place(&fixture, &format!("{PLAIN}/{SOURCE}/{SECOND}"));
+        let [ours, theirs] = [&outer, &inner].map(|folder| {
+            let project = fixture.create_project();
+            bind(&fixture.state, folder, project, DecidedBy::Marker).unwrap();
+            project
+        });
+        let [space, elsewhere] = [NAME, SECOND].map(|name| space(&fixture.state, name));
+        let decider_after = |moves: &[(ProjectId, SpaceId)]| {
+            for (project, space) in moves {
+                move_to_space(&fixture.state, *project, *space);
+            }
+            fixture.binding(&outer).decision.decided_by
+        };
+
+        let apart = decider_after(&[(theirs, elsewhere), (ours, space)]);
+        let generals = fixture.create_project();
+        bind(
+            &fixture.state,
+            &fixture.folder(PLAIN),
+            generals,
+            DecidedBy::Operator,
+        )
+        .unwrap();
+        let inside_generals = decider_after(&[(ours, GENERAL), (ours, space)]);
+        let together = decider_after(&[(theirs, space), (ours, space)]);
+
+        assert_eq!([apart, inside_generals], [Some(DecidedBy::Marker); 2]);
+        assert_eq!(together, Some(DecidedBy::Operator));
+    }
+
+    /// Binds `folder` to a new project of `space`, as Caudra matches one.
+    fn matched(fixture: &Fixture, folder: &Path, space: SpaceId) -> ProjectId {
+        let project = fixture.create_project();
+        let database = open(&fixture.state).unwrap();
+        database.project_registry().place(project, space).unwrap();
+        bind(&fixture.state, folder, project, DecidedBy::Auto).unwrap();
+        project
+    }
+
+    #[test_case(BindingState::Bound, false ; "that_holds_no_other")]
+    #[test_case(BindingState::Bound, true ; "that_holds_one_of_that_space")]
+    #[test_case(BindingState::Stale, false ; "whose_files_say_otherwise")]
+    #[test_case(BindingState::Absent, false ; "that_was_gone")]
+    fn a_move_closes_a_matched_folder_to_the_space_around_it(state: BindingState, holds: bool) {
+        let fixture = Fixture::new();
+        let folder = fixture.folder(PLAIN).join(SOURCE);
+        let inside = folder.join(NESTED);
+        fs::create_dir_all(&inside).unwrap();
+        let owner = bind_around(&fixture, &folder);
+        let project = matched(&fixture, &folder, owner);
+        if holds {
+            matched(&fixture, &inside, owner);
+        }
+        change_state(&fixture, &folder, state);
+        let space = space(&fixture.state, NAME);
+
+        move_to_space(&fixture.state, project, space);
+
+        let decision = fixture.binding(&folder).decision;
+        assert_eq!(
+            (decision.state, decision.decided_by),
+            (state, Some(DecidedBy::Operator))
+        );
+        let open_to = |folder: &Path| {
+            [owner, space].map(|space| {
+                let space = SpaceContext::enter(&fixture.state, None, space).unwrap();
+                check_folder(&space, folder).is_ok()
+            })
+        };
+        assert_eq!(open_to(&folder), [false, true]);
+        assert_eq!(open_to(&inside), [holds, true]);
+    }
+
+    #[test_case(bind_apart ; "through_its_own_project")]
+    #[test_case(|fixture, folder| { refuse(fixture, folder); bind_around(fixture, folder) } ; "through_the_folder_around_it")]
+    fn a_folder_split_off_stays_in_the_space_that_had_it(own: fn(&Fixture, &Path) -> SpaceId) {
+        let fixture = Fixture::new();
+        let folder = fixture.folder(&format!("{PLAIN}/{SOURCE}"));
+        let had_it = own(&fixture, &folder);
+
+        let split = operator::split_folder(&fixture.state, &local_project_id(&folder)).unwrap();
+
+        assert_eq!(fixture.home_of(split.id), had_it);
+    }
+
+    #[test_case(PLAIN, DecidedBy::Auto, true ; "through_its_own_project")]
+    #[test_case(&format!("{PLAIN}/{SOURCE}"), DecidedBy::Operator, true ; "through_the_folder_around_it")]
+    #[test_case(&format!("{PLAIN}/{SOURCE}"), DecidedBy::Auto, false ; "with_only_a_match_around_it")]
+    fn a_folder_split_off_on_a_linked_machine_stays_in_the_space_that_had_it(
+        folder: &str,
+        decided_by: DecidedBy,
+        had_it: bool,
+    ) {
+        let fixture = Fixture::new();
+        let (project, space) = (fixture.create_project(), space(&fixture.state, NAME));
+        let database = open(&fixture.state).unwrap();
+        database.project_registry().place(project, space).unwrap();
+        report(&fixture, folder, refused());
+        report(&fixture, PLAIN, bound(project, decided_by));
+
+        let split = operator::project_for_node_folder(&fixture.state, MACHINE, folder).unwrap();
+
+        assert_eq!(fixture.home_of(split.id) == space, had_it);
+    }
+
+    /// A session of another space makes a project while the folders are read.
+    #[test]
+    fn the_spaces_know_every_project_a_folder_is_bound_to() {
+        let fixture = Fixture::new();
+        let folder = fixture.repository(FIRST);
+        let other = space(&fixture.state, NAME);
+        let database = open(&fixture.state).unwrap();
+        let read = || {
+            resolve_session(&fixture.state, &ProjectsConfig::default(), &folder, other);
+            BoundFolders::read(&database.project_registry())
+        };
+
+        let (folders, tree) = BoundFolders::with_spaces(&database.spaces(), read).unwrap();
+
+        let keeper = folders.keeper(&local_project_id(&folder), None);
+        assert_eq!(keeper_home(&tree, keeper), other);
+    }
+
+    #[test]
+    fn nobody_reads_the_folders_while_general_is_alone() {
+        let fixture = Fixture::new();
+        let database = open(&fixture.state).unwrap();
+        BoundFolders::with_spaces(&database.spaces(), || unreachable!()).unwrap();
+    }
+
+    /// The hub answered for the project before it sent any spaces, as it does
+    /// for a machine on a version without them. A project deleted there before
+    /// is in the history of the spaces, which nobody used yet.
+    #[test]
+    fn the_work_on_a_project_follows_it_on_a_linked_machine() {
+        let fixture = Fixture::new();
+        let main = fixture.repository(FIRST);
+        let worktree = fixture.worktree_of(&main, WORKTREE);
+        let resolver = shared(&fixture.state);
+        let project = resolver.project_for(&main, GENERAL).unwrap().project;
+        let deleted = fixture.create_project();
+        let machine = open(&fixture.state).unwrap();
+        assert!(machine.project_registry().delete(deleted).unwrap());
+        let moving = [&main, &worktree].map(|cwd| fixture.session_in(cwd));
+        shown_in(&fixture.state, NOTES, GENERAL, &[project]);
+        let home_of_notes = || {
+            let tree = open(&fixture.state).unwrap().spaces().tree().unwrap();
+            tree.home(ItemKind::Memory, NOTES)
+        };
+        let hub_state = fixture.hub_state();
+        let hub = HubProjects::open(&hub_state).unwrap();
+        let node = NodeProjects::open(&fixture.state, HUB.to_owned(), None).unwrap();
+        let offered = node.offer(&BTreeSet::new(), false).unwrap();
+        let answers = hub
+            .offer(MACHINE, &offered, &BTreeMap::new(), START)
+            .unwrap();
+        node.take(&answers[0], None, START).unwrap();
+        let install = || {
+            let (ProjectsFrame::Spaces(tree), _) = hub.spaces(MACHINE, START).unwrap() else {
+                panic!("a hub sends its spaces first");
+            };
+            node.install(Some(&tree), &[], &SpacesReport::default())
+                .unwrap();
+        };
+        let move_on_the_hub = |name| {
+            let space = space(&hub_state, name);
+            move_to_space(&hub_state, project, space);
+            install();
+            space
+        };
+
+        let space = move_on_the_hub(NAME);
+        assert_eq!(moving.map(|id| fixture.space_of(id)), [Some(space); 2]);
+        assert_eq!(home_of_notes(), space);
+        assert!(resolver.project_for(&main, GENERAL).unwrap().confirmed);
+
+        let guest = fixture.session_in(&main);
+        install();
+        assert_eq!(fixture.space_of(guest), Some(GENERAL));
+
+        let elsewhere = move_on_the_hub(SECOND);
+        assert_eq!(moving.map(|id| fixture.space_of(id)), [Some(elsewhere); 2]);
+        assert_eq!(home_of_notes(), elsewhere);
+        assert_eq!(fixture.space_of(guest), Some(GENERAL));
+    }
+
+    fn sent_by(hub: &SessionDatabase) -> HubTree {
+        hub.spaces().tree_for(MACHINE).unwrap()
+    }
+
+    /// What another process reads while the answer of a hub is being applied.
+    #[test]
+    fn nobody_sees_a_project_of_the_hub_outside_its_space() {
+        let fixture = Fixture::new();
+        let local = fixture.create_project();
+        let hub_state = fixture.hub_state();
+        let hub = open(&hub_state).unwrap();
+        let theirs = hub
+            .project_registry()
+            .create(NAME, ProjectKind::Git, LOCAL_NODE, false)
+            .unwrap();
+        let space = space(&hub_state, NAME);
+        move_to_space(&hub_state, theirs.id, space);
+        let machine = open(&fixture.state).unwrap();
+        let reader = open(&fixture.state).unwrap();
+        let seen = || {
+            let project = reader.project_registry().canonical(local).unwrap();
+            let tree = reader.spaces().tree().unwrap();
+            (project, tree.home(ItemKind::Project, &project.to_string()))
+        };
+
+        operator::install_tree(&machine, None, HUB, &sent_by(&hub), |registry| {
+            registry.take(&theirs)?;
+            registry.add_alias(local, theirs.id)?;
+            assert_eq!(seen(), (local, GENERAL));
+            Ok::<_, ProjectRegistryError>(())
+        })
+        .unwrap();
+        assert_eq!(seen(), (theirs.id, space));
+    }
+
+    #[test]
+    fn a_refused_tree_reads_no_sessions() {
+        let fixture = Fixture::new();
+        let hub_state = fixture.hub_state();
+        let hub = open(&hub_state).unwrap();
+        let project = hub
+            .project_registry()
+            .create(NAME, ProjectKind::Git, LOCAL_NODE, false)
+            .unwrap();
+        let theirs = space(&hub_state, NAME);
+        move_to_space(&hub_state, project.id, theirs);
+        space(&fixture.state, NAME);
+        fixture.session_in(&fixture.folder(PLAIN));
+        let damage = hold_alone(&fixture.state).unwrap();
+        damage
+            .execute("UPDATE sessions SET space_id = ?1", [NAME])
+            .unwrap();
+        damage.execute_batch("COMMIT").unwrap();
+        drop(damage);
+
+        let machine = open(&fixture.state).unwrap();
+        let nothing = |_: &ProjectRegistry<'_>| Ok::<_, ProjectRegistryError>(());
+        let refused = operator::install_tree(&machine, None, HUB, &sent_by(&hub), nothing);
+        assert!(matches!(
+            refused,
+            Err(ProjectRegistryError::Space(SpaceError::OwnSpaces))
+        ));
+    }
+
+    #[test]
+    fn the_secrets_of_a_space_the_hub_deleted_go_to_its_heir() {
+        let fixture = Fixture::new();
+        let hub_state = fixture.hub_state();
+        let hub = open(&hub_state).unwrap();
+        let machine = open(&fixture.state).unwrap();
+        let config = fixture.base.join(CONFIG_FILE);
+        let install = || {
+            let nothing = |_: &ProjectRegistry<'_>| Ok::<_, ProjectRegistryError>(());
+            operator::install_tree(&machine, Some(&config), HUB, &sent_by(&hub), nothing).unwrap();
+        };
+        let [deleted, heir] = [NAME, SECOND].map(|name| space(&hub_state, name));
+        install();
+        for (space, name, value) in [
+            (deleted, SECRET, VALUE),
+            (deleted, HEIRS_SECRET, VALUE),
+            (heir, HEIRS_SECRET, HEIRS_VALUE),
+        ] {
+            save_remembered_secret(&fixture.state, &scoped(space, name), value).unwrap();
+        }
+
+        hub.spaces().delete(deleted, heir, ACTOR).unwrap();
+        install();
+
+        let value = |name| load_remembered_secret(&fixture.state, &scoped(heir, name)).unwrap();
+        assert_eq!(value(SECRET).as_deref(), Some(VALUE));
+        assert_eq!(value(HEIRS_SECRET).as_deref(), Some(HEIRS_VALUE));
+        let left = list_remembered_secrets(&fixture.state, deleted).unwrap();
+        assert_eq!(left, BTreeSet::new());
     }
 
     #[test_case("", "" ; "root")]
@@ -570,7 +1321,10 @@ mod tests {
         let cwd = root.join(below);
         fs::create_dir_all(&cwd).unwrap();
 
-        let found = fixture.resolver(true).project_at(&cwd, START).unwrap();
+        let found = fixture
+            .resolver(true)
+            .project_at(&cwd, GENERAL, START)
+            .unwrap();
 
         assert_eq!(found.subpath.as_str(), expected);
     }
@@ -580,13 +1334,13 @@ mod tests {
         let fixture = Fixture::new();
         let root = fixture.repository(FIRST);
         let resolver = fixture.resolver(true);
-        let project = resolver.project_at(&root, START).unwrap().project;
+        let project = resolver.project_at(&root, GENERAL, START).unwrap().project;
         git(&root, &["checkout", "-q", "--orphan", "rewritten"]);
         git(&root, &["commit", "-q", "--allow-empty", "-m", "rewritten"]);
 
-        let soon = resolver.project_at(&root, START + TOUCH_AFTER_MS);
+        let soon = resolver.project_at(&root, GENERAL, START + TOUCH_AFTER_MS);
         let state_soon = fixture.binding(&root).decision.state;
-        let later = resolver.project_at(&root, START + RECHECK_AFTER_MS);
+        let later = resolver.project_at(&root, GENERAL, START + RECHECK_AFTER_MS);
 
         assert_eq!(soon.map(|found| found.project), Some(project));
         assert_eq!(state_soon, BindingState::Bound);
@@ -601,11 +1355,11 @@ mod tests {
         let second = fixture.clone_of(&first, SECOND);
         let project = fixture
             .resolver(true)
-            .project_at(&first, START)
+            .project_at(&first, GENERAL, START)
             .unwrap()
             .project;
 
-        let found = fixture.resolver(false).project_at(&second, START);
+        let found = fixture.resolver(false).project_at(&second, GENERAL, START);
 
         let decision = fixture.binding(&second).decision;
         assert_eq!(found, None);
@@ -616,16 +1370,251 @@ mod tests {
     }
 
     #[test]
+    fn only_a_new_decision_about_a_folder_is_told() {
+        let fixture = Fixture::new();
+        let first = fixture.repository(FIRST);
+        let second = fixture.clone_of(&first, SECOND);
+        fixture.resolver(true).project_at(&first, GENERAL, START);
+        let mut now = START;
+
+        let told = [false, false, true, true].map(|auto_bind| {
+            let changed = changed();
+            now += RECHECK_AFTER_MS;
+            fixture
+                .resolver(auto_bind)
+                .project_at(&second, GENERAL, now);
+            changed.discard()
+        });
+
+        assert_eq!(told, [true, false, true, false]);
+    }
+
+    #[test]
     fn a_plain_folder_stays_pending() {
         let fixture = Fixture::new();
         let plain = fixture.folder(PLAIN);
 
-        assert_eq!(fixture.resolver(true).project_at(&plain, START), None);
+        assert_eq!(
+            fixture.resolver(true).project_at(&plain, GENERAL, START),
+            None
+        );
         assert_eq!(
             fixture.binding(&plain).decision.state,
             BindingState::Pending
         );
         assert!(fixture.projects().is_empty());
+    }
+
+    #[test_case(false ; "matched_with_none")]
+    #[test_case(true ; "named_by_a_marker")]
+    fn a_project_made_for_a_folder_belongs_to_the_space_that_asks(marked: bool) {
+        let fixture = Fixture::new();
+        let root = fixture.repository(FIRST);
+        if marked {
+            write_marker(&root, ProjectId::generate(), false).unwrap();
+        }
+        let space = space(&fixture.state, NAME);
+        let resolver = shared(&fixture.state);
+
+        let made = resolver.project_for(&root, space).unwrap();
+        let later = resolver.project_for(&root, GENERAL).unwrap();
+
+        assert_eq!(later, made);
+        assert_eq!(fixture.home_of(made.project), space);
+    }
+
+    /// Keeps a note for `folder`, which makes it General's.
+    fn keep_a_note(fixture: &Fixture, folder: &Path) -> SpaceId {
+        let [_, notes] = project_document_dirs(&fixture.state, folder);
+        fs::create_dir_all(&notes).unwrap();
+        fs::write(notes.join(NOTE), NOTE).unwrap();
+        GENERAL
+    }
+
+    /// Keeps a card for `folder`, which makes it General's.
+    fn keep_a_card(fixture: &Fixture, folder: &Path) -> SpaceId {
+        let card = NewCard {
+            title: NAME.to_owned(),
+            ..NewCard::default()
+        };
+        let board = repository_key(folder).unwrap();
+        open(&fixture.state)
+            .unwrap()
+            .create_card(&board, card)
+            .unwrap();
+        GENERAL
+    }
+
+    /// Binds `folder` to a project of the space it returns, as the user.
+    fn bind_apart(fixture: &Fixture, folder: &Path) -> SpaceId {
+        let project = fixture.create_project();
+        let owner = space(&fixture.state, OWNER);
+        bind(&fixture.state, folder, project, DecidedBy::Operator).unwrap();
+        move_to_space(&fixture.state, project, owner);
+        owner
+    }
+
+    /// [`bind_apart`] for the folder that `folder` is in.
+    fn bind_around(fixture: &Fixture, folder: &Path) -> SpaceId {
+        bind_apart(fixture, folder.parent().unwrap())
+    }
+
+    #[test_case(keep_a_note, false ; "notes_kept_and_no_match")]
+    #[test_case(keep_a_note, true ; "notes_kept_and_a_marker_nobody_knows")]
+    #[test_case(keep_a_card, false ; "cards_kept_and_no_match")]
+    #[test_case(keep_a_card, true ; "cards_kept_and_a_marker_nobody_knows")]
+    #[test_case(bind_around, false ; "inside_a_bound_folder_and_no_match")]
+    #[test_case(bind_around, true ; "inside_a_bound_folder_and_a_marker_nobody_knows")]
+    fn a_project_made_for_a_folder_belongs_to_the_owner_it_has(
+        own: fn(&Fixture, &Path) -> SpaceId,
+        marked: bool,
+    ) {
+        let fixture = Fixture::new();
+        let owner = own(&fixture, &fixture.folder(FIRST));
+        let root = fixture.repository(FIRST);
+        if marked {
+            write_marker(&root, ProjectId::generate(), false).unwrap();
+        }
+        let space = space(&fixture.state, NAME);
+        let resolver = shared(&fixture.state);
+
+        let made = resolver.project_for(&root, space).unwrap();
+
+        assert_eq!(fixture.home_of(made.project), owner);
+        let clone = fixture.clone_of(&root, SECOND);
+        let found = resolver.project_for(&clone, GENERAL).unwrap();
+        assert_eq!(found.project == made.project, !marked);
+    }
+
+    #[test_case(keep_a_card, false ; "cards_kept_and_its_remote")]
+    #[test_case(keep_a_card, true ; "cards_kept_and_its_marker")]
+    #[test_case(bind_around, false ; "inside_a_bound_folder_and_its_remote")]
+    #[test_case(bind_around, true ; "inside_a_bound_folder_and_its_marker")]
+    fn a_project_of_another_space_is_only_suggested_for_a_folder_with_an_owner(
+        own: fn(&Fixture, &Path) -> SpaceId,
+        marked: bool,
+    ) {
+        let asking: [fn(SpaceId, SpaceId) -> SpaceId; 3] =
+            [|space, _| space, |_, owner| owner, |_, _| GENERAL];
+        for asking in asking {
+            let fixture = Fixture::new();
+            let first = fixture.repository(FIRST);
+            let space = space(&fixture.state, NAME);
+            let resolver = shared(&fixture.state);
+            let theirs = resolver.project_for(&first, space).unwrap().project;
+            let second = fixture.folder(SECOND);
+            match marked {
+                true => write_marker(&second, theirs, false).unwrap(),
+                false => drop(fixture.clone_of(&first, SECOND)),
+            }
+            let owner = own(&fixture, &second);
+
+            let found = resolver.project_for(&second, asking(space, owner));
+
+            let decision = fixture.binding(&second).decision;
+            assert_eq!(found, None);
+            assert_eq!(
+                (decision.state, decision.candidates),
+                (BindingState::Suggested, vec![theirs])
+            );
+            bind(&fixture.state, &second, theirs, DecidedBy::Operator).unwrap();
+            assert!(resolver.project_for(&second, space).unwrap().confirmed);
+        }
+    }
+
+    #[test_case(false ; "a_repository_of_nobody")]
+    #[test_case(true ; "one_general_keeps_notes_for")]
+    fn a_checkout_linked_into_a_folder_brings_along_only_what_is_nobodys(kept: bool) {
+        let fixture = Fixture::new();
+        let main = fixture.repository(FIRST);
+        let worktree = fixture.worktree_of(&main, &format!("{PLAIN}/{WORKTREE}"));
+        let mut owner = bind_around(&fixture, &worktree);
+        if kept {
+            owner = keep_a_note(&fixture, &main);
+        }
+
+        let made = shared(&fixture.state).project_for(&worktree, GENERAL);
+
+        assert_eq!(fixture.home_of(made.unwrap().project), owner);
+    }
+
+    #[test_case(|_, _| GENERAL, 1 ; "of_nobody")]
+    #[test_case(bind_apart, 0 ; "of_another_space")]
+    #[test_case(bind_around, 0 ; "inside_a_folder_of_another_space")]
+    fn a_checkout_takes_its_notes_only_to_a_repository_of_the_same_space(
+        own: fn(&Fixture, &Path) -> SpaceId,
+        copied: usize,
+    ) {
+        let fixture = Fixture::new();
+        space(&fixture.state, NAME);
+        keep_a_note(&fixture, &fixture.folder(WORKTREE));
+        let main = fixture.repository(&format!("{PLAIN}/{FIRST}"));
+        let worktree = fixture.worktree_of(&main, WORKTREE);
+        own(&fixture, &main);
+
+        let adopted = adopt_checkout_state(&fixture.state, &worktree).unwrap();
+
+        assert_eq!(adopted.copied, copied);
+    }
+
+    /// The remote is all that the project has, as when an agent of its space
+    /// set it in an empty repository.
+    #[test_case(false, false, [[0, 1], [0, 1]] ; "guessed_from_another_space")]
+    #[test_case(true, false, [[1, 1], [1, 2]] ; "guessed_from_its_own_space")]
+    #[test_case(false, true, [[1, 1], [1, 2]] ; "confirmed_by_the_user")]
+    fn a_project_learns_from_a_folder_of_its_space_or_by_the_users_yes(
+        own: bool,
+        confirmed: bool,
+        learned: [[usize; 2]; 2],
+    ) {
+        let fixture = Fixture::new();
+        let theirs = space(&fixture.state, NAME);
+        let resolver = fixture.resolver(true);
+        let made = resolver.project_at(&fixture.unborn(FIRST), theirs, START);
+        let project = made.unwrap().project;
+        let folder = fixture.repository(SECOND);
+        let opened_in = if own { theirs } else { GENERAL };
+
+        let found = resolver.project_at(&folder, opened_in, START).unwrap();
+        assert_eq!(found.project, project, "{SAME_PROJECT}");
+        if confirmed {
+            bind(&fixture.state, &folder, project, DecidedBy::Operator).unwrap();
+        }
+        let at_first = fixture.known_by(project);
+        git(&folder, &["remote", "set-url", "origin", RENAMED_URL]);
+        resolver.project_at(&folder, opened_in, START + RECHECK_AFTER_MS);
+
+        assert_eq!([at_first, fixture.known_by(project)], learned);
+    }
+
+    /// The user opened a clone on the hub too, in General, where it looks like
+    /// the project of another space that has its remote.
+    #[test]
+    fn a_guess_on_the_hub_takes_no_project_of_a_machine() {
+        let fixture = Fixture::new();
+        let hub_state = fixture.hub_state();
+        let theirs = space(&hub_state, NAME);
+        let on_the_hub = Resolver::new(hub_state.clone(), true);
+        let made = on_the_hub.project_at(&fixture.unborn(FIRST), theirs, START);
+        let clone = fixture.repository(SECOND);
+        let guessed = on_the_hub.project_at(&clone, GENERAL, START);
+        assert_eq!(guessed, made, "{SAME_PROJECT}");
+        let on_the_machine = fixture.clone_of(&clone, THIRD);
+        let resolver = fixture.resolver(true);
+        let own = resolver
+            .project_at(&on_the_machine, GENERAL, START)
+            .unwrap();
+
+        let hub = HubProjects::open(&hub_state).unwrap();
+        let node = NodeProjects::open(&fixture.state, HUB.to_owned(), None).unwrap();
+        let offered = node.offer(&BTreeSet::new(), false).unwrap();
+        hub.offer(MACHINE, &offered, &BTreeMap::new(), START)
+            .unwrap();
+
+        let database = open(&hub_state).unwrap();
+        let registry = database.project_registry();
+        assert_eq!(registry.canonical(own.project).unwrap(), own.project);
+        assert_eq!(registry.home(own.project).unwrap(), GENERAL);
     }
 
     #[test_case(true, BindingState::Bound ; "auto_bind_binds")]
@@ -636,7 +1625,9 @@ mod tests {
         let project = ProjectId::generate();
         write_marker(&plain, project, false).unwrap();
 
-        let found = fixture.resolver(auto_bind).project_at(&plain, START);
+        let found = fixture
+            .resolver(auto_bind)
+            .project_at(&plain, GENERAL, START);
 
         let decision = fixture.binding(&plain).decision;
         assert_eq!(decision.state, expected);
@@ -679,18 +1670,18 @@ mod tests {
         let plain = fixture.folder(PLAIN);
         let project = fixture.create_project();
         let resolver = fixture.resolver(true);
-        assert_eq!(resolver.project_at(&plain, START), None);
+        assert_eq!(resolver.project_at(&plain, GENERAL, START), None);
 
         let bound = bind(&fixture.state, &plain, project, DecidedBy::Operator).unwrap();
-        let resolved = resolver.project_at(&plain, START);
+        let resolved = resolver.project_at(&plain, GENERAL, START);
         unbind(&fixture.state, &plain).unwrap();
-        let refused = resolver.project_at(&plain, START + RECHECK_AFTER_MS);
+        let refused = resolver.project_at(&plain, GENERAL, START + RECHECK_AFTER_MS);
         open(&fixture.state)
             .unwrap()
             .project_registry()
             .mark_absent(&local_project_id(&plain), START)
             .unwrap();
-        let back = resolver.project_at(&plain, START + 2 * RECHECK_AFTER_MS);
+        let back = resolver.project_at(&plain, GENERAL, START + 2 * RECHECK_AFTER_MS);
 
         assert!(bound.confirmed);
         assert_eq!(resolved, Some(bound));
@@ -702,18 +1693,28 @@ mod tests {
     }
 
     #[test]
+    fn a_registry_nobody_can_read_is_not_taken_for_a_folder_without_a_project() {
+        let fixture = Fixture::new();
+        let plain = fixture.folder(PLAIN);
+        fs::create_dir_all(fixture.state.persistent_path().join(SESSIONS_DB_FILE)).unwrap();
+
+        assert!(find(&fixture.state, &plain, GENERAL).is_err());
+        assert_eq!(shared(&fixture.state).project_for(&plain, GENERAL), None);
+    }
+
+    #[test]
     fn a_folder_that_comes_back_is_bound_to_its_project_again() {
         let fixture = Fixture::new();
         let root = fixture.repository(FIRST);
         let resolver = fixture.resolver(true);
-        let project = resolver.project_at(&root, START).unwrap().project;
+        let project = resolver.project_at(&root, GENERAL, START).unwrap().project;
         open(&fixture.state)
             .unwrap()
             .project_registry()
             .mark_absent(&local_project_id(&root), START)
             .unwrap();
 
-        let back = resolver.project_at(&root, START + TOUCH_AFTER_MS);
+        let back = resolver.project_at(&root, GENERAL, START + TOUCH_AFTER_MS);
 
         assert_eq!(back.map(|found| found.project), Some(project));
         assert_eq!(fixture.binding(&root).decision.state, BindingState::Bound);
@@ -723,7 +1724,10 @@ mod tests {
     fn a_sweep_marks_gone_folders_absent_then_forgets_them() {
         let fixture = Fixture::new();
         let root = fixture.repository(FIRST);
-        fixture.resolver(true).project_at(&root, START).unwrap();
+        fixture
+            .resolver(true)
+            .project_at(&root, GENERAL, START)
+            .unwrap();
         fs::remove_dir_all(&root).unwrap();
 
         sweep(&fixture.state, START).unwrap();
@@ -738,7 +1742,10 @@ mod tests {
     fn a_folder_long_unseen_is_kept_for_the_whole_window_after_it_vanishes() {
         let fixture = Fixture::new();
         let root = fixture.repository(FIRST);
-        fixture.resolver(true).project_at(&root, START).unwrap();
+        fixture
+            .resolver(true)
+            .project_at(&root, GENERAL, START)
+            .unwrap();
         fs::remove_dir_all(&root).unwrap();
         let vanished = START + PRUNE_AFTER_MS + 1;
 
@@ -764,7 +1771,7 @@ mod tests {
         let project = fixture.create_project();
 
         let bound = bind(&fixture.state, &link, project, DecidedBy::Operator).unwrap();
-        let through_real = fixture.resolver(true).project_at(&plain, START);
+        let through_real = fixture.resolver(true).project_at(&plain, GENERAL, START);
 
         assert_eq!(through_real, Some(bound), "{ONE_BINDING}");
         assert_eq!(fixture.binding(&link), fixture.binding(&plain));
@@ -779,7 +1786,7 @@ mod tests {
         let project = ProjectId::generate();
         write_marker(&plain, project, false).unwrap();
 
-        let found = fixture.resolver(true).project_at(&nested, START);
+        let found = fixture.resolver(true).project_at(&nested, GENERAL, START);
 
         assert_eq!(
             found.map(|found| (found.project, found.subpath.as_str().to_owned())),
@@ -819,7 +1826,7 @@ mod tests {
                     scope.spawn(|| {
                         let resolver = fixture.resolver(true);
                         barrier.wait();
-                        resolver.project_at(&root, START)
+                        resolver.project_at(&root, GENERAL, START)
                     })
                 })
                 .collect();
@@ -845,6 +1852,6 @@ mod tests {
 
         let resolver = resolver(&fixture.state, &ProjectsConfig::default());
 
-        assert!(resolver.project_for(&root).is_some());
+        assert!(resolver.project_for(&root, GENERAL).is_some());
     }
 }

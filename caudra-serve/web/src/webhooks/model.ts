@@ -1,4 +1,5 @@
 import { byteSize } from "@/chat/tools/output"
+import { GENERAL, type SpaceId } from "@/spaces/api"
 import type { MailToken, NewMailToken, TokenChange, TokenPolicy, TokenSettings } from "@/webhooks/api"
 
 const MIB = 1024 * 1024
@@ -29,6 +30,7 @@ export const SIZE_INVALID = "Enter a size above 0 MiB."
 /** The token form as typed: every field is text until it parses. */
 export interface TokenForm {
   label: string
+  space: SpaceId
   aliases: string
   topics: string
   policy: TokenPolicy
@@ -46,6 +48,7 @@ export type ParsedForm = { ok: true; token: NewMailToken } | { ok: false; proble
 export function formOf(settings: TokenSettings = DEFAULT_SETTINGS): TokenForm {
   return {
     label: settings.label,
+    space: settings.scopes.space ?? GENERAL,
     aliases: settings.scopes.aliases.join(" "),
     topics: settings.scopes.topics.join(" "),
     policy: settings.policy,
@@ -90,7 +93,7 @@ export function parseForm(form: TokenForm): ParsedForm {
   if (rate === null || messages === null || dailyBytes === null || Object.keys(problems).length > 0) return { ok: false, problems }
   return {
     ok: true,
-    token: { label, scopes: { aliases, topics }, policy: form.policy, rate_per_minute: rate, daily_messages: messages, daily_bytes: dailyBytes, signed: form.signed },
+    token: { label, scopes: { aliases, topics, space: form.space === GENERAL ? undefined : form.space }, policy: form.policy, rate_per_minute: rate, daily_messages: messages, daily_bytes: dailyBytes, signed: form.signed },
   }
 }
 

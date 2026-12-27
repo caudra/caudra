@@ -7,7 +7,7 @@ use caudra_agent::peers::{handle_address, parse_handle_address};
 use caudra_agent::types::ToolOutput;
 use caudra_storage::commission_spans::CommissionSpan;
 use caudra_storage::id::{CommissionId, SessionId};
-use caudra_storage::messages::Commission;
+use caudra_storage::messages::{Commission, CommissionState};
 use ratatui::text::{Line, Span};
 
 use crate::components::command::words::{CANCEL_ARG, GUIDE_ARG, INTERRUPT_ARG};
@@ -33,6 +33,7 @@ pub const LIVE_VIEW_PRIVATE: &str = "the assignee's session is private, paused o
 pub const LIVE_VIEW_READ_ONLY_UNSUPPORTED: &str =
     "the assignee's machine runs a Caudra that cannot open a session read-only";
 const NOT_LIVE: &str = "no attempt has claimed the commission yet";
+const UNDISCLOSED: &str = "the hub does not say where the assignee works. Watch the commission on the hub's machine or in the web UI";
 const NO_LINK: &str =
     "watching needs this TUI on the hub's machine. From another machine, watch it in the web UI";
 const UNKNOWN_SESSION: &str = "the hub names a session this TUI cannot read";
@@ -178,6 +179,8 @@ pub(crate) fn span_divider(span: &CommissionSpan) -> String {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Unavailable {
     NotLive,
+    /// An attempt claimed the commission, and the hub keeps where from this reader.
+    Undisclosed,
     NoLink,
     Offline,
     Private,
@@ -188,6 +191,7 @@ impl Unavailable {
     pub(crate) fn reason(&self) -> &'static str {
         match self {
             Self::NotLive => NOT_LIVE,
+            Self::Undisclosed => UNDISCLOSED,
             Self::NoLink => NO_LINK,
             Self::Offline => LIVE_VIEW_OFFLINE,
             Self::Private => LIVE_VIEW_PRIVATE,
@@ -208,7 +212,10 @@ pub(crate) fn place(
     commission: &Commission,
     directory: Option<&WireDirectory>,
 ) -> Result<(SessionAddress, Option<String>), Unavailable> {
-    let live = commission.live.as_deref().ok_or(Unavailable::NotLive)?;
+    let live = commission.live.as_deref().ok_or(match commission.state {
+        CommissionState::InProgress | CommissionState::Completed => Unavailable::Undisclosed,
+        _ => Unavailable::NotLive,
+    })?;
     let session: SessionId = live
         .session
         .parse()
@@ -398,27 +405,40 @@ mod tests {
         );
     }
 
-    #[test_case(None, Some(NODE), Unavailable::NotLive ; "not_claimed")]
-    #[test_case(Some("not-a-session"), Some(NODE), Unavailable::UnknownSession ; "unreadable_session")]
-    #[test_case(Some(""), Some(OTHER_NODE), Unavailable::Offline ; "node_not_linked")]
-    #[test_case(Some(""), Some(NODE), Unavailable::Private ; "session_not_shown")]
+    #[test_case("not-a-session", Some(NODE), Unavailable::UnknownSession ; "unreadable_session")]
+    #[test_case("", Some(OTHER_NODE), Unavailable::Offline ; "node_not_linked")]
+    #[test_case("", Some(NODE), Unavailable::Private ; "session_not_shown")]
     fn a_live_view_that_cannot_open_says_why(
-        session: Option<&str>,
+        session: &str,
         listed_node: Option<&str>,
         why: Unavailable,
     ) {
         let running = SessionId::generate().to_string();
-        let session = session.map(|session| {
-            if session.is_empty() {
-                &running
-            } else {
-                session
-            }
-        });
-        let commission = commission(session);
+        let session = if session.is_empty() {
+            &running
+        } else {
+            session
+        };
+        let commission = commission(Some(session));
         let directory = listed_node.map(|node| directory(node, None, &[SessionId::generate()]));
 
         assert_eq!(place(&commission, directory.as_ref()), Err(why));
+    }
+
+    #[test_case(CommissionState::Accepted, Unavailable::NotLive ; "not_claimed")]
+    #[test_case(CommissionState::Cancelled, Unavailable::NotLive ; "cancelled_before_a_claim")]
+    #[test_case(CommissionState::InProgress, Unavailable::Undisclosed ; "claimed_elsewhere")]
+    #[test_case(CommissionState::Completed, Unavailable::Undisclosed ; "completed_elsewhere")]
+    fn a_commission_without_a_place_says_whether_an_attempt_claimed_it(
+        state: CommissionState,
+        why: Unavailable,
+    ) {
+        let unplaced = Commission {
+            state,
+            ..commission(None)
+        };
+
+        assert_eq!(place(&unplaced, None), Err(why));
     }
 
     #[test_case(true, false => Ok(SteerRoute::Owner) ; "owner_on_the_hub")]

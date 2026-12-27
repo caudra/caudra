@@ -8,14 +8,19 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use agent_client_protocol_schema::v1::Error as AcpError;
 use caudra_agent::peers::{PeerAgent, parse_handle};
-use caudra_storage::id::{AgentId, SessionRef};
-use caudra_storage::mail_journal::{MailJournal, SessionBind};
+use caudra_agent::spaces::{self, EnterError};
+use caudra_config::limits::Level;
+use caudra_storage::id::{AgentId, SessionRef, SpaceId};
+use caudra_storage::mail_journal::{MailJournal, SessionBind, WokenAgent};
 use caudra_storage::sessions::{
     PermissionMode, SessionDatabase, SessionError, StoredInboundPolicy, StoredMode,
 };
+use caudra_storage::spaces::GENERAL;
+use caudra_storage::spaces::limits::Limits;
 use caudra_storage::{StateDir, StorageError};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tracing::warn;
 
 use crate::errors::{internal, invalid_params, invalid_request, parse_params};
 use crate::policy::capped_mode;
@@ -35,10 +40,14 @@ pub(crate) const PLAN_MODE: &str = "An agent runs in build mode";
 pub(crate) const STALE_GENERATION: &str =
     "A newer generation, or another conversation, holds this agent";
 pub(crate) const NOT_THIS_AGENT: &str = "This conversation runs as another agent, or as none";
+/// Says no more, because whoever wrote to the agent reads it.
+pub(crate) const FOLDER_NOT_OPEN: &str =
+    "The agent's folder is not open to its space; start a session of that space there to see why";
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct AgentOpenRequest {
+    space: Option<SpaceId>,
     agent_id: String,
     conversation_id: String,
     generation: u64,
@@ -66,6 +75,9 @@ pub(crate) struct AgentRevision {
     pub(crate) inbound_policy: Option<StoredInboundPolicy>,
     #[serde(default)]
     pub(crate) permission_ceiling: Option<PermissionMode>,
+    /// What the agent may use of what its space allows.
+    #[serde(default)]
+    pub(crate) limits: Limits,
 }
 
 #[derive(Serialize)]
@@ -80,6 +92,7 @@ pub(crate) struct AgentOpened {
 /// A checked open: the agent, the generation fencing it, and its revision.
 #[derive(Debug, Clone)]
 pub(crate) struct AgentOpen {
+    pub(crate) space: SpaceId,
     pub(crate) agent: AgentId,
     pub(crate) generation: u64,
     pub(crate) alias: Option<String>,
@@ -118,6 +131,7 @@ pub(crate) fn parse(
     if request.revision.mode == Some(StoredMode::Plan) {
         return Err(invalid_params(PLAN_MODE));
     }
+    Level::check(&request.revision.limits).map_err(|error| invalid_params(&error))?;
     let alias = request
         .alias
         .map(|alias| parse_handle(&alias).map_err(|_| invalid_params(INVALID_ALIAS)))
@@ -125,6 +139,7 @@ pub(crate) fn parse(
     Ok((
         session,
         AgentOpen {
+            space: request.space.unwrap_or(GENERAL),
             agent,
             generation: request.generation,
             alias,
@@ -166,16 +181,33 @@ impl AgentOpen {
 
     /// Binds the agent to `session` under its generation, unless a newer
     /// generation or another conversation holds it, before anything opens.
-    /// Binding the same conversation under the same generation again changes
-    /// nothing, so a retried open answers as the first did. Blocks on storage.
+    /// From then on the agent's limits hold there, also while the conversation
+    /// runs. Binding the same conversation under the same generation again
+    /// changes nothing, so a retried open answers as the first did. A stored
+    /// conversation stays in its space, which the agent follows on its hub.
+    /// Blocks on storage.
     pub(crate) fn bind(&self, storage: &StateDir, session: &SessionRef) -> Result<(), AcpError> {
+        let entered = spaces::reenter(storage, session.id(), Some(self.space), &self.revision.cwd)
+            .map_err(|error| match error {
+                EnterError::NotShared { .. } | EnterError::Unconfirmed(_) => {
+                    warn!(agent = %self.agent, %error, "an agent's folder is not open to its space");
+                    invalid_params(FOLDER_NOT_OPEN)
+                }
+                error => invalid_params(&error),
+            })?;
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_millis() as u64);
+        let id = self.agent.to_string();
+        let agent = WokenAgent {
+            id: &self.agent,
+            generation: self.generation,
+            name: self.alias.as_deref().unwrap_or(&id),
+            space: entered.held().space(),
+            limits: &self.revision.limits,
+        };
         let bound = MailJournal::open(storage)
-            .and_then(|mut journal| {
-                journal.bind_session(&self.agent, &session.id(), self.generation, now_ms)
-            })
+            .and_then(|mut journal| journal.bind_session(&agent, &session.id(), now_ms))
             .map_err(|error| internal(&error))?;
         match bound {
             SessionBind::Bound(_) => Ok(()),

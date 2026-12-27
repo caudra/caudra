@@ -16,6 +16,7 @@ mod hub_firewall;
 mod images;
 #[cfg(unix)]
 mod keys;
+mod limits;
 mod link;
 mod logs;
 mod memory;
@@ -36,6 +37,7 @@ mod service;
 mod session_controls;
 #[cfg(unix)]
 mod session_holder;
+mod space;
 mod speed;
 mod storage;
 mod structured;
@@ -58,8 +60,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use color_eyre::Result;
-use color_eyre::eyre::{Context, bail};
+use color_eyre::eyre::{Context, bail, ensure};
 
+use caudra_agent::origin_capture::SESSION_VARIABLE;
+use caudra_agent::peers::hub::OWNER_ONLY;
 use caudra_agent::scratch;
 use caudra_agent::speed::SpeedModels;
 use caudra_agent::tools::ToolRegistry;
@@ -95,9 +99,6 @@ use crate::update;
 pub use restart::{Finish, migration_probe, restart};
 use service::Program;
 
-/// The three names Workcell's shell forwards from this process into every
-/// command it runs. Windows reads the last two, Unix the first.
-const TEMP_DIR_VARS: [&str; 3] = ["TMPDIR", "TMP", "TEMP"];
 const INIT_LUA_SKIPPED: &str = "init.lua not loaded, because Lua plugins are experimental and turned off; move its settings to caudra.toml (`caudra config example` lists them all), or set `experimental.lua_plugins = true` in the global caudra.toml and restart Caudra";
 const INIT_LUA_UNTRUSTED: &str = "project init.lua not run, because these exact files are not trusted; read .caudra/init.lua, .caudra/lua/ and .caudra/plugin.toml, then trust them with /init-lua trust in the TUI";
 /// Enough of a digest for the user to tell two versions apart.
@@ -475,24 +476,11 @@ fn resolve_config(
     Ok(config)
 }
 
-/// Notes live outside the project, where every effectful tool would otherwise
-/// prompt. Registered under reserved owners so a plugin reload replaces these
-/// rules rather than stacking duplicates, and a run without global memory can
-/// withhold the shared collections' ones.
-fn install_native_permission_rules(
-    plugin_rules: &caudra_agent::permissions::PluginRuleStore,
-    cwd: &Path,
-) {
-    for (owner, rules) in caudra_agent::tools::native::memory::permission_rules(cwd) {
-        plugin_rules.replace(owner, rules);
-    }
-}
-
 /// A linked worktree's one-time import of the notes and plans it kept before
 /// it shared its main checkout's state. A failure leaves them where they were,
 /// so it warns rather than stopping the session.
 fn adopt_checkout_state(storage: &StateDir, cwd: &Path) {
-    if let Err(error) = caudra_storage::projects::adopt_checkout_state(storage, cwd) {
+    if let Err(error) = caudra_agent::projects::adopt_checkout_state(storage, cwd) {
         tracing::warn!(
             %error,
             cwd = %cwd.display(),
@@ -629,7 +617,7 @@ fn redirect_temp_dir() {
         }
     };
     if env::temp_dir() != scratch {
-        for name in TEMP_DIR_VARS {
+        for name in scratch::TEMP_DIR_VARS {
             // SAFETY: called before any thread is spawned, so nothing can be
             // reading the environment concurrently.
             unsafe { env::set_var(name, &scratch) };
@@ -661,12 +649,39 @@ fn report_upgrade_notices(cli: &Cli) {
     }
 }
 
+/// Refuses in the shell of a session what shows or changes the things of every
+/// space. The spaces themselves are never up to an agent. The rest becomes the
+/// user's own once this machine has a space besides General.
+fn keep_to_owner(command: &Command) -> Result<()> {
+    match command {
+        Command::Space { .. } => {
+            ensure!(env::var_os(SESSION_VARIABLE).is_none(), OWNER_ONLY);
+            Ok(())
+        }
+        Command::Acp { .. }
+        | Command::Browser { .. }
+        | Command::Computer { .. }
+        | Command::Decisions { .. }
+        | Command::Memory { .. }
+        | Command::Permissions { .. }
+        | Command::Project { .. }
+        | Command::Serve {
+            action: Some(ServeAction::Sessions { .. }),
+            ..
+        }
+        | Command::Skills { .. }
+        | Command::Storage { .. } => message::require_owner(&StateDir::resolve()?),
+        _ => Ok(()),
+    }
+}
+
 pub fn dispatch(
     mut cli: Cli,
     startup: Result<Startup, ConfigFileError>,
     held: &mut HeldToExit,
 ) -> Result<Finish> {
     let tightened = prepare(&mut cli, startup)?;
+    cli.command.as_ref().map_or(Ok(()), keep_to_owner)?;
     match cli.command.take() {
         Some(Command::Permissions { action, database }) => {
             if cli.ephemeral {
@@ -685,6 +700,7 @@ pub fn dispatch(
         Some(Command::Commissions { action }) => commissions::run(action, &cli)?,
         Some(Command::Memory { action }) => return memory::run(action).map(Finish::Exit),
         Some(Command::Project { action, path, json }) => project::run(action, &path, json, &cli)?,
+        Some(Command::Space { json, action }) => space::run(action, json)?,
         Some(Command::Browser { action }) => browser_profiles::run(action, &mut io::stdout())?,
         Some(Command::Computer { node, action }) => {
             return computer::run(action, node, &cli).map(Finish::Exit);

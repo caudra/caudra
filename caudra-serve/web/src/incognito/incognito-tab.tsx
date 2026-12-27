@@ -134,7 +134,7 @@ export default function IncognitoTab({ id, tab, focused }: { id: TabId; tab: Ext
           <XIcon aria-hidden />
         </Button>
       </header>
-      <ServicesContext value={SERVICES}>
+      <ServicesContext value={{ ...SERVICES, node: chat.node }}>
         <MessageList transcript={transcript} scope={`incognito:${tab.id}`} label={INCOGNITO} running={live} />
       </ServicesContext>
       <div className="status-strip" data-testid="incognito-prefill">

@@ -10,13 +10,15 @@ use std::str::FromStr;
 
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 
 use crate::StateDir;
 use crate::agents::agent_id;
 use crate::columns::{UnknownVariant, parse_column, text_enum};
-use crate::id::{AgentId, CommissionId, MailTokenId, SubscriptionId};
+use crate::id::{AgentId, CommissionId, MailTokenId, SpaceId, SubscriptionId};
 use crate::mail_ingress::{ScopeKind, TokenScopes};
 use crate::sessions::{SessionDatabase, SessionError, deserialize_json, from_i64, to_i64};
+use crate::spaces::{self, GENERAL, ItemKind, SpaceTree, split_scoped};
 
 /// Schema 58.
 pub(crate) const TABLES: &str = r#"
@@ -53,6 +55,9 @@ pub const MAX_EVENT_PAGE: usize = 256;
 pub const MAX_EVENTS: usize = 100_000;
 /// How long an event every subscription acknowledged is kept.
 pub const EVENT_RETENTION_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+
+/// Where the body of an event names an agent besides the one it is filed under.
+const PARTY_FIELDS: [&str; 2] = ["requester", "author"];
 
 const EVENT_COLUMNS: &str = "seq, kind, topic, agent_id, commission_id, chain_id, body, created_ms";
 const SUBSCRIPTION_COLUMNS: &str =
@@ -192,6 +197,49 @@ impl MailEvents {
         Ok(events)
     }
 
+    /// The last sequence examined and the events `space` may read, without
+    /// what they say about senders and agents it cannot know of.
+    pub fn after_in(
+        &self,
+        space: SpaceId,
+        after: u64,
+        limit: usize,
+    ) -> Result<(Option<u64>, Vec<MailEvent>), MailEventError> {
+        let events = self.after(after, limit)?;
+        let last = events.last().map(|event| event.seq);
+        let db = self.database.connection();
+        let tree = spaces::tree(db)?;
+        if !tree.is_divided() {
+            return Ok((last, events));
+        }
+        let mut shown = Vec::new();
+        for mut logged in events {
+            let event = &mut logged.event;
+            let Ok(mut body) = serde_json::from_str::<Map<String, Value>>(&event.body) else {
+                continue;
+            };
+            if let Some(topic) = &mut event.topic {
+                if tree.access(space, ItemKind::Topic, topic).is_none() {
+                    continue;
+                }
+                *topic = split_scoped(topic).1.to_owned();
+                if sent_from(db, &body)? != Some(space) {
+                    body.remove("sender");
+                }
+            } else if let Some(assignee) = event.agent {
+                if works_in(db, &tree, &assignee.to_string())?.0 != Some(space) {
+                    continue;
+                }
+                hide_parties(db, &tree, space, &mut body)?;
+            } else {
+                continue;
+            }
+            event.body = Value::Object(body).to_string();
+            shown.push(logged);
+        }
+        Ok((last, shown))
+    }
+
     /// Drops the subscriptions of revoked tokens, then the events past
     /// retention that every subscription acknowledged, and the oldest past
     /// [`MAX_EVENTS`] whether acknowledged or not, answering the retained floor. A subscription the cap passed resumes
@@ -287,26 +335,27 @@ impl MailEvents {
     }
 
     /// Hands the subscription to a new stream under the next generation,
-    /// fencing every stream that held an older one.
+    /// fencing every stream that held an older one, with the space its token
+    /// is for in that generation.
     pub fn take_over(
         &mut self,
         id: &SubscriptionId,
         token: &MailTokenId,
         now_ms: u64,
-    ) -> Result<Subscription, MailEventError> {
+    ) -> Result<(Subscription, SpaceId), MailEventError> {
         let mut statement = self.database.connection().prepare_cached(&format!(
             "UPDATE mail_subscriptions SET generation = generation + 1, last_seen_ms = ?3
-             WHERE subscription_id = ?1 AND token_id = ?2 RETURNING {SUBSCRIPTION_COLUMNS}"
+             WHERE subscription_id = ?1 AND token_id = ?2 RETURNING {SUBSCRIPTION_COLUMNS},
+             (SELECT coalesce(scopes ->> '$.space', ?4) FROM mail_tokens WHERE token_id = ?2)"
         ))?;
         let mut rows = statement.query(params![
             id.to_string(),
             token.to_string(),
-            to_i64(now_ms, TIME_FIELD)?
+            to_i64(now_ms, TIME_FIELD)?,
+            GENERAL.to_string()
         ])?;
-        rows.next()?
-            .map(subscription_row)
-            .transpose()?
-            .ok_or(MailEventError::UnknownSubscription)
+        let row = rows.next()?.ok_or(MailEventError::UnknownSubscription)?;
+        Ok((subscription_row(row)?, parsed(row, 7)?))
     }
 
     /// Moves the cursor up to `seq` for the stream holding `generation`,
@@ -436,6 +485,73 @@ pub(crate) fn append(connection: &Connection, event: &NewMailEvent) -> Result<u6
     from_i64(seq, SEQ_FIELD)
 }
 
+/// The space the topic message an event reports was sent from, unless
+/// retention dropped it.
+fn sent_from(
+    connection: &Connection,
+    body: &Map<String, Value>,
+) -> Result<Option<SpaceId>, SessionError> {
+    connection
+        .prepare_cached("SELECT coalesce(space_id, ?2) FROM messages WHERE seq = ?1")?
+        .query_row(
+            params![
+                body.get("message").and_then(Value::as_i64),
+                GENERAL.to_string()
+            ],
+            |row| Ok(parsed(row, 0)),
+        )
+        .optional()?
+        .transpose()
+}
+
+/// The space `agent` works in, and whether it is persistent, so that another
+/// space may share it. A name of an agent that is no longer known has none.
+fn works_in(
+    connection: &Connection,
+    tree: &SpaceTree,
+    agent: &str,
+) -> Result<(Option<SpaceId>, bool), SessionError> {
+    let known = connection
+        .prepare_cached(
+            "SELECT persistent, alias FROM agents LEFT JOIN agent_aliases USING(agent_id)
+             WHERE agent_id = ?1 ORDER BY generation DESC LIMIT 1",
+        )?
+        .query_row([agent], |row| {
+            Ok((row.get::<_, bool>(0)?, row.get::<_, Option<String>>(1)?))
+        })
+        .optional()?;
+    Ok(match known {
+        Some((true, _)) => (Some(tree.home(ItemKind::Agent, agent)), true),
+        Some((false, alias)) => (alias.map(|alias| split_scoped(&alias).0), false),
+        None => (None, false),
+    })
+}
+
+/// Drops from the `body` of an event about a commission the agents `space`
+/// cannot know of, and where a request from another space came from.
+fn hide_parties(
+    connection: &Connection,
+    tree: &SpaceTree,
+    space: SpaceId,
+    body: &mut Map<String, Value>,
+) -> Result<(), SessionError> {
+    for field in PARTY_FIELDS {
+        let Some(agent) = body.get(field).and_then(Value::as_str) else {
+            continue;
+        };
+        let (home, persistent) = works_in(connection, tree, agent)?;
+        if home == Some(space) {
+            continue;
+        }
+        let shared = persistent && tree.access(space, ItemKind::Agent, agent).is_some();
+        if !shared {
+            body.remove(field);
+        }
+        body.remove("requester_route");
+    }
+    Ok(())
+}
+
 /// The newest sequence number ever handed out, kept by AUTOINCREMENT even
 /// once its event is pruned.
 fn last_seq(connection: &Connection) -> Result<u64, MailEventError> {
@@ -535,48 +651,49 @@ mod tests {
         NewMailEvent,
     };
     use crate::StateDir;
-    use crate::id::MailTokenId;
+    use crate::id::{MailTokenId, SpaceId};
     use crate::mail_ingress::{
         IngressTokens, NewIngressToken, ScopeKind, SecretHash, TokenLimits, TokenPolicy,
         TokenScopes,
     };
+    use crate::sessions::SessionDatabase;
+    use crate::spaces::GENERAL;
 
     const NOW_MS: u64 = 1_800_000_000_000;
     const BODY: &str = r#"{"state":"accepted"}"#;
     const FILTER: &str = r#"{"kinds":["commission"]}"#;
     const LABEL: &str = "dashboard";
-    const SECRET: &str = "subscribe-secret";
     const APPENDERS: usize = 2;
     const EVENTS_EACH: usize = 20;
 
     fn fixture(kind: ScopeKind) -> (TempDir, StateDir, MailEvents, MailTokenId) {
         let temp = tempdir().unwrap();
         let state = StateDir::from_path(temp.path().to_owned());
-        let token = IngressTokens::open(&state)
-            .unwrap()
-            .create(
-                &NewIngressToken {
-                    signed: false,
-                    label: LABEL.into(),
-                    scopes: TokenScopes {
-                        kind,
-                        ..TokenScopes::default()
-                    },
-                    policy: TokenPolicy::Hold,
-                    limits: TokenLimits {
-                        rate_per_minute: 1,
-                        daily_messages: 1,
-                        daily_bytes: 1,
-                        daily_micros: None,
-                    },
-                },
-                &SecretHash::of(SECRET),
-                NOW_MS,
-            )
-            .unwrap()
-            .id;
+        let token = token(&state, None, kind);
         let events = MailEvents::open(&state).unwrap();
         (temp, state, events, token)
+    }
+
+    fn token(state: &StateDir, space: Option<SpaceId>, kind: ScopeKind) -> MailTokenId {
+        let new = NewIngressToken {
+            signed: false,
+            label: LABEL.into(),
+            scopes: TokenScopes {
+                space,
+                kind,
+                ..TokenScopes::default()
+            },
+            policy: TokenPolicy::Hold,
+            limits: TokenLimits {
+                rate_per_minute: 1,
+                daily_messages: 1,
+                daily_bytes: 1,
+                daily_micros: None,
+            },
+        };
+        let secret = SecretHash::of(&format!("{space:?}"));
+        let tokens = IngressTokens::open(state).unwrap();
+        tokens.create(&new, &secret, NOW_MS).unwrap().id
     }
 
     fn event(created_ms: u64) -> NewMailEvent {
@@ -718,7 +835,7 @@ mod tests {
         let subscription = events.subscribe(&token, FILTER, NOW_MS).unwrap();
         let seq = events.append(&event(NOW_MS)).unwrap();
 
-        let taken = events.take_over(&subscription.id, &token, NOW_MS).unwrap();
+        let (taken, _) = events.take_over(&subscription.id, &token, NOW_MS).unwrap();
 
         assert_eq!(taken.generation, subscription.generation + 1);
         assert!(matches!(
@@ -731,6 +848,26 @@ mod tests {
                 .unwrap(),
             seq
         );
+    }
+
+    #[test]
+    fn a_takeover_names_the_space_its_token_is_for_by_then() {
+        let (_temp, state, mut events, general) = fixture(ScopeKind::Subscribe);
+        let database = SessionDatabase::open_state(&state).unwrap();
+        let spaces = database.spaces();
+        let [doomed, heir] = ["Doomed", "Heir"].map(|name| spaces.made(name));
+        let private = token(&state, Some(doomed), ScopeKind::Subscribe);
+        let mut space_of = |token| {
+            let subscription = events.subscribe(token, FILTER, NOW_MS).unwrap();
+            let taken = events.take_over(&subscription.id, token, NOW_MS);
+            taken.unwrap().1
+        };
+        assert_eq!(space_of(&general), GENERAL);
+        assert_eq!(space_of(&private), doomed);
+
+        spaces.delete(doomed, heir, LABEL).unwrap();
+
+        assert_eq!(space_of(&private), heir);
     }
 
     #[test_case(false, 0; "unacked_events_kept")]

@@ -960,6 +960,10 @@ impl AgentHandles {
         app.forget_merged_history();
         let in_process = self.copied.is_none();
         app.runtime_in_process = in_process;
+        // The runtime entered the space anew, and only that context is read again.
+        if in_process && let Some(space) = app.permissions.space() {
+            app.model_policy = Arc::new(app.model_policy.within(&space));
+        }
         app.answers = in_process.then(|| Arc::clone(&self.answers));
         app.btw_prompt = in_process.then(|| Arc::clone(&self.btw_prompt));
         app.task_guidance = self.task_guidance.clone();
@@ -1162,23 +1166,20 @@ impl AgentHandles {
         Ok(receipt)
     }
 
-    /// [`Self::transition`] in process. A copy's host takes `on_host` up instead, as it
-    /// resolves it, and the app follows the boundary once the host opened it.
-    pub(crate) fn transition_or_ask_host(
-        &mut self,
-        swap: Swap,
-        on_host: Transition,
-        app: &mut App,
-    ) -> Result<TransitionReceipt, ControlError> {
+    /// Has the host of a copy take `transition` up as it resolves it, and answers the boundary
+    /// it opened, which the app has yet to follow. `None` for a session of this process.
+    pub(crate) fn ask_host(
+        &self,
+        transition: Transition,
+        app: &App,
+    ) -> Result<Option<TransitionReceipt>, ControlError> {
         if self.copied.is_none() {
-            return self.transition(swap, app);
+            return Ok(None);
         }
-        let receipt = self
-            .request_transition(on_host, app)?
+        self.request_transition(transition, app)?
             .recv()
-            .unwrap_or(Err(ControlError::Closed))?;
-        self.follow_boundary(&receipt, app);
-        Ok(receipt)
+            .unwrap_or(Err(ControlError::Closed))
+            .map(Some)
     }
 
     pub(crate) fn request_transition(

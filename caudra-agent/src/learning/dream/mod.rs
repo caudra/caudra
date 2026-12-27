@@ -12,20 +12,23 @@ pub mod prompt;
 pub mod report;
 pub mod worklist;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
 use caudra_config::LearningTarget;
+use caudra_config::spaces::SpaceContext;
 use caudra_storage::StateDir;
+use caudra_storage::id::SpaceId;
 use caudra_storage::learning::{LearningEdit, LearningStore, Proposal, StoredEdit};
-use caudra_storage::memory_collections::Collection;
+use caudra_storage::memory_collections::{Collection, CollectionStoreError};
 use caudra_storage::memory_groups::{
     BodyChange, ChangeGroup, Expected, Holds, Ledger, Moved, NoteChange, Verified,
 };
 use caudra_storage::memory_index::IndexWriter;
-use caudra_storage::memory_journal::{EntryOrigin, Provenance, body_hash};
+use caudra_storage::memory_journal::{EntryOrigin, MemoryJournal, Provenance, body_hash};
 use caudra_storage::sessions::SessionError;
+use caudra_storage::spaces::ItemKind;
 use thiserror::Error;
 use tracing::warn;
 
@@ -164,7 +167,8 @@ pub struct Reach {
 
 /// The places a dream reaches: the project's own memory, and, when the
 /// session reads shared memory at all (`no_global_memory` is off), each
-/// shared collection the project at `cwd` sees whose folder is there:
+/// shared collection of `space` the project at `cwd` sees whose folder is
+/// there:
 /// - one mirrored from a hub only takes notes moved in from the project's
 ///   own memory, as the hub alone changes it otherwise,
 /// - one a dream took within a day, from any project, only takes notes,
@@ -173,6 +177,7 @@ pub fn reach(
     project: Arc<MemoryStore>,
     state: &StateDir,
     cwd: &Path,
+    space: &SpaceContext,
     no_global_memory: bool,
     now_ms: i64,
 ) -> Reach {
@@ -185,7 +190,7 @@ pub fn reach(
     if no_global_memory {
         return reach;
     }
-    let visible = Collections::open(state, cwd, Some(project));
+    let visible = Collections::open(state, cwd, Some(project), space).own();
     for (meta, shared) in visible.shared_rows() {
         let store = &shared.store;
         if !store.available() {
@@ -222,7 +227,7 @@ pub fn reach(
     }
     reach.catalog = visible.placement(false);
     reach.collections.creatable = true;
-    reach.collections.project = session_resolver(state).project_for(cwd);
+    reach.collections.project = session_resolver(state).project_for(cwd, space.held().space());
     reach
 }
 
@@ -257,19 +262,35 @@ pub fn mark_dreamed(
 }
 
 /// The dream run that applies a plan: its id, the owner of the lease it runs
-/// under, the model that wrote the plan, and the state directory its
-/// collections live in.
+/// under, the model that wrote the plan, the state directory its
+/// collections live in, and the space those it creates belong to.
 pub struct Dreamer<'a> {
     pub run_id: i64,
     pub owner: &'a str,
     pub model: &'a str,
     pub state: &'a StateDir,
+    pub space: SpaceId,
+}
+
+/// The shared collections that belong to `dreamer`'s space now.
+fn own_collections(dreamer: &Dreamer<'_>) -> Result<HashSet<Collection>, CollectionStoreError> {
+    let journal = MemoryJournal::open(dreamer.state)?;
+    let tree = journal.spaces().tree()?;
+    let own =
+        |collection: &Collection| tree.home(ItemKind::Memory, collection.as_str()) == dreamer.space;
+    let rows = journal.collections().list_shared()?;
+    Ok(rows
+        .iter()
+        .filter_map(|row| Collection::from_scope(&row.scope))
+        .filter(own)
+        .collect())
 }
 
 /// Applies each planned operation as `dreamer`'s in the stores its places
-/// name. An operation whose notes moved since the dream read them, or that
-/// the run no longer holds, is left out and counted as conflicted; one that
-/// fails is left out, counted as failed, and the rest still apply. A
+/// name, once `stores` is left with the collections its space still has. An
+/// operation whose notes or collection moved since the dream read them, or
+/// that the run no longer holds, is left out and counted as conflicted; one
+/// that fails is left out, counted as failed, and the rest still apply. A
 /// collection the rows refuse to create is skipped, with every move into
 /// it, which leaves those notes where they are. Returns what was skipped.
 pub fn apply(
@@ -284,6 +305,14 @@ pub fn apply(
     let mut skipped = Vec::new();
     let mut refused: HashMap<&Collection, &'static str> = HashMap::new();
     let run = dreamer.run_id;
+    let own = own_collections(dreamer).unwrap_or_else(|error| {
+        warn!(run, %error, "memory collections unreadable, so the dream changes none");
+        HashSet::new()
+    });
+    stores.retain(|place, _| match place {
+        Place::Project => true,
+        Place::Collection(collection) => own.contains(collection),
+    });
     for (index, op) in plan.ops.iter().enumerate() {
         if let Some((to @ Place::Collection(collection), arrival)) = &op.arrival
             && let Some(reason) = refused.get(collection)
@@ -472,14 +501,23 @@ fn op_index(index: usize) -> i64 {
 
 /// Undoes operation `op` of run `run_id` as one group, provided every note it
 /// changed, or the skill file an accepted draft wrote, still holds what the
-/// run left. `store_for` opens the memory a place names.
+/// run left. `cwd` is the folder the run belongs to, and `store_for` opens the
+/// memory a place names.
 pub fn revert_op(
     learning: &LearningStore,
     run_id: i64,
     op: i64,
+    cwd: &Path,
     store_for: &dyn Fn(&Place) -> Result<Arc<MemoryStore>, MemoryError>,
 ) -> Result<Reverted, DreamError> {
-    revert_op_edits(learning, run_id, op, &learning.edits(run_id)?, store_for)
+    revert_op_edits(
+        learning,
+        run_id,
+        op,
+        &learning.edits(run_id)?,
+        cwd,
+        store_for,
+    )
 }
 
 pub fn revert_op_edits(
@@ -487,6 +525,7 @@ pub fn revert_op_edits(
     run_id: i64,
     op: i64,
     edits: &[StoredEdit],
+    cwd: &Path,
     store_for: &dyn Fn(&Place) -> Result<Arc<MemoryStore>, MemoryError>,
 ) -> Result<Reverted, DreamError> {
     if !valid_review(learning, run_id, edits)? {
@@ -503,7 +542,7 @@ pub fn revert_op_edits(
         return Ok(reverted);
     }
     Ok(
-        match revert(learning, run_id, edits, Some(op), store_for)? {
+        match revert(learning, run_id, edits, Some(op), cwd, store_for)? {
             (reverted, 0) if reverted > 0 => Reverted::Reverted,
             _ => Reverted::Changed,
         },
@@ -518,21 +557,23 @@ pub fn revert_op_edits(
 pub fn revert_run(
     learning: &LearningStore,
     run_id: i64,
+    cwd: &Path,
     store_for: &dyn Fn(&Place) -> Result<Arc<MemoryStore>, MemoryError>,
 ) -> Result<(usize, usize), DreamError> {
-    revert_run_edits(learning, run_id, &learning.edits(run_id)?, store_for)
+    revert_run_edits(learning, run_id, &learning.edits(run_id)?, cwd, store_for)
 }
 
 pub fn revert_run_edits(
     learning: &LearningStore,
     run_id: i64,
     edits: &[StoredEdit],
+    cwd: &Path,
     store_for: &dyn Fn(&Place) -> Result<Arc<MemoryStore>, MemoryError>,
 ) -> Result<(usize, usize), DreamError> {
     if !valid_review(learning, run_id, edits)? {
         return Ok((0, 1));
     }
-    let (reverted, left) = revert(learning, run_id, edits, None, store_for)?;
+    let (reverted, left) = revert(learning, run_id, edits, None, cwd, store_for)?;
     if learning.placement_context(run_id)?.is_some() {
         return Ok((reverted, left));
     }
@@ -556,6 +597,7 @@ fn revert(
     run_id: i64,
     edits: &[StoredEdit],
     op: Option<i64>,
+    cwd: &Path,
     store_for: &dyn Fn(&Place) -> Result<Arc<MemoryStore>, MemoryError>,
 ) -> Result<(usize, usize), DreamError> {
     let all: Vec<&StoredEdit> = edits
@@ -613,7 +655,7 @@ fn revert(
     }
     let mut left = Vec::new();
     for stored in rows.iter().rev() {
-        match collections::undo(stored, store_for)? {
+        match collections::undo(stored, cwd, store_for)? {
             true => {
                 learning.mark_reverted(stored.run_id, stored.seq, at_ms)?;
             }
@@ -866,6 +908,8 @@ mod tests {
     use caudra_storage::learning::{DREAM, FinishedRun};
     use caudra_storage::memory_collections::DEFAULT_COLLECTION;
     use caudra_storage::memory_index::IndexRow;
+    use caudra_storage::sessions::SessionDatabase;
+    use caudra_storage::spaces::{Access, GENERAL, ItemKind};
     use serde_json::json;
     use tempfile::TempDir;
     use test_case::test_case;
@@ -879,6 +923,7 @@ mod tests {
     use crate::learning::problem;
     use crate::learning::pump::LEARNED;
     use crate::memory::store::Source;
+    use crate::spaces::tests::space;
 
     const PROJECT: &str = "/work/project";
     const OWNER: &str = "dreamer";
@@ -1070,11 +1115,21 @@ mod tests {
                 owner: OWNER,
                 model: MODEL,
                 state: &self.state,
+                space: GENERAL,
             }
         }
 
         fn store_for(&self) -> impl Fn(&Place) -> Result<Arc<MemoryStore>, MemoryError> + '_ {
             |place| place.store(&self.state, Path::new(PROJECT))
+        }
+
+        fn revert_op(&self, run: i64, op: i64) -> Reverted {
+            let cwd = Path::new(PROJECT);
+            revert_op(&self.learning, run, op, cwd, &self.store_for()).unwrap()
+        }
+
+        fn revert_run(&self, run: i64) -> (usize, usize) {
+            revert_run(&self.learning, run, Path::new(PROJECT), &self.store_for()).unwrap()
         }
 
         fn merge(&self) -> serde_json::Value {
@@ -1102,9 +1157,9 @@ mod tests {
         let edits = fixture.learning.edits(run).unwrap();
         assert!(edits.iter().all(|edit| edit.op == Some(0)), "{edits:?}");
 
-        let reverted = revert_op(&fixture.learning, run, 0, &fixture.store_for());
+        let reverted = fixture.revert_op(run, 0);
 
-        assert_eq!(reverted.unwrap(), Reverted::Reverted);
+        assert_eq!(reverted, Reverted::Reverted);
         assert_eq!(fixture.body(KEPT).as_deref(), Some(KEPT_BODY));
         assert_eq!(fixture.body(DUPLICATE).as_deref(), Some(DUPLICATE_BODY));
         assert!(
@@ -1151,10 +1206,7 @@ mod tests {
         assert!(moved.is_empty());
         assert_eq!((counts.applied, counts.indexed), (1, 1));
         assert_eq!(current(), [true]);
-        assert_eq!(
-            revert_run(&fixture.learning, run, &fixture.store_for()).unwrap(),
-            (2, 0)
-        );
+        assert_eq!(fixture.revert_run(run), (2, 0));
         assert!(current().is_empty());
     }
 
@@ -1169,9 +1221,9 @@ mod tests {
         assert_eq!(counts.applied, 3);
         assert_eq!(fixture.memory.cues().unwrap()[DUPLICATE], [CUE]);
 
-        let reverted = revert_run(&fixture.learning, run, &fixture.store_for());
+        let reverted = fixture.revert_run(run);
 
-        assert_eq!(reverted.unwrap(), (3, 0));
+        assert_eq!(reverted, (3, 0));
         assert_eq!(fixture.body(KEPT).as_deref(), Some(KEPT_BODY));
         assert_eq!(fixture.body(STALE).as_deref(), Some(STALE_BODY));
         assert!(fixture.memory.cues().unwrap().is_empty());
@@ -1193,7 +1245,7 @@ mod tests {
         ]);
         assert!(!fixture.memory.accesses().unwrap().contains_key(STALE));
 
-        revert_run(&fixture.learning, run, &fixture.store_for()).unwrap();
+        fixture.revert_run(run);
 
         assert_eq!(fixture.memory.accesses().unwrap()[STALE].recalled, 1);
     }
@@ -1210,9 +1262,9 @@ mod tests {
             .write(KEPT, KEPT_BODY, &session_origin())
             .unwrap();
 
-        let reverted = revert_run(&fixture.learning, run, &fixture.store_for());
+        let reverted = fixture.revert_run(run);
 
-        assert_eq!(reverted.unwrap(), (0, 2));
+        assert_eq!(reverted, (0, 2));
         assert_eq!(fixture.body(STALE), None);
         assert!(
             fixture
@@ -1246,10 +1298,7 @@ mod tests {
             fixture.learning.edits(run).unwrap()[0].edit.target,
             VERIFIED_TARGET
         );
-        assert_eq!(
-            revert_op(&fixture.learning, run, 0, &fixture.store_for()).unwrap(),
-            Reverted::Reverted
-        );
+        assert_eq!(fixture.revert_op(run, 0), Reverted::Reverted);
         assert_eq!(verified(&fixture), None);
     }
 
@@ -1269,10 +1318,7 @@ mod tests {
         assert_eq!((counts.applied, counts.awaiting), (1, 1));
         assert_eq!(fixture.body(STALE).as_deref(), Some(STALE_BODY.trim_end()));
         assert_eq!(fixture.body(DUPLICATE), None);
-        assert_eq!(
-            revert_run(&fixture.learning, run, &fixture.store_for(),).unwrap(),
-            (1, 0)
-        );
+        assert_eq!(fixture.revert_run(run), (1, 0));
         assert!(accept_op(&fixture.learning, run, 0, &fixture.store_for()).unwrap());
         assert_eq!(fixture.body(STALE), Some(format!("{REVISED_BODY}\n")));
         assert_eq!(
@@ -1549,9 +1595,9 @@ mod tests {
             .write(KEPT, REVISED_BODY, &EntryOrigin::External)
             .unwrap();
 
-        let reverted = revert_op(&fixture.learning, run, 0, &fixture.store_for());
+        let reverted = fixture.revert_op(run, 0);
 
-        assert_eq!(reverted.unwrap(), Reverted::Changed);
+        assert_eq!(reverted, Reverted::Changed);
         assert_eq!(fixture.body(DUPLICATE), None);
     }
 
@@ -1582,9 +1628,9 @@ mod tests {
         assert!(fixture.learning.edits(run).unwrap().is_empty());
         assert_eq!(fixture.learning.transcript(run).unwrap(), None);
 
-        let reverted = revert_op(&fixture.learning, run, 0, &fixture.store_for());
+        let reverted = fixture.revert_op(run, 0);
 
-        assert_eq!(reverted.unwrap(), Reverted::Changed);
+        assert_eq!(reverted, Reverted::Changed);
         assert_eq!(fixture.body(STALE), None);
         assert!(!notes_dir(&fixture).join(STALE).exists());
     }
@@ -1601,9 +1647,9 @@ mod tests {
             .unwrap();
         fixture.memory.delete(STALE, &session_origin()).unwrap();
 
-        let reverted = revert_op(&fixture.learning, run, 0, &fixture.store_for());
+        let reverted = fixture.revert_op(run, 0);
 
-        assert_eq!(reverted.unwrap(), Reverted::Changed);
+        assert_eq!(reverted, Reverted::Changed);
         assert_eq!(fixture.body(STALE), None);
     }
 
@@ -1798,6 +1844,7 @@ mod tests {
         DreamedToday,
         MirroredFromAHub,
         SharedFromThisHub,
+        InABorrowingSpace,
     }
 
     #[test_case(Session::Local => vec![TARGET.to_owned()] ; "only_the_write_target")]
@@ -1805,6 +1852,7 @@ mod tests {
     #[test_case(Session::DreamedToday => Vec::<String>::new() ; "a_collection_dreamed_today")]
     #[test_case(Session::MirroredFromAHub => Vec::<String>::new() ; "a_collection_mirrored_from_a_hub")]
     #[test_case(Session::SharedFromThisHub => vec![TARGET.to_owned()] ; "a_collection_this_hub_shares")]
+    #[test_case(Session::InABorrowingSpace => Vec::<String>::new() ; "a_collection_another_space_shares")]
     fn a_dream_reaches_a_collection_only_from_a_plain_local_session(
         session: Session,
     ) -> Vec<String> {
@@ -1830,11 +1878,23 @@ mod tests {
         drop(journal);
         let project = fixture.memory.clone();
         let no_global_memory = matches!(session, Session::NoGlobalMemory);
+        let space = if let Session::InABorrowingSpace = session {
+            let borrower = space(&fixture.state, OTHER_OWNER);
+            SessionDatabase::open_state(&fixture.state)
+                .unwrap()
+                .spaces()
+                .share(ItemKind::Memory, TARGET, borrower, Some(Access::Use), OWNER)
+                .unwrap();
+            SpaceContext::enter(&fixture.state, None, borrower).unwrap()
+        } else {
+            SpaceContext::detached()
+        };
 
         let reach = reach(
             project,
             &fixture.state,
             Path::new(PROJECT),
+            &space,
             no_global_memory,
             NOW_MS,
         );

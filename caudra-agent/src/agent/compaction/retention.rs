@@ -644,6 +644,7 @@ mod tests {
 
     use async_trait::async_trait;
     use caudra_config::decisions::{DecisionFeatures, DecisionsConfig, FeatureMode};
+    use caudra_config::spaces::SpaceContext;
     use caudra_decision::{
         Answer, DecisionEngine, DecisionError, DecisionRequest, DecisionResponse, NoulAnswer, Usage,
     };
@@ -1047,6 +1048,7 @@ mod tests {
                 &mut history,
                 &EventSender::new(tx, 0),
                 CompactionContext {
+                    space: &SpaceContext::detached(),
                     cancel: &CancelToken::none(),
                     retry_now: &Nudge::default(),
                     config: &AgentConfig::default(),

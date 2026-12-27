@@ -49,6 +49,7 @@ The TUI offers every command below. The [web UI](/docs/serve/composer/#commands-
 | `/context` | `[all]` | Inspect active context window usage |  |  |
 | `/storage` | `[all]` | Inspect what the state directory holds |  |  |
 | `/computers` |  | List this machine's computers and read the sessions kept from them |  |  |
+| `/space` |  | Show your spaces and what they spent, and pause or resume them |  |  |
 | `/logs` |  | Browse the structured log |  |  |
 | `/docs` | `[page]` | Read Caudra's documentation, or search it |  |  |
 | `/search` | `[chat\|project\|all\|<words>]` | Search this chat, this project's past sessions, or every project's |  |  |
@@ -335,7 +336,7 @@ Session controls change permissions, model settings, and transcript display.
 
 ### Permission and model toggles
 
-`/yolo` skips permission prompts while deny rules still apply. The session keeps the toggle on resume. `--yolo` sets only the initial value and `always_yolo = true` sets the default.
+`/yolo` skips permission prompts while deny rules still apply. The session keeps the toggle on resume. `--yolo` sets only the initial value and `always_yolo = true` sets the default. A [space](/docs/spaces/#permission-mode-of-a-space) can set another default for its sessions.
 
 `/thinking` accepts `off`, `adaptive`, `minimal` through `max`, or a numeric token budget. `always_thinking` overrides the level saved across restarts. The status bar shows the resolved level, abbreviated to two letters such as `[xh]` for `xhigh` on narrow screens, or every budget digit. Task footers show the task model's level including profile overrides.
 

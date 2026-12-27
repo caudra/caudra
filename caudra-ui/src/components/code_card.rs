@@ -7,6 +7,7 @@ use std::ops::Range;
 use caudra_agent::code::MODULE_DOCS;
 use caudra_agent::code::output::{CodeCall, CodeCallStatus, CodeOutcome, CodeOutput, Unobserved};
 use caudra_agent::tools::ToolEffect;
+use caudra_agent::types::TextOutput;
 use caudra_agent::{
     BatchToolEntry, BatchToolStatus, DecisionHelper, MCP_SUMMARY_PREFIX, McpBlock, McpHelper,
     McpOutput, ToolOutput, counted, pretty_json,
@@ -21,6 +22,7 @@ use super::code_view::{
 };
 use super::literal;
 use super::mcp_card::decisions;
+use super::tool_display::answer_text;
 use crate::theme;
 
 const PRINTED_LABEL: &str = "Printed";
@@ -95,11 +97,7 @@ fn entry(call: &CodeCall) -> BatchToolEntry {
             input: hosted.input.clone(),
             raw_input: Some(call.input.clone()),
             annotation: hosted.annotation.clone(),
-            output: hosted.output.clone().or_else(|| {
-                call.error
-                    .clone()
-                    .map(|error| ToolOutput::Plain(error.into()))
-            }),
+            output: hosted.output.clone().or_else(|| failed_answer(call)),
             model_suffix: None,
             refused,
             accounting: Default::default(),
@@ -165,15 +163,26 @@ fn shown_output(call: &CodeCall) -> Option<ToolOutput> {
             ..output.clone()
         }));
     }
-    let error = call.error.clone()?;
+    let failed = failed_answer(call)?;
     if interactions.is_empty() {
-        return Some(ToolOutput::Plain(error.into()));
+        return Some(failed);
     }
     Some(ToolOutput::Mcp(McpOutput {
-        blocks: vec![McpBlock::Text { text: error }],
+        blocks: vec![McpBlock::Text {
+            text: answer_text(&failed),
+        }],
         is_error: true,
         interactions,
         ..McpOutput::default()
+    }))
+}
+
+/// Why `call` failed, as a direct call would answer it.
+fn failed_answer(call: &CodeCall) -> Option<ToolOutput> {
+    let error = call.error.clone()?;
+    Some(ToolOutput::Plain(match &call.refusal {
+        Some(refusal) => TextOutput::refused(error, refusal),
+        None => error.into(),
     }))
 }
 

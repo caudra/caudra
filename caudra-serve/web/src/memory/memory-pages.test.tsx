@@ -51,6 +51,7 @@ import {
   deletedCollection,
   destinationText,
   FILTER_NOTES_HINT,
+  GENERAL_ELSEWHERE,
   HIDDEN_HERE,
   hubVisibility,
   memberReason,
@@ -86,6 +87,7 @@ import { SELF_NODE } from "@/lib/node"
 import { capabilitiesPath } from "@/settings/api"
 import { createAppStore, StoreContext } from "@/store"
 import { testNodeId } from "@/test/ids"
+import { TEST_SPACES } from "@/test/spaces"
 
 const GPU = testNodeId("gpu")
 const NAS = testNodeId("nas")
@@ -229,7 +231,7 @@ async function mount(page: ReactNode, { write = () => null, read = () => null, o
     </RouterContextProvider>,
   ))
   await settled()
-  return { sent, reads, router }
+  return { sent, reads, router, store }
 }
 
 const mountCollection = (owner: MemoryOwner, id: string, answers?: Answers) => mount(<CollectionView owner={owner} id={id} />, answers)
@@ -903,6 +905,13 @@ test("Manage nodes lists each node the hub refused, and warns inline on default"
   await click(document.querySelector<HTMLElement>(`[data-testid="memory-members-row"][data-node="${NAS}"] button`))
   await click(testId("memory-members-save"))
   expect(testId("memory-members-result")!.dataset.outcome).toBe("refused")
+})
+
+test.each([true, false])("Manage nodes says where a node without the spaces of this hub keeps the collection, once spaces are in use: %p", async (used) => {
+  const { store } = await mount(<HubMemoryPage />)
+  act(() => store.setState({ spaces: { ...TEST_SPACES, used } }))
+  await menu(actionsFor("work"), "memory-manage-nodes")
+  expect(testId("memory-members-spaces")?.textContent ?? null).toBe(used ? GENERAL_ELSEWHERE : null)
 })
 
 test.each(["added", "removed", "refused"] as const)("This hub reviews a self-only memory change and shows its %s result", async (outcome) => {

@@ -11,7 +11,6 @@ import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "
 import { usePhoneLayout } from "#web/hooks/use-mobile"
 import {
   attachmentsWaiting,
-  candidatePlace,
   defaultProject,
   GROUP_LABELS,
   NEW_SESSION,
@@ -27,6 +26,10 @@ import {
 import type { Source } from "@/sessions/source"
 import { usePickerRows } from "@/sessions/use-candidates"
 import { useKept } from "@/lib/use-kept"
+import { PLACE_SEPARATOR } from "@/projects/api"
+import { SpaceLine } from "#web/spaces/space-line"
+import { candidatePlace, openingSpace } from "@/spaces/place"
+import { placeInSpace, spaceBefore } from "@/spaces/text"
 import { useApp } from "@/store"
 import { useSendTo, type SendTo, type SendToOptions } from "./use-send-to"
 
@@ -35,6 +38,7 @@ export const ADD_TO_SESSION = "Add to session"
 export const PICKER_TITLE = "Add to a session"
 export const PICKER_DESCRIPTION = "The session you pick is used next time too."
 export const NEW_SESSION_PROJECT = "Project for the new session"
+export const CHOOSE_PROJECT = "Choose a project"
 /** What a source adds when it adds only what is selected in it. */
 export const SELECTION = "selection"
 /** How many sessions the submenu lists before Choose session. */
@@ -48,8 +52,8 @@ export function addToLabel(target: Pick<Candidate, "title"> | null, what?: strin
   return `Add ${what === undefined ? "" : `${what} `}to ${target === null ? "session" : target.title}`
 }
 
-export function newSessionLabel(place: SessionPlace | null): string {
-  return place === null ? `${NEW_SESSION} in` : `${NEW_SESSION} in ${place.name}`
+export function newSessionLabel(place?: string | null): string {
+  return place ? `${NEW_SESSION} in ${place}` : `${NEW_SESSION} in`
 }
 
 /** The waiting attachments `id`'s draft holds, as a row says it. */
@@ -70,9 +74,9 @@ export function invoker(): HTMLElement | null {
 }
 
 function CandidateRow({ candidate, id, selected, onPick, onHover }: { candidate: Candidate; id: string; selected: boolean; onPick: () => void; onHover: () => void }) {
-  const { project, machine } = useApp(useShallow((state) => candidatePlace(state, candidate)))
+  const { space, place, machine } = useApp(useShallow((state) => candidatePlace(state, candidate)))
   const waiting = useWaiting(candidate.id)
-  const detail = [...candidate.reasons, project, machine, waiting].filter((part) => part !== null).join(" · ")
+  const rest = [...candidate.reasons, place, machine, waiting].filter((part) => part !== null).join(PLACE_SEPARATOR)
   return (
     <button
       type="button"
@@ -86,7 +90,7 @@ function CandidateRow({ candidate, id, selected, onPick, onHover }: { candidate:
       onClick={onPick}
     >
       <span className="w-full truncate">{candidate.title}</span>
-      <span className="w-full truncate text-xs text-muted-foreground">{detail}</span>
+      <SpaceLine className="w-full text-xs text-muted-foreground" space={space} rest={rest} />
     </button>
   )
 }
@@ -103,6 +107,7 @@ export function SessionPickerBody({ sendTo, pick, start }: { sendTo: SendTo; pic
   const fallback = useApp((state) => defaultProject(state, choices))
   const [project, setProject] = useState<string | null>(null)
   const place = sendTo.place ?? choices.find((choice) => placeKey(choice) === project) ?? fallback
+  const space = useApp((state) => place && spaceBefore(state.spaces, openingSpace(state, place.node, place.root)))
   const { rows, status } = usePickerRows(query, sendTo.candidates, sendTo.options.except)
   const selected = Math.min(selection, rows.length - 1)
   const optionId = (index: number) => `${prefix}-${index}`
@@ -178,7 +183,7 @@ export function SessionPickerBody({ sendTo, pick, start }: { sendTo: SendTo; pic
           onClick={startHere}
         >
           <PlusIcon aria-hidden />
-          <span className="truncate">{newSessionLabel(sendTo.place)}</span>
+          <span className={space ? "wrap-anywhere" : "truncate"}>{newSessionLabel([space, sendTo.place?.name].filter(Boolean).join(PLACE_SEPARATOR))}</span>
         </button>
         {sendTo.place === null && (
           <select
@@ -187,6 +192,7 @@ export function SessionPickerBody({ sendTo, pick, start }: { sendTo: SendTo; pic
             value={place === null ? "" : placeKey(place)}
             onChange={(event) => setProject(event.target.value)}
           >
+            {place === null && choices.length > 0 && <option value="">{CHOOSE_PROJECT}</option>}
             {choices.map((choice) => (
               <option key={placeKey(choice)} value={placeKey(choice)}>
                 {choice.name}
@@ -305,7 +311,7 @@ export function SendToSession({
   const chevron = useRef<HTMLButtonElement>(null)
   const label = addToLabel(sendTo.target, what)
   const place = useApp(useShallow((state) => sendTo.target && candidatePlace(state, sendTo.target)))
-  const destination = place && [place.project, place.machine].filter(Boolean).join(" · ")
+  const destination = place && [place.space, place.place, place.machine].filter(Boolean).join(PLACE_SEPARATOR)
   const title = destination ? `${label}\n${destination}` : label
   const add = () => {
     if (sendTo.target) void sendTo.sendPrepared(build).then((sent) => sent && onSent?.())
@@ -449,6 +455,7 @@ export function AddToSessionMenu({
 }) {
   const { Item, Portal, RadioGroup, Separator, Sub, SubContent, SubTrigger } = menuParts(kind)
   const { target, place } = sendTo
+  const placeName = useApp((state) => place && placeInSpace(state.spaces, openingSpace(state, place.node, place.root), place.name))
   const shown = [...(target ? [target] : []), ...sendTo.candidates.filter((candidate) => candidate.group === "suggested" && candidate.id !== target?.id)].slice(0, MAX_MENU_SESSIONS)
   const add = (to: Candidate) => {
     if (build) void sendTo.sendPrepared(build, { to }).then((sent) => sent && onSent?.())
@@ -472,7 +479,7 @@ export function AddToSessionMenu({
               <Separator />
               <Item onSelect={() => void sendTo.newSession(place, build).then((sent) => sent && build && onSent?.())}>
                 <PlusIcon />
-                {newSessionLabel(place)}
+                {newSessionLabel(placeName)}
               </Item>
             </>
           )}

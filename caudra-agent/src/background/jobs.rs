@@ -2085,6 +2085,7 @@ mod tests {
                     profile: None,
                     mode: None,
                     model: Default::default(),
+                    limits: None,
                     routing_prompt: None,
                     local_definitions: Vec::new(),
                     local_tools: LocalTools::default(),

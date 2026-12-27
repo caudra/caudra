@@ -18,6 +18,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use caudra_agent::apps::health::Dependencies;
+use caudra_agent::apps::held::SpaceConnections;
 use caudra_agent::apps::{connections, mcp};
 use caudra_agent::cancel::CancelToken;
 use caudra_agent::code::apps::{RollbackPlan, plan_rollback, web_rollback_refusal};
@@ -29,11 +30,13 @@ use caudra_apps::store::StoreError;
 use caudra_apps::triggers::definition;
 use caudra_apps::{Apps, Installed, InvokeError, MAX_RUNS_PAGE, TriggerKind, trigger_views};
 use caudra_config::load_global_permissions;
+use caudra_config::spaces::SpaceContext;
 use caudra_storage::apps::{
     AppActivity, AppBinding, AppError, OccurrenceCursor, OccurrenceKind, OccurrenceRecord,
     OccurrenceStatus, Principal as RunPrincipal, RunRecord, RunStatus, SessionUse, SessionUser,
 };
 use caudra_storage::id::AppRunId;
+use caudra_storage::spaces::ItemKind;
 use http::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -813,16 +816,22 @@ fn rolled_back(
     {
         return Ok((StatusCode::NOT_FOUND, NO_REVISION).into_response());
     }
-    let reachable = connections(&frames.state_dir);
     let servers = mcp::pool(&frames.state_dir);
-    let plan = match plan_rollback(
-        apps,
-        Some(reachable.as_ref()),
-        Some(&servers),
-        cancel,
-        name,
-        &request.revision,
-    ) {
+    let planned = SpaceContext::enter_home(&frames.state_dir, ItemKind::App, name)
+        .map_err(|refusal| refusal.to_string())
+        .and_then(|space| {
+            let reachable = SpaceConnections::new(connections(&frames.state_dir), space.clone());
+            plan_rollback(
+                apps,
+                &space,
+                Some(&reachable),
+                Some(&servers),
+                cancel,
+                name,
+                &request.revision,
+            )
+        });
+    let plan = match planned {
         Ok(plan) => plan,
         Err(message) => return Ok(RollbackRefusal::Unbindable { message }.into_response()),
     };
@@ -1020,7 +1029,7 @@ mod tests {
     use axum::extract::{Path as Captured, Query, Request};
     use axum::routing::any;
     use axum::{Json, Router};
-    use caudra_agent::apps::host::{AgentAppHost, SecretSources};
+    use caudra_agent::apps::home_host;
     use caudra_agent::cancel::CancelToken;
     use caudra_apps::bundle::APP_SOURCE;
     use caudra_apps::triggers::PAUSED;
@@ -1126,7 +1135,7 @@ export async function on_pushed(_event: WebhookEvent, _ctx: AppContext) {}
         fn invoke(&self, tool: &str, input: Value) {
             let apps = self.apps();
             let revision = apps.active(APP).unwrap().unwrap().revision.digest;
-            let host = AgentAppHost::new(SecretSources::default(), None, CancelToken::none());
+            let host = home_host(&self.server.state_dir, APP, CancelToken::none()).unwrap();
             let caller = Caller {
                 principal: RunPrincipal::Session,
                 id: None,

@@ -452,6 +452,7 @@ pub const BUILTIN_COMMANDS: &[BuiltinCommand] = &[
         Node::args(&[Arg::words("all", "", STORAGE_ALL)]),
     ),
     BuiltinCommand::new("/computers", "List this machine's computers and read the sessions kept from them", LEAF),
+    BuiltinCommand::new("/space", "Show your spaces and what they spent, and pause or resume them", LEAF),
     BuiltinCommand::new("/logs", "Browse the structured log", LEAF),
     BuiltinCommand::new(
         "/docs",

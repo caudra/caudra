@@ -1,4 +1,4 @@
-import { memo, useContext, useMemo } from "react"
+import { lazy, memo, Suspense, useContext, useMemo } from "react"
 
 import { askAbout, attend, attendCall } from "#web/chat/attention"
 import { isOpen } from "@/chat/calls"
@@ -23,6 +23,7 @@ import { useHeldHeight } from "#web/chat/tools/held-height"
 import { useOutputBox } from "#web/chat/tools/output-box"
 import { boxedHeader, boxesOutput } from "@/chat/output-box"
 import { foldsWithWork, frameOf, headerOf, isFailure, rowName, tierOf, toolDetails, type Tier } from "@/chat/tools/model"
+import { refusalsOf } from "@/chat/tools/nested"
 import { Nest, useNestingDepth } from "#web/chat/tools/nesting"
 import { useEver, useOpen } from "@/chat/tools/pins"
 import { ProvenanceNote } from "#web/chat/tools/provenance"
@@ -33,8 +34,12 @@ import type { ToolItem } from "@/chat/types"
 import { Button } from "#web/components/ui/button"
 import { documentMedia, mediaKey } from "@/media/model"
 import { MediaRow } from "#web/media/row"
+import { andMore } from "@/spaces/text"
 
 export const REVIEW_APPROVAL = "Review"
+/** A snippet can run into many limits. Its call shows this many cards for them, and counts the rest. */
+const MOST_REFUSALS = 3
+const RefusalCard = lazy(() => import("#web/spaces/refusal-card"))
 
 /** The frame a call of `tier` draws: a batch that went as asked is a line
  * over its calls, the way a run of calls is, since each call speaks for
@@ -132,15 +137,22 @@ export const ToolView = memo(function ToolView({ item }: { item: ToolItem }) {
 })
 
 /** The call `id` names in the transcript around it, or the card of the child
- * it started, with the documents it made. */
+ * it started, with what a space refused of it and the documents it made. */
 export const ToolRow = memo(function ToolRow({ id }: { id: string }) {
   const item = useShownItem(id)
   if (item?.type !== "tool") return null
+  const refused = refusalsOf(item.call)
   return (
     <>
       <DelegatedCall callId={item.call.toolName === DELEGATING_TOOL ? item.id : null} item={item}>
         <ToolView item={item} />
       </DelegatedCall>
+      {refused.length > 0 && (
+        <Suspense fallback={null}>
+          {refused.slice(0, MOST_REFUSALS).map(({ refusal, text }) => <RefusalCard key={JSON.stringify(refusal)} refusal={refusal} text={text} />)}
+          {refused.length > MOST_REFUSALS && <p className="px-2.5 text-xs text-muted-foreground" data-testid="refusals-more">{andMore(refused.length - MOST_REFUSALS)}</p>}
+        </Suspense>
+      )}
       {documentMedia(item.call.structured?.documents).map((document) => (
         <MediaRow key={mediaKey(document)} item={document} />
       ))}

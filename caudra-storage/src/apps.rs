@@ -18,8 +18,9 @@ use serde_json::json;
 
 use crate::auth::now_millis;
 use crate::columns::{UnknownVariant, parse_column, text_enum};
-use crate::id::{AppId, AppRunId};
+use crate::id::{AppId, AppRunId, SpaceId};
 use crate::sessions::{SessionDatabase, SessionError, from_i64, id_from_row, to_i64};
+use crate::spaces::{self, ItemKind, SpaceError};
 
 const CLOCK_FIELD: &str = "app clock";
 const STATE_VERSION_FIELD: &str = "app_installations.state_version";
@@ -53,6 +54,7 @@ pub const LEASES_EXHAUSTED: &str =
 const CONFLICT_ERROR: &str = "state_conflict";
 const LIMIT_ERROR: &str = "state_limit";
 const STATE_VERSION_ERROR: &str = "state_version";
+const SPACE_ACTOR: &str = "apps";
 
 pub(crate) const TABLES: &str = r#"
 CREATE TABLE app_installations (
@@ -204,7 +206,7 @@ macro_rules! installation_columns {
 }
 const SELECT_INSTALLATION: &str = concat!(installation_columns!(), " WHERE name = ?1");
 const SELECT_INSTALLATIONS: &str = concat!(installation_columns!(), " ORDER BY name");
-const UNINSTALL: &str = "DELETE FROM app_installations WHERE id = ?1";
+const UNINSTALL: &str = "DELETE FROM app_installations WHERE id = ?1 RETURNING name";
 const UNINSTALL_NAMED: &str = "DELETE FROM app_installations WHERE name = ?1";
 const INSTALL_NEW: &str = "INSERT INTO app_installations (id, name, created_at, updated_at) \
      VALUES (?1, ?2, ?3, ?3)";
@@ -866,7 +868,9 @@ pub struct CommissionEnd<'a> {
     pub session: &'a str,
     pub definition: &'a str,
     pub at: u64,
-    /// Why the occurrence is recorded as skipped while that trigger is paused.
+    /// Why the occurrence is recorded as skipped, `None` to run it.
+    pub detail: Option<&'a str>,
+    /// Why it is recorded as skipped while that trigger is paused.
     pub paused: &'a str,
 }
 
@@ -896,6 +900,8 @@ pub struct AppBinding {
 pub enum AppError {
     #[error(transparent)]
     Storage(#[from] SessionError),
+    #[error(transparent)]
+    Space(#[from] SpaceError),
     #[error("an app named {0:?} is already installed")]
     NameTaken(String),
     #[error("app {0} is not installed")]
@@ -934,21 +940,27 @@ impl SessionDatabase {
         Ok(id)
     }
 
-    /// Installs the app `name` afresh, in one transaction with removing any installation of
-    /// the name left behind, with its state, runs, bindings, occurrences and pauses.
-    pub fn reinstall_app(&self, name: &str) -> Result<AppId, AppError> {
+    /// Installs the app `name` afresh in `space`, in one transaction with removing any
+    /// installation of the name left behind, with its state, runs, bindings, occurrences,
+    /// pauses and shares. A name an app of another space has is taken.
+    pub fn reinstall_app(&self, name: &str, space: SpaceId) -> Result<AppId, AppError> {
         let id = AppId::generate();
         let now = now()?;
         let transaction =
             Transaction::new_unchecked(self.connection(), TransactionBehavior::Immediate)?;
-        transaction
+        let removed = transaction
             .prepare_cached(UNINSTALL_NAMED)?
             .execute([name])?;
+        if removed > 0 && spaces::home(&transaction, ItemKind::App, name)? != space {
+            return Err(AppError::NameTaken(name.to_owned()));
+        }
         transaction.prepare_cached(INSTALL_NEW)?.execute(params![
             id.as_bytes().as_slice(),
             name,
             now
         ])?;
+        spaces::forget(&transaction, ItemKind::App, name, SPACE_ACTOR)?;
+        spaces::place(&transaction, ItemKind::App, name, space, SPACE_ACTOR)?;
         transaction.commit()?;
         Ok(id)
     }
@@ -970,15 +982,17 @@ impl SessionDatabase {
         Ok(installations)
     }
 
-    /// Removes the app with its state and its run ledger.
+    /// Removes the app with its state and its run ledger, and forgets which spaces had it.
     pub fn uninstall_app(&self, app: AppId) -> Result<(), AppError> {
-        let deleted = self
-            .connection()
+        let transaction =
+            Transaction::new_unchecked(self.connection(), TransactionBehavior::Immediate)?;
+        let name: String = transaction
             .prepare_cached(UNINSTALL)?
-            .execute([app.as_bytes().as_slice()])?;
-        if deleted == 0 {
-            return Err(AppError::NotInstalled(app));
-        }
+            .query_row([app.as_bytes().as_slice()], |row| row.get(0))
+            .optional()?
+            .ok_or(AppError::NotInstalled(app))?;
+        spaces::forget(&transaction, ItemKind::App, &name, SPACE_ACTOR)?;
+        transaction.commit()?;
         Ok(())
     }
 
@@ -1202,10 +1216,11 @@ impl SessionDatabase {
     }
 
     /// Records a webhook delivery to run unless its trigger has an occurrence with the same key,
-    /// which makes it a duplicate whatever the budget, the trigger is paused, which records it
-    /// as skipped for `paused_detail` while the occurrences skipped in the budget's window leave
-    /// room, or the trigger's runs started in the budget's window and its occurrences still
-    /// waiting fill the budget. One transaction.
+    /// which makes it a duplicate whatever the budget, it is paused, which records it as skipped
+    /// while the occurrences skipped in the budget's window leave room, or the trigger's runs
+    /// started in the budget's window and its occurrences still waiting fill the budget. It is
+    /// paused for the `detail` it comes with, or for `paused_detail` while its trigger is. One
+    /// transaction.
     pub fn admit_app_delivery(
         &self,
         occurrence: NewOccurrence<'_>,
@@ -1223,7 +1238,8 @@ impl SessionDatabase {
         if exists {
             return Ok(Admission::Duplicate);
         }
-        if paused(&transaction, occurrence.installation, occurrence.trigger)? {
+        let trigger_paused = paused(&transaction, occurrence.installation, occurrence.trigger)?;
+        if let Some(reason) = (occurrence.detail).or(trigger_paused.then_some(paused_detail)) {
             let skipped = in_window(
                 &transaction,
                 COUNT_SKIPPED,
@@ -1237,7 +1253,7 @@ impl SessionDatabase {
             let skipped = NewOccurrence {
                 status: OccurrenceStatus::Skipped,
                 event: None,
-                detail: Some(paused_detail),
+                detail: Some(reason),
                 ..occurrence
             };
             record_occurrence(&transaction, &skipped, now)?;
@@ -1518,9 +1534,11 @@ impl SessionDatabase {
         let Some((installation, trigger)) = taken else {
             return Ok(false);
         };
-        let (status, event, detail) = match paused(&transaction, installation, &trigger)? {
-            true => (OccurrenceStatus::Skipped, None, Some(end.paused)),
-            false => (OccurrenceStatus::Pending, Some(event(&trigger)), None),
+        let trigger_paused = paused(&transaction, installation, &trigger)?;
+        let detail = (end.detail).or(trigger_paused.then_some(end.paused));
+        let (status, event) = match detail {
+            Some(_) => (OccurrenceStatus::Skipped, None),
+            None => (OccurrenceStatus::Pending, Some(event(&trigger))),
         };
         record_occurrence(
             &transaction,
@@ -2133,9 +2151,12 @@ mod tests {
 
     use super::*;
     use crate::StateDir;
+    use crate::spaces::{Access, GENERAL};
 
     const NAME: &str = "weather";
     const OTHER_NAME: &str = "notes";
+    const HOME: &str = "Home";
+    const GUEST: &str = "Guest";
     const REVISION: &str = "sha256:0123";
     const OTHER_REVISION: &str = "sha256:4567";
     const TOOL: &str = "forecast";
@@ -2212,6 +2233,7 @@ mod tests {
         "a commission's end must run under the trigger that commissioned it, outside its schedule";
     const REPORTED_ONCE: &str = "a commission's end must be reported once";
     const PAUSED_DETAIL: &str = "the trigger was paused";
+    const APP_PAUSED_DETAIL: &str = "nothing of the app runs";
     const PAUSE_SKIPS: &str = "an occurrence of a paused trigger must settle as skipped, saying so";
     const PAUSE_SETTLES: &str =
         "a pause must settle what waits to run and record nothing new, so a resume runs none of it";
@@ -3314,6 +3336,7 @@ mod tests {
             session: SESSION,
             definition: DEFINITION,
             at: AT,
+            detail: None,
             paused: PAUSED_DETAIL,
         };
 
@@ -3351,6 +3374,7 @@ mod tests {
             session: SESSION,
             definition: DEFINITION,
             at: AT + WINDOW_MS,
+            detail: None,
             paused: PAUSED_DETAIL,
         };
         database
@@ -3493,21 +3517,35 @@ mod tests {
         );
     }
 
-    #[test]
-    fn deliveries_to_a_paused_trigger_stop_recording_past_the_budget() {
-        let (_temp, database, app) = installed();
+    /// Offers a delivery that comes with the reason `app_paused`, or whose trigger is paused
+    /// without one.
+    fn admit_paused(
+        database: &SessionDatabase,
+        app: AppId,
+        key: &str,
+        app_paused: Option<&str>,
+    ) -> Admission {
+        if app_paused.is_none() {
+            database
+                .pause_app_triggers(app, &[TRIGGER], PAUSED_DETAIL)
+                .unwrap();
+        }
+        let delivery = NewOccurrence {
+            detail: app_paused,
+            ..delivery(app, key)
+        };
         database
-            .pause_app_triggers(app, &[TRIGGER], PAUSED_DETAIL)
-            .unwrap();
+            .admit_app_delivery(delivery, &budget(AT, 1), PAUSED_DETAIL)
+            .unwrap()
+    }
 
-        let admitted: Vec<Admission> = [OCCURRENCE_KEY, OTHER_OCCURRENCE_KEY]
-            .into_iter()
-            .map(|key| {
-                database
-                    .admit_app_delivery(delivery(app, key), &budget(AT, 1), PAUSED_DETAIL)
-                    .unwrap()
-            })
-            .collect();
+    #[test_case(None; "of_its_trigger")]
+    #[test_case(Some(APP_PAUSED_DETAIL); "of_its_app")]
+    fn deliveries_during_a_pause_stop_recording_past_the_budget(app_paused: Option<&str>) {
+        let (_temp, database, app) = installed();
+
+        let admitted = [OCCURRENCE_KEY, OTHER_OCCURRENCE_KEY]
+            .map(|key| admit_paused(&database, app, key, app_paused));
 
         assert_eq!(
             admitted,
@@ -3524,43 +3562,47 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_delivery_to_a_paused_trigger_is_recorded_as_skipped_once() {
+    #[test_case(None, PAUSED_DETAIL; "of_its_trigger")]
+    #[test_case(Some(APP_PAUSED_DETAIL), APP_PAUSED_DETAIL; "of_its_app")]
+    fn a_delivery_during_a_pause_is_recorded_as_skipped_once(
+        app_paused: Option<&str>,
+        reason: &str,
+    ) {
         let (_temp, database, app) = installed();
-        database
-            .pause_app_triggers(app, &[TRIGGER], PAUSED_DETAIL)
-            .unwrap();
 
-        let first = database
-            .admit_app_delivery(delivery(app, OCCURRENCE_KEY), &budget(AT, 1), PAUSED_DETAIL)
-            .unwrap();
-        let replay = database
-            .admit_app_delivery(delivery(app, OCCURRENCE_KEY), &budget(AT, 1), PAUSED_DETAIL)
-            .unwrap();
+        let first = admit_paused(&database, app, OCCURRENCE_KEY, app_paused);
+        let replay = admit_paused(&database, app, OCCURRENCE_KEY, app_paused);
 
         assert_eq!((first, replay), (Admission::Paused, Admission::Duplicate));
         let record = record_of(&database, app, OCCURRENCE_KEY);
         assert_eq!(
             (record.status, record.detail.as_deref()),
-            (OccurrenceStatus::Skipped, Some(PAUSED_DETAIL)),
+            (OccurrenceStatus::Skipped, Some(reason)),
             "{PAUSE_SKIPS}"
         );
         assert!(claim(&database, HOLDER, AT).is_empty(), "{PAUSE_SKIPS}");
     }
 
-    #[test]
-    fn a_commission_ending_while_its_trigger_is_paused_is_recorded_as_skipped() {
+    #[test_case(None, PAUSED_DETAIL; "of_its_trigger")]
+    #[test_case(Some(APP_PAUSED_DETAIL), APP_PAUSED_DETAIL; "of_its_app")]
+    fn a_commission_ending_during_a_pause_is_recorded_as_skipped(
+        app_paused: Option<&str>,
+        reason: &str,
+    ) {
         let (_temp, database, app) = installed();
         database
             .record_app_commission(app, TRIGGER, SESSION)
             .unwrap();
-        database
-            .pause_app_triggers(app, &[TRIGGER], PAUSED_DETAIL)
-            .unwrap();
+        if app_paused.is_none() {
+            database
+                .pause_app_triggers(app, &[TRIGGER], PAUSED_DETAIL)
+                .unwrap();
+        }
         let end = CommissionEnd {
             session: SESSION,
             definition: DEFINITION,
             at: AT,
+            detail: app_paused,
             paused: PAUSED_DETAIL,
         };
 
@@ -3572,7 +3614,7 @@ mod tests {
         let record = record_of(&database, app, SESSION);
         assert_eq!(
             (record.status, record.detail.as_deref()),
-            (OccurrenceStatus::Skipped, Some(PAUSED_DETAIL)),
+            (OccurrenceStatus::Skipped, Some(reason)),
             "{PAUSE_SKIPS}"
         );
         assert!(claim(&database, HOLDER, AT).is_empty(), "{PAUSE_SKIPS}");
@@ -3877,7 +3919,7 @@ mod tests {
             .unwrap();
         database.raise_app_state_version(app, 2).unwrap();
 
-        let fresh = database.reinstall_app(NAME).unwrap();
+        let fresh = database.reinstall_app(NAME, GENERAL).unwrap();
 
         let installation = database.app_installation(NAME).unwrap().unwrap();
         assert_ne!(fresh, app, "{FRESH_INSTALL}");
@@ -3895,6 +3937,62 @@ mod tests {
             database.app_activity(None, 0).unwrap().is_empty(),
             "{FRESH_INSTALL}"
         );
+    }
+
+    /// Installs [`NAME`] in the first of two new spaces and shares it with the second.
+    fn installed_in_a_space() -> (TempDir, SessionDatabase, AppId, [SpaceId; 2]) {
+        let temp = TempDir::new().unwrap();
+        let database = open(&temp);
+        let spaces = [HOME, GUEST].map(|name| database.spaces().made(name));
+        let app = database.reinstall_app(NAME, spaces[0]).unwrap();
+        database
+            .spaces()
+            .share(
+                ItemKind::App,
+                NAME,
+                spaces[1],
+                Some(Access::Use),
+                SPACE_ACTOR,
+            )
+            .unwrap();
+        (temp, database, app, spaces)
+    }
+
+    fn accesses(database: &SessionDatabase, spaces: [SpaceId; 2]) -> [Option<Access>; 2] {
+        let tree = database.spaces().tree().unwrap();
+        spaces.map(|space| tree.access(space, ItemKind::App, NAME))
+    }
+
+    #[test]
+    fn a_name_installed_in_another_space_is_taken() {
+        let (_temp, database, app, spaces) = installed_in_a_space();
+
+        let error = database.reinstall_app(NAME, spaces[1]).unwrap_err();
+
+        assert!(
+            matches!(&error, AppError::NameTaken(name) if name == NAME),
+            "{error}"
+        );
+        let installation = database.app_installation(NAME).unwrap().unwrap();
+        assert_eq!(installation.id, app);
+        assert_eq!(
+            accesses(&database, spaces),
+            [Some(Access::Home), Some(Access::Use)]
+        );
+
+        assert_ne!(database.reinstall_app(NAME, spaces[0]).unwrap(), app);
+        assert_eq!(accesses(&database, spaces), [Some(Access::Home), None]);
+    }
+
+    #[test]
+    fn uninstalling_forgets_home_and_shares() {
+        let (_temp, database, app, spaces) = installed_in_a_space();
+
+        database.uninstall_app(app).unwrap();
+
+        assert_eq!(accesses(&database, spaces), [None, None]);
+        database.reinstall_app(NAME, spaces[1]).unwrap();
+        assert_eq!(accesses(&database, spaces), [None, Some(Access::Home)]);
     }
 
     #[test]

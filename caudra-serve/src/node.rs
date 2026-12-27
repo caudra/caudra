@@ -20,9 +20,10 @@ use caudra_config::LinkService;
 use caudra_link::LinkError;
 use caudra_link::control::ProcessKind;
 use caudra_link::{Acting, CloseCode};
-use caudra_storage::StateDir;
-use caudra_storage::id::SessionId;
+use caudra_storage::id::{SessionId, SpaceId};
 use caudra_storage::sessions::{SessionDatabase, SessionError, SessionName};
+use caudra_storage::spaces::{HubTree, SpaceError};
+use caudra_storage::{StateClass, StateDir};
 use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
 use http::header::UPGRADE;
@@ -38,7 +39,9 @@ use crate::access::Scope;
 use crate::acp_socket::{AcpConnector, AcpInput, AcpOutput, NativeJoin, Sockets};
 #[cfg(caudra_computers)]
 use crate::auth::require_command_line;
-use crate::auth::{Auth, Principal, require_admitted_origin, require_cli, require_principal};
+use crate::auth::{
+    Auth, Principal, person_only, require_admitted_origin, require_cli, require_principal,
+};
 use crate::compression::compressed;
 use crate::computers;
 #[cfg(caudra_computers)]
@@ -304,14 +307,20 @@ impl NodeChanges {
 /// The session list clock: one connection to the store kept across polls,
 /// so SQLite's `data_version` moves with every commit another makes, and
 /// the fingerprint of the list read as it did. The clock of every board is
-/// read again as `data_version` moves.
+/// read again as `data_version` moves, and the spaces as their revision does.
 #[derive(Default)]
 pub(crate) struct SessionsClock {
     database: Option<SessionDatabase>,
+    /// The store of the spaces, while the sessions are in another one that
+    /// goes with the server.
+    lasting: Option<SessionDatabase>,
     data_version: Option<i64>,
     fingerprint: Option<u64>,
     clock: u64,
     boards: Arc<BTreeMap<String, u64>>,
+    spaces: Arc<HubTree>,
+    /// The space each session was saved in as last read.
+    saved_in: HashMap<SessionId, Option<SpaceId>>,
 }
 
 impl SessionsClock {
@@ -319,8 +328,7 @@ impl SessionsClock {
     pub(crate) fn tick(&mut self, state_dir: &StateDir) -> u64 {
         if let Err(error) = self.read(state_dir) {
             tracing::debug!(%error, "could not read whether the session list changed");
-            self.database = None;
-            self.data_version = None;
+            self.reopen();
         }
         self.clock
     }
@@ -330,13 +338,77 @@ impl SessionsClock {
         Arc::clone(&self.boards)
     }
 
+    /// The spaces as they are now. Blocks.
+    pub(crate) fn spaces(&mut self, state_dir: &StateDir) -> Arc<HubTree> {
+        if let Err(error) = self.read_spaces(state_dir) {
+            tracing::debug!(%error, "could not read the spaces");
+            self.reopen();
+        }
+        Arc::clone(&self.spaces)
+    }
+
+    /// The space each of `sessions` is saved in, `None` while nobody decided
+    /// it. Knows none of them while no one uses spaces. A read that fails
+    /// leaves each where it was last read. Blocks.
+    pub(crate) fn spaces_of(
+        &mut self,
+        state_dir: &StateDir,
+        sessions: impl Iterator<Item = SessionId> + Clone,
+    ) -> HashMap<SessionId, Option<SpaceId>> {
+        if !self.spaces(state_dir).tree.is_used() {
+            return HashMap::new();
+        }
+        match self.read_spaces_of(state_dir, sessions.clone()) {
+            Ok(saved_in) => self.saved_in = saved_in,
+            Err(error) => {
+                tracing::debug!(%error, "could not read the spaces of the open sessions");
+                self.reopen();
+            }
+        }
+        sessions
+            .map(|session| (session, self.saved_in.get(&session).copied().flatten()))
+            .collect()
+    }
+
+    fn reopen(&mut self) {
+        self.database = None;
+        self.lasting = None;
+        self.data_version = None;
+    }
+
+    fn read_spaces_of(
+        &mut self,
+        state_dir: &StateDir,
+        sessions: impl Iterator<Item = SessionId>,
+    ) -> Result<HashMap<SessionId, Option<SpaceId>>, SpaceError> {
+        let Some(database) = kept(&mut self.database, state_dir)? else {
+            return Ok(HashMap::new());
+        };
+        let spaces = database.spaces();
+        sessions
+            .map(|session| Ok((session, spaces.session_space(session)?)))
+            .collect()
+    }
+
+    fn read_spaces(&mut self, state_dir: &StateDir) -> Result<(), SpaceError> {
+        let store = if state_dir.is_ephemeral() {
+            &mut self.lasting
+        } else {
+            &mut self.database
+        };
+        let Some(database) = kept(store, &state_dir.for_class(StateClass::Persistent))? else {
+            return Ok(());
+        };
+        let spaces = database.spaces();
+        if spaces.revision()? != self.spaces.tree.revision() {
+            self.spaces = Arc::new(spaces.tree_and_gone()?);
+        }
+        Ok(())
+    }
+
     fn read(&mut self, state_dir: &StateDir) -> Result<(), SessionError> {
-        let database = match &mut self.database {
-            Some(database) => database,
-            None => match SessionDatabase::open_existing_state(state_dir)? {
-                Some(database) => self.database.insert(database),
-                None => return Ok(()),
-            },
+        let Some(database) = kept(&mut self.database, state_dir)? else {
+            return Ok(());
         };
         let data_version = database.data_version()?;
         if self.data_version == Some(data_version) {
@@ -354,6 +426,18 @@ impl SessionsClock {
         }
         Ok(())
     }
+}
+
+/// The connection `database` keeps to the store of `state_dir`, opened once
+/// there is one.
+fn kept<'a>(
+    database: &'a mut Option<SessionDatabase>,
+    state_dir: &StateDir,
+) -> Result<Option<&'a SessionDatabase>, SessionError> {
+    if database.is_none() {
+        *database = SessionDatabase::open_existing_state(state_dir)?;
+    }
+    Ok(database.as_ref())
 }
 
 /// The names of sessions as their store tells them, read on one connection
@@ -620,8 +704,14 @@ fn services(state: Arc<NodeState>) -> Router {
             served_only(refusal, service, request, next)
         }))
     };
+    let persons = |routes: Router<Arc<NodeState>>| {
+        routes.route_layer(middleware::from_fn_with_state(
+            state.state_dir.clone(),
+            person_only,
+        ))
+    };
     let browsing = |routes: Router<Arc<NodeState>>| {
-        serving(LinkService::Browser, routes).route_layer(middleware::from_fn_with_state(
+        serving(LinkService::Browser, persons(routes)).route_layer(middleware::from_fn_with_state(
             Arc::clone(&state),
             browser::unless_served_elsewhere,
         ))
@@ -635,7 +725,7 @@ fn services(state: Arc<NodeState>) -> Router {
         .route(TERMINAL_OPEN_PATH, post(terminal::open_clicked));
     // A computer runs shells for whoever reaches it, so a hub reaches computers where it may
     // open terminals, and its agents' calls where it acts for its command line.
-    let computing = computers::routes();
+    let computing = persons(computers::routes());
     #[cfg(caudra_computers)]
     let computing = computing
         .merge(
@@ -645,7 +735,7 @@ fn services(state: Arc<NodeState>) -> Router {
             Arc::clone(&state),
             computers::unless_served_elsewhere,
         ));
-    let terminals = terminals.merge(computing);
+    let terminals = persons(terminals).merge(computing);
     let credentialed = Router::new()
         .merge(compressed_reads(serving(
             LinkService::Workbench,

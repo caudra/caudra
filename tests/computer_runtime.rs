@@ -58,6 +58,7 @@ use caudra_config::client::{self, HttpClient};
 use caudra_config::decisions::{
     DecisionEndpoint, DecisionFeatures, DecisionProtocol, DecisionsConfig, FeatureMode,
 };
+use caudra_config::spaces::{CallerSpace, SpaceContext};
 use caudra_config::{ComputersConfig, PermissionsConfig, ProxyRoute};
 use caudra_serve::{
     HTTP_SCHEME, LOGIN_CODE_FIELD, LOGIN_FRAGMENT, LOGIN_PATH, desktop_clipboard,
@@ -845,8 +846,9 @@ async fn drive_live(
     reachable(reach).await?;
     desktop_computer(reach, LIVE_COMPUTER, image).await?;
     let ctx = agent_ctx(reach, project, agent_state)?;
+    let decisions = Decisions::new(config, agent_state)?;
     ctx.permissions
-        .set_decisions(Some(Decisions::new(config, agent_state)?));
+        .set_decisions(Some(decisions.in_space(&SpaceContext::detached())));
 
     let edited = timed(
         "ran toward the editor goal",
@@ -1044,6 +1046,7 @@ async fn session_call(
     let call = AgentCall {
         version: PROTOCOL_VERSION,
         session: Some(session.to_owned()),
+        space: CallerSpace::default(),
         user: false,
         computer: None,
         boot: None,

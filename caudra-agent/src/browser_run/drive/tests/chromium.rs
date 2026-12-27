@@ -167,6 +167,7 @@ fn driver(lab: Lab, decisions: Decisions, directory: &Path) -> Driver {
         progress: Box::new(|line| eprintln!("{line}")),
         configured: BrowserDriver::Auto,
         session: None,
+        space: SpaceContext::detached(),
         clock: Arc::new(Sleep),
     }
 }

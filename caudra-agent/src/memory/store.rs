@@ -1310,10 +1310,14 @@ pub fn project_scope(id: &str) -> String {
 /// The project whose memory the journal keeps under `scope`: the name of
 /// its state directory, `None` for any other scope.
 pub fn project_of_scope(scope: &str) -> Option<&str> {
+    local_id_of_scope(scope).filter(|id| project_dir(id).is_some())
+}
+
+/// The same, also for a folder whose name is hidden.
+pub(crate) fn local_id_of_scope(scope: &str) -> Option<&str> {
     scope
         .strip_prefix(PROJECTS_DIR)?
         .strip_prefix(NAME_SEPARATOR)
-        .filter(|id| project_dir(id).is_some())
 }
 
 /// A read handle for the note files in a catalog scope, without opening and

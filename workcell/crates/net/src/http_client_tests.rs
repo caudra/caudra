@@ -1193,6 +1193,25 @@ async fn an_any_origin_get_follows_a_cross_origin_redirect() {
 }
 
 #[tokio::test]
+async fn a_hop_check_refuses_a_redirect_before_it_is_resolved() {
+    let (client, dns, transport) = observed(vec![
+        redirect(StatusCode::FOUND, OTHER_URL),
+        empty(StatusCode::OK),
+    ]);
+    let client = client.with_hop_check(Some(Arc::new(|url| match url.host_str() {
+        Some(API_HOST) => Ok(()),
+        host => Err(format!("{host:?}")),
+    })));
+    let refused = client
+        .request(get(RedirectScope::AnyOrigin, FetchOptions::default()))
+        .await;
+
+    assert!(matches!(refused, Err(NetError::HopRefused(reason)) if reason.contains(OTHER_HOST)));
+    assert_eq!(transport.requests.lock().unwrap().len(), 1);
+    assert_eq!(*dns.queries.lock().unwrap(), [API_HOST]);
+}
+
+#[tokio::test]
 async fn a_same_origin_get_counts_only_a_followable_redirect_against_the_limit() {
     let no_redirects = FetchOptions {
         max_redirects: 0,

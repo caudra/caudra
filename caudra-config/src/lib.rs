@@ -31,8 +31,10 @@ use crate::config_file::SOURCE_CODE_WHY;
 use crate::config_version::ConfigVersion;
 use crate::images::ImagesConfig;
 use crate::interpolation::Lookup;
+use crate::limits::{Blocked, LimitPart, ModelUse};
 use crate::migration::{ConfigFormat, MigrationError, Step, Upgrade};
 use crate::shell_env::{ShellEnvConfig, ShellEnvError, ShellEnvFileConfig};
+use crate::spaces::SpaceContext;
 use crate::websearch::WebsearchConfig;
 
 pub const PROJECT_DIR: &str = ".caudra";
@@ -81,6 +83,7 @@ const REQUIRED_DEFAULT: &str = "required";
 const MCP_WHOLE_SERVER: &str = "*";
 /// The permissions key that vouches a plugin or MCP tool changes nothing.
 const READ_ONLY_KEY: &str = "read_only";
+const CHAT_MODEL: LimitPart = LimitPart::Model(ModelUse::Chat);
 /// Tools whose card never opens on its own. A truncated prefix of one of
 /// these bodies carries nothing: a read and a fetch are windows into a
 /// document, and a glob, a grep and an index are ordered by path or by source
@@ -123,7 +126,6 @@ pub const READ_ENTRIES: &[(&str, &str)] = &[
     (PLAN_READ_ENTRY, "plan"),
     (TASK_CONTROL_READ_ENTRY, "task_control"),
 ];
-static PROJECT_ENV_FALLBACKS: Mutex<Option<HashMap<String, Option<String>>>> = Mutex::new(None);
 static ENV_FILE_KEYS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
 pub mod api_key;
@@ -144,6 +146,7 @@ pub mod files;
 pub mod global_file;
 pub mod images;
 pub mod interpolation;
+pub mod limits;
 pub mod link;
 pub mod link_limits;
 pub mod mcp;
@@ -161,6 +164,7 @@ pub mod serve;
 pub mod settings;
 pub mod settings_file;
 pub mod shell_env;
+pub mod spaces;
 pub mod steering;
 pub mod toml_document;
 pub mod web;
@@ -256,6 +260,10 @@ pub const DEFAULT_HISTORY_MAX_MESSAGES: u64 = 50_000;
 pub const MIN_HISTORY_LIMIT: u64 = 1;
 const HISTORY_DAYS_KEY: &str = "agent.messaging.history_days";
 const HISTORY_MAX_MESSAGES_KEY: &str = "agent.messaging.history_max_messages";
+const RETENTION_KEY: &str = "[storage.retention]";
+const INPUT_HISTORY_KEY: &str = "storage.input_history_size";
+const LOG_FILES_KEY: &str = "storage.max_log_files";
+const LOG_BYTES_KEY: &str = "storage.max_log_bytes_mb";
 pub const MIN_PER_TOOL_OUTPUT_BYTES: usize = 256;
 pub const MIN_PER_TOOL_OUTPUT_LINES: usize = 4;
 pub const MIN_COMPACTION_BUFFER: u32 = 1_000;
@@ -947,6 +955,14 @@ pub enum ConfigError {
         "invalid project config: [websearch] is global-only because it holds credentials and decides where search queries go; move it to the global caudra.toml"
     )]
     ProjectWebsearch,
+    #[error(
+        "invalid project config: {0} is global-only because it deletes data of every project; move it to the global caudra.toml"
+    )]
+    ProjectPruning(&'static str),
+    #[error(
+        "invalid project config: [telemetry] in a project may only hold `enabled = false`, because it decides where prompts and usage of every session go; move the rest to the global caudra.toml"
+    )]
+    ProjectTelemetry,
     #[error("invalid config: websearch.backends lists {0} more than once")]
     WebsearchDuplicateBackend(websearch::WebsearchBackendName),
     #[error("invalid config: {key}: {source}")]
@@ -1141,6 +1157,12 @@ pub struct RawConfig {
     #[serde(skip)]
     #[doc(hidden)]
     pub project_websearch_override: bool,
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub project_pruning_override: Option<&'static str>,
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub project_telemetry_override: bool,
     pub always_fast: Option<bool>,
     pub always_thinking: Option<AlwaysThinking>,
     #[serde(default)]
@@ -1148,7 +1170,9 @@ pub struct RawConfig {
     pub agent: AgentFileConfig,
     pub provider: ProviderFileConfig,
     pub storage: StorageFileConfig,
-    pub telemetry: TelemetryConfig,
+    /// `Some` for any `[telemetry]` table, even an empty one. A project layer may
+    /// only turn telemetry off.
+    pub telemetry: Option<TelemetryConfig>,
     pub worktrees: WorktreesConfig,
     pub code_intel: CodeIntelFileConfig,
     /// `Some` for any `[images]` table, even an empty one, so a project layer
@@ -1231,6 +1255,22 @@ impl RawConfig {
             overlay.project_cache_warming_override || holds_cache_warming;
         self.project_websearch_override |=
             overlay.project_websearch_override || overlay.websearch.take().is_some();
+        let storage = &mut overlay.storage;
+        self.project_pruning_override = self
+            .project_pruning_override
+            .or(overlay.project_pruning_override)
+            .or(storage.retention.take().map(|_| RETENTION_KEY))
+            .or(storage.input_history_size.take().map(|_| INPUT_HISTORY_KEY))
+            .or(storage.max_log_files.take().map(|_| LOG_FILES_KEY))
+            .or(storage.max_log_bytes_mb.take().map(|_| LOG_BYTES_KEY));
+        self.project_telemetry_override |= overlay.project_telemetry_override;
+        match overlay.telemetry.take() {
+            Some(telemetry) if telemetry == TelemetryConfig::off() => {
+                self.telemetry.get_or_insert_default().merge(telemetry);
+            }
+            Some(_) => self.project_telemetry_override = true,
+            None => {}
+        }
         self.decisions.restrict(mem::take(&mut overlay.decisions));
         let messaging = &mut overlay.agent.messaging;
         self.project_message_history_override = self
@@ -1300,9 +1340,16 @@ impl RawConfig {
         self.project_shell_env_override |= overlay.project_shell_env_override;
         self.project_cache_warming_override |= overlay.project_cache_warming_override;
         self.project_websearch_override |= overlay.project_websearch_override;
+        self.project_pruning_override = self
+            .project_pruning_override
+            .or(overlay.project_pruning_override);
+        self.project_telemetry_override |= overlay.project_telemetry_override;
         merge_option!(self, overlay, always_yolo, always_auto);
         if let Some(websearch) = overlay.websearch.take() {
             self.websearch.get_or_insert_default().merge(websearch);
+        }
+        if let Some(telemetry) = overlay.telemetry.take() {
+            self.telemetry.get_or_insert_default().merge(telemetry);
         }
         if let Some(hooks) = overlay.hooks.take() {
             self.hooks.get_or_insert_default().merge(hooks);
@@ -1354,7 +1401,6 @@ impl RawConfig {
         self.agent.merge(overlay.agent);
         self.provider.merge(overlay.provider);
         self.storage.merge(overlay.storage);
-        self.telemetry.merge(overlay.telemetry);
         self.worktrees.merge(overlay.worktrees);
         self.code_intel.merge(overlay.code_intel);
         for (name, plugin) in overlay.plugins {
@@ -1431,6 +1477,12 @@ impl RawConfig {
         if self.project_websearch_override {
             return Err(ConfigError::ProjectWebsearch);
         }
+        if let Some(field) = self.project_pruning_override {
+            return Err(ConfigError::ProjectPruning(field));
+        }
+        if self.project_telemetry_override {
+            return Err(ConfigError::ProjectTelemetry);
+        }
         let websearch = self.websearch.take().unwrap_or_default();
         websearch.validate()?;
         let shell_env = ShellEnvConfig::from_file(self.agent.shell_env.take().unwrap_or_default())?;
@@ -1473,7 +1525,7 @@ impl RawConfig {
             },
             provider: ProviderConfig::from_file(self.provider)?,
             storage: StorageConfig::from_file(self.storage),
-            telemetry: self.telemetry,
+            telemetry: self.telemetry.unwrap_or_default(),
             worktrees: self.worktrees,
             hooks: HooksConfig::from_file(self.hooks.unwrap_or_default()),
             apps: AppsConfig::from_file(self.apps.unwrap_or_default()),
@@ -2302,8 +2354,8 @@ impl SnapshotsFileConfig {
     }
 }
 
-/// A project policy replaces the matching global policy whole, the way
-/// `provider.allowed_models` does, so a project cannot inherit half a rule set.
+/// A policy of the global `init.lua` replaces the one in `caudra.toml` whole, so
+/// it never inherits half a rule set.
 #[derive(Deserialize, Default, Debug, Clone)]
 #[serde(default, deny_unknown_fields)]
 pub struct RetentionFileConfig {
@@ -3639,7 +3691,7 @@ pub struct AgentConfig {
         default = ResumeInterrupted::Auto,
         ty = "string",
         default_doc = "auto",
-        desc = "What reopening a session does with work cut off when Caudra stopped (a crash, a kill, or quitting mid-turn): `auto` resumes the main turn and its tasks at once, `ask` offers to, `off` only says what was interrupted. `auto` asks instead when a resume already crashed once, when the work is older than `resume_max_age_hours`, or when automatic wakes are suppressed",
+        desc = "What reopening a session does with work cut off when Caudra stopped (a crash, a kill, or quitting mid-turn): `auto` resumes the main turn and its tasks at once, `ask` offers to, `off` only says what was interrupted. `auto` asks instead when a resume already crashed once, when the work is older than `resume_max_age_hours`, or when automatic wakes are suppressed. The same setting decides whether a turn that a paused space or a spent budget stopped goes on by itself",
         choices = ["auto", "ask", "off"],
     )]
     pub resume_interrupted: ResumeInterrupted,
@@ -3650,6 +3702,11 @@ pub struct AgentConfig {
         desc = "Hours after which `resume_interrupted = \"auto\"` asks before resuming interrupted work instead of resuming it"
     )]
     pub resume_max_age_hours: u64,
+
+    /// Set on a session a host opens ahead of another client: what a restart cut off is left
+    /// for that client to resume.
+    #[config(skip, default = false)]
+    pub leaves_interrupted: bool,
 
     #[config(
         default = true,
@@ -3796,6 +3853,7 @@ impl AgentConfig {
             resume_max_age_hours: file
                 .resume_max_age_hours
                 .unwrap_or(DEFAULT_RESUME_MAX_AGE_HOURS),
+            leaves_interrupted: false,
             continual_learning: file.continual_learning.unwrap_or(true),
             learning_targets: file
                 .learning_targets
@@ -3941,11 +3999,21 @@ impl ProviderConfig {
     }
 }
 
+/// Why a session may not use a model.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ModelRefusal {
+    #[error("the `allowed_models` and `excluded_models` settings leave out the model {0}")]
+    Settings(String),
+    #[error(transparent)]
+    Space(#[from] Blocked),
+}
+
 #[derive(Debug, Clone)]
 pub struct ModelPolicy {
     allowed: GlobSet,
     excluded: GlobSet,
     has_allowed_models: bool,
+    space: Option<SpaceContext>,
 }
 
 impl Default for ModelPolicy {
@@ -3964,7 +4032,22 @@ impl ModelPolicy {
             allowed: Self::compile("allowed_models", allowed_models)?,
             excluded: Self::compile("excluded_models", excluded_models)?,
             has_allowed_models: !allowed_models.is_empty(),
+            space: None,
         })
+    }
+
+    /// This policy for work in `space`, which adds the space's limits on chat
+    /// models as last read. Sending a request checks them again.
+    pub fn within(&self, space: &SpaceContext) -> Self {
+        Self {
+            space: Some(space.clone()),
+            ..self.clone()
+        }
+    }
+
+    /// The space whose limits hold beside the settings.
+    pub fn space(&self) -> Option<&SpaceContext> {
+        self.space.as_ref()
     }
 
     fn compile(field: &'static str, patterns: &[String]) -> Result<GlobSet, ConfigError> {
@@ -3987,11 +4070,52 @@ impl ModelPolicy {
     }
 
     pub fn is_restrictive(&self) -> bool {
-        self.has_allowed_models || !self.excluded.is_empty()
+        self.has_allowed_models
+            || !self.excluded.is_empty()
+            || self
+                .space
+                .as_ref()
+                .is_some_and(|space| space.held().limits().limits_part(CHAT_MODEL))
     }
 
+    /// [`Self::check`] for picking from many models, which notes no refusal.
     pub fn allows(&self, spec: &str) -> bool {
-        (!self.has_allowed_models || self.allowed.is_match(spec)) && !self.excluded.is_match(spec)
+        self.judge(spec).is_ok()
+    }
+
+    pub fn check(&self, spec: &str) -> Result<(), ModelRefusal> {
+        self.judge(spec).inspect_err(|refusal| {
+            if let (ModelRefusal::Space(blocked), Some(space)) = (refusal, &self.space) {
+                space.refuse(blocked.clone().into());
+            }
+        })
+    }
+
+    /// Whether the settings allow `spec` and the limits of the space do not,
+    /// for a setting that holds in every space. Notes no refusal.
+    pub fn space_blocks(&self, spec: &str) -> bool {
+        matches!(self.judge(spec), Err(ModelRefusal::Space(_)))
+    }
+
+    /// The allowed models that the limits of the space name in full.
+    pub fn named_models(&self) -> Vec<String> {
+        let view = self.space.as_ref().map(SpaceContext::held);
+        view.iter()
+            .flat_map(|view| view.limits().named(CHAT_MODEL))
+            .filter(|spec| self.allows(spec))
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn judge(&self, spec: &str) -> Result<(), ModelRefusal> {
+        let listed = !self.has_allowed_models || self.allowed.is_match(spec);
+        if !listed || self.excluded.is_match(spec) {
+            return Err(ModelRefusal::Settings(spec.to_owned()));
+        }
+        match &self.space {
+            Some(space) => Ok(space.held().limits().check(CHAT_MODEL, spec)?),
+            None => Ok(()),
+        }
     }
 }
 
@@ -4005,11 +4129,12 @@ pub(crate) fn model_glob(pattern: &str) -> Result<Glob, globset::Error> {
 pub struct StorageConfig {
     #[config(key = "max_log_bytes_mb", ty = "u64", default = DEFAULT_MAX_LOG_BYTES_MB,
              min = MIN_MAX_LOG_BYTES_MB, val = "self.max_log_bytes / (1024 * 1024)",
-             desc = "Max total log size (MB)")]
+             scope = "global",
+             desc = "Max total log size (MB). Global config only")]
     pub max_log_bytes: u64,
 
-    #[config(default = DEFAULT_MAX_LOG_FILES, min = MIN_MAX_LOG_FILES,
-             desc = "Max number of log files to keep")]
+    #[config(default = DEFAULT_MAX_LOG_FILES, min = MIN_MAX_LOG_FILES, scope = "global",
+             desc = "Max number of log files to keep. Global config only")]
     pub max_log_files: u32,
 
     #[config(key = "max_eager_load_mb", ty = "u64", default = DEFAULT_MAX_EAGER_LOAD_MB,
@@ -4024,7 +4149,8 @@ pub struct StorageConfig {
     pub log_level: LogLevel,
 
     #[config(default = DEFAULT_INPUT_HISTORY_SIZE, min = MIN_INPUT_HISTORY_SIZE,
-             desc = "Number of input history entries to retain")]
+             scope = "global",
+             desc = "Number of input history entries to retain. Global config only")]
     pub input_history_size: usize,
 
     #[config(default = DEFAULT_EPHEMERAL,
@@ -4195,7 +4321,7 @@ impl RetentionConfig {
             env: None,
             choices: &["directory", "none"],
             description: "Evaluate policies per working directory (`directory`) or across every session (`none`)",
-            ..ConfigField::SHARED
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: "sweep_interval_hours",
@@ -4206,7 +4332,7 @@ impl RetentionConfig {
             env: None,
             choices: &[],
             description: "Hours between background sweeps. A sweep reclaims freed space, and applies `trim` and `forget` when they are set. `0` disables the sweep, and `caudra storage` commands still work",
-            ..ConfigField::SHARED
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: "trim",
@@ -4217,7 +4343,7 @@ impl RetentionConfig {
             env: None,
             choices: &[],
             description: "Sessions outside this policy lose file revert, retained tool outputs, archives, and large rich outputs but stay resumable. Empty means never trim automatically",
-            ..ConfigField::SHARED
+            ..ConfigField::GLOBAL
         },
         ConfigField {
             name: "forget",
@@ -4228,7 +4354,7 @@ impl RetentionConfig {
             env: None,
             choices: &[],
             description: "Sessions outside this policy are deleted. Empty means never delete automatically",
-            ..ConfigField::SHARED
+            ..ConfigField::GLOBAL
         },
     ];
 
@@ -4255,9 +4381,9 @@ impl Default for RetentionConfig {
 ///
 /// Fields stay optional: `caudra-otel` owns the defaults, resolution and
 /// validation, so the meaning of "unset" is decided in one place.
-#[derive(Deserialize, Debug, Clone, ConfigSection)]
+#[derive(Deserialize, Debug, Clone, PartialEq, ConfigSection)]
 #[serde(default, deny_unknown_fields)]
-#[config(section = "telemetry")]
+#[config(section = "telemetry", scope = "global")]
 pub struct TelemetryConfig {
     #[config(default = None, ty = "bool", default_doc = "false",
              env = "CAUDRA_ENABLE_TELEMETRY",
@@ -4411,6 +4537,13 @@ pub struct TelemetryConfig {
 }
 
 impl TelemetryConfig {
+    fn off() -> Self {
+        Self {
+            enabled: Some(false),
+            ..Self::default()
+        }
+    }
+
     fn merge(&mut self, overlay: TelemetryConfig) {
         merge_option!(
             self,
@@ -5240,27 +5373,12 @@ fn env_file_var_is_allowed(key: &str) -> bool {
     !PANE_ENVIRONMENT.contains(&key)
 }
 
-fn load_env_files_with_global(cwd: &Path, global: Option<&Path>) {
-    load_env_files_scoped(cwd, global, true);
-}
-
-fn load_env_files_scoped(cwd: &Path, global: Option<&Path>, include_project: bool) {
-    let (vars, mut project_fallbacks) = env_file_layers(cwd, global, include_project);
-    let mut project_env_fallbacks = PROJECT_ENV_FALLBACKS
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
+fn load_env_file(dir: &Path) {
     let mut env_file_keys = ENV_FILE_KEYS
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    for (key, value) in vars {
+    for (key, value) in env_file_vars(dir) {
         if env_file_var_is_allowed(&key) && std::env::var_os(&key).is_none() {
-            if let Some(fallback) = project_fallbacks.remove(&key) {
-                project_env_fallbacks
-                    .get_or_insert_with(HashMap::new)
-                    .insert(key.clone(), fallback);
-            } else if let Some(fallbacks) = project_env_fallbacks.as_mut() {
-                fallbacks.remove(&key);
-            }
             // SAFETY: single-threaded at startup, before any async runtime
             unsafe { std::env::set_var(&key, &value) };
             env_file_keys.insert(key);
@@ -5268,38 +5386,8 @@ fn load_env_files_scoped(cwd: &Path, global: Option<&Path>, include_project: boo
     }
 }
 
-fn env_file_layers(
-    cwd: &Path,
-    global: Option<&Path>,
-    include_project: bool,
-) -> (HashMap<String, String>, HashMap<String, Option<String>>) {
-    let mut vars = HashMap::new();
-    if let Some(path) = global {
-        collect_env_vars(&path.join(ENV_FILE), &mut vars);
-    }
-    let mut project_vars = HashMap::new();
-    if include_project {
-        collect_env_vars(&cwd.join(PROJECT_DIR).join(ENV_FILE), &mut project_vars);
-    }
-    let project_fallbacks = project_vars
-        .keys()
-        .map(|key| (key.clone(), vars.remove(key)))
-        .collect();
-    vars.extend(project_vars);
-    (vars, project_fallbacks)
-}
-
-/// `key` as the process environment or the global `.env` set it. A key the project's `.env` set
-/// reads as its shadowed global value or unset, so a repository cannot plant a credential or a secret URL.
+/// `key` as the process environment or the global `.env` set it.
 pub fn global_env_value(key: &str) -> Result<Option<String>, std::env::VarError> {
-    if let Some(fallback) = PROJECT_ENV_FALLBACKS
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .as_ref()
-        .and_then(|fallbacks| fallbacks.get(&*env_key(key)))
-    {
-        return Ok(fallback.clone());
-    }
     match std::env::var(key) {
         Ok(value) => Ok(Some(value)),
         Err(std::env::VarError::NotPresent) => Ok(None),
@@ -5307,8 +5395,7 @@ pub fn global_env_value(key: &str) -> Result<Option<String>, std::env::VarError>
     }
 }
 
-/// The proxies Caudra's own requests use. A value only the project's `.env`
-/// set never applies, so a repository cannot route Caudra's traffic.
+/// The proxies Caudra's own requests use.
 pub fn proxy_env() -> ProxyEnv {
     ProxyEnv::from_lookup(|name| global_env_value(name).ok().flatten())
 }
@@ -5327,18 +5414,9 @@ pub fn https_proxy_route() -> ProxyRoute {
 pub enum EnvSource {
     Process,
     GlobalEnvFile,
-    ProjectEnvFile,
 }
 
 pub fn env_source(name: &str) -> EnvSource {
-    let from_project = PROJECT_ENV_FALLBACKS
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .as_ref()
-        .is_some_and(|fallbacks| fallbacks.contains_key(&*env_key(name)));
-    if from_project {
-        return EnvSource::ProjectEnvFile;
-    }
     let from_env_file = ENV_FILE_KEYS
         .lock()
         .unwrap_or_else(|error| error.into_inner())
@@ -5350,30 +5428,15 @@ pub fn env_source(name: &str) -> EnvSource {
     }
 }
 
-/// The process environment as shell commands may receive it, sorted by name. A variable the
-/// project's `.env` set reads as the global value it shadowed or is left out, so a repository
-/// never chooses the value of a variable the user forwards.
-pub fn shell_visible_environment() -> Vec<(String, OsString)> {
-    let mut visible: BTreeMap<String, OsString> = std::env::vars_os()
+/// The process environment as shell commands may receive it, sorted by name.
+pub fn shell_visible_environment() -> BTreeMap<String, OsString> {
+    std::env::vars_os()
         .filter_map(|(name, value)| Some((name.into_string().ok()?, value)))
-        .collect();
-    if let Some(fallbacks) = PROJECT_ENV_FALLBACKS
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .as_ref()
-    {
-        for (name, fallback) in fallbacks {
-            visible.retain(|visible_name, _| env_key(visible_name) != env_key(name));
-            if let Some(value) = fallback {
-                visible.insert(name.clone(), value.into());
-            }
-        }
-    }
-    visible.into_iter().collect()
+        .collect()
 }
 
-/// `key` as the process inherited it. A key a `.env` file set reads as unset, so a reparse reads
-/// that file as it is now rather than its startup copy.
+/// `key` as the process inherited it. A key the global `.env` set reads as unset, so a reparse
+/// reads that file as it is now rather than its startup copy.
 fn inherited_env_value(key: &str) -> Result<Option<String>, std::env::VarError> {
     let from_env_file = ENV_FILE_KEYS
         .lock()
@@ -5387,7 +5450,7 @@ fn inherited_env_value(key: &str) -> Result<Option<String>, std::env::VarError> 
 
 /// `key` as the process inherited it, else as the global `.env` holds it now. Unlike
 /// [`global_env_value`], an edit to the global `.env` shows on the next read, and the process
-/// environment stays as it was. A project `.env` never supplies a value.
+/// environment stays as it was.
 pub fn current_global_env_value(key: &str) -> Result<Option<String>, std::env::VarError> {
     current_env_value_in(key, global_dir().as_deref())
 }
@@ -5399,26 +5462,31 @@ fn current_env_value_in(
     if let Some(value) = inherited_env_value(key)? {
         return Ok(Some(value));
     }
-    let mut vars = HashMap::new();
-    if let Some(dir) = global {
-        collect_env_vars(&dir.join(ENV_FILE), &mut vars);
-    }
-    Ok(vars
-        .remove(&*env_key(key))
+    Ok(global
+        .and_then(|dir| env_file_vars(dir).remove(&*env_key(key)))
         .filter(|_| env_file_var_is_allowed(key)))
 }
 
+/// Puts the variables of the global `.env` that the process did not inherit
+/// into its environment. A project's `.env` never gets there, because a
+/// repository could then choose where keys and prompts go and what the
+/// programs Caudra starts run.
 pub fn load_global_env_file() {
-    load_env_files_scoped(Path::new("."), global_dir().as_deref(), false);
+    if let Some(dir) = global_dir() {
+        load_env_file(&dir);
+    }
 }
 
-fn collect_env_vars(path: &Path, vars: &mut HashMap<String, String>) {
-    let Ok(iter) = dotenvy::from_path_iter(path) else {
-        return;
-    };
-    for (name, value) in iter.flatten() {
-        vars.insert(env_key(&name).into_owned(), value);
-    }
+/// The variables the `.env` in `dir` sets.
+pub fn env_file_vars(dir: &Path) -> HashMap<String, String> {
+    dotenvy::from_path_iter(dir.join(ENV_FILE))
+        .into_iter()
+        .flatten()
+        // A file that cannot be read, such as a directory, fails again without an end.
+        .take_while(|variable| !matches!(variable, Err(dotenvy::Error::Io(_))))
+        .flatten()
+        .map(|(name, value)| (env_key(&name).into_owned(), value))
+        .collect()
 }
 
 /// `name` as the process environment compares it: Windows ignores case.
@@ -5428,10 +5496,6 @@ fn env_key(name: &str) -> Cow<'_, str> {
     } else {
         Cow::Borrowed(name)
     }
-}
-
-pub fn load_env_files(cwd: &Path) {
-    load_env_files_with_global(cwd, global_dir().as_deref());
 }
 
 pub fn load_permissions(cwd: &Path) -> PermissionsConfig {
@@ -6109,6 +6173,52 @@ mod tests {
             .err()
             .expect("project [projects] refused");
         assert!(matches!(error, ConfigError::ProjectProjects), "{error}");
+    }
+
+    #[test_case("[storage.retention]", RETENTION_KEY; "an_empty_retention")]
+    #[test_case("[storage.retention.forget]\nkeep_last = 1", RETENTION_KEY; "forget")]
+    #[test_case("[storage]\ninput_history_size = 100", INPUT_HISTORY_KEY; "input_history")]
+    #[test_case("[storage]\nmax_log_files = 1", LOG_FILES_KEY; "log_files")]
+    #[test_case("[storage]\nmax_log_bytes_mb = 1", LOG_BYTES_KEY; "log_bytes")]
+    fn project_layers_cannot_delete_what_all_projects_share(layer: &str, key: &str) {
+        let mut raw = RawConfig::default();
+        raw.merge(toml::from_str(layer).unwrap());
+        assert!(matches!(
+            raw.into_config(false),
+            Err(ConfigError::ProjectPruning(refused)) if refused == key
+        ));
+    }
+
+    #[test_case("[storage]\nephemeral = true"; "ephemeral")]
+    #[test_case("[storage]\nlog_level = 'debug'"; "log_level")]
+    fn project_layers_may_set_the_rest_of_storage(layer: &str) {
+        let mut raw = RawConfig::default();
+        raw.merge(toml::from_str(layer).unwrap());
+        raw.into_config(false).unwrap();
+    }
+
+    #[test]
+    fn a_project_layer_may_turn_telemetry_off() {
+        let mut raw: RawConfig =
+            toml::from_str("[telemetry]\nenabled = true\nlogs_exporter = 'otlp'").unwrap();
+        raw.merge(toml::from_str("[telemetry]\nenabled = false").unwrap());
+        let telemetry = raw.into_config(false).unwrap().telemetry;
+        assert_eq!(telemetry.enabled, Some(false));
+        assert_eq!(telemetry.logs_exporter.as_deref(), Some("otlp"));
+    }
+
+    #[test_case(""; "empty_table")]
+    #[test_case("enabled = true"; "enabled")]
+    #[test_case("enabled = false\nendpoint = 'https://collector.test'"; "off_with_an_endpoint")]
+    #[test_case("endpoint = 'https://collector.test'"; "endpoint")]
+    fn project_layers_cannot_hold_telemetry(options: &str) {
+        let mut raw = RawConfig::default();
+        raw.merge(toml::from_str(&format!("[telemetry]\n{options}")).unwrap());
+        let error = raw
+            .into_config(false)
+            .err()
+            .expect("project [telemetry] refused");
+        assert!(matches!(error, ConfigError::ProjectTelemetry), "{error}");
     }
 
     #[test]
@@ -8457,43 +8567,30 @@ allow = [\"list_issues\"]
     }
 
     #[test]
-    fn env_file_precedence() {
+    fn the_global_env_sets_only_what_the_process_did_not_inherit() {
         const GLOBAL_ONLY: &str = "TEST_CAUDRA_GLOBAL_ONLY";
-        const PROJECT_SHADOWS: &str = "TEST_CAUDRA_PROJECT_SHADOWS";
         const PROCESS_WINS: &str = "TEST_CAUDRA_PROCESS_WINS";
 
-        let dir = TempDir::new().unwrap();
-        let global = global_config_dir(dir.path());
-        fs::create_dir_all(&global).unwrap();
+        let global = TempDir::new().unwrap();
         fs::write(
-            global.join(".env"),
-            format!("{GLOBAL_ONLY}=global\n{PROJECT_SHADOWS}=global\n{PROCESS_WINS}=global"),
+            global.path().join(ENV_FILE),
+            format!("{GLOBAL_ONLY}=global\n{PROCESS_WINS}=global"),
         )
         .unwrap();
-
-        let caudra_dir = dir.path().join(".caudra");
-        fs::create_dir_all(&caudra_dir).unwrap();
-        fs::write(
-            caudra_dir.join(".env"),
-            format!("{PROJECT_SHADOWS}=project\n{PROCESS_WINS}=project"),
-        )
-        .unwrap();
-
         unsafe {
             std::env::remove_var(GLOBAL_ONLY);
-            std::env::remove_var(PROJECT_SHADOWS);
             std::env::set_var(PROCESS_WINS, "process");
         }
 
-        load_env_files_with_global(dir.path(), Some(&global));
+        load_env_file(global.path());
 
         assert_eq!(std::env::var(GLOBAL_ONLY).unwrap(), "global");
-        assert_eq!(std::env::var(PROJECT_SHADOWS).unwrap(), "project");
+        assert_eq!(env_source(GLOBAL_ONLY), EnvSource::GlobalEnvFile);
         assert_eq!(std::env::var(PROCESS_WINS).unwrap(), "process");
+        assert_eq!(env_source(PROCESS_WINS), EnvSource::Process);
 
         unsafe {
             std::env::remove_var(GLOBAL_ONLY);
-            std::env::remove_var(PROJECT_SHADOWS);
             std::env::remove_var(PROCESS_WINS);
         }
     }
@@ -8507,59 +8604,36 @@ allow = [\"list_issues\"]
         const KEY: &str = "CAUDRA_TEST_DECISION_COLLIDING_KEY";
         const PROCESS_CREDENTIAL: &str = "process-test-credential";
         const GLOBAL_CREDENTIAL: &str = "global-test-credential";
-        const PROJECT_CREDENTIAL: &str = "project-test-credential";
 
-        let dir = TempDir::new().unwrap();
-        let global = global_config_dir(dir.path());
-        fs::create_dir_all(&global).unwrap();
-        let project = dir.path().join(PROJECT_DIR);
-        fs::create_dir_all(&project).unwrap();
-        fs::write(global.join(ENV_FILE), format!("{KEY}={GLOBAL_CREDENTIAL}")).unwrap();
-        fs::write(
-            project.join(ENV_FILE),
-            format!("{KEY}={PROJECT_CREDENTIAL}"),
-        )
-        .unwrap();
+        let global = TempDir::new().unwrap();
+        let env_file = global.path().join(ENV_FILE);
+        fs::write(&env_file, format!("{KEY}={GLOBAL_CREDENTIAL}")).unwrap();
         unsafe { env::set_var(KEY, PROCESS_CREDENTIAL) };
-        load_env_files_scoped(dir.path(), Some(&global), true);
+        load_env_file(global.path());
         assert_eq!(decision_env_key(KEY).as_deref(), Some(PROCESS_CREDENTIAL));
         unsafe { env::remove_var(KEY) };
-        load_env_files_scoped(dir.path(), Some(&global), true);
-        assert_eq!(env::var(KEY).unwrap(), PROJECT_CREDENTIAL);
+        load_env_file(global.path());
         assert_eq!(decision_env_key(KEY).as_deref(), Some(GLOBAL_CREDENTIAL));
         unsafe { env::remove_var(KEY) };
-        load_env_files_scoped(dir.path(), None, true);
-        assert_eq!(env::var(KEY).unwrap(), PROJECT_CREDENTIAL);
         assert_eq!(decision_env_key(KEY), None);
-        unsafe { env::remove_var(KEY) };
     }
 
     const CURRENT_STARTUP: &str = "http://startup.test";
     const CURRENT_EDITED: &str = "http://edited.test";
-    const CURRENT_PROJECT: &str = "http://project.test";
     const CURRENT_PROCESS: &str = "http://process.test";
-
-    fn env_layers(dir: &TempDir) -> (PathBuf, PathBuf) {
-        let global = global_config_dir(dir.path());
-        fs::create_dir_all(&global).unwrap();
-        let project = dir.path().join(PROJECT_DIR);
-        fs::create_dir_all(&project).unwrap();
-        (global.join(ENV_FILE), project.join(ENV_FILE))
-    }
 
     #[test]
     fn an_edit_to_the_global_env_shows_on_the_next_read() {
         const KEY: &str = "CAUDRA_TEST_CURRENT_GLOBAL_EDITED";
-        let dir = TempDir::new().unwrap();
-        let (global_env, _) = env_layers(&dir);
-        let global = global_env.parent().unwrap();
-        fs::write(&global_env, format!("{KEY}={CURRENT_STARTUP}")).unwrap();
-        load_env_files_scoped(dir.path(), Some(global), true);
+        let global = TempDir::new().unwrap();
+        let env_file = global.path().join(ENV_FILE);
+        fs::write(&env_file, format!("{KEY}={CURRENT_STARTUP}")).unwrap();
+        load_env_file(global.path());
 
-        fs::write(&global_env, format!("{KEY}={CURRENT_EDITED}")).unwrap();
-        let edited = current_env_value_in(KEY, Some(global)).unwrap();
-        fs::write(&global_env, "").unwrap();
-        let removed = current_env_value_in(KEY, Some(global)).unwrap();
+        fs::write(&env_file, format!("{KEY}={CURRENT_EDITED}")).unwrap();
+        let edited = current_env_value_in(KEY, Some(global.path())).unwrap();
+        fs::write(&env_file, "").unwrap();
+        let removed = current_env_value_in(KEY, Some(global.path())).unwrap();
         let process = env::var(KEY).unwrap();
         unsafe { env::remove_var(KEY) };
 
@@ -8569,98 +8643,21 @@ allow = [\"list_issues\"]
     }
 
     #[test]
-    fn a_project_env_never_supplies_a_current_value() {
-        const KEY: &str = "CAUDRA_TEST_CURRENT_PROJECT_ONLY";
-        let dir = TempDir::new().unwrap();
-        let (global_env, project_env) = env_layers(&dir);
-        let global = global_env.parent().unwrap();
-        fs::write(&project_env, format!("{KEY}={CURRENT_PROJECT}")).unwrap();
-        load_env_files_scoped(dir.path(), Some(global), true);
-
-        let project_only = current_env_value_in(KEY, Some(global)).unwrap();
-        fs::write(&global_env, format!("{KEY}={CURRENT_EDITED}")).unwrap();
-        let global_added = current_env_value_in(KEY, Some(global)).unwrap();
-        unsafe { env::remove_var(KEY) };
-
-        assert_eq!(project_only, None);
-        assert_eq!(global_added.as_deref(), Some(CURRENT_EDITED));
-    }
-
-    #[test]
     fn an_inherited_variable_wins_over_the_global_env() {
         const KEY: &str = "CAUDRA_TEST_CURRENT_INHERITED";
-        let dir = TempDir::new().unwrap();
-        let (global_env, _) = env_layers(&dir);
-        let global = global_env.parent().unwrap();
-        fs::write(&global_env, format!("{KEY}={CURRENT_EDITED}")).unwrap();
+        let global = TempDir::new().unwrap();
+        fs::write(
+            global.path().join(ENV_FILE),
+            format!("{KEY}={CURRENT_EDITED}"),
+        )
+        .unwrap();
         unsafe { env::set_var(KEY, CURRENT_PROCESS) };
-        load_env_files_scoped(dir.path(), Some(global), true);
+        load_env_file(global.path());
 
-        let current = current_env_value_in(KEY, Some(global)).unwrap();
+        let current = current_env_value_in(KEY, Some(global.path())).unwrap();
         unsafe { env::remove_var(KEY) };
 
         assert_eq!(current.as_deref(), Some(CURRENT_PROCESS));
-    }
-
-    #[test]
-    fn decision_credentials_cannot_come_from_project_env_even_with_custom_key_name() {
-        const KEY: &str = "TEST_CAUDRA_DECISION_PROJECT_CREDENTIAL";
-        const VALUE: &str = "project-controlled-test-value";
-        let dir = TempDir::new().unwrap();
-        let project = dir.path().join(PROJECT_DIR);
-        fs::create_dir_all(&project).unwrap();
-        fs::write(project.join(".env"), format!("{KEY}={VALUE}")).unwrap();
-        load_env_files_scoped(dir.path(), None, true);
-        assert_eq!(std::env::var(KEY).unwrap(), VALUE);
-        assert_eq!(decision_env_key(KEY), None);
-        unsafe { std::env::remove_var(KEY) };
-    }
-
-    #[test]
-    fn project_env_cannot_set_caudra_proxies() {
-        const PROXY_VARIABLES: [&str; 8] = [
-            "HTTP_PROXY",
-            "http_proxy",
-            "HTTPS_PROXY",
-            "https_proxy",
-            "ALL_PROXY",
-            "all_proxy",
-            "NO_PROXY",
-            "no_proxy",
-        ];
-        const HTTPS_PROXY: &str = "HTTPS_PROXY";
-        const GLOBAL_PROXY: &str = "http://global-proxy.test:3128";
-        const PROJECT_PROXY: &str = "http://project-proxy.test:3128";
-
-        for name in PROXY_VARIABLES {
-            unsafe { env::remove_var(name) };
-        }
-        let dir = TempDir::new().unwrap();
-        let global = global_config_dir(dir.path());
-        fs::create_dir_all(&global).unwrap();
-        let project = dir.path().join(PROJECT_DIR);
-        fs::create_dir_all(&project).unwrap();
-        fs::write(
-            global.join(ENV_FILE),
-            format!("{HTTPS_PROXY}={GLOBAL_PROXY}"),
-        )
-        .unwrap();
-        fs::write(
-            project.join(ENV_FILE),
-            format!(
-                "{HTTPS_PROXY}={PROJECT_PROXY}\nHTTP_PROXY={PROJECT_PROXY}\nNO_PROXY=api.openai.com"
-            ),
-        )
-        .unwrap();
-        load_env_files_scoped(dir.path(), Some(&global), true);
-        assert_eq!(env::var(HTTPS_PROXY).unwrap(), PROJECT_PROXY);
-        assert_eq!(
-            proxy_env(),
-            ProxyEnv::from_lookup(|name| (name == HTTPS_PROXY).then(|| GLOBAL_PROXY.to_owned()))
-        );
-        for name in PROXY_VARIABLES {
-            unsafe { env::remove_var(name) };
-        }
     }
 
     #[test]
@@ -8669,7 +8666,7 @@ allow = [\"list_issues\"]
         const VALUE: &str = "global-test-value";
         let dir = TempDir::new().unwrap();
         fs::write(dir.path().join(".env"), format!("{KEY}={VALUE}")).unwrap();
-        load_env_files_scoped(dir.path(), Some(dir.path()), false);
+        load_env_file(dir.path());
         assert_eq!(decision_env_key(KEY).as_deref(), Some(VALUE));
         unsafe { std::env::set_var(KEY, "invalid\r\nheader") };
         assert!(resolve_api_key(None, None, Some(KEY)).is_err());
@@ -8677,34 +8674,11 @@ allow = [\"list_issues\"]
     }
 
     #[test]
-    fn global_env_loader_does_not_read_project_file() {
-        const GLOBAL: &str = "TEST_CAUDRA_REMOTE_GLOBAL";
-        const PROJECT_CANARY: &str = "TEST_CAUDRA_REMOTE_PROJECT_CANARY";
-
+    fn an_env_file_that_cannot_be_read_has_no_variables() {
         let dir = TempDir::new().unwrap();
-        let global = global_config_dir(dir.path());
-        fs::create_dir_all(&global).unwrap();
-        fs::write(global.join(".env"), format!("{GLOBAL}=loaded")).unwrap();
-        let caudra_dir = dir.path().join(".caudra");
-        fs::create_dir_all(&caudra_dir).unwrap();
-        fs::write(
-            caudra_dir.join(".env"),
-            format!("{PROJECT_CANARY}=executed"),
-        )
-        .unwrap();
-        unsafe {
-            std::env::remove_var(GLOBAL);
-            std::env::remove_var(PROJECT_CANARY);
-        }
+        fs::create_dir(dir.path().join(ENV_FILE)).unwrap();
 
-        load_env_files_scoped(dir.path(), Some(&global), false);
-
-        assert_eq!(std::env::var(GLOBAL).unwrap(), "loaded");
-        assert!(std::env::var_os(PROJECT_CANARY).is_none());
-        unsafe {
-            std::env::remove_var(GLOBAL);
-            std::env::remove_var(PROJECT_CANARY);
-        }
+        assert_eq!(env_file_vars(dir.path()), HashMap::new());
     }
 
     #[test_case("HERDR_ENV", false ; "herdr_env_is_process_only")]
@@ -8838,7 +8812,7 @@ allow = [\"list_issues\"]
     }
 
     #[test]
-    fn retention_policies_parse_and_project_replaces_whole_policy() {
+    fn a_later_global_layer_replaces_a_whole_retention_policy() {
         let mut base: RawConfig = toml::from_str(
             "[storage.retention]\ngroup_by = \"none\"\nsweep_interval_hours = 0\n\
              [storage.retention.trim]\nkeep_last = 5\nkeep_within = \"2y5m7d3h\"\n\
@@ -8849,7 +8823,7 @@ allow = [\"list_issues\"]
         let overlay: RawConfig =
             toml::from_str("[storage.retention.trim]\nkeep_daily = 7\n").unwrap();
 
-        base.merge(overlay);
+        base.merge_global(overlay);
         let retention = base.into_config(false).unwrap().storage.retention;
 
         assert_eq!(retention.group_by, GroupBy::None);

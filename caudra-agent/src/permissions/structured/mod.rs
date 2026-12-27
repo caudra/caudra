@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use caudra_config::ToolKey;
+use caudra_storage::id::SpaceId;
 use caudra_storage::permission_patterns::PatternDefinition;
 use caudra_storage::permission_state::{
     BROWSE_DIRECT, BROWSE_RECURSION_ATTRIBUTE, BROWSE_RECURSIVE, FILESYSTEM_BROWSE_CONTRACTS,
@@ -49,12 +50,11 @@ pub use matching::{
 };
 use matching::{
     filesystem_subtree_digest, is_filesystem_browse_subject, is_filesystem_read_access,
-    is_filesystem_read_kind, is_filesystem_read_subject, normalized_filesystem_path,
-    resource_value_digest, strict_http_url, url_origin_digest, url_subtree_digest,
-    url_subtree_roots,
+    is_filesystem_read_subject, normalized_filesystem_path, resource_value_digest, strict_http_url,
+    url_origin_digest, url_subtree_digest, url_subtree_roots,
 };
 pub(in crate::permissions) use matching::{
-    kind_noun, trusted_command_observation, trusted_shell_request,
+    is_filesystem_read_kind, kind_noun, trusted_command_observation, trusted_shell_request,
 };
 pub use opacity::{OPACITY_ATTRIBUTE, ScriptLanguage, ShellOpacity, UnknownShellOpacity};
 pub(super) use options::BROAD_SHELL_PHRASE;
@@ -382,6 +382,16 @@ pub struct PermissionPresentation {
     pub place: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview: Option<PermissionPreview>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space_block: Option<SpaceBlock>,
+}
+/// What the user can block in the whole space instead of refusing one call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpaceBlock {
+    pub space: SpaceId,
+    pub path: String,
+    /// The name limits know the call by, such as `shell` or `mcp:github.create_issue`.
+    pub tool: String,
 }
 /// What the prompt of a call to a computer's desktop shows of it: the screen around its target
 /// with a marker, and the keys it presses.
@@ -609,11 +619,13 @@ impl PermissionRequest {
             &intent.authority,
             intent.mcp.clone(),
         );
+        let presentation = &mut request.presentation;
         if let Some(action) = &intent.action {
-            request.presentation.action = action_summary(action);
+            presentation.action = action_summary(action);
         }
-        request.presentation.place.clone_from(&intent.place);
-        request.presentation.preview.clone_from(&intent.preview);
+        presentation.place.clone_from(&intent.place);
+        presentation.preview.clone_from(&intent.preview);
+        presentation.space_block.clone_from(&intent.space_block);
         request
     }
     /// Shows the call as its caller wrote it, such as a `code` module call, instead of the
@@ -693,6 +705,7 @@ pub fn mcp_permission_intent(
         action: None,
         place: None,
         preview: None,
+        space_block: None,
     }
 }
 pub fn prepared_command_binding(resource_value: &str, input: &Value) -> String {

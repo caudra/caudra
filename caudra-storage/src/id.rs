@@ -160,6 +160,10 @@ id_kinds! {
     Computer / ComputerId => "pc" {
         const BARE: bool = false;
     },
+    /// A space: projects and things that belong together, with their limits.
+    Space / SpaceId => "spc" {
+        const BARE: bool = false;
+    },
     /// A firewall profile the hub keeps and assigns the computers of the machines it manages.
     HubFirewallProfile / HubFirewallProfileId => "fwp" {
         const BARE: bool = false;

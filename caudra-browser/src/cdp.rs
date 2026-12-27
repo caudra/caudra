@@ -39,6 +39,8 @@ const PROBE: &str = "Target.getTargetInfo";
 
 /// One CDP event as Chromium sent it, `sessionId` included.
 pub type Event = Arc<Value>;
+/// What Chromium answers to a call [`Cdp::ask`] sent.
+pub(crate) type Reply = oneshot::Receiver<Result<Value, CdpError>>;
 
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum CdpError {
@@ -263,6 +265,18 @@ impl Cdp {
     pub(crate) fn notify(&self, method: &str, params: Value, session: Option<&str>) {
         let id = self.id();
         self.send(id, method, message(id, method, params, session));
+    }
+
+    /// Sends at once, as [`Cdp::notify`] does, and leaves the answer to whoever waits for it.
+    pub(crate) fn ask(&self, method: &str, params: Value, session: Option<&str>) -> Reply {
+        let id = self.id();
+        let (reply, answer) = oneshot::channel();
+        locked(&self.pending).insert(id, Pending::Ours(reply));
+        if self.closed.is_cancelled() {
+            locked(&self.pending).remove(&id);
+        }
+        self.send(id, method, message(id, method, params, session));
+        answer
     }
 
     /// Hands `event` to `session`'s subscribers, as one of its own, once they got every event of
@@ -636,5 +650,16 @@ mod tests {
         cdp.close();
         assert_eq!(call.await.unwrap(), Err(CdpError::Closed));
         assert!(cdp.closed().is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn no_answer_is_waited_for_on_a_closed_connection() {
+        let (cdp, _sent) = Cdp::new();
+        let before = cdp.ask(CAPTURE, json!({}), Some(SESSION));
+
+        cdp.close();
+
+        assert_eq!(before.await, Ok(Err(CdpError::Closed)));
+        assert!(cdp.ask(CAPTURE, json!({}), Some(SESSION)).await.is_err());
     }
 }

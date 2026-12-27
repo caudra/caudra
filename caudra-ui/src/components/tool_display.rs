@@ -51,6 +51,7 @@ use crate::markdown::{LinkMap, expand_notice, should_truncate, text_to_painted};
 use caudra_agent::agent::subagent::STRUCTURED_OUTPUT_TOOL;
 use caudra_agent::decisions::NoteOutcome;
 use caudra_agent::prompt::profile::BUILTIN_PROFILE_NAME;
+use caudra_agent::spaces::owner::allow_command;
 use caudra_agent::tools::native::peers::{
     COMMISSION_NAME as COMMISSION_TOOL_NAME, LIST_NAME as LIST_SESSIONS_TOOL_NAME,
     PUBLISH_NAME as PUBLISH_MESSAGE_TOOL_NAME, READ_NAME as READ_TOPIC_TOOL_NAME,
@@ -76,6 +77,8 @@ const JSON_ESCAPE_CHARS: usize = 6;
 const REPORT_TOOL_NAME: &str = "report_to_parent";
 const TASK_CONTROL_TOOL_NAME: &str = "task_control";
 const REPORT_BLOCKED: &str = "Blocked";
+/// Starts the command under a call that a space blocked.
+const TO_ALLOW: &str = "To allow it there, run: ";
 const REPORT_TITLE_MAX_CHARS: usize = 80;
 const FIELD_LIST_SEPARATOR: &str = ", ";
 /// How much of a result being returned a task's card follows: its tail, so
@@ -1635,6 +1638,15 @@ impl RowLimit {
     }
 }
 
+/// The text of `output`, with the command that allows the call when a space blocked it.
+pub(super) fn answer_text(output: &ToolOutput) -> String {
+    let text = output.as_text();
+    match output.refusal().as_ref().and_then(allow_command) {
+        Some(command) => format!("{text}\n{TO_ALLOW}{command}"),
+        None => text,
+    }
+}
+
 struct ResolvedOutput<'a> {
     text: Option<Cow<'a, str>>,
     full_text: Option<Cow<'a, str>>,
@@ -1676,7 +1688,11 @@ fn resolve_output<'a>(
     limits: RenderLimits,
     raw_view: bool,
 ) -> ResolvedOutput<'a> {
+    let refused = output.is_some_and(|output| output.refusal().is_some());
+    // An abridged body does not name the command that allows the call.
+    let body = body.filter(|_| !refused);
     let full_text: Option<Cow<'a, str>> = match output {
+        Some(output) if refused => Some(Cow::Owned(answer_text(output))),
         Some(ToolOutput::Plain(t) | ToolOutput::Markdown(t) | ToolOutput::ReadDir(t)) => {
             Some(Cow::Borrowed(t.text.as_str()))
         }

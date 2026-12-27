@@ -1,25 +1,39 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::mem;
 use std::sync::Arc;
 
 use caudra_storage::agents::{ConversationBinding, Lifecycle, Resolution, Revision};
 use caudra_storage::id::AgentId;
+use caudra_storage::mail::QueuedMail;
 use tracing::warn;
 
 use super::{
-    AgentPin, DRAIN_RETRY_DELAY, HUB_STORE, MailFuture, MailRouter, MailStore, MailTask, Router,
-    RouterState, SenderNode, agent_pin, lock,
+    AgentPin, DRAIN_RETRY_DELAY, MailFuture, MailRouter, MailStore, MailTask, Router, RouterState,
+    SenderNode, agent_pin, lock,
 };
 use crate::peers::Delivery;
 
 const MAX_CONCURRENT_WAKES: usize = 8;
 const MAX_WAKE_BACKOFF_MULTIPLIER: u32 = 32;
 const WAKE_TIMEOUT: &str = "The agent host did not finish its wake request in time";
+pub const LIMITS_UNREAD: &str =
+    "The hub could not read the agent's limits; its mail waits until it can";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WakeRequest {
     Started,
-    Deferred { reason: String },
-    Refused { reason: String },
+    /// Nothing started, and the hub asks again later.
+    Deferred {
+        reason: String,
+    },
+    /// The host went silent, so the agent may have started. The hub asks
+    /// again later.
+    Unanswered {
+        reason: String,
+    },
+    Refused {
+        reason: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,6 +88,8 @@ pub enum AdmissionRefusal {
     Limit(String),
     /// The chain spent its budget: the hub stops it and dead-letters its mail.
     ChainSpent(String),
+    /// What decides about the mail could not be read. It stays queued and is
+    /// offered again.
     Store(String),
 }
 
@@ -81,7 +97,7 @@ impl AdmissionRefusal {
     pub(super) fn reason(&self) -> &str {
         match self {
             Self::Limit(reason) | Self::ChainSpent(reason) => reason,
-            Self::Store(_) => HUB_STORE,
+            Self::Store(_) => LIMITS_UNREAD,
         }
     }
 }
@@ -94,9 +110,23 @@ pub trait WakeAdmission: Send + Sync {
         store: &mut dyn MailStore,
         request: &AdmissionRequest<'_>,
     ) -> Result<(), AdmissionRefusal>;
-    /// A wake [`Self::admit`] let start has finished.
-    fn finished(&self, agent: &AgentId) {
-        let _ = agent;
+    /// Whether the space of `agent` lets it take mail now. The router asks it
+    /// once for all the mail that waits, and [`Self::admit`] for each message.
+    fn check_home(
+        &self,
+        store: &mut dyn MailStore,
+        agent: &AgentId,
+    ) -> Result<(), AdmissionRefusal>;
+    /// Why no session may run on the machine `node` now, for mail to one there
+    /// that no agent holds.
+    fn blocked(&self, node: &str) -> Option<String> {
+        let _ = node;
+        None
+    }
+    /// A wake [`Self::admit`] let start has finished. One that was `put_off`
+    /// started nothing and does not count.
+    fn finished(&self, agent: &AgentId, put_off: bool) {
+        let _ = (agent, put_off);
     }
 }
 
@@ -105,6 +135,9 @@ pub(super) struct Wakes {
     host: Option<Arc<dyn WakeHost>>,
     admission: Option<Arc<dyn WakeAdmission>>,
     reservations: HashMap<AgentId, Reservation>,
+    /// The agents to offer their mail again soon: what decides about it could
+    /// not be read, or a drain from before the last offer still ran.
+    again: HashSet<AgentId>,
 }
 
 struct Reservation {
@@ -119,7 +152,7 @@ impl Wakes {
     }
 
     /// Drops `agent`'s reservation unless a wake of it runs now.
-    fn forget_backoff(&mut self, agent: &AgentId) {
+    pub(super) fn forget_backoff(&mut self, agent: &AgentId) {
         if self
             .reservations
             .get(agent)
@@ -129,9 +162,9 @@ impl Wakes {
         }
     }
 
-    fn finished(&self, agent: &AgentId) {
+    fn finished(&self, agent: &AgentId, put_off: bool) {
         if let Some(admission) = &self.admission {
-            admission.finished(agent);
+            admission.finished(agent, put_off);
         }
     }
 }
@@ -156,15 +189,51 @@ impl<S: MailStore> RouterState<S> {
             (AdmissionRefusal::ChainSpent(reason), Some(chain)) => {
                 self.exhaust_chain(chain, reason, now_ms);
             }
-            (AdmissionRefusal::Store(error), _) => {
-                warn!(%error, row, "mail admission not read");
-                let _ = self.store.note_problem(row, HUB_STORE);
-            }
-            _ => {
-                let _ = self.store.note_problem(row, refusal.reason());
-            }
+            _ => self.hold(recipient, [row], &refusal),
         }
         Err(refusal)
+    }
+
+    /// Shows on `rows`, mail for `agent`, why they wait.
+    fn hold(
+        &mut self,
+        agent: &AgentId,
+        rows: impl IntoIterator<Item = i64>,
+        refusal: &AdmissionRefusal,
+    ) {
+        if let AdmissionRefusal::Store(error) = refusal {
+            warn!(%error, %agent, "mail admission not read");
+            self.wakes.again.insert(*agent);
+        }
+        for row in rows {
+            let _ = self.store.note_problem(row, refusal.reason());
+        }
+    }
+
+    /// Whether the space of `agent` lets it take mail now. While it does not,
+    /// the `queued` mail shows why.
+    pub(super) fn home_takes_mail(&mut self, agent: &AgentId, queued: &[QueuedMail]) -> bool {
+        let Err(refusal) = self.check_home(agent) else {
+            return true;
+        };
+        let news = (queued.iter())
+            .filter(|row| row.problem.as_deref() != Some(refusal.reason()))
+            .map(|row| row.id);
+        self.hold(agent, news, &refusal);
+        false
+    }
+
+    pub(super) fn check_home(&mut self, agent: &AgentId) -> Result<(), AdmissionRefusal> {
+        match self.wakes.admission.clone() {
+            Some(admission) => admission.check_home(&mut self.store, agent),
+            None => Ok(()),
+        }
+    }
+
+    /// Why the machine of `endpoint` may run no session now.
+    pub(super) fn blocked(&self, endpoint: u64) -> Option<String> {
+        let machine = &self.endpoints.get(&endpoint)?.node.id;
+        self.wakes.admission.as_ref()?.blocked(machine)
     }
 
     pub(super) fn admission(
@@ -196,6 +265,9 @@ impl<S: MailStore> RouterState<S> {
         }
         match self.store.dead_letter_chain(chain, reason, now_ms) {
             Ok(rows) => {
+                if !rows.is_empty() {
+                    self.deadlines.notify(usize::MAX);
+                }
                 for row in rows {
                     self.waiters.remove(&row);
                     self.offered.remove(&row);
@@ -238,27 +310,52 @@ impl<S: MailStore> MailRouter<S> {
         Some(Arc::clone(&self.0).drain(pin))
     }
 
-    /// Offers the mail queued for the agents pinned to `node` again, waking
-    /// each that nothing holds without waiting out an earlier wake's backoff,
-    /// as once a process of that node linked. `None` when no mail waits.
+    /// Offers the mail queued for the agents pinned to `node` again, as once a
+    /// process of that node linked. `None` when no mail waits.
     pub fn wake_node(&self, node: &str) -> Option<MailTask> {
+        self.offer(|pin| pin.node == node)
+            .inspect_err(|error| warn!(%error, node, "mail waiting for the node unread"))
+            .ok()?
+    }
+
+    /// Offers the mail queued for every agent again, as once what held it may
+    /// be over. `None` when no mail waits.
+    pub fn offer_waiting(&self) -> Result<Option<MailTask>, String> {
+        self.offer(|_| true)
+    }
+
+    /// Offers mail again to the agents whose limits could not be read, and to
+    /// those an earlier offer left out because their drain still ran. `None`
+    /// when there are none.
+    pub fn offer_again(&self) -> Result<Option<MailTask>, String> {
+        let agents = mem::take(&mut lock(&self.0.state).wakes.again);
+        if agents.is_empty() {
+            return Ok(None);
+        }
+        self.offer(|pin| agents.contains(&pin.agent))
+            .inspect_err(|_| lock(&self.0.state).wakes.again.extend(&agents))
+    }
+
+    /// Offers the mail queued for the agents `wanted` picks again, waking each
+    /// that nothing holds without waiting out an earlier wake's backoff.
+    fn offer(&self, wanted: impl Fn(&AgentPin) -> bool) -> Result<Option<MailTask>, String> {
         let pins = {
             let mut state = lock(&self.0.state);
-            let waiting = state
-                .store
-                .waiting()
-                .inspect_err(|error| warn!(%error, node, "mail waiting for the node unread"))
-                .ok()?;
+            let waiting = state.store.waiting()?;
             waiting
                 .into_iter()
-                .filter(|pin| pin.node == node)
+                .filter(wanted)
                 .filter(|pin| {
                     state.wakes.forget_backoff(&pin.agent);
-                    state.draining.insert(pin.agent)
+                    let drains = state.draining.insert(pin.agent);
+                    if !drains {
+                        state.wakes.again.insert(pin.agent);
+                    }
+                    drains
                 })
                 .collect()
         };
-        self.drains(pins)
+        Ok(self.drains(pins))
     }
 }
 
@@ -269,12 +366,7 @@ impl<S: MailStore> Router<S> {
             let Some(host) = state.wakes.host.clone() else {
                 return false;
             };
-            if state.paused {
-                return false;
-            }
-            if state.holder(pin).is_some() {
-                // Held, so the last wake worked: the next starts without backoff.
-                state.wakes.forget_backoff(&pin.agent);
+            if state.paused || state.holder(pin).is_some() {
                 return false;
             }
             let now = (self.options.clock)();
@@ -311,6 +403,9 @@ impl<S: MailStore> Router<S> {
             let Ok(rows) = state.store.queued(&pin.agent) else {
                 return false;
             };
+            if !state.home_takes_mail(&pin.agent, &rows) {
+                return false;
+            }
             let mut admitted = None;
             for row in rows {
                 let chain = row.mail.chain.as_ref().map(|chain| chain.chain_id.as_str());
@@ -331,7 +426,7 @@ impl<S: MailStore> Router<S> {
                 return false;
             };
             let Ok(delivery) = serde_json::from_str::<Delivery>(&row.mail.delivery) else {
-                state.wakes.finished(&pin.agent);
+                state.wakes.finished(&pin.agent, true);
                 return false;
             };
             let sender = WakeSender {
@@ -364,11 +459,12 @@ impl<S: MailStore> Router<S> {
                 )
             })
             .await
-            .unwrap_or_else(|| WakeRequest::Deferred {
+            .unwrap_or_else(|| WakeRequest::Unanswered {
                 reason: WAKE_TIMEOUT.into(),
             });
         let mut state = lock(&self.state);
-        state.wakes.finished(&pin.agent);
+        let put_off = matches!(result, WakeRequest::Deferred { .. });
+        state.wakes.finished(&pin.agent, put_off);
         if let Some(reservation) = state.wakes.reservations.get_mut(&pin.agent) {
             reservation.running = false;
             let multiplier = 1_u32
@@ -378,7 +474,10 @@ impl<S: MailStore> Router<S> {
             reservation.retry_after_ms = (self.options.clock)()
                 .saturating_add(DRAIN_RETRY_DELAY.as_millis() as u64 * u64::from(multiplier));
         }
-        if let WakeRequest::Deferred { reason } | WakeRequest::Refused { reason } = &result {
+        if let WakeRequest::Deferred { reason }
+        | WakeRequest::Unanswered { reason }
+        | WakeRequest::Refused { reason } = &result
+        {
             let _ = state.store.note_problem(row, reason);
         }
         !matches!(result, WakeRequest::Refused { .. })

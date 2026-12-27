@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use caudra_config::spaces::SpaceContext;
 use caudra_providers::provider::Provider;
 use caudra_providers::provider_accounts::{Failover, ProviderAccountExhaustion, Reroute};
 use caudra_providers::retry::{Budget, MAX_RETRIES, RetryDecision, RetryState};
@@ -836,10 +837,11 @@ enum Recovery {
 async fn fail_over(
     provider: &dyn Provider,
     error: &AgentError,
+    space: Option<&SpaceContext>,
     cache_key: Option<&CacheKey>,
     event_tx: Option<&EventSender>,
 ) -> Recovery {
-    match provider.failover(error, cache_key).await {
+    match provider.failover(error, space, cache_key).await {
         Failover::Switched => Recovery::Switched,
         Failover::Reroute(reroute) => Recovery::Rerouted(reroute),
         Failover::Stay { exhausted } => {
@@ -1380,7 +1382,9 @@ async fn attempt_until_answered(
             }
             Err(e) => {
                 emit_api_error(model, &e, retry.state.attempts() + 1, started.elapsed());
-                let (switched, spent) = match fail_over(provider, &e, cache_key, event_tx).await {
+                let space = opts.space.as_ref();
+                let failover = fail_over(provider, &e, space, cache_key, event_tx).await;
+                let (switched, spent) = match failover {
                     Recovery::Rerouted(reroute) => {
                         if let Some(runs) = speculative {
                             runs.abandon_unfinished();
@@ -1510,6 +1514,7 @@ mod tests {
     use crate::agent::tool_dispatch::{ResponseObservations, ToolOutcome};
     use crate::tools::{ToolLive, ToolSource};
     use crate::types::TodoStatus;
+    use caudra_config::spaces::SpaceContext;
     use caudra_providers::Role;
     use caudra_providers::provider::BoxFuture;
     use caudra_providers::provider_accounts::SelectionMode;
@@ -2163,7 +2168,10 @@ mod tests {
             None,
             &CancelToken::none(),
             None,
-            RequestOptions::for_purpose(LedgerPurpose::Incognito.storage_name()),
+            RequestOptions::for_purpose(
+                LedgerPurpose::Incognito.storage_name(),
+                &SpaceContext::detached(),
+            ),
             None,
         ));
         assert!(result.is_err());

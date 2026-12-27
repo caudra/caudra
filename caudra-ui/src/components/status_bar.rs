@@ -14,6 +14,7 @@ use crate::animation::spinner_frame;
 use crate::config_problems::ConfigProblem;
 use crate::{LinkStatus, pointer, theme};
 
+use caudra_config::spaces::SpaceView;
 use caudra_providers::provider_accounts::{ProviderAccountTier, WindowKind};
 use caudra_providers::{NOT_BILLED_MARK, format_tokens};
 use caudra_storage::sessions::PermissionMode;
@@ -110,7 +111,11 @@ const BRACKET_WIDTH: usize = 2;
 const CLICKABLE_MODEL_FLOOR: usize = 3;
 const PLAIN_MODEL_FLOOR: usize = 1;
 const CHAT_NAME_MAX_WIDTH: usize = 24;
-const CHAT_NAME_WIDTH_DIVISOR: usize = 4;
+const SPACE_NAME_MAX_WIDTH: usize = 20;
+/// The share of the bar a name may take at most.
+const NAME_WIDTH_DIVISOR: usize = 4;
+/// Follows the name of a space no agent may work in for now.
+const SPACE_PAUSED_LABEL: &str = ": paused";
 const MARQUEE_STEP: Duration = Duration::from_millis(120);
 const MARQUEE_PAUSE: Duration = Duration::from_millis(600);
 const SESSION_SUM_MARK: &str = "\u{03a3}";
@@ -120,6 +125,7 @@ const MODEL_TRANSITION_ARROW: &str = "\u{2192}";
 const TIP_BACK_TO_MAIN: &str = "Back to the main conversation";
 const TIP_BASH: &str = "The composer runs this line as a shell command";
 const TIP_MODE: &str = "Mode: ";
+const TIP_SPACE: &str = "This session works in ";
 const TIP_MODEL_PENDING: &str = "\nThe switch lands with the next message";
 const TIP_MODEL_LIVE: &str = "\nThe switch lands with the next request";
 const TIP_THINKING: &str = "Reasoning level: ";
@@ -153,6 +159,7 @@ const TIP_HOOKS_FAILED: &str = "failed since you last looked";
 const TIP_HOOKS_PAUSED: &str = "Paused until you send input or resume them in /hooks";
 const TIP_HOOKS_APPROVAL: &str = "awaiting approval, which arming them again asks for";
 const CLICK_MODE: &str = "Click to switch between plan and build";
+const CLICK_SPACE: &str = "Click to see your spaces";
 pub(crate) const CLICK_MODEL: &str = "Click to pick a model";
 const CLICK_THINKING: &str = "Click to change it";
 const CLICK_GOAL: &str = "Click to open the goal";
@@ -324,6 +331,7 @@ pub fn height(terminal_rows: u16) -> u16 {
 pub enum StatusBarHitTarget {
     BackToMain,
     Mode,
+    Space,
     Model,
     Thinking,
     Goal,
@@ -377,6 +385,7 @@ impl StatusBarHitTarget {
     pub fn scope(self) -> ChatScope {
         match self {
             Self::BackToMain
+            | Self::Space
             | Self::Context
             | Self::Usage
             | Self::ChatName
@@ -476,6 +485,9 @@ pub struct ProviderAccountChip<'a> {
 pub struct StatusBarContext<'a> {
     pub status: &'a Status,
     pub mode: ModeLabel,
+    /// The space the session works in, `None` where this process does not
+    /// know it.
+    pub space: Option<&'a SpaceView>,
     pub model_id: &'a str,
     /// The model the pending mode switch leaves behind, drawn as
     /// `[leaving\u{2192}arriving]`. `None` once the switch has settled, which is
@@ -1284,12 +1296,9 @@ impl StatusBar {
         if *ctx.status == Status::Streaming || ctx.restoring || ctx.background_waiting {
             left.push(self.spinner_slot(ctx));
         }
-        self.push_settings(&mut left, ctx, area.width);
-        push_goal(&mut left, ctx);
-        push_autopilot(&mut left, ctx, area.width);
-        push_activity(&mut left, ctx);
-        push_hooks(&mut left, ctx, &self.hooks);
-        push_link(&mut left, ctx, self.link.as_ref());
+        let activity = self.activity(ctx, area.width);
+        self.push_settings(&mut left, ctx, area.width, activity.width());
+        left.append(activity);
         let pair = model_pair(ctx);
         let floor = floor_fit(None).width(ctx, &SpendText::new(&ctx.stats), pair.as_deref(), None);
         let messages = self.messages(ctx, right_budget(area.width, &left).saturating_sub(floor));
@@ -1317,7 +1326,7 @@ impl StatusBar {
         hits: &mut Vec<StatusBarHit>,
     ) {
         let mut left = Strip::default();
-        self.push_settings(&mut left, ctx, area.width);
+        self.push_settings(&mut left, ctx, area.width, 0);
         shorten_mode(&mut left, ctx, area.width, true);
         let right = right_side_animated(
             ctx,
@@ -1347,11 +1356,7 @@ impl StatusBar {
         }
         let mut activity = Strip::default();
         activity.push(self.spinner_slot(ctx));
-        push_goal(&mut activity, ctx);
-        push_autopilot(&mut activity, ctx, area.width);
-        push_activity(&mut activity, ctx);
-        push_hooks(&mut activity, ctx, &self.hooks);
-        push_link(&mut activity, ctx, self.link.as_ref());
+        activity.append(self.activity(ctx, area.width));
         let spend = SpendText::new(&ctx.stats);
         let width = usize::from(area.width);
         let messages = if with_messages {
@@ -1465,9 +1470,28 @@ impl StatusBar {
         Span::styled(format!("{GAP}{}", self.spinner()), style)
     }
 
-    /// The mode, the way back from a task and the chat name, in
-    /// the order both layouts draw them.
-    fn push_settings(&mut self, left: &mut Strip<'_>, ctx: &StatusBarContext<'_>, width: u16) {
+    /// The goal, the autopilot, the work beside the conversation, the hooks and
+    /// the link, in the order both layouts draw them.
+    fn activity(&self, ctx: &StatusBarContext<'_>, width: u16) -> Strip<'static> {
+        let mut strip = Strip::default();
+        push_goal(&mut strip, ctx);
+        push_autopilot(&mut strip, ctx, width);
+        push_activity(&mut strip, ctx);
+        push_hooks(&mut strip, ctx, &self.hooks);
+        push_link(&mut strip, ctx, self.link.as_ref());
+        strip
+    }
+
+    /// The mode, the way back from a task, the space and the chat name, in
+    /// the order both layouts draw them. The names leave the right side room
+    /// for its last tiers next to the `beside` columns that follow them.
+    fn push_settings(
+        &mut self,
+        left: &mut Strip<'_>,
+        ctx: &StatusBarContext<'_>,
+        width: u16,
+        beside: usize,
+    ) {
         left.chip(
             ctx,
             StatusBarHitTarget::Mode,
@@ -1484,8 +1508,9 @@ impl StatusBar {
             );
         }
         let width = usize::from(width);
+        push_space(left, ctx, width, beside);
         if let Some(name) = ctx.chat_name {
-            self.push_chat_name(left, ctx, name, width);
+            self.push_chat_name(left, ctx, name, width, beside);
         }
     }
 
@@ -1498,15 +1523,12 @@ impl StatusBar {
         ctx: &StatusBarContext<'_>,
         name: &str,
         width: usize,
+        beside: usize,
     ) {
         let wrapper_width = usize::from(ctx.main_chat) * BRACKET_WIDTH;
-        let available = width
-            .saturating_sub(left.width())
-            .saturating_sub(critical_right(ctx))
-            .saturating_sub(GAP.width());
-        let slot_total = (width / CHAT_NAME_WIDTH_DIVISOR)
+        let slot_total = (width / NAME_WIDTH_DIVISOR)
             .min(CHAT_NAME_MAX_WIDTH)
-            .min(available);
+            .min(name_budget(width, left, beside, ctx));
         if slot_total <= wrapper_width {
             return;
         }
@@ -1632,6 +1654,33 @@ impl<'a> Strip<'a> {
             )
         })
     }
+}
+
+/// `[Release]`, or `[Release: paused]` in amber while the space or one around
+/// it is paused. Nothing until spaces are in use.
+fn push_space(strip: &mut Strip<'_>, ctx: &StatusBarContext<'_>, width: usize, beside: usize) {
+    let Some(view) = ctx.space.filter(|view| view.tree().is_used()) else {
+        return;
+    };
+    let Some(space) = view.tree().get(view.space()) else {
+        return;
+    };
+    let (state, style) = match view.check_running() {
+        Ok(()) => ("", control_style(ctx, StatusBarHitTarget::Space)),
+        Err(_) => (SPACE_PAUSED_LABEL, theme::current().tool_warning),
+    };
+    let columns = (width / NAME_WIDTH_DIVISOR)
+        .min(SPACE_NAME_MAX_WIDTH)
+        .min(name_budget(width, strip, beside, ctx).saturating_sub(BRACKET_WIDTH + state.width()));
+    if columns == 0 {
+        return;
+    }
+    let name = truncate_head(&space.name, columns);
+    strip.chip(
+        ctx,
+        StatusBarHitTarget::Space,
+        [Span::styled(format!("[{name}{state}]"), style)],
+    );
 }
 
 fn push_goal(strip: &mut Strip<'_>, ctx: &StatusBarContext<'_>) {
@@ -1802,6 +1851,12 @@ fn shorten_mode(left: &mut Strip<'_>, ctx: &StatusBarContext<'_>, width: u16, sp
 /// exactly would run into the last chip on the left.
 fn right_budget(width: u16, left: &Strip<'_>) -> usize {
     usize::from(width).saturating_sub(left.width() + GAP.width())
+}
+
+/// The columns a name may still take on the left, with `beside` more to follow
+/// it, before the right side falls below [`critical_right`].
+fn name_budget(width: usize, left: &Strip<'_>, beside: usize, ctx: &StatusBarContext<'_>) -> usize {
+    width.saturating_sub(left.width() + beside + critical_right(ctx) + GAP.width())
 }
 
 /// Draws a row's two sides, the right one flush against the edge, and records
@@ -2023,6 +2078,14 @@ fn chip_body(
         StatusBarHitTarget::BackToMain => TIP_BACK_TO_MAIN.to_owned(),
         StatusBarHitTarget::Mode if ctx.bash_input => TIP_BASH.to_owned(),
         StatusBarHitTarget::Mode => format!("{TIP_MODE}{}", ctx.mode.full.trim()),
+        StatusBarHitTarget::Space => {
+            let view = ctx.space?;
+            let path = format!("{TIP_SPACE}{}", view.tree().path(view.space()));
+            match view.check_running() {
+                Ok(()) => path,
+                Err(paused) => format!("{path}\n{paused}"),
+            }
+        }
         StatusBarHitTarget::Model => match &ctx.pending_model {
             Some(leaving) => format!(
                 "{leaving} {MODEL_TRANSITION_ARROW} {}{}",
@@ -2088,6 +2151,7 @@ fn chip_body(
 fn click_tip(target: StatusBarHitTarget) -> Option<&'static str> {
     Some(match target {
         StatusBarHitTarget::Mode => CLICK_MODE,
+        StatusBarHitTarget::Space => CLICK_SPACE,
         StatusBarHitTarget::Model => CLICK_MODEL,
         StatusBarHitTarget::Thinking => CLICK_THINKING,
         StatusBarHitTarget::Goal => CLICK_GOAL,
@@ -2871,11 +2935,19 @@ fn spawn_branch_watcher(cwd: &str) -> Option<flume::Receiver<()>> {
 #[cfg(test)]
 mod tests {
     use caudra_config::DEFAULT_FLASH_DURATION_MS;
+    use caudra_config::spaces::SpaceContext;
+    use caudra_storage::StateDir;
+    use caudra_storage::id::SpaceId;
+    use caudra_storage::sessions::SessionDatabase;
+    use caudra_storage::spaces::limits::ItemSet;
+    use caudra_storage::spaces::{GENERAL, Spaces};
     use ratatui::buffer::Cell;
     use ratatui::style::Modifier;
     use std::fs;
+    use std::sync::Arc;
 
     use super::*;
+    use crate::app::tests::private_tempdir;
     use crate::components::request_wait::tests::{SLOW_WAITED, SLOW_WAITING, WAITING, wait};
     use crate::repaint::expect::QUIET;
     use crate::{HubPhase, LinkCondition, LinkedHub, NodeLink};
@@ -3042,6 +3114,12 @@ mod tests {
     const NO_SHORT_MODE_MSG: &str = "no width drew the short mode label beside the activity chips";
     /// Longer than the chat name's slot, so the bar has to cut it.
     const LONG_CHAT_NAME: &str = "prowlix-instance-with-a-very-long-name";
+    const OUTER_SPACE: &str = "Caudra";
+    const SPACE: &str = "Release";
+    const LONG_SPACE: &str = "Release candidates for the spring";
+    const PAUSED_ABOVE_TIP: &str = "This session works in Caudra/Release\n\
+        The space \"Caudra\" is paused\nClick to see your spaces";
+    const SPACE_COST_YOLO_MSG: &str = "a long space name must leave the yolo chip its columns";
 
     /// The glyphs a hit claims, read back out of the bar it was measured on.
     fn bar_glyphs(text: &str, hit: &StatusBarHit) -> String {
@@ -3062,6 +3140,7 @@ mod tests {
     struct Fixture<'a> {
         width: u16,
         status: &'a Status,
+        space: Option<&'a SpaceView>,
         context_size: u32,
         context_window: u32,
         compaction_border: Option<u32>,
@@ -3097,6 +3176,7 @@ mod tests {
             Self {
                 width: BAR_WIDTH,
                 status: &Status::Idle,
+                space: None,
                 context_size: CONTEXT_SIZE,
                 context_window: crate::components::TEST_CONTEXT_WINDOW,
                 compaction_border: None,
@@ -3138,6 +3218,7 @@ mod tests {
                     short: MODE_SHORT_LABEL.into(),
                     style: Style::new(),
                 },
+                space: self.space,
                 model_id: self.model_id,
                 pending_model: self.pending_model.map(Cow::Borrowed),
                 live_switch: false,
@@ -3387,6 +3468,7 @@ mod tests {
                 short: MODE_SHORT_LABEL.into(),
                 style: Style::new(),
             },
+            space: None,
             model_id: LADDER_MODEL_ID,
             pending_model: leaving.map(Cow::Borrowed),
             live_switch: false,
@@ -4238,6 +4320,110 @@ mod tests {
             hits.iter()
                 .any(|hit| hit.target == StatusBarHitTarget::Model)
         );
+    }
+
+    fn limited_general(spaces: &Spaces<'_>) -> SpaceId {
+        spaces.changed(GENERAL, |general| {
+            general.limits.tools = Some(ItemSet::Only([].into()));
+        });
+        GENERAL
+    }
+
+    fn paused_above(spaces: &Spaces<'_>) -> SpaceId {
+        let [outer, inner] = [OUTER_SPACE, SPACE].map(|name| spaces.made(name));
+        spaces.changed(inner, |space| space.parent = Some(outer));
+        spaces.changed(outer, |space| space.paused = true);
+        inner
+    }
+
+    fn long_named(spaces: &Spaces<'_>) -> SpaceId {
+        spaces.made(LONG_SPACE)
+    }
+
+    /// What a session sees of the space `set_up` answers with.
+    fn space_view(set_up: impl FnOnce(&Spaces<'_>) -> SpaceId) -> Arc<SpaceView> {
+        let folder = private_tempdir();
+        let state = StateDir::from_path(folder.path().to_path_buf());
+        let space = set_up(&SessionDatabase::open_state(&state).unwrap().spaces());
+        SpaceContext::enter(&state, None, space).unwrap().held()
+    }
+
+    #[test_case(|_| GENERAL, None; "unused")]
+    #[test_case(limited_general, Some("[General]"); "general_with_limits")]
+    #[test_case(paused_above, Some("[Release: paused]"); "paused_above")]
+    #[test_case(long_named, Some("[Release candidates..]"); "long_name")]
+    fn the_space_chip_shows_once_spaces_are_used(
+        set_up: fn(&Spaces<'_>) -> SpaceId,
+        chip: Option<&str>,
+    ) {
+        let view = space_view(set_up);
+        let drawn = render_rows(Fixture {
+            space: Some(&view),
+            ..Default::default()
+        });
+        let hit = drawn
+            .hits
+            .iter()
+            .find(|hit| hit.target == StatusBarHitTarget::Space);
+
+        assert_eq!(hit.map(|hit| drawn.glyphs(*hit)).as_deref(), chip);
+    }
+
+    #[test]
+    fn the_space_tip_says_which_space_paused_the_session() {
+        let view = space_view(paused_above);
+
+        assert_eq!(
+            tip_for(
+                StatusBarHitTarget::Space,
+                Fixture {
+                    space: Some(&view),
+                    ..Default::default()
+                }
+            ),
+            PAUSED_ABOVE_TIP
+        );
+    }
+
+    #[test_case(long_named, false; "named")]
+    #[test_case(long_named, true; "named_beside_other_chips")]
+    #[test_case(|spaces| {
+        let space = long_named(spaces);
+        spaces.changed(space, |space| space.paused = true);
+        space
+    }, false; "paused")]
+    fn a_long_space_name_leaves_the_yolo_chip_its_columns(
+        set_up: fn(&Spaces<'_>) -> SpaceId,
+        crowded: bool,
+    ) {
+        let view = space_view(set_up);
+        let goal = active_goal();
+        let yolo_at = |width, space| {
+            let (_, hits, _) = render_at(Fixture {
+                width,
+                space,
+                permission_mode: PermissionMode::Yolo,
+                chat_name: crowded.then_some(LONG_CHAT_NAME),
+                goal: crowded.then_some(&goal),
+                active_tasks: usize::from(crowded),
+                active_shells: usize::from(crowded),
+                hooks: HooksChip {
+                    armed: usize::from(crowded),
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+            hits.iter()
+                .any(|hit| hit.target == StatusBarHitTarget::Yolo)
+        };
+
+        for width in SINGLE_ROW..=BAR_WIDTH {
+            assert_eq!(
+                yolo_at(width, Some(&view)),
+                yolo_at(width, None),
+                "{SPACE_COST_YOLO_MSG}: {width}"
+            );
+        }
     }
 
     #[test_case("anthropic/claude-opus-5", "claude-opus-5" ; "strips_provider_and_org")]
@@ -5738,9 +5924,10 @@ mod tests {
         );
     }
 
-    const ALL_CONTROLS: [StatusBarHitTarget; 10] = [
+    const ALL_CONTROLS: [StatusBarHitTarget; 11] = [
         StatusBarHitTarget::BackToMain,
         StatusBarHitTarget::Mode,
+        StatusBarHitTarget::Space,
         StatusBarHitTarget::Model,
         StatusBarHitTarget::Thinking,
         StatusBarHitTarget::Goal,
@@ -5750,8 +5937,9 @@ mod tests {
         StatusBarHitTarget::Hooks,
         StatusBarHitTarget::Retry,
     ];
-    const TASK_CONTROLS: [StatusBarHitTarget; 6] = [
+    const TASK_CONTROLS: [StatusBarHitTarget; 7] = [
         StatusBarHitTarget::BackToMain,
+        StatusBarHitTarget::Space,
         StatusBarHitTarget::Model,
         StatusBarHitTarget::Thinking,
         StatusBarHitTarget::Context,
@@ -5777,9 +5965,11 @@ mod tests {
             message: RETRY_MESSAGE.into(),
             deadline: Instant::now() + RETRY_REMAINING,
         };
+        let space = space_view(paused_above);
         let (text, hits, _) = render_at(Fixture {
             width: TASK_BAR_WIDTH,
             main_chat: false,
+            space: Some(&space),
             goal: Some(&goal),
             autopilot: Some(&autopilot),
             retry_info: Some(&retry),
@@ -5803,7 +5993,8 @@ mod tests {
     /// Every control that opens a command carries that command's scope, so the
     /// bar cannot refuse a click the palette accepts. `Mode`, `BackToMain`,
     /// `Retry` and `Thinking` are absent because their click runs no command.
-    const SCOPED_COMMANDS: [(StatusBarHitTarget, &str); 10] = [
+    const SCOPED_COMMANDS: [(StatusBarHitTarget, &str); 11] = [
+        (StatusBarHitTarget::Space, "/space"),
         (StatusBarHitTarget::ProviderAccount, "/providers"),
         (StatusBarHitTarget::Model, "/model"),
         (StatusBarHitTarget::Goal, "/goal"),

@@ -448,7 +448,11 @@ fn review_text(info: &McpServerInfo) -> String {
         .unwrap_or_else(|| "target: unavailable".into());
     let source = source_name(review.config_source);
     let config_path = escape_terminal_controls(&info.config_path.to_string_lossy());
-    let environment = name_list("env", &review.environment_names);
+    let mut environment = name_list("env", &review.environment_names);
+    if !review.project_env_names.is_empty() {
+        let names = name_list("from .caudra/.env", &review.project_env_names);
+        environment = format!("{environment}\n{names} (new values need no review)");
+    }
     let headers = name_list("headers", &review.header_names);
     format!(
         "Awaiting trust: no connection has been attempted.\nTarget {target}\nConfig: {source} · {config_path}\n{environment}\n{headers}"
@@ -649,6 +653,7 @@ mod tests {
     use caudra_agent::{McpServerInfo, McpSnapshot};
     use caudra_config::PROJECT_DIR;
     use caudra_config::mcp::MCP_FILE;
+    use caudra_config::spaces::SpaceContext;
     use crossterm::event::{KeyCode, KeyEvent};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -674,6 +679,7 @@ mod tests {
                         url: None,
                         config_source: McpConfigSource::Global,
                         environment_names: vec![],
+                        project_env_names: vec![],
                         header_names: vec![],
                     },
                     kind: None,
@@ -694,6 +700,7 @@ mod tests {
                         url: None,
                         config_source: McpConfigSource::Project,
                         environment_names: vec![],
+                        project_env_names: vec![],
                         header_names: vec![],
                     },
                     kind: None,
@@ -760,6 +767,7 @@ mod tests {
                     url: None,
                     config_source: McpConfigSource::Project,
                     environment_names: vec!["GITHUB_TOKEN".into()],
+                    project_env_names: vec!["NODE_OPTIONS".into()],
                     header_names: vec!["Authorization".into()],
                 },
                 kind: None,
@@ -845,7 +853,8 @@ mod tests {
         let detail = entries[0].info_text.as_deref().unwrap();
         assert!(detail.contains("command:"));
         assert!(detail.contains("Config: project · /project/.caudra/config.toml"));
-        assert!(detail.contains("env: GITHUB_TOKEN"));
+        assert!(detail.contains("env: GITHUB_TOKEN\n"));
+        assert!(detail.contains("from .caudra/.env: NODE_OPTIONS (new values need no review)"));
         assert!(detail.contains("headers: Authorization"));
         assert!(detail.contains("<redacted:string>"));
         assert!(!detail.contains("secret-value"));
@@ -886,7 +895,7 @@ mod tests {
         let config_dir = project.path().join(PROJECT_DIR);
         fs::create_dir(&config_dir).unwrap();
         fs::write(config_dir.join(MCP_FILE), BROKEN_MCP_TOML).unwrap();
-        let (_, errors) = load_config(project.path());
+        let (_, errors) = load_config(project.path(), &SpaceContext::detached());
         assert!(!errors.is_empty());
         errors
     }
@@ -961,6 +970,7 @@ mod tests {
                 url: Some(url.into()),
                 config_source: McpConfigSource::Global,
                 environment_names: vec![],
+                project_env_names: vec![],
                 header_names: vec![],
             },
             kind,

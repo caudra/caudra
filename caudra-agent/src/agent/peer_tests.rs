@@ -8,6 +8,7 @@ mod peer_tests {
     use std::sync::{Arc, Mutex};
 
     use caudra_config::decisions::FeatureMode;
+    use caudra_config::spaces::SpaceContext;
     use caudra_config::{
         Effect, InboundPolicy, MessagingConfig, PermissionRule, PermissionsConfig, ToolKey,
     };
@@ -190,17 +191,16 @@ mod peer_tests {
                 busy: false,
             };
             let sender = host.register(descriptor(PEER_SENDER)).unwrap();
-            let receiver = match screener {
-                Some(screener) => host.register_screened(
+            let receiver = host
+                .register_in(
                     descriptor(PEER_RECEIVER),
                     &MessagingConfig::default(),
                     None,
                     None,
                     screener,
-                ),
-                None => host.register(descriptor(PEER_RECEIVER)),
-            }
-            .unwrap();
+                    SpaceContext::detached(),
+                )
+                .unwrap();
             let target = sender
                 .list_named()
                 .await

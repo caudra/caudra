@@ -1,9 +1,13 @@
 package ai.caudra.android.chat
 
+import ai.caudra.android.spaces.SpaceBlock
+import ai.caudra.android.spaces.spaceFixtures
+import java.io.File
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -260,6 +264,43 @@ class TranscriptTest {
         assertEquals(OutputRef("c", "opaque", 300000), call.deferred)
         transcript.apply(result(JSONObject().put("Plain", JSONObject().put("text", "updated"))))
         assertEquals(null, (transcript.snapshot().single() as ToolCall).deferred)
+    }
+
+    @Test fun onlyASpaceThatBlocksOffersAllow() {
+        fun call() = transcript.snapshot().single() as ToolCall
+        fun offered(refusal: JSONObject?, provenance: JSONObject? = null): SpaceBlock? {
+            val plain = JSONObject().put("text", "The space \"General\" blocks the tool shell").putOpt("lua_provenance", provenance)
+            transcript.apply(result(JSONObject().put("Plain", if (refusal == null) plain else plain.put("state", JSONObject().put("refusal", refusal)))))
+            return call().refusals.singleOrNull()
+        }
+        val forms = JSONArray(File(spaceFixtures, "refusals.json").readText()).let { rows -> List(rows.length()) { rows.getJSONObject(it) } }
+        val (blocked, others) = forms.partition { it.getString("refusal") == "blocked" }
+        for (form in blocked) {
+            val block = offered(form)!!
+            val body = JSONObject(block.body)
+            assertEquals(form.getString("item"), block.item)
+            assertEquals(setOf("part", "item"), body.keys().asSequence().toSet())
+            assertEquals(form.getString("item"), body.getString("item"))
+            assertEquals(form.get("part").toString(), body.get("part").toString())
+        }
+        assertEquals(listOf("shell"), blocked.mapNotNull(::offered).filter { it.shell }.map { it.item })
+        val blockedCall = others.mapNotNull(::offered).single()
+        assertEquals("shell git push *" to "spc_00000000000000000000000001", blockedCall.item to blockedCall.space)
+        val body = JSONObject(blockedCall.body).getJSONObject("call")
+        assertEquals("shell" to "git push *", body.getString("tool") to body.getString("scope"))
+
+        val shell = blocked.first()
+        assertNull(offered(JSONObject(shell.toString()).put("by", JSONObject().put("task", "scout"))))
+        assertNull(offered(shell, JSONObject().put("plugin", "notes")))
+        assertNull(offered(null))
+        assertFalse(call().opensByDefault())
+
+        offered(shell)
+        transcript.apply(JSONObject("""{"sessionUpdate":"tool_call_update","toolCallId":"c","status":"failed"}"""))
+        assertEquals("shell", call().refusals.single().item)
+        assertTrue(call().opensByDefault())
+        transcript.apply(JSONObject("""{"sessionUpdate":"tool_call","toolCallId":"c","status":"in_progress","_meta":{"caudra":{"outcome":null}}}"""))
+        assertTrue(call().refusals.isEmpty())
     }
 
     @Test fun snapshotsReportChangesAndTitles() {

@@ -157,6 +157,22 @@ Each app tool call asks permission under the `code` tool, scoped to `app:<app>.<
 - Plan mode and read-only sessions run only `read_only` app tools. They refuse publishing, rolling back, and every other app tool.
 - A snippet calls each app at the revision it saw when it started, and the prompt names that revision. If the app is published again or rolled back while the snippet runs, or before a resumed snippet continues, the call fails without running.
 
+## Apps and spaces
+
+Every app belongs to one [space](/docs/spaces/), the one of the agent that published it first. Agents of other spaces do not know of it until you share it.
+
+| The agent works in | What it may do with the app |
+| --- | --- |
+| The space of the app | Everything: call, change, publish, roll back and bind it |
+| A space the app is shared with | Call it, open its UI, check out its source and read its logs |
+| A space the app is shared with for reading | Check out its source and read its logs |
+| Any other space | Nothing. An app published there under the same name is refused because the name is taken. |
+
+- A call keeps to the [limits](/docs/spaces/limits/) of the app's space and to those of the caller. The caller's space pays for it.
+- An app uses the secrets of its own space, whoever calls it.
+- The app's UI, triggers and webhooks run in the app's space. A session that a trigger starts works there too, and opens only in a folder that the space may use.
+- `caudra space share app <name> <space>` shares an app, and `caudra space move app <name> <space>` moves it. Move or share the secrets of the app too, because it no longer finds those that stay in the old space.
+
 ## Secrets and the network
 
 An app reaches only the origins its header lists under `uses.http`.
@@ -169,8 +185,8 @@ An app can send a secret it declares under `uses.secrets` in a request header, b
 
 | Caller | Where Caudra looks |
 | --- | --- |
-| A session | The session's [secrets](/docs/secrets/), then `[agent.shell_env] set`, then the environment Caudra started in |
-| The app's UI | `[agent.shell_env] set` of your global config, then the environment `caudra serve` started in |
+| A session | The session's [secrets](/docs/secrets/) if it works in the app's space, then `[agent.shell_env] set` and the secrets remembered there, then the environment Caudra started in |
+| The app's UI and its triggers | `[agent.shell_env] set` of your global config and the secrets of the app's space, then the environment `caudra serve` started in |
 | `apps.try` | Nowhere. It never sends secrets. |
 
 Caudra replaces each secret value a call sent with `[secret:NAME]` in that call's result, error, logs, and run log entry, and in the response headers and bodies the app reads. It also catches the value written as a JSON string. It matches the exact value only, so an app that encodes or transforms a secret can still reveal it.
@@ -391,6 +407,7 @@ const ranked = await ctx.decisions.rerank("reports of a crash at startup", title
 | `rerank` candidates | At most 256 |
 | Calls per run | At most 16. A 17th call stops the run. |
 | No engine set up, or no key for it | The call fails with `unavailable`, which the tool can catch. |
+| A [space](/docs/spaces/limits/) blocks the model, is paused, or has spent its budget | The call fails with `refused`. |
 | The run's time runs out while a call waits | The call fails with `timeout`. |
 | The engine refuses its key | Caudra remembers the refusal for 10 minutes, and the app's [health](/docs/apps/page/#health) shows `Needs setup`. |
 
@@ -418,10 +435,11 @@ The call takes the same options and gives the same answer as the `code` tool's [
 | Calls per run | At most 16. A 17th call stops the run. |
 | Calls at once | 8 in one Caudra process, shared with snippets. Further calls wait. |
 | The model or schema cannot do what the call asks | The call fails with `invalid_argument`, and nothing is sent. |
+| A [space](/docs/spaces/limits/) blocks the model, is paused, or has spent its budget | The call fails with `refused`, and nothing is sent. |
 | The provider gives no answer | The call fails with `unavailable`. |
 | The run's time runs out | The call fails with `timeout`. A run has 30 seconds by default, so raise [`wall_time_secs`](#limits) for a high effort level. |
 
-A tool can catch `invalid_argument`, `unavailable`, and `timeout`.
+A tool can catch `invalid_argument`, `refused`, `unavailable`, and `timeout`.
 
 ## Embeddings
 
@@ -440,7 +458,7 @@ const { vectors, model, dimensions } = await ctx.embeddings.embed(titles, { role
 - The run log records each call and how many texts it held, never a text or a vector.
 - An app that stores vectors should keep their `model` and `dimensions` too, and embed the texts again when either changes.
 
-A run makes at most 16 embedding calls, and a 17th stops it. A missing endpoint or key, a refused key, and a timeout behave as they do for [decisions](#decisions).
+A run makes at most 16 embedding calls, and a 17th stops it. A missing endpoint or key, a refused key, a timeout, and a limit of a space behave as they do for [decisions](#decisions).
 
 ## Triggers
 

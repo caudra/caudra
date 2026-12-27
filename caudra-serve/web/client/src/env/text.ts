@@ -53,6 +53,8 @@ export const FILTER_HOST = "Filter variables"
 export const ACTIONS_FOR = (name: string) => `Actions for ${name}`
 
 export const ALL_SESSIONS = "All sessions"
+/** `words` about every session, for those of `space` alone where one is named. */
+export const inSpace = (words: string, space: string | null) => (space === null ? words : `${words} in ${space}`)
 export const EXPIRED = "Expired"
 const MINUTE_MS = 60_000
 const MINUTES_PER_HOUR = 60
@@ -73,7 +75,7 @@ export const hubUseText = (hub: HubUse) =>
 
 export const deleteVariableTitle = (name: string) => `Delete ${name}?`
 export const DELETE_VARIABLE_DETAIL = "Shell commands stop getting it. Commands already running keep what they have."
-export const deleteSecretTitle = (name: string) => `Delete secret ${name}?`
+export const deleteSecretTitle = (name: string, space: string | null) => `${inSpace(`Delete secret ${name}`, space)}?`
 export const DELETE_SECRET_DETAIL = "Its value is gone for good. Commands already running keep what they have."
 export const FOREIGN_ENTRY = "A variable of this name is already set. Replace it with the secret?"
 
@@ -82,7 +84,7 @@ export const deletedVariable = (name: string) => `Deleted ${name}.`
 export const savedSecret = (name: string) => `Saved secret ${name}.`
 export const deletedSecret = (name: string) => `Deleted secret ${name}.`
 export const renewedSecret = (name: string) => `Renewed ${name} for 24 hours.`
-export const movedSecret = (name: string) => `${name} now reaches every session.`
+export const movedSecret = (name: string, space: string | null) => `${inSpace(`${name} now reaches every session`, space)}.`
 export const forwardedName = (name: string, on: boolean) => (on ? `Forwarding ${name}.` : `Stopped forwarding ${name}.`)
 export const patternAdded = (pattern: string) => `Forwarding ${pattern}.`
 export const patternRemoved = (pattern: string) => `Removed ${pattern}.`

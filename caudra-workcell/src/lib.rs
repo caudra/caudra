@@ -43,6 +43,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
 use caudra_agent::code::pdf::engine::IsolatedPdfExtractor;
+use caudra_agent::computer::COMPUTER_TOOL_NAMES;
 use caudra_agent::decisions::{
     CodeSymbol, DecisionFeature, rerank_source_code_context, source_code_context_out_of_deadline,
 };
@@ -132,20 +133,6 @@ pub const OWNER: &str = "workcell";
 pub const MISSING_READ_TARGET: &str = "No such file or directory";
 /// How a shell result's `relative_workdir` names the project directory itself.
 pub const CURRENT_WORKDIR: &str = ".";
-/// The tools that work on a computer's own files and processes. None reaches the web, another
-/// computer, or the hub.
-pub const COMPUTER_TOOL_NAMES: &[&str] = &[
-    "file_read",
-    "file_glob",
-    "file_grep",
-    "file_write",
-    "file_edit",
-    "file_apply_patch",
-    "file_index",
-    "shell",
-    "source_code_context",
-    "source_code_refs",
-];
 pub const NATIVE_TOOL_NAMES: &[&str] = &[
     "file_read",
     "file_glob",
@@ -892,6 +879,24 @@ impl Input {
         }
     }
 
+    /// The files and folders Workcell looks at before the call asks for them.
+    fn paths(&self) -> Vec<&str> {
+        match self {
+            Self::FileRead(input) => vec![input.file_path.as_str()],
+            Self::FileGlob(input) => input.path.as_deref().into_iter().collect(),
+            Self::FileGrep(input) => input.path.as_deref().into_iter().collect(),
+            Self::FileWrite(input) => vec![input.file_path.as_str()],
+            Self::FileEdit(input) => vec![input.file_path.as_str()],
+            Self::FileApplyPatch(input) => patch::paths(&input.patch_text),
+            Self::Index(input) => vec![input.path.as_str()],
+            Self::SourceCodeContext(input) => input.path.as_deref().into_iter().collect(),
+            Self::SourceCodeRefs(input) => input.path.as_deref().into_iter().collect(),
+            Self::Websearch(_) | Self::Webfetch(_) | Self::Shell(_) | Self::Environment => {
+                Vec::new()
+            }
+        }
+    }
+
     fn parse(kind: ToolKind, input: Value) -> Result<Self, String> {
         match kind {
             ToolKind::FileRead => parse_input("file_read", input).map(Self::FileRead),
@@ -965,6 +970,9 @@ impl WorkcellInvocation {
             .as_ref()
         {
             return Ok(prepared.intent.clone());
+        }
+        for path in self.input.paths() {
+            ctx.check_open(path).await?;
         }
         let project = ctx.permissions.project_cwd();
         let prepared = match &self.input {
@@ -1189,12 +1197,16 @@ impl WorkcellInvocation {
                 }
             }
             Input::Webfetch(input) => {
+                let space = ctx.space.clone();
                 let prepared = self
                     .host
                     .web
                     .prepare_webfetch(input.clone())
                     .map_err(webfetch_error)?
-                    .with_pdf_attachment_page_limit(ctx.model.pdf_page_budget());
+                    .with_pdf_attachment_page_limit(ctx.model.pdf_page_budget())
+                    .with_hop_check(Arc::new(move |url| {
+                        space.check_url(url).map_err(|refusal| refusal.to_string())
+                    }));
                 let renderer = RENDER_FALLBACK
                     .load(Ordering::Relaxed)
                     .then(|| browser::page_renderer(ctx))
@@ -1219,8 +1231,7 @@ impl WorkcellInvocation {
                 let cwd = project.clone();
                 let input = input.clone();
                 let output_filter = ctx.config.shell_output_filter;
-                let LocalShell { overlay, redactor } =
-                    LocalShell::capture(&ctx.config.shell_env, ctx.secrets.as_ref());
+                let LocalShell { overlay, redactor } = LocalShell::capture(ctx);
                 let environment = local_shell_environment(
                     overlay,
                     ctx.session_id.as_ref().map(SessionRef::id),
@@ -2028,13 +2039,7 @@ impl WorkcellInvocation {
                     })
                     .await
                 {
-                    Ok(Ok(result)) => environment_result(
-                        result,
-                        Some(forwarded_summary(
-                            &ctx.config.shell_env,
-                            ctx.secrets.as_ref(),
-                        )),
-                    ),
+                    Ok(Ok(result)) => environment_result(result, Some(forwarded_summary(ctx))),
                     Ok(Err(error)) => failed(environment_error(error)),
                     Err(error) => failed(error),
                 }
@@ -2318,7 +2323,7 @@ fn source_code_graph_prepared(
     path: Option<&str>,
     input_pointers: &[&str],
 ) -> PreparedInvocation {
-    let root = match path.map(str::trim).filter(|path| !path.is_empty()) {
+    let root = match path.filter(|path| !path.is_empty()) {
         Some(path) => project.join(path),
         None => project.to_path_buf(),
     };
@@ -3650,6 +3655,7 @@ mod tests {
     };
     use caudra_agent::secrets::redact::shown_variable;
     use caudra_agent::secrets::{SecretValue, SecretVaults};
+    use caudra_agent::session::persist::file_uses;
     use caudra_agent::template::Vars;
     #[cfg(target_os = "linux")]
     use caudra_agent::tools::OUTPUT_SO_FAR_HEADING;
@@ -3657,16 +3663,18 @@ mod tests {
     use caudra_agent::tools::{
         Deadline, FILE_GLOB_TOOL_NAME, FILE_READ_TOOL_NAME, FileReadTracker, PLAN_WRITE_RESTRICTED,
         READ_ONLY_TOOL_RESTRICTED, SOURCE_CODE_CONTEXT_TOOL_NAME, SOURCE_CODE_REFS_TOOL_NAME,
-        STALE_READ_MSG, standalone_tool_ctx,
+        STALE_READ_MSG, WEBFETCH_TOOL_NAME, standalone_tool_ctx,
     };
     use caudra_agent::{
         AgentMode, ContentBlock, Envelope, EventSender, History, Mention, Message, StoredSession,
-        TaskCard, ToolFilter,
+        TaskCard, ToolDoneEvent, ToolFilter,
     };
     use caudra_config::decisions::{
         DecisionEndpoint, DecisionFeatures, DecisionProtocol, DecisionsConfig, FeatureMode,
     };
+    use caudra_config::limits::LimitPart;
     use caudra_config::shell_env::ShellEnvConfig;
+    use caudra_config::spaces::SpaceContext;
     use caudra_config::{
         AgentConfig, DefaultEffect, Effect, PermissionRule, PermissionsConfig, ToolKey,
     };
@@ -3683,6 +3691,8 @@ mod tests {
         permission_state::PermissionState,
         secrets::save_remembered_secret,
         sessions::SessionDatabase,
+        spaces::GENERAL,
+        tool_ledger::ToolOutcome,
         tool_outputs::ToolOutputStore,
     };
     use caudra_terminal_host::PANE_ENVIRONMENT;
@@ -3709,6 +3719,8 @@ mod tests {
     const PATCH: &str = "*** Begin Patch\n*** Add File: created.txt\n+hello\n*** End Patch";
     const PROJECT_ROOT: &str = "/project";
     const PDF_URL: &str = "https://example.com/paper.pdf";
+    const PDF_HOST: &str = "example.com";
+    const REDIRECTED_HOST: &str = "example.org";
     const PDF_NAME: &str = "paper.pdf";
     /// `%PDF-1.7`, as base64.
     const PDF_DATA: &str = "JVBERi0xLjc=";
@@ -4013,6 +4025,7 @@ mod tests {
                     filter: &ToolFilter::Only(vec![SHELL_TOOL_NAME.into()]),
                     audience: ToolAudience::MAIN,
                     permissions: None,
+                    space: None,
                 },
                 false,
             );
@@ -4174,6 +4187,29 @@ mod tests {
         );
         let card = serde_json::to_string(&result.output.unwrap()).unwrap();
         assert!(!card.contains(PDF_DATA), "{card}");
+    }
+
+    #[test]
+    fn a_fetched_page_files_the_websites_it_came_from() {
+        let page = webfetch_result(WebExecution {
+            output: WebfetchOutput {
+                final_url: Some(format!("https://{REDIRECTED_HOST}/")),
+                ..fetched_pdf(false)
+            },
+            model_text: PDF_MODEL_TEXT.into(),
+        });
+        let tool = WEBFETCH_TOOL_NAME.into();
+        let mut done = ToolDoneEvent::success(String::new(), tool, String::new());
+        done.output = page.output.unwrap();
+        done.accounting.outcome = Some(ToolOutcome::Ok);
+        let mut session = StoredSession::new(EMBEDDED_SHELL_CALL, PROJECT_ROOT);
+
+        file_uses(&mut session, &done);
+
+        let used = session.uses().iter();
+        let used: Vec<_> = used.map(|used| (&*used.kind, &*used.item)).collect();
+        let websites = [PDF_HOST, REDIRECTED_HOST].map(|host| (LimitPart::Website.path(), host));
+        assert_eq!(used, websites);
     }
 
     pub(super) fn context(
@@ -7105,6 +7141,7 @@ mod tests {
                 EnvPattern::Exact(SHELL_ENV_OVERRIDDEN.0.into()),
             ],
             set: BTreeMap::from([(SHELL_ENV_OVERRIDDEN.0.into(), SHELL_ENV_CONFIGURED.into())]),
+            ..ShellEnvConfig::default()
         };
         let names = [
             SHELL_ENV_EXACT.0,
@@ -7559,6 +7596,7 @@ mod tests {
                     filter: &caudra_agent::tools::ToolFilter::All,
                     audience,
                     permissions: None,
+                    space: None,
                 },
                 false,
             );
@@ -9777,6 +9815,7 @@ mod tests {
         save_remembered_secret(&state, REMEMBERED_NAME, REMEMBERED_VALUE)
             .expect("remembered secret");
         let mut ctx = context(root, registry, cancel);
+        ctx.space = SpaceContext::enter(&state, None, GENERAL).expect("space");
         ctx.config.shell_env = ShellEnvConfig {
             set: BTreeMap::from([
                 (SECRET_NAME.into(), SECRET_CONFIGURED.into()),
@@ -10373,6 +10412,27 @@ mod tests {
         );
 
         assert!(result.is_ok(), "a write must still prepare: {result:?}");
+    }
+
+    #[test_case("source_code_context", "task"; "for a task")]
+    #[test_case("source_code_refs", "symbol"; "for a symbol")]
+    fn a_source_code_call_asks_for_the_folder_it_reads(tool: &str, subject: &str) {
+        let root = TempDir::new().expect("tempdir");
+        let project = root
+            .path()
+            .canonicalize()
+            .expect("real path")
+            .join("project");
+        std::fs::create_dir(&project).expect("project");
+        let padded = format!(" {}", root.path().display());
+
+        let error = preflight_error(&project, tool, json!({subject: "run", "path": padded}))
+            .expect_err("no folder of the project is named like that");
+
+        assert_eq!(
+            error.message,
+            format!("{MISSING_READ_TARGET}: {}", project.join(&padded).display())
+        );
     }
 
     #[test_case(PRESENT_NAME; "an existing file still prepares")]

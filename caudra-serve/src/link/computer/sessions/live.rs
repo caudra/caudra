@@ -5,9 +5,11 @@ use std::result::Result as StdResult;
 use std::sync::{Arc, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use caudra_agent::computer::limits::for_guest;
 use caudra_agent::computer::{
     Access, Answer, Approval, Ask, MAX_FAILURE_BYTES, MAX_PROMPT_BYTES, TurnEnd, TurnEvent,
 };
+use caudra_config::limits::{LimitPart, Refusal};
 use caudra_link::{LinkError, NodeId};
 use caudra_providers::computer::Failure;
 use caudra_storage::computer_history::{self, Binding, HistoryError, Retention};
@@ -37,6 +39,7 @@ const MAX_ASKS: usize = 32;
 const WATCH: Duration = Duration::from_secs(25);
 /// How long a watcher waits for more once something arrived, so a fast answer costs few requests.
 const GATHER: Duration = Duration::from_millis(50);
+pub(super) const OUTDATED: &str = "Caudra in this computer is too old to hold the limits of its space. Update Caudra in the computer, then try again.";
 
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
@@ -112,6 +115,15 @@ pub(crate) enum TurnStatus {
     Interrupted,
 }
 
+impl TurnStatus {
+    pub(super) fn failed(message: String) -> Self {
+        Self::Ended {
+            end: TurnEnd::Failed { message },
+            failure: None,
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 pub(crate) struct TurnView {
     pub turn: TurnKey,
@@ -149,6 +161,9 @@ pub(crate) enum SessionRefusal {
     Answered,
     #[error("This hub has no copy of that session.")]
     Unarchived,
+    /// The computer's space does not let the session run, or use the model.
+    #[error(transparent)]
+    Space(#[from] Refusal),
     #[error("Caudra could not read or save the session's history on this hub.")]
     History(#[from] HistoryError),
     #[error(transparent)]
@@ -390,7 +405,8 @@ pub(super) enum Choice {
         model: String,
         account: String,
     },
-    /// Someone inside the computer, who gets the first model the owner chose unless they name one.
+    /// Someone inside the computer, who gets the first model the owner chose that the computer's
+    /// space allows, unless they name one.
     Guest {
         model: Option<String>,
     },
@@ -562,6 +578,9 @@ impl LinkHub {
         asked: Asked,
     ) -> StdResult<Turn, SessionRefusal> {
         let binding = permit.check(now_ms())?;
+        let space = self.computer_space(binding.computer)?;
+        let held = space.current()?;
+        let limits = for_guest(&held)?;
         let view = self.pairing.registry.inspect_funding(
             binding.hub,
             binding.host,
@@ -569,28 +588,43 @@ impl LinkHub {
             binding.revision,
         )?;
         let access = view.access.ok_or(SessionRefusal::Unfunded)?;
-        let (model, account) = match asked.choice {
-            Choice::Owner { model, account } => (model, account),
+        let choices = match asked.choice {
+            Choice::Owner { model, account } => vec![(model, account)],
             Choice::Guest { .. } if access.initiation != Initiation::Guest => {
                 return Err(SessionRefusal::HubOnly);
             }
             Choice::Guest { model } => access
                 .models
                 .into_iter()
-                .find(|choice| model.as_ref().is_none_or(|model| *model == choice.model))
+                .filter(|choice| model.as_ref().is_none_or(|model| *model == choice.model))
                 .map(|choice| (choice.model, choice.account))
-                .ok_or(SessionRefusal::Unfunded)?,
+                .collect(),
         };
-        let payer = Payer {
-            guest: view.review.guest,
-            revision: view.review.revision,
-            model,
-            account,
-            parent: CallId::generate(),
-        };
-        let (route, _) = self
-            .computer_route(permit, &payer)
-            .map_err(|_| SessionRefusal::Unfunded)?;
+        let mut tried = choices.into_iter().map(|(model, account)| {
+            let payer = Payer {
+                guest: view.review.guest,
+                revision: view.review.revision,
+                model,
+                account,
+                parent: CallId::generate(),
+            };
+            let (route, _) = self
+                .computer_route(permit, &payer)
+                .map_err(|_| SessionRefusal::Unfunded)?;
+            route.check(&space)?;
+            Ok((payer, route))
+        });
+        let mut refused = SessionRefusal::Unfunded;
+        let usable = tried.find_map(|choice| match choice {
+            Ok(usable) => Some(usable),
+            Err(refusal) => {
+                if matches!(refused, SessionRefusal::Unfunded) {
+                    refused = refusal;
+                }
+                None
+            }
+        });
+        let (payer, route) = usable.ok_or(refused)?;
         let session = asked.key.session;
         let scope = scope(binding);
         let db = SessionDatabase::open_state(&self.store).map_err(HistoryError::from)?;
@@ -607,16 +641,20 @@ impl LinkHub {
             }
             None => (Open::Resume, Retention::GuestOnly),
         };
+        let mut servers = asked.servers;
+        servers.retain(|server| held.limits().allows(LimitPart::McpServer, server));
         let start = TurnStart {
             session,
             open,
             retention,
             access: asked.access,
-            servers: asked.servers,
+            servers,
+            limits,
             model: route.selected(),
         };
         Ok(Turn {
             payer: Arc::new(payer),
+            space,
             start,
             prompt: asked.prompt,
         })
@@ -670,6 +708,14 @@ impl LinkHub {
                 TurnStatus::Refused { reason }
             }
             Ok(Ended::FundingChanged) => TurnStatus::FundingChanged,
+            Ok(Ended::Limited(message)) => TurnStatus::failed(message),
+            Ok(Ended::Outdated) => {
+                if unsaved {
+                    self.change_archive(permit, session, computer_history::retract)
+                        .await;
+                }
+                TurnStatus::failed(OUTDATED.to_owned())
+            }
             Err(error) => {
                 tracing::debug!(%session, %error, "a computer turn was interrupted");
                 TurnStatus::Interrupted

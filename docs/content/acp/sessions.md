@@ -24,6 +24,26 @@ Caudra checks extra directories the editor requests, but grants access only to t
 | `-32001` (session in use) | Another process owns the session you tried to load or resume. Connect to its [linked owner](/docs/serve/nodes/), close it there, or [move it to the server](/docs/serve/composer/#take-over-a-session). |
 | `-32602` (invalid params) | `the directory <path> does not exist`. For local new, load, resume, or fork requests, specify an existing directory on this machine. |
 
+## Space of a session
+
+A new session works in the [space](/docs/spaces/) of the project its directory belongs to. To pick another space that may use the project, send its ID as `_meta.caudra.space` on `session/new`. A value that is no space ID returns `invalid_params`.
+
+If a directory only looks like a project of another space, the session does not start. The error has the code `-32602` and this `data`:
+
+| Field | Value |
+| --- | --- |
+| `kind` | `"confirmProject"` |
+| `folder`, `localId` | The root of the checkout or marked folder that holds the directory, and the ID this machine knows it by |
+| `project` | `{id, name}` of the project it looks like |
+| `space` | `{id, path}` of the space that project belongs to |
+
+Ask the user whether the directory is that project:
+
+- If it is, run `caudra project bind <project ID>` in the directory and send the request again. To open one session without settling this, send `session/new` again with the ID of that space. The next `session/new` without `space` gets the same error.
+- If it is another project, run `caudra project unbind` in the directory first.
+
+`session/load`, `session/resume` and `session/fork` return the same error for a saved session that belongs to no space yet. They take no `space`, so only `caudra project bind` or `caudra project unbind` helps.
+
 ## Start mode
 
 A new session opens in build mode unless the client asks for another mode. Where the feature list includes `session/new/mode`:
@@ -42,6 +62,7 @@ The `session/new` response lists the mode the session opened in. A session that 
 
 - Pinned sessions come first by ascending `pinOrder`, then other sessions newest first.
 - To list only archived sessions, send `_meta.caudra.archived: true`. The default excludes them. Non-boolean values return `invalid_params`.
+- To list only the sessions of a [space](/docs/spaces/) and of the spaces inside it, send its ID as `_meta.caudra.space`.
 
 Each entry includes a title, last-update time, and these `_meta.caudra` fields:
 
@@ -51,6 +72,7 @@ Each entry includes a title, last-update time, and these `_meta.caudra` fields:
 | `firstPrompt`, `lastPrompt` | First and last typed prompts, trimmed to 280 characters without images, file mentions, or reminders. `null` if absent. |
 | `pinOrder` | Pin position or `null` when unpinned |
 | `archivedAt` | RFC 3339 archive time or `null` |
+| `space` | ID of the session's [space](/docs/spaces/). Absent for `General`, and for every session until you use spaces. `null` if no space is decided yet. |
 
 For an open session on this connection, send `_caudra/session/rename` with `sessionId` and `title`, like `/rename` in the TUI. Blank titles and titles over 1 KiB return `invalid_params`.
 

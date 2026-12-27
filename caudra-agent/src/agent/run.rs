@@ -20,6 +20,7 @@ use caudra_providers::model_registry::{self, Binding};
 use caudra_providers::provider::{self, Provider};
 use caudra_providers::provider_accounts::{self, Reroute};
 use caudra_providers::provider_rename::renamed_provider;
+use caudra_providers::spending::held_back;
 use caudra_providers::{
     AutopilotMessageKind, Billing, CacheKey, ContentBlock, DOCUMENT_TOKENS_PER_PAGE,
     DocumentSource, HarnessNotice, HistoryItem, HistoryItemKind, Message, Model, ModelError,
@@ -52,6 +53,7 @@ use super::mention_preamble;
 use super::provider_projection;
 use super::refresh::{ActiveContext, ContextRefresh, StandingState, favorite_models};
 use super::relative_paths::PathBase;
+use super::space_notice;
 use super::speculative::SpeculativeRuns;
 use super::steering::{
     self, NO_PROGRESS_RULE, Observed, Recovery, RecoveryAction, SharedSteering, Steering,
@@ -73,8 +75,9 @@ use crate::code::names::{
 };
 use crate::code::{CodeSession, MODULE_DOCS, pstack};
 use crate::context::{
-    BuiltinToolsInput, ContextCapture, ContextInventory, ContextPublisher, ContextReadiness,
-    ContextSnapshot, MainPrefix, RequestPrefix, estimate_context_usage, estimate_unscaled_request,
+    BuiltinToolsInput, ContextCapture, ContextInventory, ContextMemoryInventory, ContextPublisher,
+    ContextReadiness, ContextSnapshot, MainPrefix, RequestPrefix, estimate_context_usage,
+    estimate_unscaled_request,
 };
 use crate::decisions::output_pointers::output_focus;
 use crate::decisions::questions as decision_questions;
@@ -85,11 +88,12 @@ use crate::decisions::{
     redacted_excerpt, todo_nudge as todo_nudge_decision,
 };
 use crate::embeddings::script::is_active_now;
+use crate::hold;
 use crate::hooks::handle::HookHandle;
 use crate::hooks::outbox::claim_message;
 use crate::mcp::McpSession;
 use crate::mcp::code::catalog::Helpers;
-use crate::memory::collections::SharedStore;
+use crate::memory::collections::{Collections, LOCAL};
 use crate::memory::relevance::{Judge, Recall, RecallFocus, RecallQuery, Recalled};
 use crate::memory::search::significant_words;
 use crate::memory::store::{MemoryStore, now_ms};
@@ -97,7 +101,7 @@ use crate::nudge::Nudge;
 use crate::peers::{PeerClaim, PeerSession};
 use crate::permissions::PermissionManager;
 use crate::prompt::{HOOKS_MARKER, HostContract};
-use crate::restart::is_resume_nudge;
+use crate::restart::{held_end, is_resume_nudge};
 use crate::secrets::SessionSecrets;
 use crate::session::persist::turn_usage;
 use crate::session::prompt_submit::{
@@ -124,6 +128,8 @@ use crate::{
     QueueConsumedItem, SessionMailbox, SubagentHistoryStore, TurnCompleteEvent,
 };
 use caudra_config::decisions::{DecisionThresholds, FeatureMode};
+use caudra_config::limits::LimitPart;
+use caudra_config::spaces::SpaceContext;
 use caudra_config::{ModelPolicy, ProfileToolPolicy, ToolOutputLines};
 use caudra_decision::{Answer, ChoiceAnswer, Question, QuestionSet, QuestionType};
 use caudra_hooks::request::HookError;
@@ -138,6 +144,8 @@ use caudra_storage::media::MediaStore;
 use caudra_storage::memory_journal::MemoryJournalError;
 use caudra_storage::memory_nudges::NudgeEvent;
 use caudra_storage::now_epoch;
+use caudra_storage::sessions::TitleSource;
+use caudra_storage::spaces::Access;
 use caudra_storage::tool_outputs::ToolOutputStore;
 use caudra_storage::usage_ledger::{LedgerPurpose, UsageLedger};
 
@@ -360,7 +368,7 @@ const OPAQUE_BLOB_CHARS_PER_TOKEN: usize = 5;
 /// Without this note a cancelled reply replays in history as a finished
 /// turn, and a model resuming its own cut-off text can wedge the session
 /// (seen with llama.cpp stuck on an unterminated tool call).
-const CANCELLED_TEXT_NOTE: &str = "[Response cut off by user cancel]";
+const CANCELLED_TEXT_NOTE: &str = "[Response cut off]";
 /// Only reached when a resume has no seam to land on, so it says what the
 /// assistant tail above it cannot: keep going.
 const RESUME_PROMPT: &str =
@@ -378,6 +386,14 @@ const TODOS_CLOSE: &str = "\n]}";
 const ESCAPED_OPEN_ANGLE: &str = "\\u003c";
 const ESCAPED_CLOSE_ANGLE: &str = "\\u003e";
 
+/// Reads the limits of the space again, which may have changed since an idle
+/// session last sent a request.
+pub fn reread_limits(model_policy: &ModelPolicy) {
+    if let Some(space) = model_policy.space() {
+        space.shown();
+    }
+}
+
 /// Resolves an explicit or global binding against the selected Chat model.
 /// With no binding, the caller's effective model is the automatic fallback.
 pub fn resolve_purpose_model(
@@ -387,7 +403,8 @@ pub fn resolve_purpose_model(
     chat_model: &Model,
     model_policy: &ModelPolicy,
 ) -> Result<Model, ModelError> {
-    let binding = model_registry::binding(purpose);
+    reread_limits(model_policy);
+    let binding = model_registry::usable_binding(purpose, model_policy);
     resolve_captured_purpose_model(
         purpose,
         binding_override,
@@ -458,6 +475,7 @@ pub fn resolve_compaction_model(
     timeouts: caudra_providers::Timeouts,
     model_policy: &ModelPolicy,
 ) -> Result<(Arc<dyn Provider>, Model), AgentError> {
+    reread_limits(model_policy);
     let mut compact_model =
         Model::resolve(ModelPurpose::Compact, model, model_policy).map_err(|error| {
             AgentError::Config {
@@ -523,6 +541,8 @@ pub struct AgentParams {
     pub tool_output_store: Option<Arc<ToolOutputStore>>,
     pub permissions: Arc<PermissionManager>,
     pub session_id: Option<SessionRef>,
+    /// The space the run works in, whose limits hold for everything it does.
+    pub space: SpaceContext,
     /// The session tree's secrets: the root session's vault, which subagents share.
     pub secrets: Option<SessionSecrets>,
     /// What the provider routes this conversation's prompt cache by. The
@@ -575,6 +595,7 @@ impl AgentParams {
             tool_output_store: ctx.tool_output_store.clone(),
             permissions: Arc::clone(&ctx.permissions),
             session_id: ctx.session_id.clone(),
+            space: ctx.space.clone(),
             secrets: ctx.secrets.clone(),
             cache_key: None,
             task_environment: ctx.task_environment.clone(),
@@ -664,12 +685,9 @@ pub struct AgentRunParams<'h> {
     /// configured when it was fixed. They are then sent as given, and a call
     /// to a tool that is no longer available fails at dispatch.
     pub tools_fixed: bool,
-    /// The project's notes, which the agent's turns may recall from. `None`
-    /// where nothing should be recalled, as for the learner.
-    pub memory_store: Option<Arc<MemoryStore>>,
-    /// The global collections recall pools with the project's notes: only
-    /// those the decision engine may read.
-    pub recall_collections: Vec<SharedStore>,
+    /// The memory the agent's turns may recall from. Empty where nothing
+    /// should be recalled, as for the learner.
+    pub collections: Collections,
 }
 
 pub struct Agent<'h> {
@@ -738,6 +756,7 @@ pub struct Agent<'h> {
     permissions: Arc<PermissionManager>,
     opts: RequestOptions,
     session_id: Option<SessionRef>,
+    space: SpaceContext,
     secrets: Option<SessionSecrets>,
     cache_key: Option<CacheKey>,
     task_environment: Vars,
@@ -794,8 +813,7 @@ pub struct Agent<'h> {
     autopilot_observed: Option<(u64, usize)>,
     /// The group work item this run last reminded autopilot's agent to report.
     work_reminded: Option<String>,
-    memory_store: Option<Arc<MemoryStore>>,
-    recall_collections: Vec<SharedStore>,
+    collections: Collections,
     /// Provider requests since the last recall, which spaces the recalls the
     /// agent starts on its own.
     requests_since_recall: usize,
@@ -914,8 +932,12 @@ impl<'h> Agent<'h> {
             reauth_attempts: 0,
             reroutes: 0,
             home_model: None,
-            opts: RequestOptions::default(),
+            opts: RequestOptions {
+                space: Some(params.space.clone()),
+                ..RequestOptions::default()
+            },
             session_id: params.session_id,
+            space: params.space,
             secrets: params.secrets,
             tool_output_store: params.tool_output_store,
             cache_key: params.cache_key,
@@ -962,8 +984,7 @@ impl<'h> Agent<'h> {
             autopilot: None,
             autopilot_observed: None,
             work_reminded: None,
-            memory_store: run.memory_store,
-            recall_collections: run.recall_collections,
+            collections: run.collections,
             requests_since_recall: 0,
             books_decision_spend: !verbatim,
             memory_correction: false,
@@ -1233,6 +1254,7 @@ impl<'h> Agent<'h> {
         caudra_providers::tokens::loaded().await;
         self.goal_blocks = 0;
         if let Some(name) = self.active_prompt_profile_name.as_deref() {
+            self.space.check_listed(LimitPart::Profile, name)?;
             self.prompt_profiles
                 .resolve(Some(name))
                 .map_err(|error| AgentError::Config {
@@ -1272,7 +1294,8 @@ impl<'h> Agent<'h> {
                 self.recent_calls = RecentCalls::with_threshold(steering.repeat_threshold());
             }
         }
-        if inputs.last().is_some_and(|input| input.resume) {
+        let resumes = inputs.last().is_some_and(|input| input.resume);
+        if resumes {
             let prompted = inputs.iter().any(|input| !input.preamble.is_empty());
             let reminded = inputs
                 .iter()
@@ -1373,8 +1396,8 @@ impl<'h> Agent<'h> {
             }
         }
 
-        if self.should_generate_title(&message) {
-            self.spawn_title(message).detach();
+        if let Some(opening) = self.opening_prompt(message, resumes) {
+            self.spawn_title(opening).detach();
         }
 
         // Every frontend enters here, so busy time is measured here; a turn
@@ -1383,7 +1406,13 @@ impl<'h> Agent<'h> {
         if let Some(peers) = &self.peers {
             peers.resume_commission();
         }
-        let mut result = self.run_retrying(peer_wake).await;
+        let space = self.space.clone();
+        let (trigger, token) = self.cancel.child();
+        let outer = mem::replace(&mut self.cancel, token);
+        let (result, pause) =
+            hold::until_paused(&space, trigger, self.run_retrying(peer_wake)).await;
+        self.cancel = outer;
+        let mut result = hold::settled(result, pause, self.cancel.is_cancelled());
         if let Some(peers) = &self.peers {
             peers.end_turn();
         }
@@ -1405,6 +1434,14 @@ impl<'h> Agent<'h> {
             .peers
             .as_ref()
             .is_some_and(PeerSession::take_interrupted);
+        // A turn that goes on by itself leaves the wakes on.
+        let held = held_end(
+            &result,
+            self.config.resume_interrupted,
+            self.cancel.is_cancelled(),
+            || held_back(&space, &self.model).is_some(),
+        )
+        .is_some();
         let reason = match result {
             Ok(reason) => reason,
             Err(AgentError::Cancelled) => {
@@ -1476,11 +1513,13 @@ impl<'h> Agent<'h> {
                     });
                 }
                 self.publish_prepared_context();
-                if let Some(background) = &self.background {
+                if !held && let Some(background) = &self.background {
                     background.suppress_wakes();
                 }
                 self.settle_peer_work(None).await;
-                self.suppress_peer_wakes();
+                if !held {
+                    self.suppress_peer_wakes();
+                }
                 self.close_peer_session();
                 return Err(e);
             }
@@ -1508,13 +1547,23 @@ impl<'h> Agent<'h> {
 
     /// Only the prompt that opens a session can name it: `rollback_len` is the
     /// history length before this run, so zero means nothing came before. A
-    /// resumed session already carries a title and never asks for another.
-    fn should_generate_title(&self, prompt: &str) -> bool {
-        self.config.generate_titles
-            && self.is_main_session()
-            && self.session_id.is_some()
-            && self.rollback_len == 0
-            && !prompt.trim().is_empty()
+    /// resumed session already carries a title and never asks for another,
+    /// unless the turn it resumes got no reply yet. What refused that turn
+    /// refused its title too, so the run that takes it up asks again.
+    fn opening_prompt(&self, prompt: String, resumes: bool) -> Option<String> {
+        if !self.config.generate_titles || !self.is_main_session() || self.session_id.is_none() {
+            return None;
+        }
+        let replied = |message: &Message| matches!(message.role, Role::Assistant);
+        let opening = if self.rollback_len == 0 {
+            prompt
+        } else if resumes && !self.history.as_slice().iter().any(replied) {
+            let mut items = self.history.active_items().iter();
+            items.find_map(TitleSource::first_user_text)?.to_owned()
+        } else {
+            return None;
+        };
+        (!opening.trim().is_empty()).then_some(opening)
     }
 
     /// Detached: nobody waits for a title, and a turn must not pay for one.
@@ -1534,6 +1583,7 @@ impl<'h> Agent<'h> {
         let model = Arc::clone(&self.model);
         let timeouts = self.timeouts;
         let model_policy = Arc::clone(&self.model_policy);
+        let space = self.space.clone();
         let cancel = CancelToken::none();
         let events = self.event_tx.downgrade();
         let ledger = self.tool_output_store.as_ref().map(|store| {
@@ -1543,9 +1593,16 @@ impl<'h> Agent<'h> {
             )
         });
         smol::spawn(async move {
-            let Ok((resolved, outcome)) =
-                title::for_prompt(&provider, &model, timeouts, &model_policy, &prompt, &cancel)
-                    .await
+            let Ok((resolved, outcome)) = title::for_prompt(
+                &provider,
+                &model,
+                timeouts,
+                &model_policy,
+                &space,
+                &prompt,
+                &cancel,
+            )
+            .await
             else {
                 return;
             };
@@ -1647,6 +1704,7 @@ impl<'h> Agent<'h> {
             )
             .map(Arc::new),
             purpose: self.opts.purpose,
+            space: Some(self.space.clone()),
             output: self.opts.output.clone(),
         };
 
@@ -1795,7 +1853,8 @@ impl<'h> Agent<'h> {
         if commits.is_empty() {
             return Vec::new();
         }
-        commit_preamble::build(commits, &self.permissions.project_cwd(), budget)
+        let root = self.permissions.project_cwd();
+        commit_preamble::build(commits, &root, &self.space, budget)
     }
 
     /// The mailbox drains here because a notice waiting in it is an arrival by
@@ -2069,6 +2128,7 @@ impl<'h> Agent<'h> {
                 self.inject_peer_messages();
             }
             self.inject_hook_guidance().await;
+            self.restate_space();
             if initial {
                 self.inject_advisory();
                 initial = false;
@@ -2164,6 +2224,7 @@ impl<'h> Agent<'h> {
         let mcp = self.catalog_mcp();
         StandingState {
             environment: self.environment.as_deref(),
+            space: &self.space.shown(),
             instructions: self.instructions.as_deref(),
             memory: self.memory.as_deref(),
             configuration: self.configuration.as_deref(),
@@ -2202,6 +2263,15 @@ impl<'h> Agent<'h> {
     /// which [`Self::push_user_inputs`] never sees.
     fn restate_autopilot(&mut self) {
         if let Some(notice) = self.autopilot_notice() {
+            self.push_injected(notice);
+        }
+    }
+
+    /// Restates the `# Space` block ahead of every request, because the user can
+    /// change the limits while a run goes on.
+    fn restate_space(&mut self) {
+        let space = self.space.shown();
+        if let Some(notice) = space_notice::notice(self.history.as_slice(), &space) {
             self.push_injected(notice);
         }
     }
@@ -2288,6 +2358,7 @@ impl<'h> Agent<'h> {
                 model: Arc::clone(&self.model),
                 timeouts: self.timeouts,
                 model_policy: Arc::clone(&self.model_policy),
+                space: self.space.clone(),
             },
         ));
         self.autopilot_observed = Some(observed);
@@ -2827,24 +2898,28 @@ impl<'h> Agent<'h> {
             &options.thinking,
             &self.model_policy,
             self.timeouts,
+            self.space.shown().limits(),
         );
         let cwd = self.permissions.project_cwd();
-        let inventory = ContextInventory::collect(
-            &cwd,
-            &self.registry,
-            &self.prompt_profiles,
-            &task_profiles,
-            self.active_prompt_profile_name.as_deref(),
-            Some(&BuiltinToolsInput {
-                registry: &self.registry,
-                filter: &self.tool_filter,
-                config: &self.config,
-                model: &self.model,
-                session_plan: self.mode.has_session_plan(self.plan.as_ref()),
-                audience: self.audience,
-            }),
-            self.mcp.as_ref(),
-        );
+        let inventory = ContextInventory {
+            memory: ContextMemoryInventory::at(&cwd, &self.space),
+            ..ContextInventory::configured(
+                &self.prompt_profiles,
+                &task_profiles,
+                self.active_prompt_profile_name.as_deref(),
+                &BuiltinToolsInput {
+                    registry: &self.registry,
+                    filter: &self.tool_filter,
+                    config: &self.config,
+                    model: &self.model,
+                    session_plan: self.mode.has_session_plan(self.plan.as_ref()),
+                    audience: self.audience,
+                    space: &self.space,
+                    cwd: &cwd,
+                },
+                self.mcp.as_ref(),
+            )
+        };
         publisher.publish(ContextSnapshot::capture(ContextCapture {
             readiness,
             mode: &self.mode,
@@ -3673,7 +3748,7 @@ impl<'h> Agent<'h> {
         let started_at_ms = self.goal.now_ms();
         self.event_tx
             .send(AgentEvent::GoalEvaluating { evaluation })?;
-        let binding = caudra_providers::model_registry::binding(ModelPurpose::Goal);
+        let binding = model_registry::usable_binding(ModelPurpose::Goal, &self.model_policy);
         let binding_label = binding
             .as_ref()
             .map_or_else(|| UNBOUND_EVALUATOR.to_string(), Binding::to_string);
@@ -3737,6 +3812,7 @@ impl<'h> Agent<'h> {
         let mut result = Evaluator {
             provider: &*evaluator.provider,
             model: &evaluator.model,
+            space: &self.space,
             history: self.history.as_slice(),
             condition: &goal.condition,
             evaluation,
@@ -3779,6 +3855,7 @@ impl<'h> Agent<'h> {
                 Evaluator {
                     provider: &*evaluator.provider,
                     model: &evaluator.model,
+                    space: &self.space,
                     history: self.history.as_slice(),
                     condition: &goal.condition,
                     evaluation,
@@ -3969,7 +4046,7 @@ impl<'h> Agent<'h> {
         if !self.tool_filter.matches(MEMORY_TOOL_NAME) {
             return None;
         }
-        let store = Arc::clone(self.memory_store.as_ref()?);
+        self.collections.stores().next()?;
         let decisions = self
             .permissions
             .decisions()
@@ -4001,8 +4078,7 @@ impl<'h> Agent<'h> {
         Some(
             Recall::new(
                 judge,
-                store,
-                self.recall_collections.clone(),
+                self.collections.clone(),
                 self.history.as_slice(),
                 query,
                 rows.caused(trigger.cause()),
@@ -4012,7 +4088,8 @@ impl<'h> Agent<'h> {
     }
 
     /// The project's memory and this session, when this agent may be nudged
-    /// to save notes: the main session building, with the `memory` tool.
+    /// to save notes: the main session building, with the `memory` tool, in
+    /// a space that may change that memory.
     fn memory_nudge_target(&self) -> Option<(Arc<MemoryStore>, String)> {
         if !self.config.memory_nudges
             || !self.is_main_session()
@@ -4021,8 +4098,14 @@ impl<'h> Agent<'h> {
         {
             return None;
         }
-        let store = Arc::clone(self.memory_store.as_ref()?);
-        Some((store, self.session_id.as_ref()?.as_str().to_owned()))
+        let (store, access) = self.collections.named(LOCAL)?;
+        if access == Access::Read {
+            return None;
+        }
+        Some((
+            Arc::clone(store),
+            self.session_id.as_ref()?.as_str().to_owned(),
+        ))
     }
 
     /// At a new user message: records the session in the project's nudge
@@ -4435,7 +4518,8 @@ impl<'h> Agent<'h> {
             module_shortlist(task, docs, &used)
         } else {
             let loaded = loaded_skills(self.history.transcript());
-            let inventory = skill::inventory(&self.registry)
+            let cwd = self.permissions.project_cwd();
+            let inventory = skill::allowed(&self.registry, &self.space, &cwd)
                 .into_iter()
                 .flat_map(suggestion_candidates)
                 .collect();
@@ -5154,6 +5238,7 @@ impl<'h> Agent<'h> {
             mode: self.mode.clone(),
             plan: self.plan.clone(),
             session_id: self.session_id.clone(),
+            space: self.space.clone(),
             secrets: self.secrets.clone(),
             task_environment: self.task_environment.clone(),
             context_publisher: self.context_publisher.clone(),
@@ -5386,6 +5471,7 @@ impl<'h> Agent<'h> {
             self.history,
             &self.event_tx,
             &self.config,
+            &self.space,
             extractor.as_ref(),
             retention,
             cache,
@@ -5431,8 +5517,7 @@ impl<'h> Agent<'h> {
             self.tool_filter = refreshed.tool_filter;
             self.loaded_instructions = refreshed.loaded_instructions;
             self.task_environment = refreshed.task_environment;
-            self.memory_store = refreshed.memory_store;
-            self.recall_collections = refreshed.recall_collections;
+            self.collections = refreshed.collections;
         }
         let reminders =
             self.standing_reminders_with(compacted.history.as_slice(), listed, embeddings);
@@ -6877,6 +6962,7 @@ mod tests {
 
     use caudra_config::client::{TransportError, TransportErrorKind};
     use caudra_config::decisions::{DecisionFeatures, DecisionsConfig};
+    use caudra_config::limits::Refusal;
     use caudra_config::steering::SteeringConfig;
     use caudra_config::{
         CompactionBuffer, DEFAULT_WORK_NUDGE_COMPACTIONS, DefaultEffect, PermissionsConfig,
@@ -6897,6 +6983,7 @@ mod tests {
     use caudra_storage::endpoint_usage::UsageClass;
     use caudra_storage::goal_log::GoalLogWrite;
     use caudra_storage::sessions::SessionLease;
+    use caudra_storage::spaces::limits::{ItemSet, Limits};
     use caudra_storage::tool_ledger::ToolOutcome;
     use serde_json::Value;
     use smol::Timer;
@@ -6907,6 +6994,7 @@ mod tests {
     use crate::agent::RefreshedContext;
     use crate::agent::SettingsChange;
     use crate::agent::goal_progress::MAX_STALLED_TURNS;
+    use crate::agent::history::RUN_FAILED_PREFIX;
     use crate::agent::mention_preamble::test_support::{pdf_bytes, register_text_read};
     use crate::background_reminder::{RuntimeHealth, RuntimeSnapshot, render};
     use crate::cancel::CancelTrigger;
@@ -6915,6 +7003,7 @@ mod tests {
     use crate::code::typst::skill::typst_skill;
     use crate::context::{ContextKey, ContextStore};
     use crate::decisions::{DecisionNote, DecisionState};
+    use crate::hold::tests::{change, limit, pause};
     use crate::mcp::tool_names;
     use crate::media::load_stored_media;
     use crate::memory::relevance::RECALL_OPEN;
@@ -6922,8 +7011,10 @@ mod tests {
         NoteEngine, RELEVANT, assert_effects, note_decisions, note_store,
     };
     use crate::permissions::{PermissionManager, PermissionMode};
+    use crate::prompt::profile::BUILTIN_PROFILE_NAME;
     use crate::restart::{StopCause, nudge};
     use crate::session_fork::before_prompt;
+    use crate::spaces::tests::Fixture;
     use crate::tools::native::batch::BatchTool;
     use crate::tools::native::skill::BuiltinSkill;
     use crate::tools::native::tests::tempdir;
@@ -6931,14 +7022,17 @@ mod tests {
     use crate::tools::registry::ToolSource;
     use crate::tools::test_support::{NamedMock, SERVING_ACCOUNT, api_key_account};
     use crate::tools::{
-        CODE_TOOL_NAME, SHELL_TOOL_NAME, TASK_TOOL_NAME, TODOWRITE_TOOL_NAME, ToolEffect,
-        audited_local_tool, local_tool,
+        CODE_TOOL_NAME, LocalToolResult, SHELL_TOOL_NAME, TASK_TOOL_NAME, TODOWRITE_TOOL_NAME,
+        ToolEffect, audited_local_tool, local_tool,
     };
     use crate::types::{TodoPriority, TodoStatus};
     use crate::{Envelope, QueueItemId, StoredSession};
     use caudra_providers::provider_accounts::RefusedProviderAccount;
     use caudra_storage::id::SessionId;
+    use caudra_storage::project_registry::DecidedBy;
+    use caudra_storage::spaces::{GENERAL, ItemKind};
 
+    const REFUSED_PROMPT: &str = "a prompt a limit refused";
     const DEFAULT_MODEL_SPEC: &str = "anthropic/claude-sonnet-4-5";
     const DEFAULT_MODEL_PRICING: ModelPricing = ModelPricing {
         input: 3.0,
@@ -7720,7 +7814,8 @@ mod tests {
         provider: MockProvider,
     ) -> (Agent<'h>, flume::Receiver<Envelope>) {
         let (mut agent, events) = make_agent(provider, history);
-        agent.memory_store = Some(note_store(state, &[(RECALL_NOTE, RECALL_CONTENT)]));
+        let store = note_store(state, &[(RECALL_NOTE, RECALL_CONTENT)]);
+        agent.collections = Collections::local_only(store);
         agent.permissions.set_decisions(Some(note_decisions(
             state,
             |features| features.memory_recall = mode,
@@ -7748,7 +7843,7 @@ mod tests {
     #[test_case(|agent| agent.root_tool_use_id = Some(RECALL_ROOT.into()), true ; "subagent_run")]
     #[test_case(|agent| agent.audience = ToolAudience::GENERAL_SUB, true ; "not_the_main_audience")]
     #[test_case(|agent| agent.tool_filter = ToolFilter::All.excluding(&[MEMORY_TOOL_NAME]), false ; "memory_tool_filtered_out")]
-    #[test_case(|agent| agent.memory_store = None, false ; "no_memory")]
+    #[test_case(|agent| agent.collections = Collections::default(), false ; "no_memory")]
     #[test_case(|agent| agent.permissions.set_decisions(None), false ; "no_engine")]
     fn memory_recall_reaches_any_agent_that_can_read_memory(
         adjust: fn(&mut Agent<'_>),
@@ -7913,7 +8008,7 @@ mod tests {
     ) -> (Agent<'h>, flume::Receiver<Envelope>) {
         let (mut agent, events) = make_agent(provider, history);
         agent.config.generate_titles = false;
-        agent.memory_store = Some(note_store(state, &[]));
+        agent.collections = Collections::local_only(note_store(state, &[]));
         agent.session_id = Some(SessionRef::generate());
         agent.tools = json!(
             [FILE_READ_TOOL_NAME, FILE_EDIT_TOOL_NAME]
@@ -7982,6 +8077,22 @@ mod tests {
         });
     }
 
+    #[test_case(Access::Use, true ; "notes_it_may_change")]
+    #[test_case(Access::Read, false ; "notes_it_may_only_read")]
+    fn only_a_space_that_may_change_the_notes_is_nudged(access: Access, nudged: bool) {
+        let fixture = Fixture::new(DecidedBy::Operator);
+        let project = fixture.project.to_string();
+        fixture.share(ItemKind::Project, &project, Some(access));
+        let mut history = History::new(Vec::new());
+        let provider = MockProvider::new(Vec::new());
+        let (mut agent, _events) = nudged_agent(&mut history, fixture.state.path(), provider);
+        let local = MemoryStore::for_cwd(&fixture.state, &fixture.cwd).ok();
+        let space = fixture.context(fixture.other);
+        agent.collections = Collections::open(&fixture.state, &fixture.cwd, local, &space);
+
+        assert_eq!(agent.memory_nudge_target().is_some(), nudged);
+    }
+
     #[test]
     fn a_project_that_keeps_notes_unprompted_is_never_nudged() {
         smol::block_on(async {
@@ -7990,7 +8101,7 @@ mod tests {
             let captured = Arc::clone(&provider.captured_messages);
             let mut history = History::new(Vec::new());
             let (mut agent, _events) = nudged_agent(&mut history, state.path(), provider);
-            let store = agent.memory_store.clone().unwrap();
+            let store = Arc::clone(agent.collections.local().unwrap());
             for session in ["earlier", "later"] {
                 for event in [NudgeEvent::Session, NudgeEvent::Unprompted] {
                     store
@@ -9670,8 +9781,7 @@ mod tests {
                     tool_filter: active.tool_filter.clone(),
                     loaded_instructions: LoadedInstructions::new(),
                     task_environment: crate::template::env_vars(),
-                    memory_store: None,
-                    recall_collections: Vec::new(),
+                    collections: Collections::default(),
                 })
             })
         }
@@ -10374,6 +10484,44 @@ mod tests {
         });
     }
 
+    #[test_case(ModelPurpose::Plan ; "plan")]
+    #[test_case(ModelPurpose::Compact ; "compact")]
+    fn a_job_follows_a_limit_set_while_the_session_was_idle(purpose: ModelPurpose) {
+        let directory = tempdir();
+        let state = StateDir::from_path(directory.path().to_path_buf());
+        let space = SpaceContext::enter(&state, None, GENERAL).unwrap();
+        let policy = ModelPolicy::default().within(&space);
+        let provider: Arc<dyn Provider> = Arc::new(MockProvider::new(Vec::new()));
+        let model = default_model();
+        let route = || ModelRoute {
+            provider: &provider,
+            model: &model,
+        };
+        let bound = Binding::Exact(PLAN_MODEL_SPEC.into());
+        model_registry::set_binding_and_persist(purpose, bound, &state).unwrap();
+        limit(
+            &state,
+            GENERAL,
+            json!({"models": {"chat": {"except": [PLAN_MODEL_SPEC]}}}),
+        );
+
+        let timeouts = Timeouts::default();
+        let resolved = match purpose {
+            ModelPurpose::Compact => resolve_compaction_model(&provider, &model, timeouts, &policy),
+            _ => smol::block_on(resolve_model_for_purpose(
+                route(),
+                route(),
+                purpose,
+                None,
+                timeouts,
+                &policy,
+            )),
+        };
+        model_registry::clear_binding_and_persist(purpose, &state).unwrap();
+
+        assert_eq!(resolved.unwrap().1.spec(), model.spec());
+    }
+
     fn text_response(stop_reason: StopReason) -> StreamResponse {
         StreamResponse {
             message: Message {
@@ -10572,6 +10720,7 @@ mod tests {
             tool_ceiling: ToolFilter::All,
             profile_tool_policy: Arc::default(),
             model_policy: Arc::new(ModelPolicy::default()),
+            space: SpaceContext::detached(),
             background: None,
             jobs: None,
             task_id: None,
@@ -10590,8 +10739,7 @@ mod tests {
                 event_tx: EventSender::new(raw_tx, 0),
                 tools: serde_json::json!([]),
                 tools_fixed: false,
-                memory_store: None,
-                recall_collections: Vec::new(),
+                collections: Collections::default(),
             },
         );
         // The pause is real time, and a stall case would otherwise wait it out
@@ -10662,8 +10810,7 @@ mod tests {
                     event_tx: EventSender::new(raw_tx, 0),
                     tools: declared_tools(),
                     tools_fixed: true,
-                    memory_store: None,
-                    recall_collections: Vec::new(),
+                    collections: Collections::default(),
                 },
             );
             assert_eq!(
@@ -12526,6 +12673,29 @@ mod tests {
         });
     }
 
+    #[test]
+    fn an_agent_on_a_blocked_prompt_profile_asks_no_model() {
+        smol::block_on(async {
+            let limits = Limits {
+                profiles: Some(ItemSet::Except([BUILTIN_PROFILE_NAME.to_owned()].into())),
+                ..Limits::default()
+            };
+            let mut history = History::new(Vec::new());
+            let (mut agent, _events) =
+                make_agent_configured(MockProvider::new(vec![]), &mut history, |params| {
+                    params.space = params.space.with_limits("scout", limits).unwrap();
+                });
+
+            let refused = agent.run(default_input()).await.unwrap_err().to_string();
+
+            assert!(
+                refused.contains("blocks the prompt profile builtin"),
+                "{refused}"
+            );
+            assert!(agent.space.refusal_in(&refused).is_some());
+        });
+    }
+
     /// Two turns, so a list the first one stated has to stay unrepeated in
     /// the second, and a closed gate has two chances to leak one.
     #[test_case(true, true => 1 ; "announced_once_while_tasks_choose_models")]
@@ -14357,10 +14527,7 @@ mod tests {
     #[test_case(|a| a.config.generate_titles = false, false ; "disabled_in_config")]
     #[test_case(|a| a.root_tool_use_id = Some("call-1".into()), false ; "subagent_run")]
     #[test_case(|a| a.audience = ToolAudience::GENERAL_SUB, false ; "not_the_main_audience")]
-    fn should_generate_title_only_for_a_session_opening_prompt(
-        adjust: fn(&mut Agent<'_>),
-        expected: bool,
-    ) {
+    fn only_the_prompt_that_opens_a_session_names_it(adjust: fn(&mut Agent<'_>), names: bool) {
         const PROMPT: &str = "add refresh token support";
         let mut history = History::default();
         let (mut agent, _event_rx) = make_agent(MockProvider::new(vec![]), &mut history);
@@ -14369,7 +14536,26 @@ mod tests {
         ));
         adjust(&mut agent);
 
-        assert_eq!(agent.should_generate_title(PROMPT), expected);
+        let opening = agent.opening_prompt(PROMPT.into(), false);
+        assert_eq!(opening.as_deref(), names.then_some(PROMPT));
+    }
+
+    #[test_case(true, false => Some(REFUSED_PROMPT.to_owned()); "without_a_reply")]
+    #[test_case(true, true => None; "with_a_reply")]
+    #[test_case(false, false => None; "not_resumed")]
+    fn a_turn_that_got_no_reply_names_the_session_when_it_goes_on(
+        resumes: bool,
+        replied: bool,
+    ) -> Option<String> {
+        let mut prior = vec![Message::user(REFUSED_PROMPT.into())];
+        if replied {
+            prior.push(text_response(StopReason::EndTurn).message);
+        }
+        let mut history = History::new(prior);
+        let (mut agent, _event_rx) = make_agent(MockProvider::new(vec![]), &mut history);
+        agent.session_id = Some(SessionRef::from_id(SessionId::generate()));
+        agent.rollback_len = agent.history.len();
+        agent.opening_prompt("what the run after it was sent".into(), resumes)
     }
 
     /// Yields once before answering. A provider that answers on its first poll
@@ -14550,7 +14736,7 @@ mod tests {
             caudra_storage::id::SessionId::generate(),
         ));
 
-        assert!(!agent.should_generate_title("   \n\t"));
+        assert_eq!(agent.opening_prompt("   \n\t".into(), false), None);
     }
 
     #[test_case(true,  Some(170_000), true  ; "enabled_and_over_threshold")]
@@ -14944,6 +15130,213 @@ mod tests {
             )));
             tasks.shutdown().await.unwrap();
         });
+    }
+
+    #[track_caller]
+    fn assert_paused(ended: Result<DoneReason, AgentError>) {
+        assert!(
+            matches!(
+                &ended,
+                Err(AgentError::Refused(refusal)) if matches!(**refusal, Refusal::Paused { .. })
+            ),
+            "{ended:?}"
+        );
+    }
+
+    #[test]
+    fn a_pause_during_a_reply_ends_the_run_as_refused() {
+        const PARTIAL: &str = "partial answer";
+        smol::block_on(async {
+            let fixture = Fixture::new(DecidedBy::Operator);
+            let provider = StubStreamProvider {
+                delta: Some(PARTIAL),
+                ..Default::default()
+            };
+            let mut history = History::new(Vec::new());
+            let (mut agent, events) = make_agent_configured(provider, &mut history, |params| {
+                params.space = fixture.context(fixture.home);
+            });
+
+            let (ended, ()) = future::zip(agent.run(default_input()), async {
+                while !matches!(
+                    events.recv_async().await.unwrap().event,
+                    AgentEvent::TextDelta { .. }
+                ) {}
+                pause(&fixture.state, fixture.home, true);
+            })
+            .await;
+            drop(agent);
+
+            assert_paused(ended);
+            let texts: Vec<_> = history
+                .as_slice()
+                .iter()
+                .filter_map(Message::first_text_content)
+                .collect();
+            assert!(
+                matches!(
+                    texts[..],
+                    [.., partial, marker]
+                        if partial.starts_with(PARTIAL) && marker.starts_with(RUN_FAILED_PREFIX)
+                ),
+                "{texts:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn a_pause_ends_the_stall_of_its_run() {
+        smol::block_on(async {
+            let fixture = Fixture::new(DecidedBy::Operator);
+            let mut history = History::new(Vec::new());
+            let (mut agent, events) =
+                make_agent_configured(spent_then_answered(), &mut history, |params| {
+                    params.space = fixture.context(fixture.home);
+                });
+
+            let (ended, ()) = future::zip(agent.run(default_input()), async {
+                while !matches!(
+                    events.recv_async().await.unwrap().event,
+                    AgentEvent::ProviderStall(Some(_))
+                ) {}
+                pause(&fixture.state, fixture.home, true);
+            })
+            .await;
+
+            assert_paused(ended);
+            let stalls: Vec<_> = drain_events(&events)
+                .into_iter()
+                .filter_map(|envelope| match envelope.event {
+                    AgentEvent::ProviderStall(stall) => Some(stall),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(stalls, [None]);
+        });
+    }
+
+    #[test]
+    fn a_prompt_with_a_profile_stays_in_the_history_of_a_paused_space() {
+        smol::block_on(async {
+            let fixture = Fixture::new(DecidedBy::Operator);
+            pause(&fixture.state, fixture.home, true);
+            let mut history = History::new(Vec::new());
+            let (mut agent, _events) =
+                make_agent_configured(StubStreamProvider::default(), &mut history, |params| {
+                    params.space = fixture.context(fixture.home);
+                });
+
+            let ended = agent.run(default_input()).await;
+            drop(agent);
+
+            assert_paused(ended);
+            let prompt = default_input().message;
+            assert!(
+                history
+                    .as_slice()
+                    .iter()
+                    .any(|message| message.first_text_content() == Some(&prompt))
+            );
+        });
+    }
+
+    /// Ends the turn of `space` whose one tool call is `shell`, and gives its
+    /// history.
+    async fn run_with_shell(
+        space: SpaceContext,
+        cancel: CancelToken,
+        shell: impl Fn(Value, ToolContext) -> LocalToolResult + Send + Sync + 'static,
+    ) -> (Result<DoneReason, AgentError>, History) {
+        let provider = MockProvider::new(vec![
+            tool_use_response(SHELL_TOOL_NAME, json!({})),
+            text_response(StopReason::EndTurn),
+        ]);
+        let mut history = History::new(Vec::new());
+        let (agent, _events) =
+            make_agent_configured(provider, &mut history, |params| params.space = space);
+        let shell = HashMap::from([(SHELL_TOOL_NAME.to_owned(), local_tool(shell))]);
+        let ended = agent
+            .with_cancel(cancel)
+            .with_local_tools(Arc::new(shell))
+            .run(default_input())
+            .await;
+        (ended, history)
+    }
+
+    #[test]
+    fn a_limit_set_during_a_turn_is_told_before_its_next_request() {
+        const ONLY_SITE: &str = "docs.rs";
+        let fixture = Fixture::new(DecidedBy::Operator);
+        let (state, home) = (fixture.state.clone(), fixture.home);
+        let run = run_with_shell(fixture.context(home), CancelToken::none(), move |_, _| {
+            limit(&state, home, json!({"websites": {"only": [ONLY_SITE]}}));
+            Box::pin(async { Ok(TEST_TOOL_RESULT.into()) })
+        });
+
+        let (ended, history) = smol::block_on(run);
+
+        assert_eq!(ended.unwrap(), DoneReason::EndTurn);
+        let before_reply = &history.as_slice()[history.len() - 2];
+        assert!(
+            before_reply
+                .user_text()
+                .is_some_and(|text| text.contains(ONLY_SITE)),
+            "{before_reply:?}"
+        );
+    }
+
+    #[test]
+    fn a_pause_stops_a_shell_of_the_turn() {
+        let fixture = Fixture::new(DecidedBy::Operator);
+        let (state, home) = (fixture.state.clone(), fixture.home);
+        let run = run_with_shell(fixture.context(home), CancelToken::none(), move |_, ctx| {
+            let state = state.clone();
+            Box::pin(async move {
+                pause(&state, home, true);
+                ctx.cancel.cancelled().await;
+                Err(TEST_TOOL_ERROR.into())
+            })
+        });
+
+        assert_paused(smol::block_on(run).0);
+    }
+
+    #[test]
+    fn a_pause_of_an_inner_space_leaves_an_outer_run_alone() {
+        let fixture = Fixture::new(DecidedBy::Operator);
+        let (state, outer, inner) = (fixture.state.clone(), fixture.home, fixture.other);
+        change(&state, inner, |space| space.parent = Some(outer));
+        let inner_context = fixture.context(inner);
+        let run = run_with_shell(fixture.context(outer), CancelToken::none(), move |_, _| {
+            let (state, inner_context) = (state.clone(), inner_context.clone());
+            Box::pin(async move {
+                pause(&state, inner, true);
+                hold::paused(&inner_context).await;
+                Ok(TEST_TOOL_RESULT.into())
+            })
+        });
+
+        assert_eq!(smol::block_on(run).0.unwrap(), DoneReason::EndTurn);
+    }
+
+    #[test]
+    fn a_person_who_stops_a_pausing_run_ends_it_as_cancelled() {
+        let fixture = Fixture::new(DecidedBy::Operator);
+        let (state, home) = (fixture.state.clone(), fixture.home);
+        let (stop, cancel) = CancelToken::new();
+        let stop = Mutex::new(Some(stop));
+        let run = run_with_shell(fixture.context(home), cancel, move |_, ctx| {
+            let state = state.clone();
+            let stop = stop.lock().unwrap().take().unwrap();
+            Box::pin(async move {
+                pause(&state, home, true);
+                ctx.cancel.cancelled().await;
+                stop.cancel();
+                Err(TEST_TOOL_ERROR.into())
+            })
+        });
+
+        assert_eq!(smol::block_on(run).0.unwrap(), DoneReason::Cancelled);
     }
 
     #[test]

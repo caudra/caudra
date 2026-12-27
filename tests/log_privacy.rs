@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+use caudra_agent::memory::collections::Collections;
 use caudra_agent::permissions::PermissionManager;
 use caudra_agent::prompt::ResolvedSlots;
 use caudra_agent::prompt::profile::{BUILTIN_PROFILE_NAME, PromptProfileCatalog};
@@ -32,6 +33,7 @@ use caudra_agent::{
     SubagentHistoryStore, ToolOutputLines,
 };
 use caudra_config::config_file::CONFIG_FILE;
+use caudra_config::spaces::SpaceContext;
 use caudra_config::{DefaultEffect, ModelPolicy, TelemetryConfig};
 use caudra_otel::emit::{self, ToolResult};
 use caudra_providers::model::Model;
@@ -327,6 +329,7 @@ fn agent_params(
         tool_ceiling: ToolFilter::All,
         profile_tool_policy: Arc::default(),
         model_policy: Arc::new(ModelPolicy::default()),
+        space: SpaceContext::detached(),
         background: None,
         jobs: None,
         task_id: None,
@@ -432,8 +435,7 @@ fn a_secret_reaches_the_shell_and_nothing_else() {
             event_tx: EventSender::new(raw_tx, 0),
             tools: json!([]),
             tools_fixed: false,
-            memory_store: None,
-            recall_collections: Vec::new(),
+            collections: Collections::default(),
         },
     )
     .with_answers(Arc::clone(&answers));

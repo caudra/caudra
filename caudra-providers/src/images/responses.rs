@@ -10,8 +10,10 @@
 //! agent conversations and only ever emits `{"type": "function"}` tools. This
 //! request carries no history and forces a hosted tool, so it owns its body.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use caudra_config::limits::EffectiveLimits;
 use caudra_config::user_agent;
 use futures_lite::io::{AsyncBufRead, AsyncBufReadExt, BufReader};
 use http::Request;
@@ -23,10 +25,11 @@ use super::openai::GPT_IMAGE_MULTIPLE;
 use super::{GeneratedImage, ImageEndpoint, ImageRequest, ImageUsage};
 use crate::AgentError;
 use crate::manifest::ManifestRegistry;
-use crate::model::ModelPurpose;
-use crate::provider_accounts::oauth_provider_account;
+use crate::model::{Model, ModelPurpose, TokenUsage};
+use crate::provider_accounts::{no_account, oauth_provider_account};
 use crate::providers::oauth::{ProviderAccountStore, RefreshReason};
 use crate::providers::openai::auth::{PROVIDER, build_coding_plan_resolved, refresh_tokens};
+use crate::providers::openai::responses::parse_usage;
 use crate::providers::{
     SseErrorDetail, SseErrorPayload, Timeouts, http_client, next_sse_line, proxy_route,
 };
@@ -56,20 +59,21 @@ const IGNORES_SEED: &str = "the ChatGPT backend ignores seed";
 /// alone refreshes it. Blocking.
 pub(super) fn subscription_auth(
     provider: &str,
+    limits: &EffectiveLimits,
 ) -> Result<(Vec<(String, String)>, String), AgentError> {
     if provider != PROVIDER {
         return Err(AgentError::Config {
             message: NOT_SUBSCRIPTION.into(),
         });
     }
-    let provider_account = oauth_provider_account(PROVIDER).ok_or_else(|| AgentError::Config {
+    let missing = || AgentError::Config {
         message: NOT_AUTHENTICATED.into(),
-    })?;
+    };
+    let provider_account = oauth_provider_account(PROVIDER, Some(limits))
+        .ok_or_else(|| no_account(limits, oauth_provider_account(PROVIDER, None), missing()))?;
     let name = provider_account.id.name.to_string();
     let tokens = ProviderAccountStore::for_provider_account(&provider_account)?
-        .ok_or_else(|| AgentError::Config {
-            message: NOT_AUTHENTICATED.into(),
-        })?
+        .ok_or_else(missing)?
         .refresh(RefreshReason::Proactive, refresh_tokens)?;
     Ok((build_coding_plan_resolved(&tokens).headers, name))
 }
@@ -82,9 +86,15 @@ fn mainline_model() -> Result<&'static str, AgentError> {
         })
 }
 
+/// The list price of `usage` on the chat model that runs the requests.
+pub fn chat_cost(usage: &TokenUsage) -> Option<f64> {
+    Model::curated_default(PROVIDER, MAINLINE_PURPOSE)?.billed_cost(usage, false)
+}
+
 pub(super) async fn generate(
     endpoint: &ImageEndpoint,
     request: &ImageRequest<'_>,
+    accepted: &AtomicBool,
 ) -> Result<GeneratedImage, AgentError> {
     let timeouts = Timeouts::default();
     let url = format!("{}{RESPONSES_PATH}", endpoint.base_url);
@@ -119,6 +129,7 @@ pub(super) async fn generate(
     if !response.status().is_success() {
         return Err(AgentError::from_response(response).await);
     }
+    accepted.store(true, Ordering::Release);
     let streamed = parse_sse(BufReader::new(response.into_body()), timeouts.stream).await?;
     let usage = streamed.usage.with_references(request.references);
     let warnings = ignored(request.seed.is_some(), IGNORES_SEED);
@@ -220,14 +231,14 @@ fn completed_usage(event: &Value) -> Option<ImageUsage> {
     if event.get("type")?.as_str()? != RESPONSE_COMPLETED {
         return None;
     }
-    let image_gen = event.get("response")?.get("tool_usage")?.get("image_gen")?;
-    let details = image_gen
-        .get("input_tokens_details")
-        .unwrap_or(&Value::Null);
+    let response = event.get("response")?;
+    let image_gen = &response["tool_usage"]["image_gen"];
+    let details = &image_gen["input_tokens_details"];
     Some(ImageUsage {
         text_input_tokens: count(details, "text_tokens"),
         image_input_tokens: count(details, "image_tokens"),
         output_tokens: count(image_gen, "output_tokens"),
+        chat: parse_usage(&response["usage"]),
         ..ImageUsage::default()
     })
 }
@@ -317,7 +328,8 @@ mod tests {
     fn a_hub_subscription_signs_with_its_lease() {
         install_hub_leases(Arc::new(Lending));
 
-        let (headers, provider_account) = subscription_auth(PROVIDER).unwrap();
+        let (headers, provider_account) =
+            subscription_auth(PROVIDER, &EffectiveLimits::default()).unwrap();
 
         assert_eq!(provider_account, POOL_NAME);
         assert!(
@@ -359,14 +371,17 @@ mod tests {
     }
 
     #[test]
-    fn the_image_and_the_tool_usage_after_it_are_both_read() {
+    fn the_image_and_the_usage_after_it_are_both_read() {
         let completed = json!({
             "type": RESPONSE_COMPLETED,
-            "response": {"tool_usage": {"image_gen": {
-                "input_tokens": 50,
-                "input_tokens_details": {"text_tokens": 20, "image_tokens": 30},
-                "output_tokens": 1056,
-            }}},
+            "response": {
+                "usage": {"input_tokens": 400, "output_tokens": 70},
+                "tool_usage": {"image_gen": {
+                    "input_tokens": 50,
+                    "input_tokens_details": {"text_tokens": 20, "image_tokens": 30},
+                    "output_tokens": 1056,
+                }},
+            },
         });
         let sse = format!(
             "data: {}\n\ndata: {}\n\ndata: {completed}\n\ndata: [DONE]\n\n",
@@ -379,6 +394,7 @@ mod tests {
         assert_eq!(streamed.usage.text_input_tokens, 20);
         assert_eq!(streamed.usage.image_input_tokens, 30);
         assert_eq!(streamed.usage.output_tokens, 1056);
+        assert_eq!(streamed.usage.chat.context_tokens(), 470);
     }
 
     #[test_case(json!({"type": OUTPUT_ITEM_DONE, "item": {"type": "message", "result": PIXEL}}); "not_an_image_item")]

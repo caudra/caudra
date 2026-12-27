@@ -19,6 +19,7 @@ import {
   HUB_GONE,
   HUB_LABEL,
   KEEP_EVERYWHERE,
+  keepInSpace,
   KEEP_ON_HUB,
   KEEP_ON_HUB_DETAIL,
   LABEL_SEPARATOR,
@@ -61,6 +62,8 @@ import { useHubKeep, type HubKeepChoice } from "@/headless/use-hub-keep"
 import { useQuestionDraft } from "@/headless/question-form"
 import { moveKeyboardTo } from "#web/lib/soft-keyboard"
 import { cn } from "#web/lib/utils"
+import { sharingSpace } from "@/spaces/place"
+import { useApp } from "@/store"
 
 function AnsweredMark({ answered }: { answered: boolean }) {
   const Icon = answered ? CircleCheckIcon : CircleDashedIcon
@@ -156,6 +159,7 @@ function HubKeepFields({ hub, label, onLabel }: { hub: HubKeepChoice; label: str
 
 function SecretCard({ ask, question, answer, seat }: { ask: QuestionAsk; question: AskedQuestion; answer: Answer; seat: AskSeat }) {
   const hub = useHubKeep(seat.sessionId, question.answer?.kind === "secret" ? question.answer.name : question.header)
+  const space = useApp((state) => sharingSpace(state, seat.sessionId))
   const [value, setValue] = useState("")
   const [everywhere, setEverywhere] = useState(false)
   const [wantsHub, setWantsHub] = useState(false)
@@ -190,7 +194,7 @@ function SecretCard({ ask, question, answer, seat }: { ask: QuestionAsk; questio
           {!wantsHub && (
             <label className="flex items-center gap-2">
               <input type="checkbox" checked={everywhere} onChange={(event) => setEverywhere(event.target.checked)} />
-              {KEEP_EVERYWHERE}
+              {space === null ? KEEP_EVERYWHERE : keepInSpace(space)}
             </label>
           )}
           {(hub !== null || wantsHub) && (

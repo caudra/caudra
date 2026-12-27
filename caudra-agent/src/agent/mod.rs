@@ -22,6 +22,7 @@ pub(crate) mod relative_paths;
 pub mod requirements;
 mod run;
 pub mod side_model;
+mod space_notice;
 pub mod speculative;
 pub(crate) mod steering;
 mod streaming;
@@ -68,7 +69,9 @@ pub use history::{
     History, HistorySnapshot, SharedHistory, UNAVAILABLE_RESULT, holds_message,
     is_run_failure_marker, stored_todos,
 };
-pub(crate) use instructions::{INSTRUCTION_FILES, LOCAL_INSTRUCTION_FILE};
+pub(crate) use instructions::{
+    INSTRUCTION_FILES, LOCAL_INSTRUCTION_FILE, sees_learned_instructions,
+};
 pub use instructions::{
     InstructionBaseline, InstructionScope, Instructions, LoadedInstructions, build_system_prompt,
     environment_block, find_subdirectory_instructions, is_instruction_file, load_instruction_text,
@@ -83,7 +86,7 @@ pub use run::last_announced;
 pub(crate) use run::standing_notice;
 pub use run::{
     Agent, AgentParams, AgentRunParams, ConversationRoute, ModelRoute, estimate_content_tokens,
-    estimate_message_tokens, resolve_compaction_model, resolve_model_for_purpose,
+    estimate_message_tokens, reread_limits, resolve_compaction_model, resolve_model_for_purpose,
     resolve_purpose_model,
 };
 #[cfg(test)]

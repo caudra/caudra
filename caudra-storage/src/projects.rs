@@ -23,7 +23,7 @@ use caudra_workspace::ProjectKey;
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 
-use crate::checkout::{self, Checkout};
+use crate::checkout::{self, Checkout, RepositoryKey};
 use crate::local_documents::MEMORIES_DIR;
 use crate::paths::ensure_private_dir;
 use crate::plans::PLANS_DIR;
@@ -32,8 +32,9 @@ use crate::workspace_binding::{local_project_key, opaque_hash};
 use crate::{StateClass, StateDir, StorageError, atomic_write, sync_parent_dir};
 
 pub(crate) const GIT_MARKER: &str = ".git";
-pub(crate) const PROJECTS_DIR: &str = "projects";
+pub const PROJECTS_DIR: &str = "projects";
 const GRAPHS_DIR: &str = "graphs";
+const HIDDEN_PREFIX: char = '.';
 
 const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -166,12 +167,39 @@ pub fn project_graphs_dir(state_dir: &StateDir, cwd: &Path) -> Result<PathBuf, S
         .ensure_subdir(project_subdir(cwd).join(GRAPHS_DIR))
 }
 
+/// Whether notes or private graphs are kept for `cwd`'s project. Its plans do
+/// not count.
+pub fn keeps_documents(state_dir: &StateDir, cwd: &Path) -> bool {
+    let project = state_dir.persistent_path().join(project_subdir(cwd));
+    [MEMORIES_DIR, GRAPHS_DIR]
+        .iter()
+        .any(|kind| holds_files(&project.join(kind)))
+}
+
+/// Whether a file that is not hidden is somewhere in `directory`.
+fn holds_files(directory: &Path) -> bool {
+    fs::read_dir(directory)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| {
+            !entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(HIDDEN_PREFIX)
+        })
+        .any(|entry| match entry.file_type() {
+            Ok(kind) if kind.is_dir() => holds_files(&entry.path()),
+            _ => true,
+        })
+}
+
 /// This machine's path-keyed id for `cwd`'s checkout, which names its state
 /// directory: a verified linked worktree shares its main checkout's.
 pub fn local_project_id(cwd: &Path) -> String {
     linked_checkout(cwd).map_or_else(
         || project_id(&project_root(cwd)),
-        |checkout| shared_id(&checkout),
+        |checkout| repository_project_id(checkout.repository.as_path()),
     )
 }
 
@@ -179,15 +207,17 @@ fn linked_checkout(cwd: &Path) -> Option<Checkout> {
     checkout::discover(cwd).filter(Checkout::is_linked)
 }
 
-/// The main checkout's id. A bare repository is named for the repository plus
+/// The id of the main checkout of the repository whose canonical git common
+/// directory is `common`. A bare repository is named for the repository plus
 /// `.git`, which names nothing a reader looks for, so its id drops the suffix.
-fn shared_id(checkout: &Checkout) -> String {
-    let name = root_basename(&checkout.main_root);
+pub fn repository_project_id(common: &Path) -> String {
+    let main_root = RepositoryKey::recorded(common.to_path_buf()).main_root();
+    let name = root_basename(&main_root);
     let name = match name.strip_suffix(GIT_MARKER) {
-        Some(repository) if checkout.is_bare() => repository,
+        Some(repository) if main_root == common => repository,
         _ => name,
     };
-    named_id(name, &checkout.main_root)
+    named_id(name, &main_root)
 }
 
 /// A project's own corner of the scratch root, keyed on its checkout rather
@@ -238,7 +268,8 @@ pub fn adopt_checkout_state(state_dir: &StateDir, cwd: &Path) -> Result<AdoptRep
     let Some(checkout) = linked_checkout(cwd) else {
         return Ok(AdoptReport::default());
     };
-    let shared = Path::new(PROJECTS_DIR).join(shared_id(&checkout));
+    let shared = repository_project_id(checkout.repository.as_path());
+    let shared = Path::new(PROJECTS_DIR).join(shared);
     let own_root = project_root(cwd);
     let mut import = Import {
         persistent: state_dir.persistent_path(),
@@ -532,6 +563,23 @@ mod tests {
         assert_eq!(plan.parent(), Some(plans.as_path()));
         assert_eq!(memories.parent(), plans.parent());
         assert!(memories.starts_with(&persistent));
+    }
+
+    #[test_case("memories/nested/note.md" => true; "a_note")]
+    #[test_case("graphs/plan.cgraph" => true; "a_private_graph")]
+    #[test_case("plans/quiet-river.md" => false; "a_plan")]
+    #[test_case("memories/.hidden" => false; "a_hidden_file")]
+    #[test_case("memories/nested/" => false; "an_empty_directory")]
+    fn notes_and_graphs_are_kept_for_a_project(entry: &str) -> bool {
+        let (_temp, base) = canonical_tempdir();
+        let state_dir = StateDir::from_path(base.join("state"));
+        let entry = own_state(&state_dir, &base).join(entry);
+        fs::create_dir_all(entry.parent().unwrap()).unwrap();
+        match entry.to_string_lossy().ends_with('/') {
+            true => fs::create_dir_all(&entry).unwrap(),
+            false => fs::write(&entry, NEW_CONTENT).unwrap(),
+        }
+        keeps_documents(&state_dir, &base)
     }
 
     #[test]

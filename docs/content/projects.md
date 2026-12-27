@@ -50,8 +50,35 @@ A binding records who chose the project. Only a choice you make confirms it and 
 Caudra never switches a bound folder to another project on its own.
 
 - If root commits stop matching after a history rewrite, the binding stays in effect. `Projects` flags it as `stale` for review.
-- `caudra project unbind` refuses all projects until you run `caudra project bind`.
-- A missing folder becomes `absent`. It keeps its project if it returns before Caudra forgets it after 90 days.
+- `caudra project unbind` refuses all projects until you run `caudra project bind`. Agents of every space can then open the folder. Its notes and board cards belong to `General`, or to the project of a folder around it that you bound.
+- A missing folder becomes `absent`, and keeps its project when it returns. Caudra forgets it after 90 days if all your projects belong to `General`.
+
+## The space of a project
+
+Every project belongs to one [space](/docs/spaces/), which decides what the sessions of the project may use and spend. A session that you start in a space the project is shared with follows the limits of that space instead.
+
+A project that Caudra creates for a new folder belongs to the space of the session that opened the folder first, except in these cases:
+
+- Inside a project folder that you bound, it joins the space of that project.
+- A folder that already has notes, board cards or private [graphs](/docs/code/#graphs) in `General` stays there.
+- A project that you make with `Split off` on the `Projects` page stays in the space that had the folder.
+
+`caudra space move project <project> <space>` moves a project with its sessions, boards and notes, and with the [memory collections](/docs/memory/global/#collections-and-spaces) that show only in it.
+
+Moving a project also [confirms](#bound-by-you-bound-by-evidence) the folders that Caudra matched to it, except a folder that holds a folder of another space. Undoing the move takes this back. Folders on linked machines stay confirmed.
+
+Caudra asks once before it starts a session in a folder whose binding is not [confirmed](#bound-by-you-bound-by-evidence), if its project belongs to a space other than `General` or if you picked a space that may not use the project:
+
+| Answer in the terminal | Button in the web UI | What happens |
+| --- | --- | --- |
+| `y` | `Yes, use Acme` | Caudra confirms the binding, as `caudra project bind` does, and the session works in the space of the project. |
+| `n` | `No, use General`, or another space | Caudra unbinds the folder, as `caudra project unbind` does. The session works in the space you picked. If you picked none, it works in the space of a folder around it that you bound, or else in `General`. |
+
+- If you named a space with `--space` that may not use the project, `y` confirms the folder but starts no session. Start again without `--space`.
+- `Cancel` in the web UI starts no session and leaves the folder as it is. Your prompt stays in the message box.
+- A session that you start in a space that may use the project opens without the question. Pick the space with `--space`, or [in the web UI](/docs/spaces/#in-the-web-ui).
+- Where Caudra cannot ask, such as in a headless run, a new terminal tab, an incognito chat in the web UI or the Android app, you get an error that names the project and its space.
+- `caudra project merge` refuses two projects of different spaces. Move one of them first.
 
 ## The project marker
 
@@ -65,6 +92,8 @@ Caudra writes the marker only on request. Commit it for other checkouts or sync 
 
 - Sessions in subfolders of a marked plain folder use its project.
 - The marker binds only when [`auto_bind`](#how-a-folder-binds) is on, you own the folder, and the project's root commits do not contradict the folder's. Otherwise Caudra only suggests the project. A marker binding is never confirmed.
+- On a node that a [hub](#hubs-and-nodes) manages, a project that the node first meets in a marker belongs to the space it has on the hub. If the hub does not know the project, it belongs to `General` until you move it. In a checkout inside a folder that you bound to a project of another space, Caudra then only suggests the project.
+- If a project that you deleted comes back through a marker or from a node, it belongs to the space it had before.
 - Caudra ignores a marker that does not hold exactly one `id`, with a warning.
 - `--marker` refuses to replace a marker that names another project. Add `--force` to replace it.
 
@@ -74,11 +103,13 @@ An unlinked machine assigns its own project IDs. Each node still identifies fold
 
 | Node project | Result on the hub |
 | --- | --- |
-| One remote match, compatible or unknown roots, and a repository you own | The node's ID becomes an alias for the hub project. Existing references still work. |
+| One remote match in the same space, compatible or unknown roots, and a repository you own | The node's ID becomes an alias for the hub project. Existing references still work. |
 | No match | The project joins under its original ID. |
-| Multiple matches or a matching repository you do not own | The project joins separately. Review the suggested merge on `Projects`. |
+| Multiple matches, a match in another space, or a matching repository you do not own | The project joins separately. Review the suggested merge on `Projects`. |
 
-The node sends project names, remotes, root commits, folder bindings, and full paths. `Projects` shows those paths. The hub returns only the projects and aliases the node needs, never another node's evidence.
+A match in another space still counts if the hub never had the node's project, the node has it in `General`, and both repositories hold the same root commit. When a folder joins a project of another space this way or through a marker, its notes and board cards go along. Its earlier sessions stay in `General`, and Caudra [asks you](#the-space-of-a-project) before it starts the next one there.
+
+The node sends project names, remotes, root commits, folder bindings, and full paths. `Projects` shows those paths. The hub returns only the projects and aliases the node needs, never another node's evidence. A node with spaces of its own tells its hub only about the projects in `General`. Once it takes the hub's spaces, the hub hears about the others at once.
 
 ## The command line
 
@@ -93,3 +124,5 @@ caudra project unbind
 caudra project rename "Billing API" --description "Payments and invoices"
 caudra project merge prj_01kd… prj_01kc… --yes
 ```
+
+In a subfolder of a repository, `bind` and `unbind` decide for the whole repository.

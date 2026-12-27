@@ -5,6 +5,7 @@
 use std::sync::{Arc, LazyLock};
 
 use caudra_config::ModelPolicy;
+use caudra_config::spaces::SpaceContext;
 use caudra_providers::model::Model;
 use caudra_providers::provider::{Provider, WireRequest, from_model_async};
 use caudra_providers::{
@@ -155,35 +156,33 @@ pub struct Request {
 }
 
 impl Request {
-    /// Why `target` cannot take this request as asked. Nothing is sent to find out.
-    pub fn check(&self, target: &Target) -> Result<(), String> {
+    /// Why `target` cannot take this request for `space` as asked. Nothing is sent to find out.
+    pub fn check(&self, target: &Target, space: &SpaceContext) -> Result<(), String> {
         if let Effort::Exact(asked) = &self.effort {
             check_effort(asked, &target.model)?;
         }
-        match target
-            .provider
-            .refuses(&target.model, &self.options(LedgerPurpose::Structured))
-        {
+        let options = self.options(LedgerPurpose::Structured, space);
+        match target.provider.refuses(&target.model, &options) {
             Some(refusal) => Err(refusal),
             None => Ok(()),
         }
     }
 
-    /// The request [`complete`] would send, without sending it.
-    pub fn wire(&self, target: &Target) -> Result<WireRequest, AgentError> {
+    /// The request [`complete`] would send for `space`, without sending it.
+    pub fn wire(&self, target: &Target, space: &SpaceContext) -> Result<WireRequest, AgentError> {
         target.provider.wire_request(
             &target.model,
             &self.messages,
             &self.system,
             &no_tools(),
             &self
-                .options(LedgerPurpose::Structured)
+                .options(LedgerPurpose::Structured, space)
                 .clamped(&target.model),
             None,
         )
     }
 
-    fn options(&self, purpose: LedgerPurpose) -> RequestOptions {
+    fn options(&self, purpose: LedgerPurpose, space: &SpaceContext) -> RequestOptions {
         let (Effort::Exact(thinking) | Effort::Nearest(thinking)) = &self.effort;
         let output = OutputControls {
             schema: self.schema.as_ref().map(|schema| schema.value.clone()),
@@ -193,7 +192,7 @@ impl Request {
         RequestOptions {
             thinking: thinking.clone(),
             output: (output != OutputControls::default()).then(|| Arc::new(output)),
-            ..RequestOptions::for_purpose(purpose.storage_name())
+            ..RequestOptions::for_purpose(purpose.storage_name(), space)
         }
     }
 }
@@ -437,6 +436,8 @@ pub struct Caller<'a> {
     /// time need keys of their own.
     pub cache_key: &'a CacheKey,
     pub purpose: LedgerPurpose,
+    /// Whose limits hold for the call, and which pays for it.
+    pub space: &'a SpaceContext,
     pub ledger: Option<&'a Ledger>,
     /// Hears about waits, retries and spent accounts.
     pub progress: Option<&'a EventSender>,
@@ -451,7 +452,7 @@ pub async fn complete(
     caller: Caller<'_>,
 ) -> Result<Answer, AgentError> {
     request
-        .check(target)
+        .check(target, caller.space)
         .map_err(|message| AgentError::Config { message })?;
     let model = &target.model;
     let response = stream_silent_with_retry(
@@ -463,7 +464,7 @@ pub async fn complete(
         caller.progress,
         caller.cancel,
         None,
-        request.options(caller.purpose),
+        request.options(caller.purpose, caller.space),
         Some(caller.cache_key),
     )
     .await?;
@@ -481,15 +482,20 @@ pub(crate) mod tests {
     use std::sync::Mutex;
 
     use caudra_providers::provider::BoxFuture;
+    use caudra_providers::timing::timed_for_tests;
     use caudra_providers::{ModelInfo, ProviderEvent};
     use caudra_storage::StateDir;
+    use caudra_storage::sessions::SessionDatabase;
+    use caudra_storage::spaces::GENERAL;
     use caudra_storage::usage_ledger::UsageLedger;
     use futures_lite::future;
     use tempfile::TempDir;
     use test_case::test_case;
 
     use super::*;
+    use crate::hold::tests::{Hold, limit};
 
+    const PROVIDER: &str = "anthropic";
     pub(crate) const HAIKU: &str = "anthropic/claude-haiku-5-5";
     const OPUS: &str = "anthropic/claude-opus-5-6";
     const BUDGETED: &str = "anthropic/claude-haiku-4-5";
@@ -499,6 +505,7 @@ pub(crate) mod tests {
     pub(crate) const MATCHING: &str = r#"{"label":"good"}"#;
     const REFUSED: &str = "this provider takes no controls";
     const CWD: &str = "/project";
+    const SPACE: &str = "Release";
     pub(crate) const HIGH: &str = "high";
     const MINIMAL: &str = "minimal";
     pub(crate) const USAGE: TokenUsage = TokenUsage {
@@ -598,17 +605,45 @@ pub(crate) mod tests {
         request: &Request,
         ledger: Option<&Ledger>,
     ) -> Result<Answer, AgentError> {
+        run_in(&SpaceContext::detached(), target, request, ledger)
+    }
+
+    fn run_in(
+        space: &SpaceContext,
+        target: &Target,
+        request: &Request,
+        ledger: Option<&Ledger>,
+    ) -> Result<Answer, AgentError> {
         smol::block_on(complete(
             target,
             request,
             Caller {
                 cache_key: &CacheKey::structured(CWD),
                 purpose: LedgerPurpose::Structured,
+                space,
                 ledger,
                 progress: None,
                 cancel: &CancelToken::none(),
             },
         ))
+    }
+
+    /// [`HAIKU`] behind the gate that holds every request to its space.
+    pub(crate) fn gated(answers: impl IntoIterator<Item = StreamResponse>) -> Target {
+        let provider = ScriptedProvider {
+            answers: Mutex::new(answers.into_iter().collect()),
+            ..ScriptedProvider::default()
+        };
+        Target {
+            provider: timed_for_tests(PROVIDER, Box::new(provider)).into(),
+            ..target(Arc::default(), HAIKU)
+        }
+    }
+
+    fn state() -> (TempDir, StateDir) {
+        let temp = TempDir::new().unwrap();
+        let state = StateDir::from_path(temp.path().to_path_buf());
+        (temp, state)
     }
 
     #[test_case(json!({ "type": "array" }) ; "array_root")]
@@ -690,6 +725,39 @@ pub(crate) mod tests {
         assert_eq!((row.input, row.cwd.as_str()), (USAGE.input, CWD));
     }
 
+    /// The provider has no answer to give, so a request that reached it would panic.
+    #[test_case(|state| Hold::Pause.begin(state, GENERAL) ; "a_paused_space")]
+    #[test_case(|state| Hold::SpentBudget.begin(state, GENERAL) ; "a_spent_budget")]
+    #[test_case(|state| limit(state, GENERAL, json!({ "models": { "chat": { "except": [HAIKU] } } })) ; "a_blocked_model")]
+    fn a_space_refuses_a_call_unsent_and_says_why(restrict: fn(&StateDir)) {
+        let (_temp, state) = state();
+        let space = SpaceContext::enter(&state, None, GENERAL).unwrap();
+        restrict(&state);
+
+        let error = run_in(&space, &gated([]), &request(), None).unwrap_err();
+
+        assert!(matches!(error, AgentError::Refused(_)), "{error}");
+        assert!(space.refusal_in(&error.user_message()).is_some(), "{error}");
+    }
+
+    #[test]
+    fn a_call_is_paid_by_the_space_it_is_made_in() {
+        let (_temp, state) = state();
+        let database = SessionDatabase::open_state(&state).unwrap();
+        let spaces = database.spaces();
+        let payer = spaces.made(SPACE);
+        let space = SpaceContext::enter(&state, None, payer).unwrap();
+        let target = gated([answering(MATCHING, StopReason::EndTurn)]);
+
+        run_in(&space, &target, &request(), None).unwrap();
+
+        let spent = |space| {
+            let every_day = 0..u32::MAX.into();
+            spaces.spend(&[space].into(), every_day).unwrap().tokens
+        };
+        assert_eq!([payer, GENERAL].map(spent), [USAGE.context_tokens(), 0]);
+    }
+
     #[test_case(OPUS, ThinkingConfig::Off ; "a_model_that_always_thinks")]
     #[test_case(BUDGETED, ThinkingConfig::Effort(HIGH.into()) ; "a_model_without_levels")]
     fn an_effort_the_model_lacks_is_refused_unsent(spec: &str, asked: ThinkingConfig) {
@@ -727,7 +795,7 @@ pub(crate) mod tests {
             ..request()
         };
         let target = target(Arc::new(ScriptedProvider::default()), OPUS);
-        assert_eq!(request.check(&target), Ok(()));
+        assert_eq!(request.check(&target, &SpaceContext::detached()), Ok(()));
     }
 
     #[test]

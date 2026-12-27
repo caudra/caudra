@@ -6,7 +6,7 @@ import { nodeOf, SELF_NODE } from "@/lib/node"
 import { needsUser, ROLL_UP, sessionAttention, type Attention } from "@/sessions/organization"
 import type { AppState } from "@/store"
 
-const REVIEW_KINDS = ["held", "commission", "work_review", "commission_failed"] as const
+const REVIEW_KINDS = ["budget", "held", "commission", "work_review", "commission_failed"] as const
 export type ReviewKind = typeof REVIEW_KINDS[number]
 export type Priority = "waiting" | "failure" | "risk"
 export type Issue = { key: string; count: number; priority: Priority } & (

@@ -11,7 +11,9 @@
 use std::fmt;
 use std::str::FromStr;
 
-use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
+use rusqlite::{
+    Connection, OptionalExtension, Params, Row, Transaction, TransactionBehavior, params,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::StateDir;
@@ -270,6 +272,26 @@ impl MailQueue {
         rows.next()?.map(pin_row).transpose()
     }
 
+    /// The agents whose live alias `session` last held.
+    pub fn held_by(&self, session: SessionId) -> Result<Vec<AgentPin>, SessionError> {
+        self.pins("a.holder_session = ?1", [session.to_string()])
+    }
+
+    /// The agents with a live alias that `condition` holds for.
+    fn pins(&self, condition: &str, values: impl Params) -> Result<Vec<AgentPin>, SessionError> {
+        let mut statement = self.database.connection().prepare_cached(&format!(
+            "SELECT a.agent_id, b.alias, a.node, a.origin_hub, a.generated, a.created_ms, a.seen_ms
+             FROM agents a JOIN agent_aliases b ON b.agent_id = a.agent_id
+             WHERE b.retired_ms IS NULL AND {condition}"
+        ))?;
+        let mut rows = statement.query(values)?;
+        let mut pins = Vec::new();
+        while let Some(row) = rows.next()? {
+            pins.push(pin_row(row)?);
+        }
+        Ok(pins)
+    }
+
     /// Registers `pin` as a non-persistent agent bound to its alias. A live
     /// alias keeps its first pin; a retired one refuses.
     pub fn insert_pin(&mut self, pin: &AgentPin) -> Result<(), AgentError> {
@@ -478,11 +500,22 @@ impl MailQueue {
         Ok(())
     }
 
+    /// Takes back an attempt [`Self::attempted`] counted.
+    pub fn unattempted(&self, id: i64) -> Result<(), SessionError> {
+        self.database.connection().execute(
+            "UPDATE mail_queue SET attempts = attempts - 1 WHERE id = ?1 AND attempts > 0",
+            [id],
+        )?;
+        Ok(())
+    }
+
     /// Records why the last delivery attempt of an unadmitted row failed,
-    /// which lists it in the inbox as a queue problem.
+    /// which lists it in the inbox as a queue problem. Answers whether that
+    /// is news.
     pub fn note_problem(&self, id: i64, reason: &str) -> Result<bool, SessionError> {
         Ok(self.database.connection().execute(
-            "UPDATE mail_queue SET problem = ?2 WHERE id = ?1 AND admission IS NULL",
+            "UPDATE mail_queue SET problem = ?2
+             WHERE id = ?1 AND admission IS NULL AND problem IS NOT ?2",
             params![id, reason],
         )? > 0)
     }
@@ -496,6 +529,8 @@ impl MailQueue {
         // the busy timeout instead of upgrading a read snapshot.
         let transaction = self.database.connection().unchecked_transaction()?;
         if admission.status == AdmissionStatus::Held {
+            // What kept the mail in the queue is not why the receiver holds it.
+            transaction.execute("UPDATE mail_queue SET problem = NULL WHERE id = ?1", [id])?;
             transaction.execute(
                 &format!("{ROW_EVENTS} id = ?5 AND admission IS NOT ?2"),
                 params![
@@ -792,18 +827,10 @@ impl MailQueue {
 
     /// The agents with mail no receiver admitted yet, under their live alias.
     pub fn waiting(&self) -> Result<Vec<AgentPin>, SessionError> {
-        let mut statement = self.database.connection().prepare_cached(
-            "SELECT a.agent_id, b.alias, a.node, a.origin_hub, a.generated, a.created_ms, a.seen_ms
-             FROM agents a JOIN agent_aliases b ON b.agent_id = a.agent_id
-             WHERE b.retired_ms IS NULL AND EXISTS (
-                 SELECT 1 FROM mail_queue q WHERE q.agent_id = a.agent_id AND q.admission IS NULL)",
-        )?;
-        let mut rows = statement.query([])?;
-        let mut pins = Vec::new();
-        while let Some(row) = rows.next()? {
-            pins.push(pin_row(row)?);
-        }
-        Ok(pins)
+        self.pins(
+            "EXISTS (SELECT 1 FROM mail_queue q WHERE q.agent_id = a.agent_id AND q.admission IS NULL)",
+            [],
+        )
     }
 
     fn finish_one(
@@ -1166,6 +1193,7 @@ mod tests {
             status,
             ..admission(TOKEN)
         };
+        assert!(queue.note_problem(row, REASON).unwrap());
 
         assert!(queue.mark_admitted(row, &admitted).unwrap());
         assert!(queue.mark_admitted(row, &admitted).unwrap());
@@ -1176,7 +1204,20 @@ mod tests {
             assert_eq!(*kind, EventKind::Held);
             assert_eq!(body["row"], row);
             assert_eq!(body["message_id"], MESSAGE);
+            assert_eq!(body["reason"], Value::Null, "the queue's reason is over");
         }
+    }
+
+    #[test]
+    fn a_problem_is_news_only_when_its_reason_changes() {
+        let (_temp, _state, mut queue) = fixture();
+        let agent = pin(&mut queue, ALIAS, false);
+        let row = enqueue(&mut queue, agent, MESSAGE);
+        assert!(queue.note_problem(row, REASON).unwrap());
+        assert!(!queue.note_problem(row, REASON).unwrap());
+        assert!(queue.note_problem(row, REFUSED).unwrap());
+        queue.mark_admitted(row, &admission(TOKEN)).unwrap();
+        assert!(!queue.note_problem(row, REASON).unwrap(), "it is admitted");
     }
 
     #[test_case(OutcomeKind::Expired; "expired")]

@@ -1,8 +1,9 @@
 //! Which shared memory collections a session sees, after its project's own
 //! `local` collection: those whose targets cover where it runs, the most
 //! specific first, then those seen everywhere. A sensitive collection shows
-//! only where an operator bound the folder to its project, and one this
-//! machine stopped using shows nowhere on it.
+//! only where an operator bound the folder to its project, one this machine
+//! stopped using shows nowhere on it, and one of another space shows only
+//! where that space shares it.
 
 use std::cmp::Reverse;
 use std::collections::HashMap;
@@ -11,16 +12,19 @@ use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
+use caudra_config::spaces::SpaceContext;
 use caudra_storage::StateDir;
+use caudra_storage::id::SpaceId;
 use caudra_storage::memory_collections::{
     Collection, CollectionKind, CollectionMeta, CreatedBy, GLOBAL_DIR,
 };
 use caudra_storage::project_identity::{ProjectId, ProjectMatch, ProjectResolver};
 use caudra_storage::project_registry::{BindingState, DecidedBy};
+use caudra_storage::spaces::{Access, ItemKind};
 use tracing::warn;
 
 use super::store::{MemoryError, MemoryStore};
-use crate::projects;
+use crate::projects::{self, BoundFolders, ProjectsError, current_access};
 
 /// How a shared collection reaches a session, the nearest first.
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -39,15 +43,16 @@ pub fn session_resolver(state: &StateDir) -> Arc<dyn ProjectResolver> {
 pub(super) struct RecordedProjects<'a>(pub &'a MemoryStore);
 
 impl ProjectResolver for RecordedProjects<'_> {
-    fn project_for(&self, cwd: &Path) -> Option<ProjectMatch> {
+    fn project_for(&self, cwd: &Path, _space: SpaceId) -> Option<ProjectMatch> {
         let (key, subpath) = projects::binding_location(cwd);
-        let binding = self.0.journal().project_registry().binding(&key).ok()??;
-        let decision = binding.decision;
+        let journal = self.0.journal();
+        let registry = journal.project_registry();
+        let decision = registry.binding(&key).ok()??.decision;
         if !matches!(decision.state, BindingState::Bound | BindingState::Stale) {
             return None;
         }
         Some(ProjectMatch {
-            project: decision.project?,
+            project: registry.canonical(decision.project?).ok()?,
             subpath,
             confirmed: decision.decided_by == Some(DecidedBy::Operator),
         })
@@ -60,20 +65,38 @@ impl ProjectResolver for RecordedProjects<'_> {
     }
 }
 
-/// The shared collections a session at `cwd` sees, in [`select`]'s order.
-/// The fallback collection and every folder under the global directory get
-/// a row first. None when the rows cannot be read.
-pub fn visible(state: &StateDir, cwd: &Path) -> Vec<CollectionMeta> {
-    shared_rows(state, cwd).unwrap_or_else(|error| {
-        warn!(%error, "memory collections unreadable, only local memory is visible");
-        Vec::new()
+/// What a session of `space` at `cwd` may do with the notes it keeps under
+/// `local_id`, which `folders` are asked about once there are other spaces.
+pub(crate) fn local_access(
+    folders: impl FnOnce() -> Result<BoundFolders, ProjectsError>,
+    cwd: &Path,
+    local_id: &str,
+    space: &SpaceContext,
+) -> Option<Access> {
+    current_access(space, || Ok(folders()?.keeper_at(cwd, local_id))).unwrap_or_else(|error| {
+        warn!(local_id, %error, "the folder's notes are not visible");
+        None
     })
 }
 
-pub(crate) fn shared_rows(
+/// The shared collections a session of `space` at `cwd` sees, in [`select`]'s
+/// order. None when the rows cannot be read.
+pub fn visible(state: &StateDir, cwd: &Path, space: &SpaceContext) -> Vec<CollectionMeta> {
+    match shared_rows(state) {
+        Ok((rows, last_reads)) => select(&*session_resolver(state), cwd, space, rows, &last_reads),
+        Err(error) => {
+            warn!(%error, "memory collections unreadable, only local memory is visible");
+            Vec::new()
+        }
+    }
+}
+
+/// Every shared collection, and when the notes of each were last read, by
+/// scope. The fallback collection and every folder under the global
+/// directory get a row first.
+pub fn shared_rows(
     state: &StateDir,
-    cwd: &Path,
-) -> Result<Vec<CollectionMeta>, MemoryError> {
+) -> Result<(Vec<CollectionMeta>, HashMap<String, i64>), MemoryError> {
     let fallback = Collection::fallback();
     let store = MemoryStore::global(state, &fallback)?;
     let journal = store.journal();
@@ -82,28 +105,37 @@ pub(crate) fn shared_rows(
     for collection in folders(state)? {
         rows.ensure_shared(&collection, CreatedBy::System, None)?;
     }
-    Ok(select(
-        &*session_resolver(state),
-        cwd,
-        rows.list_shared()?,
-        &journal.last_reads()?,
-    ))
+    Ok((rows.list_shared()?, journal.last_reads()?))
 }
 
-/// The shared `rows` a session at `cwd` sees: those a target covers, the
-/// most specific target first, then those seen everywhere. Ties go to the
-/// collection whose notes were read last (`last_reads`, by scope), then by
-/// name.
+/// The shared `rows` a session of `space` at `cwd` sees: of those its space
+/// knows of, the ones a target covers, the most specific target first, then
+/// those seen everywhere. Ties go to the collection whose notes were read last
+/// (`last_reads`, by scope), then by name. None when it cannot be told what
+/// holds in the space. That is read here, after the `rows`: a collection that
+/// another space makes in between counts as General's.
 pub fn select(
     resolver: &dyn ProjectResolver,
     cwd: &Path,
+    space: &SpaceContext,
     rows: Vec<CollectionMeta>,
     last_reads: &HashMap<String, i64>,
 ) -> Vec<CollectionMeta> {
-    let at = resolver.project_for(cwd);
+    let view = match space.current() {
+        Ok(view) => view,
+        Err(error) => {
+            warn!(%error, "no shared memory is visible");
+            return Vec::new();
+        }
+    };
+    let at = resolver.project_for(cwd, view.space());
     let mut reached: Vec<(Reach, CollectionMeta)> = rows
         .into_iter()
         .filter(|meta| meta.kind == CollectionKind::Shared && meta.used_here)
+        .filter(|meta| {
+            Collection::from_scope(&meta.scope)
+                .is_some_and(|collection| view.sees(ItemKind::Memory, collection.as_str()))
+        })
         .filter_map(|meta| Some((reach(&meta, at.as_ref(), resolver)?, meta)))
         .collect();
     reached.sort_by(|(reach, meta), (other_reach, other)| {
@@ -170,10 +202,17 @@ fn folders(state: &StateDir) -> io::Result<Vec<Collection>> {
 
 #[cfg(test)]
 mod tests {
+    use caudra_config::ProjectsConfig;
+    use caudra_storage::memory_collections::CollectionDraft;
+    use caudra_storage::memory_journal::MemoryJournal;
     use caudra_storage::project_identity::{NoProject, ProjectId, Target};
+    use caudra_storage::projects::local_project_id;
+    use caudra_storage::spaces::GENERAL;
+    use tempfile::tempdir;
     use test_case::test_case;
 
     use super::*;
+    use crate::spaces::tests::{Fixture, space};
 
     const CWD: &str = "/checkout";
     const ROOT: &str = "";
@@ -202,7 +241,7 @@ mod tests {
     }
 
     impl ProjectResolver for Fake {
-        fn project_for(&self, _cwd: &Path) -> Option<ProjectMatch> {
+        fn project_for(&self, _cwd: &Path, _space: SpaceId) -> Option<ProjectMatch> {
             self.at.clone()
         }
 
@@ -320,7 +359,8 @@ mod tests {
         resolver: &dyn ProjectResolver,
         rows: Vec<CollectionMeta>,
     ) -> Vec<CollectionMeta> {
-        select(resolver, Path::new(CWD), rows, &HashMap::new())
+        let space = SpaceContext::detached();
+        select(resolver, Path::new(CWD), &space, rows, &HashMap::new())
     }
 
     #[test_case(BILLING, false, &[DEEP, ALIAS, NEAR, WHOLE, EVERYWHERE] ; "deepest_target_first")]
@@ -402,9 +442,117 @@ mod tests {
             (format!("{GLOBAL_DIR}/{READ_LATER}"), LATER_MS),
         ]);
 
-        let selected = select(&NoProject, Path::new(CWD), rows, &last_reads);
+        let space = SpaceContext::detached();
+        let selected = select(&NoProject, Path::new(CWD), &space, rows, &last_reads);
 
         assert_eq!(names(&selected), [READ_LATER, READ_EARLIER, UNREAD]);
+    }
+
+    #[test]
+    fn leftover_folder_stays_in_its_space() {
+        let directory = tempdir().unwrap();
+        let state = StateDir::from_path(directory.path().to_owned());
+        let owner = space(&state, WHOLE);
+        let entered = |space| SpaceContext::enter(&state, None, space).unwrap();
+        let (owners, generals) = (entered(owner), entered(GENERAL));
+        let collection = Collection::new(OTHER).unwrap();
+        let journal = MemoryJournal::open(&state).unwrap();
+        let rows = journal.collections();
+        let row = rows
+            .create(
+                &collection,
+                &CollectionDraft::default(),
+                CreatedBy::Dreamer,
+                owner,
+            )
+            .unwrap();
+        rows.retire(&row.scope, row.revision, || Ok(())).unwrap();
+        fs::create_dir_all(state.persistent_path().join(collection.subdir())).unwrap();
+
+        let seen_from = |space| names(&visible(&state, Path::new(CWD), space)).contains(&OTHER);
+
+        assert!(seen_from(&owners));
+        assert!(!seen_from(&generals));
+    }
+
+    #[test]
+    fn a_project_another_space_makes_meanwhile_is_not_generals() {
+        let fixture = Fixture::new(DecidedBy::Operator);
+        let folder = fixture.cwd.with_file_name(NEAR);
+        fs::create_dir(&folder).unwrap();
+        projects::write_marker(&folder, ProjectId::generate(), false).unwrap();
+        let general = fixture.context(GENERAL);
+        let folders = || {
+            let config = ProjectsConfig::default();
+            projects::resolve_session(&fixture.state, &config, &folder, fixture.other).unwrap();
+            projects::bound_folders(&fixture.state)
+        };
+
+        let access = local_access(folders, &folder, &local_project_id(&folder), &general);
+
+        assert_eq!(access, None);
+    }
+
+    #[test]
+    fn unbound_notes_belong_to_general() {
+        let fixture = Fixture::new(DecidedBy::Operator);
+        let project = fixture.project.to_string();
+        fixture.share(ItemKind::Project, &project, Some(Access::Read));
+        assert_eq!(
+            notes_of(&fixture, &fixture.cwd),
+            [None, Some(Access::Home), Some(Access::Read)]
+        );
+
+        projects::unbind(&fixture.state, &fixture.cwd).unwrap();
+
+        assert_eq!(
+            notes_of(&fixture, &fixture.cwd),
+            [Some(Access::Home), None, None]
+        );
+    }
+
+    #[test_case(DecidedBy::Operator, false, true ; "bound_by_the_user")]
+    #[test_case(DecidedBy::Operator, true, true ; "bound_by_the_user_and_marked")]
+    #[test_case(DecidedBy::Auto, false, false ; "matched_by_caudra")]
+    #[test_case(DecidedBy::Marker, true, false ; "bound_by_a_marker")]
+    fn notes_of_a_folder_go_to_a_project_around_it_only_where_the_user_bound_that(
+        decided_by: DecidedBy,
+        marked: bool,
+        go: bool,
+    ) {
+        let fixture = Fixture::new(decided_by);
+        if marked {
+            projects::write_marker(&fixture.cwd, fixture.project, false).unwrap();
+        }
+        let inside = fixture.cwd.join(DEEP);
+        fs::create_dir(&inside).unwrap();
+
+        let [general, home, _] = notes_of(&fixture, &inside);
+
+        let theirs = Some(Access::Home);
+        assert_eq!(
+            (general, home),
+            if go { (None, theirs) } else { (theirs, None) }
+        );
+    }
+
+    #[test]
+    fn nobody_looks_for_the_project_of_notes_while_general_is_alone() {
+        let space = SpaceContext::detached();
+
+        let access = local_access(|| unreachable!(), Path::new(CWD), LOCAL_SCOPE, &space);
+
+        assert_eq!(access, Some(Access::Home));
+    }
+
+    /// What General, the space of the fixture's project and the other one may
+    /// do with the notes of `folder`.
+    fn notes_of(fixture: &Fixture, folder: &Path) -> [Option<Access>; 3] {
+        [GENERAL, fixture.home, fixture.other].map(|space| {
+            let folders = || projects::bound_folders(&fixture.state);
+            let space = fixture.context(space);
+            local_access(folders, folder, &local_project_id(folder), &space)
+        })
     }
 
     #[test]

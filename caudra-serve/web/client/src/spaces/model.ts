@@ -1,0 +1,198 @@
+import { PERMISSIONS_OPTION } from "@/acp/wire"
+import type { LinkedNode } from "@/nodes/api"
+import { needsUser, sessionAttention } from "@/sessions/organization"
+import { ALL_SPACES, GENERAL, MODES, type Access, type Allowance, type ItemKind, type ItemRef, type ItemSet, type Limits, type Mode, type SetPart, type SpaceId, type SpaceItem, type SpacesView, type SpaceView } from "@/spaces/api"
+import type { BlockedCall, Budget, LevelOwner, Refusal } from "@/spaces/refusal"
+import type { AppState } from "@/store"
+
+/** The tool that runs commands on this machine. */
+export const SHELL = "shell"
+/** The mode of a chat that asks before it uses a tool. */
+const ASKS: Mode = "ask"
+const MODEL_PARTS = { "models.chat": "chat", "models.decisions": "decisions", "models.embeddings": "embeddings", "models.images": "images" } as const
+type ModelPart = keyof typeof MODEL_PARTS
+
+export interface PartValues extends Record<SetPart, ItemSet> {
+  blocked: BlockedCall[]
+  effort: string
+  budget: Budget
+}
+/** One part of the limits of a space, by its path in the document. */
+export type Part = keyof PartValues
+
+/** Every part, in the groups and the order the page shows them. */
+export const PART_GROUPS: { title: string; parts: Part[] }[] = [
+  { title: "Tools and commands", parts: ["tools", "blocked", "mcp_servers", "skills", "profiles"] },
+  { title: "Websites and services", parts: ["websites", "connections", "repositories"] },
+  { title: "Models", parts: ["models.chat", "models.decisions", "models.embeddings", "models.images", "provider_accounts", "effort"] },
+  { title: "Budget", parts: ["budget"] },
+]
+export const PARTS: Part[] = PART_GROUPS.flatMap(({ parts }) => parts)
+
+const isModelPart = (part: Part): part is ModelPart => Object.hasOwn(MODEL_PARTS, part)
+
+/** What `limits` say of `part` themselves, or undefined when they leave it to the spaces around. */
+export function partOf<P extends Part>(limits: Limits, part: P): PartValues[P] | undefined {
+  const value = isModelPart(part) ? limits.models?.[MODEL_PARTS[part]] : limits[part as Exclude<Part, ModelPart>]
+  return value as PartValues[P] | undefined
+}
+
+/** `limits` with `value` as their `part`, or without that part when `value` is undefined. */
+export function withPart<P extends Part>(limits: Limits, part: P, value: PartValues[P] | undefined): Limits {
+  return isModelPart(part) ? { ...limits, models: { ...limits.models, [MODEL_PARTS[part]]: value } } : { ...limits, [part]: value }
+}
+
+/** The names in `set`, which it either allows alone or blocks. */
+export const namesIn = (set: ItemSet): string[] => ("only" in set ? set.only : set.except)
+
+export function spaceOf(view: SpacesView, id: SpaceId): SpaceView | undefined {
+  return view.spaces.find((space) => space.id === id)
+}
+
+/** Whether `id` names one of the two spaces that always exist, which nobody renames, moves or deletes. */
+export const isFixed = (id: SpaceId) => id === ALL_SPACES || id === GENERAL
+
+/** Whether there is a space besides General, so people have spaces to choose between. */
+export const divided = (view: SpacesView) => view.spaces.some(({ id }) => !isFixed(id))
+
+/** The spaces around `id`, the outermost first. */
+export function ancestors(view: SpacesView, id: SpaceId): SpaceView[] {
+  const parent = spaceOf(view, id)?.parent
+  const around = parent ? spaceOf(view, parent) : undefined
+  return around ? [...ancestors(view, around.id), around] : []
+}
+
+/** `id` and every space in it. */
+export function within(view: SpacesView, id: SpaceId): ReadonlySet<SpaceId> {
+  const held = new Set([id])
+  for (const space of view.spaces) if (space.parent !== null && held.has(space.parent)) held.add(space.id)
+  return held
+}
+
+/** Each space around `id` that sets `part`, with its value, the outermost first. */
+export function inherited<P extends Part>(view: SpacesView, id: SpaceId, part: P): { space: SpaceView; value: PartValues[P] }[] {
+  return ancestors(view, id).flatMap((space) => {
+    const value = partOf(space.limits, part)
+    return value === undefined ? [] : [{ space, value }]
+  })
+}
+
+/** The space whose pause holds `id`: itself, or the innermost one around it. */
+export function pausedBy(view: SpacesView, id: SpaceId): SpaceView | null {
+  const own = spaceOf(view, id)
+  return own?.paused ? own : (ancestors(view, id).findLast((space) => space.paused) ?? null)
+}
+
+/** The mode that `machine` starts the sessions of `space` in at most, null when that is no lower than the space says. */
+export function modeCap({ default_mode }: SpaceView, machine: LinkedNode): Mode | null {
+  if (default_mode === null) return null
+  const below = MODES.slice(0, MODES.indexOf(default_mode))
+  return below.find((mode) => machine.instances.some(({ policy }) => policy.max_permission_mode === mode)) ?? null
+}
+
+const REFUSED_PARTS = {
+  tool: "tools", website: "websites", provider_account: "provider_accounts", profile: "profiles", skill: "skills", mcp_server: "mcp_servers", connection: "connections", repository: "repositories",
+} as const
+const REFUSED_MODELS = { chat: "models.chat", decision: "models.decisions", embedding: "models.embeddings", image: "models.images" } as const
+
+/** A refusal by the limits of a space, and not by those of a task or an agent. */
+export type SpaceRefusal = Extract<Refusal, { by: LevelOwner }> & { by: Extract<LevelOwner, { space: unknown }> }
+
+export const isBySpace = (refusal: Refusal): refusal is SpaceRefusal => "by" in refusal && "space" in refusal.by
+
+/** Where the space that refused has the limit to change, nowhere in particular for a pause. Null when `allowanceOf` says
+ * what to allow instead. */
+export function limitToOpen(refusal: SpaceRefusal): { edit?: Part } | null {
+  switch (refusal.refusal) {
+    case "unnamed":
+      return { edit: typeof refusal.part === "string" ? REFUSED_PARTS[refusal.part] : REFUSED_MODELS[refusal.part.model] }
+    case "spent":
+    case "unpriced":
+      return { edit: "budget" }
+    case "paused":
+      return {}
+    case "blocked":
+    case "blocked_call":
+      return null
+  }
+}
+
+/** What allows again what `refusal` blocked, and the space that blocked it, as the tree has it now. Null for any other
+ * refusal, for one by a task or an agent, once the space is gone, and where a hub decides over the spaces. */
+export function allowanceOf(view: SpacesView, refusal: Refusal): { space: SpaceView; allowance: Allowance } | null {
+  if (view.managed_by !== null || (refusal.refusal !== "blocked" && refusal.refusal !== "blocked_call")) return null
+  const space = "space" in refusal.by ? spaceOf(view, refusal.by.space.id) : undefined
+  if (space === undefined) return null
+  return { space, allowance: refusal.refusal === "blocked" ? { part: refusal.part, item: refusal.item } : { call: refusal.call } }
+}
+
+/** Whether a computer belongs to `id` or a space in it, or is shared with one of them. Nobody can rule that out while the
+ * items cannot be read. */
+export function mayHoldComputer(view: SpacesView, id: SpaceId, { spaceItems, spaceItemsError }: Pick<AppState, "spaceItems" | "spaceItemsError">): boolean {
+  const held = within(view, id)
+  const holds = ({ kind, home, shared }: SpaceItem) => kind === "computer" && (held.has(home) || shared.some(({ space }) => held.has(space)))
+  return spaceItemsError !== null || (spaceItems?.items.some(holds) ?? false)
+}
+
+/** The space of the chat `session`, while the chat asks before it uses a tool and the space sets no tools itself. Null
+ * for any other, for a chat no one put in a space yet, and while spaces are unused. */
+export function askingSpace({ spaces, statuses, sessions }: Pick<AppState, "spaces" | "statuses" | "sessions">, session: string): SpaceView | null {
+  const status = statuses[session]
+  const mode = sessions[session]?.configOptions.find(({ id }) => id === PERMISSIONS_OPTION)?.currentValue
+  if (!spaces?.used || !status || status.space === null || mode !== ASKS) return null
+  const space = spaceOf(spaces, status.space ?? GENERAL)
+  return space && space.limits.tools === undefined ? space : null
+}
+
+/** How much of its budget `space` spent, from 0 to 1 and beyond, null without one. */
+export function spentShare({ spent, limits: { budget } }: SpaceView): number | null {
+  if (budget === undefined) return null
+  const share = (used: number, limit = Infinity) => (limit === 0 ? 1 : used / limit)
+  return Math.max(share(spent.usd, budget.usd), share(spent.tokens, budget.tokens))
+}
+
+/** The kinds that go by their name in the space they are in, so they can be shared but not moved. */
+const NAMED_KINDS: ReadonlySet<ItemKind> = new Set(["topic", "secret"])
+const READABLE_KINDS: ReadonlySet<ItemKind> = new Set(["project", "memory", "topic"])
+const MACHINE_KINDS: ReadonlySet<ItemKind> = new Set(["browser_profile", "app", "secret"])
+
+export const itemKey = ({ kind, item }: ItemRef) => `${kind}/${item}`
+/** What a dialog remembers of a ticked `item`. It holds the space the item is in, so an item that is moved elsewhere loses
+ * its tick. */
+export const tickOf = (item: SpaceItem) => `${itemKey(item)} in ${item.home}`
+/** `items` by name, which the server lists by id. */
+export const byName = (items: SpaceItem[]) => items.toSorted((left, right) => left.name.localeCompare(right.name))
+export const isMovable = (kind: ItemKind) => !NAMED_KINDS.has(kind)
+/** Whether a space can be let read an item of `kind` without using it. */
+export const isReadable = (kind: ItemKind) => READABLE_KINDS.has(kind)
+/** Whether an item of `kind` stays on its machine, which decides over it also while a hub manages the machine. */
+export const staysHere = (kind: ItemKind) => MACHINE_KINDS.has(kind)
+/** The access to propose for `items`: notes are only read, as `caudra space share` has it. */
+export const proposedAccess = (items: ItemRef[]): Access => (items.some(({ kind }) => kind === "memory") ? "read" : "use")
+
+export interface SpaceCounts {
+  running: number
+  waiting: number
+}
+
+/** The sessions that run and the ones that wait on the user, in each space and those in it. A session no one put in a
+ * space yet counts nowhere. */
+export function countsBySpace(view: SpacesView, state: Pick<AppState, "statuses" | "sessions" | "unseenSessions">): Record<SpaceId, SpaceCounts> {
+  const counts = Object.fromEntries(view.spaces.map(({ id }) => [id, { running: 0, waiting: 0 }]))
+  for (const { session, space = GENERAL } of Object.values(state.statuses)) {
+    const pill = sessionAttention(state, session)
+    if (space === null || (pill !== "working" && !needsUser(pill))) continue
+    for (const id of [space, ...ancestors(view, space).map((around) => around.id)]) {
+      const count = counts[id]
+      if (count) count[pill === "working" ? "running" : "waiting"] += 1
+    }
+  }
+  return counts
+}
+
+/** The space a new chat asks for: `picked` where the project at its place may be used there, or where no project is.
+ * Null leaves it to the server. */
+export function startSpace(picked: SpaceId | null, project: { spaces?: SpaceId[] } | null): SpaceId | null {
+  if (picked === null || project === null) return picked
+  return project.spaces?.includes(picked) ? picked : null
+}

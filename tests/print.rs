@@ -19,9 +19,10 @@ use std::time::Duration;
 use caudra_agent::StoredSession;
 use caudra_agent::peers::NO_HUB;
 use caudra_agent::session::hooks::{TOOL_DONE, TOOL_START, TURN_END, TURN_ERROR, TURN_START};
-use caudra_config::CODE_TOOL_NAME;
 use caudra_config::config_file::{CONFIG_FILE, CONFIG_VERSION, INIT_LUA_FILE};
+use caudra_config::files::ENV;
 use caudra_config::providers::{PROVIDERS_FILE, PROVIDERS_FORMAT};
+use caudra_config::{CODE_TOOL_NAME, PROJECT_DIR};
 use caudra_providers::manifest::ManifestRegistry;
 use caudra_storage::StateDir;
 use caudra_storage::id::SessionId;
@@ -82,6 +83,11 @@ const LUA_PLUGINS: &str = "lua_plugins";
 /// Grants the global init.lua beside it every permission, writes among them.
 const PLUGIN_MANIFEST: &str = "plugin.toml";
 const HOOK_LOG: &str = "hooks.log";
+const USERS_VARIABLE: &str = "FROM_THE_USER";
+const PROJECTS_VARIABLE: &str = "FROM_THE_PROJECT";
+const SET: &str = "set";
+/// What Lua calls a variable that is not set.
+const UNSET: &str = "nil";
 const ANSWER_SNIPPET: &str = "return 1";
 const PLUGIN_CONTEXT_PREFIX: &str = "notes about: ";
 const SUMMARY: &str = "## Objective\nLook something up.";
@@ -382,6 +388,47 @@ end
         [TURN_START, TOOL_START, TOOL_DONE, TURN_END],
         "{said}"
     );
+}
+
+/// A repository cannot set what Caudra and the user's plugins read from the environment.
+#[test]
+fn a_print_run_reads_the_users_env_file_and_not_the_projects() {
+    let home = home_with(&[LUA_PLUGINS]);
+    let config = home.path().join(CONFIG_HOME).join(NAMESPACE);
+    let work = home.path().join(WORK_DIR);
+    let project = work.join(PROJECT_DIR);
+    fs::create_dir(&project).expect("project config directory");
+    for (directory, variable) in [(&config, USERS_VARIABLE), (&project, PROJECTS_VARIABLE)] {
+        fs::write(directory.join(ENV.name), format!("{variable}={SET}\n")).expect("env file");
+    }
+    fs::write(config.join(PLUGIN_MANIFEST), "").expect("plugin manifest");
+    fs::write(
+        config.join(INIT_LUA_FILE),
+        format!(
+            r#"
+caudra.api.create_autocmd("{TURN_START}", {{ callback = function()
+    local read = {{}}
+    for _, name in ipairs({{ "{USERS_VARIABLE}", "{PROJECTS_VARIABLE}" }}) do
+        read[#read + 1] = tostring(caudra.uv.os_getenv(name))
+    end
+    local _, err = caudra.fs.write("{HOOK_LOG}", table.concat(read, "\n"))
+    assert(not err, err)
+end }})
+"#
+        ),
+    )
+    .expect("init.lua");
+    write_cassette(
+        home.path(),
+        &[answer(json!([{"type": "text", "text": DONE}]), END_TURN)],
+    );
+
+    let output = print_run(home.path(), JSON, &[]);
+
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{said}");
+    let read = fs::read_to_string(work.join(HOOK_LOG)).expect("hook log");
+    assert_eq!(read.lines().collect::<Vec<_>>(), [SET, UNSET], "{said}");
 }
 
 /// A print run hands its prompt to the plugins' prompt submit hooks, and the context they

@@ -1,33 +1,33 @@
-use std::io::{self, Read};
 use std::sync::Arc;
 
-use bytes::Bytes;
 use caudra_config::computers::ComputerNetwork;
-use caudra_storage::computers::{ComputerStore, FirewallSource, LifecycleError};
+use caudra_storage::computers::{ComputerStore, FirewallSource, Intent, LifecycleError};
 use caudra_storage::id::HubFirewallProfileId;
-use futures_util::stream;
 use serde_json::{Value, from_value};
 use test_case::test_case;
 
-use super::{CAPACITY_LOCK, Fixture, IMAGE, NAME, OTHER, block_on, claimed, request};
+use super::{CAPACITY_LOCK, Fixture, IMAGE, NAME, OTHER, block_on, request, sent};
 use crate::fake::{FakeBackend, PolicyFailure};
 use crate::firewall::Policy;
 use crate::registry::network::{UNKNOWN_PRESET, WRONG_DIGEST};
-use crate::registry::transfer::{ExportSource, FirewallBinding};
+use crate::registry::transfer::FirewallBinding;
 use crate::registry::{
-    Computer, Computers, FirewallAction, FirewallTarget, HubProfile, MirrorOutcome, MirrorReport,
-    RegistryError, UnreadHubProfile,
+    Computer, Computers, CreateRequest, FirewallAction, FirewallTarget, HubProfile, MirrorOutcome,
+    MirrorReport, RegistryError, UnreadHubProfile,
 };
 
 const PROFILE: &str = "packages";
 const LIVE: &str = "live";
 const UNKNOWN: &str = "unknown";
+const BUSY: &str = "busy";
 const INITIAL: u64 = 1;
 const HUB: &str = "node_hub";
 const TENURE: &str = "tenure";
 const HUB_SOURCE: &str = "hub";
 const DETACHED_SOURCE: &str = "detached";
 const UNREAD_REASON: &str = "unknown field `quota`";
+const SESSION: &str = "session";
+const DENIED: &str = "example.com";
 
 fn target(computer: &Computer, revision: u64) -> FirewallTarget {
     FirewallTarget {
@@ -76,6 +76,68 @@ fn image_create_installs_a_snapshot_before_boot_and_never_enables_a_disabled_dev
     });
 }
 
+/// Creates running computer [`NAME`], which reaches the internet but [`DENIED`].
+async fn denied(computers: &Computers) -> Computer {
+    let create = CreateRequest {
+        network: Some(ComputerNetwork::Public),
+        firewall: Some(Policy::internet().denying([DENIED])),
+        created_by: SESSION.to_owned(),
+        ..request(NAME, IMAGE)
+    };
+    computers.create(create).await.unwrap()
+}
+
+/// An editor opened meanwhile starts from the rules of the computer, not from a guess.
+#[test]
+fn a_busy_computer_still_tells_its_rules() {
+    let fixture = Fixture::new();
+    block_on(async {
+        let computers = fixture.open().await;
+        let computer = denied(&computers).await;
+        computers
+            .begin_operation(&computer.lifecycle, Intent::Stop, None)
+            .await
+            .unwrap();
+
+        let stopping = computers.get(NAME).await.unwrap();
+        let view = computers.network_view(&stopping).await.unwrap();
+
+        assert_eq!(view["status"], BUSY);
+        assert_eq!(
+            from_value::<Policy>(view["policy"].clone()).unwrap(),
+            Policy::internet().denying([DENIED])
+        );
+    });
+}
+
+#[test]
+fn restart_preserves_denies() {
+    let fixture = Fixture::new();
+    block_on(async {
+        let computers = fixture.open().await;
+        denied(&computers).await;
+        computers.stop(NAME, None).await.unwrap();
+
+        let reopened = fixture.open().await;
+        reopened.start(NAME, None).await.unwrap();
+        assert_eq!(
+            fixture.backend.enforced_policy(NAME),
+            Some(Policy::internet().denying([DENIED]))
+        );
+
+        let computer = reopened.get(NAME).await.unwrap();
+        let target = target(&computer, computer.lifecycle.firewall_revision);
+        reopened
+            .firewall_action(FirewallAction::Block { target })
+            .await
+            .unwrap();
+        assert_eq!(
+            fixture.backend.saved_policy(NAME),
+            Some(Policy::offline().denying([DENIED]))
+        );
+    });
+}
+
 #[test]
 fn a_firewall_change_cannot_cross_reviewed_dispatch() {
     let mut fixture = Fixture::new();
@@ -116,22 +178,17 @@ fn unconfirmed_updates_fall_back_to_a_verified_block(failure: PolicyFailure) {
         let answer = computers
             .firewall_action(FirewallAction::Apply {
                 target: target(&computer, INITIAL),
-                policy: Policy::internet(),
+                policy: Policy::internet().denying([DENIED]),
             })
             .await
             .unwrap();
         let result = &answer["computers"][0];
+        let blocked = Policy::offline().denying([DENIED]);
         assert!(result["error"].is_string());
         assert_eq!(result["status"], LIVE);
-        assert_eq!(
-            result["policy"],
-            serde_json::to_value(Policy::offline()).unwrap()
-        );
-        assert_eq!(
-            fixture.backend.enforced_policy(NAME),
-            Some(Policy::offline())
-        );
-        assert_eq!(fixture.backend.saved_policy(NAME), Some(Policy::offline()));
+        assert_eq!(result["policy"], serde_json::to_value(&blocked).unwrap());
+        assert_eq!(fixture.backend.enforced_policy(NAME), Some(blocked.clone()));
+        assert_eq!(fixture.backend.saved_policy(NAME), Some(blocked));
     });
 }
 
@@ -433,34 +490,7 @@ fn a_hub_profile_this_machine_cannot_read_fails_and_keeps_the_copy(
 
 /// Copies the only computer of `computers`, stopped, to `receiver` and answers the copy there.
 async fn copied(computers: &Computers, receiver: &Computers) -> Computer {
-    let claim = claimed(computers).await;
-    let job = Some(claim.job);
-    let computer = claim.source.id;
-    let export = computers
-        .export_for_job(
-            ExportSource::Computer { computer },
-            Default::default(),
-            job,
-            None,
-        )
-        .await
-        .unwrap();
-    let id = receiver
-        .prepare_import(export.manifest.clone(), job, None)
-        .await
-        .unwrap()
-        .import;
-    for part in &export.manifest.parts {
-        let (mut file, _) = computers.export_part(export.export, &part.name).unwrap();
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes).unwrap();
-        let body = stream::iter([Ok::<_, io::Error>(Bytes::from(bytes))]);
-        receiver
-            .receive_part(id, &part.name, 0..part.size, part.size, body)
-            .await
-            .unwrap();
-    }
-    receiver.finish_import(id).await.unwrap();
+    let (id, job) = sent(computers, receiver, true).await;
     receiver.adopt_import(id, NAME, job).await.unwrap();
     receiver.activate_import(id, false, job).await.unwrap();
     receiver.commit_import(id, false, job).await.unwrap();

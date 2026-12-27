@@ -15,6 +15,7 @@ use caudra_agent::secrets::{SecretError, SecretListing, SecretScope, SecretValue
 use caudra_config::interpolation::holds_reference;
 use caudra_config::shell_env::{GlobalShellEnvFile, ShellEnvEdit, ShellEnvError};
 use caudra_grab::grab_scope;
+use caudra_storage::id::SpaceId;
 use crossterm::event::{KeyCode, KeyEvent, MouseEvent};
 use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
@@ -57,7 +58,7 @@ const REVEAL_KEY: char = ascii_key(REVEAL_LABEL);
 const FILTER_KEY: char = ascii_key(FILTER_LABEL);
 const CONFIRM_KEY: char = ascii_key(CONFIRM_LABEL);
 const SECRET_KEY: char = ascii_key(SECRET_LABEL);
-const MOVE_KEY: char = ascii_key(MOVE_LABEL);
+pub(crate) const MOVE_KEY: char = ascii_key(MOVE_LABEL);
 const RENEW_KEY: char = ascii_key(RENEW_LABEL);
 const COMMAND_KEYS: &[char] = &[
     TOGGLE_KEY,
@@ -83,7 +84,7 @@ const BUSY: &str = "Wait for the last change to finish.";
 const NOT_LOADED: &str = "Wait for the list to load.";
 const EDIT_HINT: &str = "Select a set value or a secret to edit it.";
 const DELETE_HINT: &str = "Select a set value, a pass pattern or a secret to delete it.";
-const MOVE_HINT: &str = "Select a secret to move it between this session and all sessions.";
+const MOVE_HINT: &str = "Select a secret to remember it or to keep it for this session only.";
 const RENEW_HINT: &str = "Select a session secret to add 24 hours to it.";
 const NEVER_EXPIRES: &str = "A remembered secret never expires.";
 const NO_SECRETS: &str = "No secrets yet. Press s to save one.";
@@ -603,6 +604,10 @@ impl EnvModal {
         EnvAction::Consumed
     }
 
+    pub(crate) fn listed_space(&self) -> Option<SpaceId> {
+        self.local.as_ref().map(|local| local.space)
+    }
+
     fn set_value(&self, name: &str) -> Option<&str> {
         self.local
             .as_ref()?
@@ -765,7 +770,8 @@ impl EnvModal {
             .local
             .as_ref()
             .map(|local| {
-                let mut rows = secret_rows(&local.secrets, &local.hub_uses);
+                let space = local.space_name.as_deref();
+                let mut rows = secret_rows(&local.secrets, &local.hub_uses, space);
                 rows.extend(lent_rows(&local.lent));
                 rows.extend(local_rows(local));
                 rows
@@ -1013,6 +1019,7 @@ mod tests {
     use caudra_agent::lent_env::{LentEntry, LentKind, LentRow, LentStatus, OwnSource};
     use caudra_config::EnvSource;
     use caudra_config::interpolation::FILE_OPEN;
+    use caudra_storage::spaces::GENERAL;
     use crossterm::event::KeyCode;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -1023,7 +1030,7 @@ mod tests {
         ACTIVE_STATE, LEND_ONLY_BADGE, OVERRIDDEN_STATE, REFUSED_STATE, UNAVAILABLE_STATE,
         VARIABLE_BADGE, lend_only_note,
     };
-    use super::local::{NOT_FORWARDABLE_SECTION, PROJECT_NOTE, SET_SECTION};
+    use super::local::{NOT_FORWARDABLE_SECTION, SET_SECTION, STARTUP_NOTE};
     use super::rows::{BUILT_IN_STATE, MASK};
     use super::secrets::{ALL_SESSIONS_STATE, EXPIRED_STATE, REMEMBERED_BADGE, SESSION_BADGE};
     use super::*;
@@ -1069,6 +1076,8 @@ mod tests {
     ) -> Box<LocalEnvironment> {
         Box::new(LocalEnvironment {
             file: GlobalShellEnvFile::load(path).unwrap(),
+            space: GENERAL,
+            space_name: None,
             variables: variables
                 .iter()
                 .map(|(name, value, source)| {
@@ -1083,6 +1092,11 @@ mod tests {
                 .collect(),
             credentials: HashSet::new(),
             secrets: secrets.to_vec(),
+            references: secrets
+                .iter()
+                .filter(|secret| secret.scope == SecretScope::Remembered)
+                .map(|secret| secret.name.clone())
+                .collect(),
             lent: Vec::new(),
             hub_uses: BTreeMap::new(),
         })
@@ -1316,14 +1330,15 @@ mod tests {
     }
 
     #[test]
-    fn a_project_env_variable_is_not_forwardable() {
-        let mut fixture = local_fixture("", &[(PLAIN_NAME, "repo", EnvSource::ProjectEnvFile)]);
+    fn a_variable_that_starts_bash_is_not_forwardable() {
+        const STARTS_BASH: &str = "BASH_ENV";
+        let mut fixture = local_fixture("", &[(STARTS_BASH, "/startup", EnvSource::Process)]);
         let modal = &mut fixture.modal;
-        let project = row(modal, PLAIN_NAME);
-        assert_eq!(project.section, NOT_FORWARDABLE_SECTION);
-        assert!(project.is_disabled());
-        assert_eq!(project.note.as_deref(), Some(PROJECT_NOTE));
-        select(modal, PLAIN_NAME);
+        let startup = row(modal, STARTS_BASH);
+        assert_eq!(startup.section, NOT_FORWARDABLE_SECTION);
+        assert!(startup.is_disabled());
+        assert_eq!(startup.note.as_deref(), Some(STARTUP_NOTE));
+        select(modal, STARTS_BASH);
         assert!(matches!(
             press(modal, KeyCode::Char(TOGGLE_KEY)),
             EnvAction::Consumed

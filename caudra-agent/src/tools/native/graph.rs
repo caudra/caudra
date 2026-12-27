@@ -382,6 +382,10 @@ impl GraphCall {
         if let Some(target) = self.target.get() {
             return Ok(target);
         }
+        ctx.check_open(&self.raw_path).await?;
+        if let Against::File(other) = &self.against {
+            ctx.check_open(other).await?;
+        }
         let cwd = ctx.permissions.project_cwd();
         let state = state_dir(ctx);
         let (raw, action, against) = (self.raw_path.clone(), self.action, self.against.clone());

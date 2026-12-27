@@ -5,7 +5,7 @@ import { MESSAGING, type WorkGroup } from "@/store/messaging"
 import { Button } from "#web/components/ui/button"
 import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "#web/components/ui/dialog"
 import { SELECT } from "./memberships"
-import { type MessagingProps, useMailRequest } from "./model"
+import { type MessagingProps, useMailRequest, useReadNames } from "./model"
 import { workError } from "./work-editor"
 
 const WORK = `${MESSAGING}/work`
@@ -54,6 +54,7 @@ function useWorkRead<T>(path: string): { value?: T; error?: string } {
 
 function WorkItem({ name, close, go, refresh }: Navigation & { name: string; close: () => void }) {
   const request = useMailRequest()
+  const read = useReadNames()
   const path = `${WORK}/${encodeURIComponent(name)}`
   const { value: detail, error } = useWorkRead<Detail>(path)
   const [confirmation, setConfirmation] = useState<{ action: Action; changed: number }>()
@@ -92,7 +93,7 @@ function WorkItem({ name, close, go, refresh }: Navigation & { name: string; clo
         {error && <p role="alert">{error}</p>}
         {item && detail && <>
           <div>
-            <p>{item.topic} · Queued {when(item.created_ms)}</p>
+            <p>{read(item.topic)} · Queued {when(item.created_ms)}</p>
             <p>{item.attempts} of {item.max_attempts} attempts since queueing or retry</p>
             {item.state === "pending" && <p>Available from {when(item.available_ms)}</p>}
             {item.owner && <p>Worker: {worker(item.owner)}{item.lease_until_ms && ` · Lease until ${when(item.lease_until_ms)}`}</p>}
@@ -130,6 +131,7 @@ function WorkItem({ name, close, go, refresh }: Navigation & { name: string; clo
 }
 
 export function Queue({ group, status, go, refresh }: Navigation & { group: WorkGroup; status?: string }) {
+  const read = useReadNames()
   const [pages, setPages] = useState<string[]>([])
   const [selected, setSelected] = useState<string>()
   const params = new URLSearchParams({ group: group.name })
@@ -152,7 +154,7 @@ export function Queue({ group, status, go, refresh }: Navigation & { group: Work
     <div className="divide-y">
       {page?.items.map(item => <button key={item.name} className="grid w-full gap-1 rounded px-2 py-2 text-left hover:bg-muted" onClick={() => setSelected(item.name)}>
         <span className="flex flex-wrap justify-between gap-1 font-medium"><span>{item.name}</span><span>{item.state}</span></span>
-        <span className="text-xs text-muted-foreground">{item.topic} · {item.attempts}/{item.max_attempts} attempts{item.owner && ` · ${worker(item.owner)}`}{item.lease_until_ms && ` · Lease until ${when(item.lease_until_ms)}`}</span>
+        <span className="text-xs text-muted-foreground">{read(item.topic)} · {item.attempts}/{item.max_attempts} attempts{item.owner && ` · ${worker(item.owner)}`}{item.lease_until_ms && ` · Lease until ${when(item.lease_until_ms)}`}</span>
       </button>)}
     </div>
     <div className="flex gap-2">

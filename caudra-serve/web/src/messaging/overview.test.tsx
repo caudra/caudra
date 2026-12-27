@@ -16,6 +16,8 @@ import {
   NOTHING_WAITS,
   OFFLINE,
   Overview,
+  REVIEWS,
+  REVIEWS_AND_BUDGETS,
   showAllMachines,
   THIS_HUB_TAG,
 } from "#web/messaging/overview"
@@ -72,7 +74,7 @@ const DATA: Snapshot = {
 }
 const ITEM: InboxItem = {
   kind: "held", row: 1, agent: "agt_qa", alias: "qa", sender: null, reason: null, created_ms: SENT, expires_ms: null, finished_ms: null,
-  attempts: 1, session: null, node: null, block: null, commission: null, work: null,
+  attempts: 1, session: null, node: null, block: null, commission: null, work: null, budget: null,
 }
 const LISTING: InboxListing = {
   kind: "listed",
@@ -80,7 +82,7 @@ const LISTING: InboxListing = {
   next: null,
   more: { commission: MORE_COMMISSIONS, commission_failed: 0, work_review: 0 },
 }
-const SUMMARY: InboxSummary = { held: 40, commission: 1, commission_failed: 2, work_review: 0, approvals: [{ node: HUB, session: "ses_1", block: "permission" }] }
+const SUMMARY: InboxSummary = { held: 40, commission: 1, commission_failed: 2, work_review: 0, budget: 0, approvals: [{ node: HUB, session: "ses_1", block: "permission" }] }
 const EMPTY: InboxListing = { kind: "listed", items: [], next: null, more: { commission: 0, commission_failed: 0, work_review: 0 } }
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
@@ -155,6 +157,16 @@ test("the hub's summary counts every action exactly, apart from the delivery his
   expect(byTestId("overview-failed")!.textContent).toContain(FAILED_COMMISSIONS)
   click(byTestId("overview-failed"))
   expect(went).toEqual([{ view: "inbox", kind: "commission_failed" }])
+})
+
+test.each([
+  [0, REVIEWS],
+  [1, REVIEWS_AND_BUDGETS],
+])("with %d spent budgets the reviews say what they are", (budget, detail) => {
+  mount({ summary: { ...SUMMARY, budget } })
+
+  expect(byTestId("overview-review")!.textContent).toContain(detail)
+  expect(count("overview-review")).toBe(String(SUMMARY.held + SUMMARY.commission + SUMMARY.approvals.length + budget))
 })
 
 test("paused mail says why nothing moves", () => {

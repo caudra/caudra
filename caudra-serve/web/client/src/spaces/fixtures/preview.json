@@ -1,0 +1,21 @@
+{
+  "revision": 7,
+  "change": null,
+  "space": "spc_01kd0000000000000000000001",
+  "removed": [],
+  "warnings": [
+    "Caudra has no tool named \"bash\"; naming it does nothing unless a plugin adds it."
+  ],
+  "affected": [
+    {
+      "session": "ses_01kd0000000000000000000004",
+      "name": "Fix the build",
+      "space": "spc_01kd0000000000000000000001",
+      "stops": false,
+      "loses": [
+        "the tool shell"
+      ]
+    }
+  ],
+  "machines": []
+}

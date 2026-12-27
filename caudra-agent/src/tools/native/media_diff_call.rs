@@ -126,6 +126,10 @@ impl DiffCall {
         if let Some(files) = self.files.get() {
             return Ok(files);
         }
+        ctx.check_open(&self.raw_path).await?;
+        if let Against::File(other) = &self.against {
+            ctx.check_open(other).await?;
+        }
         let (kind, raw, against, cwd, cancel) = (
             self.kind,
             self.raw_path.clone(),

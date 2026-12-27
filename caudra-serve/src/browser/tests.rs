@@ -1,3 +1,5 @@
+mod spaces;
+
 use std::any::Any;
 use std::env;
 use std::fs;
@@ -55,6 +57,8 @@ use caudra_browser::wire::{
 };
 use caudra_browser::{BrowserError, NAVIGATED};
 use caudra_config::browser::FilterList;
+use caudra_config::spaces::CallerSpace;
+use caudra_storage::id::SpaceId;
 #[cfg(unix)]
 use caudra_storage::try_node_lock;
 use caudra_storage::{ServeLock, StateDir, atomic_write_permissions, try_serve_lock};
@@ -100,7 +104,7 @@ use super::{
 #[cfg(unix)]
 use super::{NODE_UNREACHABLE, RUN_BY_NODE};
 use crate::acp_socket::TICKET_PROTOCOL_PREFIX;
-use crate::auth::{Principal, SocketScope};
+use crate::auth::{Principal, SocketScope, UNKNOWN_SPACE};
 use crate::instance::{RECORD_MODE, record_path};
 use crate::node::{NodeChanges, SELF_FRAME_PREFIX, SELF_PREFIX};
 use crate::projects::{PROJECT_PATH, PROJECTS_PATH};
@@ -167,6 +171,7 @@ const CAPABILITY: &str = "c00112233445566778899aabbccddeeff";
 const DOC: &str = "d1";
 const PROJECT_ID: &str = "p1";
 const SESSION: &str = "s1";
+const OTHER_SESSION: &str = "s2";
 const OTHER_PROJECT_ID: &str = "p2";
 const WORK_PROFILE: &str = "work";
 const QA_PROFILE: &str = "qa";
@@ -473,6 +478,7 @@ fn call_in(directory: &Path, request: AgentRequest) -> AgentCall {
         version: AGENT_PROTOCOL_VERSION,
         directory: directory.to_owned(),
         session: Some(SESSION.to_owned()),
+        space: CallerSpace::default(),
         request,
     }
 }
@@ -804,6 +810,22 @@ fn an_agent_call_names_the_protocol_and_the_project() {
 }
 
 #[test]
+fn an_agent_call_from_an_unknown_space_is_refused() {
+    let fixture = Fixture::without_browser();
+    let call = AgentCall {
+        space: CallerSpace {
+            space: SpaceId::generate(),
+            websites: Vec::new(),
+        },
+        ..fixture.call(AgentRequest::Status)
+    };
+
+    let answered = fixture.agent(&call);
+
+    assert_eq!(answered, AgentReply::Error(UNKNOWN_SPACE.to_owned()));
+}
+
+#[test]
 fn a_caller_on_a_newer_protocol_hears_which_one_the_server_speaks() {
     let fixture = Fixture::without_browser();
     let mut call = serde_json::to_value(fixture.call(AgentRequest::Status)).unwrap();
@@ -945,6 +967,7 @@ fn a_session_without_a_server_is_told_to_start_one(serve_only: bool) {
         version: AGENT_PROTOCOL_VERSION,
         directory: state.path().to_owned(),
         session: None,
+        space: CallerSpace::default(),
         request: AgentRequest::Status,
     };
 
@@ -1019,6 +1042,7 @@ fn a_linked_process_reaches_the_server_only_while_another_process_serves(served:
         version: AGENT_PROTOCOL_VERSION,
         directory: state.path().to_owned(),
         session: None,
+        space: CallerSpace::default(),
         request: AgentRequest::Status,
     };
 
@@ -1048,6 +1072,7 @@ fn a_linked_process_reaches_the_node_unless_it_is_that_node(node_here: bool) {
         version: AGENT_PROTOCOL_VERSION,
         directory: state.path().to_owned(),
         session: None,
+        space: CallerSpace::default(),
         request: AgentRequest::Status,
     };
 
@@ -1092,6 +1117,7 @@ fn dropping_an_in_process_call_withdraws_the_approval_it_asked_for() {
         version: AGENT_PROTOCOL_VERSION,
         directory: state.path().to_owned(),
         session: Some(SESSION.to_owned()),
+        space: CallerSpace::default(),
         request,
     };
     let asking = |status: &AgentReply| match status {
@@ -1737,30 +1763,7 @@ fn a_tab_opened_in_another_profile_stays_the_projects_and_the_user_can_take_it_f
         panic!("no status for the project");
     };
     let deleted = fixture.delete_profile(WORK_PROFILE);
-    let ticket = fixture.viewer_ticket(ViewerKind::Screencast);
-    let taken = fixture.server.block_on(async {
-        let (mut socket, _) = connect_async(fixture.viewer_request_on(
-            &ticket,
-            ViewerKind::Screencast,
-            Some(&tab),
-        ))
-        .await
-        .unwrap();
-        until(&mut socket, |message| matches!(message, ServerMessage::Hello { .. })).await;
-        for message in [
-            ClientMessage::Attach {
-                id: Some(tab.clone()),
-            },
-            ClientMessage::TakeControl,
-        ] {
-            let text = serde_json::to_string(&message).unwrap();
-            socket.send(Message::Text(text.into())).await.unwrap();
-        }
-        until(&mut socket, |message| {
-            matches!(message, ServerMessage::Tabs { tabs, .. } if tabs.iter().any(|summary| summary.id == tab && summary.owner == Owner::User))
-        })
-        .await
-    });
+    let taken = taken_by_the_user(&fixture, &tab);
     let status: BrowserStatus = serde_json::from_str(
         &fixture
             .device(Method::GET, &fixture.path("status"), None)
@@ -1808,6 +1811,34 @@ fn a_tab_opened_in_another_profile_stays_the_projects_and_the_user_can_take_it_f
             .collect::<Vec<_>>(),
         [(tab.as_str(), Owner::User)]
     );
+}
+
+/// The tabs a viewer shows once the user took control of tab `tab` in it.
+fn taken_by_the_user(fixture: &Fixture, tab: &str) -> ServerMessage {
+    let ticket = fixture.viewer_ticket(ViewerKind::Screencast);
+    fixture.server.block_on(async {
+        let (mut socket, _) = connect_async(fixture.viewer_request_on(
+            &ticket,
+            ViewerKind::Screencast,
+            Some(tab),
+        ))
+        .await
+        .unwrap();
+        until(&mut socket, |message| matches!(message, ServerMessage::Hello { .. })).await;
+        for message in [
+            ClientMessage::Attach {
+                id: Some(tab.to_owned()),
+            },
+            ClientMessage::TakeControl,
+        ] {
+            let text = serde_json::to_string(&message).unwrap();
+            socket.send(Message::Text(text.into())).await.unwrap();
+        }
+        until(&mut socket, |message| {
+            matches!(message, ServerMessage::Tabs { tabs, .. } if tabs.iter().any(|summary| summary.id == tab && summary.owner == Owner::User))
+        })
+        .await
+    })
 }
 
 #[test]

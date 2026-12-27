@@ -8,6 +8,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
+use caudra_config::limits::LimitPart;
+use caudra_config::spaces::{SpaceContext, SpaceView};
 use caudra_config::{AgentConfig, CompactionBuffer, ProfileToolPolicy};
 use caudra_providers::provider::Provider;
 use caudra_providers::{
@@ -46,7 +48,7 @@ use crate::prompt::profile::{BUILTIN_PROFILE_NAME, SystemPromptProfile, TaskProf
 use crate::session::control::SessionSettings;
 use crate::template::{self, Vars};
 use crate::tools::execution::{configure_declared, execution_slots};
-use crate::tools::native::memory::{SHARED_RULE_OWNER, folder_rules};
+use crate::tools::native::memory::permission_rules;
 use crate::tools::native::plan::PlanTarget;
 use crate::tools::{
     DescriptionContext, FileReadTracker, LocalTools, ToolAudience, ToolDefinitions, ToolFilter,
@@ -73,6 +75,7 @@ pub struct PreparedContext<'a> {
     tools: Cow<'a, Value>,
     messages: Cow<'a, [Message]>,
     cwd: PathBuf,
+    space: SpaceContext,
     inventory: ContextInventory,
 }
 
@@ -87,6 +90,7 @@ impl PreparedContext<'_> {
             tools: Cow::Owned(self.tools.into_owned()),
             messages: Cow::Owned(self.messages.into_owned()),
             cwd: self.cwd,
+            space: self.space,
             inventory: self.inventory,
         }
     }
@@ -106,7 +110,7 @@ impl PreparedContext<'_> {
     /// Reads the project's memory and counts the request.
     fn counted(self) -> (ContextPublisher, ContextSnapshot) {
         let mut inventory = self.inventory;
-        inventory.memory = ContextMemoryInventory::at(&self.cwd);
+        inventory.memory = ContextMemoryInventory::at(&self.cwd, &self.space);
         let snapshot = ContextSnapshot::capture(ContextCapture {
             readiness: ContextReadiness::PreparedNextRequest,
             mode: &self.mode,
@@ -263,6 +267,7 @@ pub struct ToolSurface<'a> {
     pub background_available: bool,
     /// Whose approved `read_only` vouches admit a plugin tool in read-only mode.
     pub permissions: Option<&'a PermissionManager>,
+    pub space: &'a SpaceContext,
 }
 
 impl ToolSurface<'_> {
@@ -285,6 +290,7 @@ impl ToolSurface<'_> {
                 filter: &filter,
                 audience: ToolAudience::MAIN,
                 permissions: self.permissions,
+                space: Some(&self.space.shown()),
             },
             model.supports_tool_examples(),
             self.profile,
@@ -316,6 +322,9 @@ pub struct TurnAssembler {
     /// The profile the fixed system prompt was built from, which only a
     /// rebuild moves on.
     bound_profile: Option<Arc<SystemPromptProfile>>,
+    /// The space as it was when the tools were fixed, which only a rebuild
+    /// moves on.
+    bound_space: Option<Arc<SpaceView>>,
     context_system: String,
     context_options: RequestOptions,
     mcp: Option<McpSession>,
@@ -345,6 +354,7 @@ impl TurnAssembler {
         session.settings.adopt_profile(session.profile.as_ref());
         Self {
             bound_profile: session.profile.clone(),
+            bound_space: None,
             base: session.base,
             instructions: InstructionBaseline::default(),
             memory: MemoryBaseline::default(),
@@ -447,16 +457,12 @@ impl TurnAssembler {
         self.memory.collections()
     }
 
-    /// Lets the tools work without asking in the folders of the shared
-    /// collections the session sees now, once they are no longer `before`:
-    /// a collection it stopped seeing loses its grant.
-    fn regrant_memory_folders(&self, before: &[PathBuf]) {
-        let now = self.memory.collections().shared_dirs();
-        if now != before {
-            self.base
-                .permissions
-                .replace_plugin_rules(SHARED_RULE_OWNER, folder_rules(now));
-        }
+    /// Lets the tools work without asking in the folders of the memory the
+    /// session sees now, in place of those it saw before.
+    fn grant_memory_folders(&self) {
+        self.base
+            .permissions
+            .grant_memory(permission_rules(self.memory.collections()));
     }
 
     pub fn mode(&self) -> Arc<AgentMode> {
@@ -502,6 +508,7 @@ impl TurnAssembler {
             profile,
             background_available: self.base.background.is_some(),
             permissions: Some(&self.base.permissions),
+            space: &self.base.space,
         }
     }
 
@@ -527,7 +534,7 @@ impl TurnAssembler {
         self.base.task_environment = template::env_vars_at(cwd);
         if let Some(mcp) = mcp {
             self.mcp = mcp.map(|handle| {
-                McpSession::new(handle)
+                McpSession::new(handle, &self.base.space)
                     .with_elicitors(self.elicitors.clone())
                     .with_config_tools(&self.base.config)
                     .with_actor_policy(Arc::clone(&self.base.profile_tool_policy))
@@ -572,6 +579,7 @@ impl TurnAssembler {
         self.instructions = InstructionBaseline::adopt(instructions, history.epoch());
         self.resolve_project().await;
         self.memory = self.open_memory(history).await;
+        self.grant_memory_folders();
         if let Some(outputs) = &self.base.tool_output_store {
             history
                 .load_media(&MediaStore::new(outputs.state_dir()))
@@ -609,8 +617,9 @@ impl TurnAssembler {
         prompt_profiles.refresh(&mut self.profile);
         self.settings.adopt_profile(self.profile.as_ref());
         if self.mcp.is_none() {
-            self.mcp =
-                mcp.map(|handle| McpSession::new(handle).with_elicitors(self.elicitors.clone()));
+            self.mcp = mcp.map(|handle| {
+                McpSession::new(handle, &self.base.space).with_elicitors(self.elicitors.clone())
+            });
         }
         self.mcp = self.mcp.take().map(|mcp| mcp.with_config_tools(&config));
         self.base.config = config;
@@ -697,8 +706,8 @@ impl TurnAssembler {
 
     /// The prefix of the turn whose last input is `inputs`'s, on `route`:
     /// instructions and memory as they stand, the prompt slots collected now,
-    /// and the cached prefix kept unless it went stale or the memory view was
-    /// taken again.
+    /// and the cached prefix kept unless it went stale, the memory view was
+    /// taken again or the session may no longer read a file the prefix quotes.
     pub async fn prepare(
         &mut self,
         history: &History,
@@ -724,20 +733,22 @@ impl TurnAssembler {
             cwd: self.cwd(),
         };
         let epoch = history.epoch();
-        let rebuild = self.surface.stale(
-            &key,
-            epoch,
-            rebuild_after(
-                history.as_slice(),
-                route
-                    .effective
-                    .provider
-                    .prompt_cache_ttl(&route.effective.model),
-            ),
-            Instant::now(),
-        );
+        let space = self.base.space.shown();
+        let rebuild = self.instructions.withdraws(&current)
+            || self.regains_a_tool(&space)
+            || self.surface.stale(
+                &key,
+                epoch,
+                rebuild_after(
+                    history.as_slice(),
+                    route
+                        .effective
+                        .provider
+                        .prompt_cache_ttl(&route.effective.model),
+                ),
+                Instant::now(),
+            );
         let origin = self.base.session_id.clone();
-        let shared_dirs = self.memory.collections().shared_dirs();
         let memory = self
             .memory
             .refresh(history, origin.as_ref().map(SessionRef::as_str), rebuild)
@@ -748,12 +759,12 @@ impl TurnAssembler {
         } else {
             self.instructions.drift(current, epoch)
         };
-        self.regrant_memory_folders(&shared_dirs);
+        self.grant_memory_folders();
         self.install(mode, plan, &thinking, &route);
         for input in inputs.iter_mut() {
             if let Some(prompt) = &input.prompt {
                 let messages = prompt_preamble(
-                    self.mcp.as_deref(),
+                    self.mcp.as_ref(),
                     prompt,
                     route.effective.model.supports_vision(),
                 )
@@ -771,6 +782,7 @@ impl TurnAssembler {
         );
         if rebuild {
             self.bound_profile.clone_from(&self.profile);
+            self.bound_space = Some(space);
         }
         let settled = self.surface.settle(
             Surface::new(live, std::mem::take(&mut self.tools)),
@@ -805,6 +817,17 @@ impl TurnAssembler {
         })
     }
 
+    /// Whether `space` allows a tool that it blocked when the tools were fixed,
+    /// so the model cannot call it before they are built again.
+    fn regains_a_tool(&self, space: &SpaceView) -> bool {
+        self.bound_space.as_ref().is_some_and(|bound| {
+            self.base.registry.names().iter().any(|tool| {
+                space.limits().allows(LimitPart::Tool, tool)
+                    && !bound.limits().allows(LimitPart::Tool, tool)
+            })
+        })
+    }
+
     /// The agent that runs `turn` over `history`, refreshing this session's
     /// prefix when it compacts.
     pub fn build_agent<'a>(
@@ -820,11 +843,12 @@ impl TurnAssembler {
         if let Some(changes) = &self.base().changes {
             changes.count_run();
         }
+        let space = self.base.space.shown().space();
+        self.base.task_environment = self.vars().clone().within(space);
         let params = self.agent_params(&effective, &selected, turn.slots, turn.tool_filter);
         let environment = Some(agent::environment_block(self.vars(), &effective.model));
         let loaded = self.instructions.loaded().clone();
-        let memory_store = self.memory.store().cloned();
-        let recall_collections = self.memory.collections().for_decisions().cloned().collect();
+        let collections = self.memory.collections().clone();
         let mcp = self.mcp.clone();
         let local_tools = Arc::clone(&self.local_tools);
         let main_prefix = self.main_prefix.clone();
@@ -843,8 +867,7 @@ impl TurnAssembler {
                 event_tx: wiring.event_tx,
                 tools,
                 tools_fixed: true,
-                memory_store,
-                recall_collections,
+                collections,
             },
         )
         .with_loaded_instructions(loaded)
@@ -939,6 +962,7 @@ impl TurnAssembler {
             thinking,
             &self.base.model_policy,
             self.base.timeouts,
+            self.base.space.shown().limits(),
         );
         let definitions = self.tool_surface(&policy).definitions(
             model,
@@ -984,21 +1008,24 @@ impl TurnAssembler {
             &options.thinking,
             &self.base.model_policy,
             self.base.timeouts,
+            self.base.space.shown().limits(),
         );
         let filter = self.effective_tool_filter();
+        let cwd = PathBuf::from(self.cwd());
         let inventory = ContextInventory::configured(
-            &self.base.registry,
             &self.base.prompt_profiles,
             &task_profiles,
             Some(self.profile_name()),
-            Some(&BuiltinToolsInput {
+            &BuiltinToolsInput {
                 registry: &self.base.registry,
                 filter: &filter,
                 config: &self.base.config,
                 model: &slot.model,
                 session_plan: self.has_session_plan(),
                 audience: ToolAudience::MAIN,
-            }),
+                space: &self.base.space,
+                cwd: &cwd,
+            },
             self.mcp.as_ref(),
         );
         Some(PreparedContext {
@@ -1009,7 +1036,8 @@ impl TurnAssembler {
             system: Cow::Borrowed(&self.context_system),
             tools: Cow::Borrowed(&self.tools),
             messages,
-            cwd: PathBuf::from(self.cwd()),
+            cwd,
+            space: self.base.space.clone(),
             inventory,
         })
     }
@@ -1027,8 +1055,11 @@ impl TurnAssembler {
             return;
         };
         let config = self.base.config.projects;
-        let cwd = PathBuf::from(self.cwd());
-        smol::unblock(move || projects::resolve_session(&state, &config, &cwd)).await;
+        let (cwd, space) = (PathBuf::from(self.cwd()), self.base.space.clone());
+        smol::unblock(move || {
+            projects::resolve_session(&state, &config, &cwd, space.shown().space())
+        })
+        .await;
     }
 
     async fn open_memory(&self, history: &History) -> MemoryBaseline {
@@ -1041,14 +1072,16 @@ impl TurnAssembler {
             PathBuf::from(self.cwd()),
             &self.base.config.memory,
             history,
+            &self.base.space,
         )
         .await
     }
 
-    /// The instructions in the files under `{cwd}`.
+    /// The instructions in the files under `{cwd}`, as the session's space
+    /// reads them.
     async fn read_instructions(&self) -> Instructions {
-        let cwd = self.cwd();
-        smol::unblock(move || agent::load_instructions(&cwd)).await
+        let (cwd, space) = (self.cwd(), self.base.space.clone());
+        smol::unblock(move || agent::load_instructions(&cwd, &space)).await
     }
 
     fn compose_system(
@@ -1085,7 +1118,6 @@ impl ContextRefresh for TurnAssembler {
         active: ActiveContext<'a>,
     ) -> Pin<Box<dyn Future<Output = Result<RefreshedContext, AgentError>> + Send + 'a>> {
         Box::pin(async move {
-            let vars = refreshed_environment(self.vars(), template::env_vars());
             let current = self.read_instructions().await;
             let instructions = InstructionBaseline::adopt(current, history.epoch());
             let instructions_notice = restored_notice(
@@ -1093,7 +1125,6 @@ impl ContextRefresh for TurnAssembler {
                 crate::prompt::INSTRUCTIONS_CHANGED_MARKER,
                 crate::prompt::INSTRUCTIONS_RESTORED_PROMPT,
             );
-            let shared_dirs = self.memory.collections().shared_dirs();
             let mut memory = self.memory.clone();
             let origin = self.base.session_id.clone();
             let memory_notice = memory
@@ -1112,12 +1143,16 @@ impl ContextRefresh for TurnAssembler {
                     )
                 });
             let policy = self.profile_tool_policy();
+            let space = self.base.space.shown();
+            let vars =
+                refreshed_environment(self.vars(), template::env_vars()).within(space.space());
             let bindings = self.base.prompt_profiles.bind_for_tasks(
                 active.model,
                 &self.chat_model,
                 &active.options.thinking,
                 &self.base.model_policy,
                 self.base.timeouts,
+                space.limits(),
             );
             let definitions = self.tool_surface(&policy).definitions(
                 active.model,
@@ -1180,13 +1215,12 @@ impl ContextRefresh for TurnAssembler {
                 tool_filter,
                 loaded_instructions: instructions.loaded().clone(),
                 task_environment: vars.clone(),
-                memory_store: memory.store().cloned(),
-                recall_collections: memory.collections().for_decisions().cloned().collect(),
+                collections: memory.collections().clone(),
             };
             self.base.task_environment = vars;
             self.instructions = instructions;
             self.memory = memory;
-            self.regrant_memory_folders(&shared_dirs);
+            self.grant_memory_folders();
             self.tools = tools;
             self.hosted = definitions.hosted;
             self.mcp = self
@@ -1194,6 +1228,7 @@ impl ContextRefresh for TurnAssembler {
                 .take()
                 .map(|mcp| mcp.with_profile_policy(Arc::new(policy), ToolFilter::All));
             self.bound_profile.clone_from(&self.profile);
+            self.bound_space = Some(space);
             self.context_system.clone_from(&system);
             self.context_options = active.options.clone();
             if let Some(hook) = &self.prefix_hook {
@@ -1378,20 +1413,41 @@ fn binds_thinking(history: &[Message]) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    use std::fs;
     use std::path::PathBuf;
+    use std::sync::Arc;
 
+    use arc_swap::ArcSwap;
+    use caudra_config::ToolKey;
     use caudra_providers::{
-        ContentBlock, Model, ModelPurpose, ReasoningSource, ReasoningTransport, Role,
+        ContentBlock, Model, ModelPurpose, ReasoningSource, ReasoningTransport, RequestOptions,
+        Role,
     };
+    use caudra_storage::id::{SessionId, SessionRef, SpaceId};
+    use caudra_storage::memory_collections::{Collection, DEFAULT_COLLECTION};
+    use caudra_storage::project_registry::DecidedBy;
+    use caudra_storage::spaces::{Access, ItemKind};
+    use caudra_storage::tool_outputs::ToolOutputStore;
     use serde_json::json;
     use test_case::test_case;
 
     use super::{
-        Duration, framed_system, model_purpose, rebuild_after, refreshed_environment,
-        restored_notice, tool_names,
+        ActiveContext, AgentParams, Duration, LiveSettings, LocalTools, ModelSlot, ResolvedSlots,
+        TurnAssembler, TurnSession, framed_system, model_purpose, rebuild_after,
+        refreshed_environment, restored_notice, tool_names,
     };
+    use crate::editable_queue::input;
+    use crate::hold::tests::limit;
+    use crate::memory::store::{MemoryStore, collection_dir};
+    use crate::scratch::local_dir;
+    use crate::spaces::tests::Fixture;
     use crate::template::{self, Vars};
+    use crate::tools::test_support::{NamedMock, stub_ctx_in};
+    use crate::tools::{
+        FILE_APPLY_PATCH_TOOL_NAME, FILE_EDIT_TOOL_NAME, FILE_WRITE_TOOL_NAME, MEMORY_TOOL_NAME,
+        SHELL_TOOL_NAME, ToolAudience, ToolRegistry,
+    };
     use crate::{AgentMode, History, Message};
 
     const BUILT_PROMPT: &str = "built";
@@ -1405,6 +1461,161 @@ mod tests {
     const THOUGHT: &str = "thought";
     const SIGNATURE: &str = "signature";
     const REPLY: &str = "reply";
+    const ROOT_CALL: &str = "root";
+    const PROMPT: &str = "go on";
+    const INSTRUCTIONS: &str = "AGENTS.md";
+    const FIRST_RULE: &str = "answer in English";
+    const SECOND_RULE: &str = "answer in German";
+    const NOTE_TOOLS: [&str; 4] = [
+        MEMORY_TOOL_NAME,
+        FILE_WRITE_TOOL_NAME,
+        FILE_EDIT_TOOL_NAME,
+        FILE_APPLY_PATCH_TOOL_NAME,
+    ];
+
+    /// A session of `space` in the fixture's folder that has read nothing
+    /// yet, on the parameters `configure` leaves.
+    pub(crate) fn assembler(
+        fixture: &Fixture,
+        space: SpaceId,
+        configure: impl FnOnce(&mut AgentParams),
+    ) -> TurnAssembler {
+        let mut ctx = stub_ctx_in(&fixture.cwd, Vec::new());
+        ctx.space = fixture.context(space);
+        ctx.session_id = Some(SessionRef::from_id(SessionId::generate()));
+        ctx.task_environment = template::env_vars_at(&fixture.cwd);
+        ctx.tool_output_store = Some(Arc::new(ToolOutputStore::new(fixture.state.clone())));
+        let slot = ModelSlot {
+            model: Model::clone(&ctx.model),
+            provider: Arc::clone(&ctx.provider),
+            home: None,
+        };
+        let (provider, model) = (Arc::clone(&slot.provider), slot.model.clone());
+        let mut base = AgentParams::from_context(&ctx, provider, model, ROOT_CALL.to_owned());
+        configure(&mut base);
+        let slot = Arc::new(ArcSwap::from_pointee(slot));
+        TurnAssembler::new(TurnSession {
+            base,
+            profile: None,
+            mcp: None,
+            elicitors: None,
+            slots: Arc::new(ResolvedSlots::default()),
+            settings: LiveSettings::default(),
+            model_slot: Arc::clone(&slot),
+            effective_model_slot: slot,
+            mode: Arc::new(ArcSwap::from_pointee(AgentMode::Build)),
+            excluded_tools: Vec::new(),
+            system_override: None,
+            append_system: None,
+            output: None,
+            local_tools: LocalTools::default(),
+            main_prefix: None,
+            prefix_hook: None,
+        })
+    }
+
+    #[test_case(None, &[] ; "hidden_notes")]
+    #[test_case(Some(Access::Read), &[MEMORY_TOOL_NAME] ; "notes_it_reads")]
+    #[test_case(Some(Access::Use), &NOTE_TOOLS ; "notes_it_uses")]
+    fn a_session_works_unasked_in_the_folders_it_sees_whatever_another_opens(
+        access: Option<Access>,
+        granted: &[&str],
+    ) {
+        let fixture = Fixture::new(DecidedBy::Operator);
+        fixture.share(ItemKind::Project, &fixture.project.to_string(), access);
+        fixture.share(ItemKind::Memory, DEFAULT_COLLECTION, access);
+        let local = MemoryStore::for_cwd(&fixture.state, &fixture.cwd).unwrap();
+        let local = local.source().dir().to_owned();
+        let shared = collection_dir(&fixture.state, &Collection::fallback());
+        let process = stub_ctx_in(&fixture.cwd, Vec::new()).permissions;
+        let open = |space| {
+            let mut session = assembler(&fixture, space, |base| {
+                base.permissions = Arc::new(process.fork());
+            });
+            smol::block_on(session.initialize(&mut History::default())).unwrap();
+            session
+        };
+
+        let [owner, guest] = [fixture.home, fixture.other].map(open);
+
+        let unasked = |session: &TurnAssembler| {
+            let rules = session.base().permissions.active_policy();
+            [&local, &shared].map(|folder| -> Vec<ToolKey> {
+                let scope = format!("{}/**", folder.display());
+                rules
+                    .iter()
+                    .filter(|active| active.rule.scope.as_ref() == Some(&scope))
+                    .map(|active| active.rule.tool.clone())
+                    .collect()
+            })
+        };
+        let keys = |tools: &[&str]| -> Vec<ToolKey> {
+            tools.iter().map(|tool| ToolKey::native(tool)).collect()
+        };
+        assert_eq!(unasked(&owner), [keys(&NOTE_TOOLS), Vec::new()]);
+        assert_eq!(unasked(&guest), [keys(granted), keys(granted)]);
+    }
+
+    #[test]
+    fn a_session_gets_a_new_prompt_once_it_may_not_read_what_the_old_one_quotes() {
+        let fixture = Fixture::new(DecidedBy::Operator);
+        let project = fixture.project.to_string();
+        fixture.share(ItemKind::Project, &project, Some(Access::Read));
+        let mut session = assembler(&fixture, fixture.other, |base| {
+            base.tool_output_store = None
+        });
+        let mut history = History::default();
+        smol::block_on(session.initialize(&mut history)).unwrap();
+        let mut quotes = |rule: &str| {
+            fs::write(fixture.cwd.join(INSTRUCTIONS), rule).unwrap();
+            let turn = async {
+                let route = session.route(&AgentMode::Build, false).await?;
+                let input = &mut [input(PROMPT)];
+                session.prepare(&history, input, route).await
+            };
+            smol::block_on(turn).unwrap().system.contains(rule)
+        };
+        assert!(quotes(FIRST_RULE));
+        assert!(!quotes(SECOND_RULE));
+
+        fixture.share(ItemKind::Project, &project, None);
+
+        assert!(!quotes(FIRST_RULE));
+    }
+
+    #[test]
+    fn a_tool_its_space_allows_again_is_declared_from_the_next_turn_on() {
+        let fixture = Fixture::new(DecidedBy::Operator);
+        let without_shell = json!({"tools": {"except": [SHELL_TOOL_NAME]}});
+        limit(&fixture.state, fixture.home, without_shell.clone());
+        let mut session = assembler(&fixture, fixture.home, |base| {
+            let registry = ToolRegistry::new();
+            let shell = Arc::new(NamedMock::new(SHELL_TOOL_NAME, ToolAudience::MAIN));
+            registry.register(shell, NamedMock::source()).unwrap();
+            base.registry = Arc::new(registry);
+        });
+        let mut history = History::default();
+        smol::block_on(session.initialize(&mut history)).unwrap();
+        let mut declared_and_callable = || {
+            let turn = async {
+                let route = session.route(&AgentMode::Build, false).await?;
+                session.prepare(&history, &mut [input(PROMPT)], route).await
+            };
+            let callable = smol::block_on(turn).unwrap().tool_filter;
+            let shell = SHELL_TOOL_NAME.to_owned();
+            (
+                session.tool_names().contains(&shell),
+                callable.matches(&shell),
+            )
+        };
+        assert_eq!(declared_and_callable(), (false, false));
+
+        limit(&fixture.state, fixture.home, json!({}));
+        assert_eq!(declared_and_callable(), (true, true));
+
+        limit(&fixture.state, fixture.home, without_shell);
+        assert_eq!(declared_and_callable(), (true, false));
+    }
 
     fn reply(transport: ReasoningTransport, thought: bool) -> Message {
         let mut content = vec![ContentBlock::Text { text: REPLY.into() }];
@@ -1465,6 +1676,33 @@ mod tests {
         assert_eq!(refreshed.apply("{cwd}"), SESSION_CWD);
         assert_eq!(refreshed.apply("{platform}"), SESSION_PLATFORM);
         assert_eq!(refreshed.apply("{scratch}"), SCRATCH);
+    }
+
+    #[test]
+    fn a_compaction_names_the_scratch_directory_of_the_sessions_space() {
+        let fixture = Fixture::new(DecidedBy::Operator);
+        let mut session = assembler(&fixture, fixture.home, |_| {});
+        let mut history = History::default();
+        smol::block_on(session.initialize(&mut history)).unwrap();
+        let slot = session.model_slot.load_full();
+        let (tools, tool_filter) = (session.tools().clone(), session.effective_tool_filter());
+        let (mode, options) = (AgentMode::Build, RequestOptions::default());
+        let compacted = session.refresher(slot.model.clone()).refresh(
+            &history,
+            ActiveContext {
+                provider: &slot.provider,
+                model: &slot.model,
+                tools: &tools,
+                tool_filter: &tool_filter,
+                mode: &mode,
+                plan: None,
+                options: &options,
+            },
+        );
+        let environment = smol::block_on(compacted).unwrap().environment.unwrap();
+
+        let scratch = local_dir(fixture.home).unwrap();
+        assert!(environment.contains(&*scratch.to_string_lossy()));
     }
 
     #[test_case(crate::prompt::INSTRUCTIONS_CHANGED_MARKER, crate::prompt::INSTRUCTIONS_RESTORED_PROMPT; "restored_instruction_drift")]

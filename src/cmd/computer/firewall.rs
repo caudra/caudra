@@ -325,6 +325,7 @@ pub(super) fn print(command: &FirewallCommand, answer: &Value, json: bool) -> Re
                     Reason::Offline => "offline policy",
                     Reason::ProtectedAddress => "protected address",
                     Reason::ManagedDns => "managed name resolution",
+                    Reason::DeniedHost => "denied host",
                     Reason::Internet => "internet policy",
                     Reason::Rule => "matched rule",
                     Reason::NoMatchingRule => "no matching rule",

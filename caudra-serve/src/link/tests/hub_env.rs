@@ -10,10 +10,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use caudra_agent::lent_env::{HubLayer, LentStatus, OwnSource, Withheld};
+use caudra_agent::secrets::scope::SpaceShellEnv;
 use caudra_agent::shell_environment::{lent_rows, local_command_environment};
 use caudra_config::config_file::CONFIG_VERSION;
 use caudra_config::global_config_path;
 use caudra_config::shell_env::ShellEnvConfig;
+use caudra_config::spaces::SpaceContext;
 use caudra_link::Management;
 use caudra_link::control::{
     HUB_VARIABLE_DIGEST_CHARS, HubVariable, HubVariableKind, LeaseGrant, LeaseOutcome,
@@ -490,6 +492,7 @@ fn the_nodes_own_value_wins() {
         Some(PROD_VALUE)
     );
     assert_eq!(shell_value(&own, NAME).as_deref(), Some(OWN_VALUE));
+    let own = SpaceShellEnv::of(&own, &SpaceContext::detached());
     let rows = lent_rows(&own, None, &HubLayer::current());
     assert_eq!(rows[0].entry.label, PROD);
     assert_eq!(rows[0].status, LentStatus::Overridden(OwnSource::Set));

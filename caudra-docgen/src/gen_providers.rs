@@ -50,7 +50,7 @@ const MODEL_JOBS_NOTE: &str = r#"## Model jobs
 
 `/model` assigns models to 14 jobs across all sessions.
 
-A job can use an exact `provider/model-id` or follow `Chat`, `Plan`, `Fast`, or `Best`. Unavailable or disallowed assignments cause an error.
+A job can use an exact `provider/model-id` or follow `Chat`, `Plan`, `Fast`, or `Best`. Unavailable or disallowed assignments cause an error. Where a [space](/docs/spaces/limits/#limit-models-and-effort) blocks the assigned model, the job uses its default instead.
 
 | In `Jobs` or the model list | Action |
 | --- | --- |

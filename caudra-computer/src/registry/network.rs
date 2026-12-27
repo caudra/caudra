@@ -413,20 +413,20 @@ impl Computers {
         let state = &computer.lifecycle;
         let id = computer.record.id;
         let saved = self.stored_firewall(id).await?;
+        let policy = saved
+            .as_ref()
+            .and_then(|row| Policy::parse(row.effective_policy()).ok());
         let mut view = json!({
             "id":id, "name":computer.record.name, "boot":state.boot,
             "revision":saved.as_ref().map_or(0, |row| row.revision),
             "profile":saved.as_ref().and_then(|row| row.profile),
-            "policy":null, "status":"unknown",
+            "policy":policy, "status":"unknown",
         });
         if disabled(computer) {
             view["status"] = json!("disabled");
         } else if state.pending.is_some() {
             view["status"] = json!("busy");
         } else if let Some(saved) = saved {
-            if let Ok(policy) = Policy::parse(saved.effective_policy()) {
-                view["policy"] = json!(policy);
-            }
             match self.check_enforcement(computer, &saved).await {
                 Ok(()) if computer.state.is_some_and(|s| s.is_up()) => {
                     view["status"] = json!("live")
@@ -489,19 +489,25 @@ impl Computers {
         self.confirm_policy(record.id, state.boot, revision).await
     }
 
+    /// Blocks the internet for computer `id`, and keeps the websites its saved firewall denies, so
+    /// they stay denied once someone allows the internet again.
+    async fn without_internet(&self, id: ComputerId) -> Result<Policy, RegistryError> {
+        let saved = self.stored_firewall(id).await?;
+        let denied = saved.and_then(|saved| Policy::parse(&saved.policy).ok());
+        Ok(Policy::offline().denying(denied.map(|saved| saved.denied_hosts).unwrap_or_default()))
+    }
+
     async fn contain(&self, computer: &Computer, revision: u64) -> Result<(), RegistryError> {
         let id = computer.record.id;
-        let offline = Policy::offline();
-        let source = FirewallSource::Own(offline.to_json()?);
-        let next = self
-            .with_store(move |store| store.set_firewall(id, revision, &source))
-            .await;
-        if let Ok(revision) = next
-            && self
-                .install_policy(computer, &offline, revision)
-                .await
-                .is_ok()
-        {
+        let blocked = async {
+            let policy = self.without_internet(id).await?;
+            let source = FirewallSource::Own(policy.to_json()?);
+            let next = self
+                .with_store(move |store| store.set_firewall(id, revision, &source))
+                .await?;
+            self.install_policy(computer, &policy, next).await
+        };
+        if blocked.await.is_ok() {
             return Ok(());
         }
         let name = runtime(&computer.record, &computer.lifecycle);
@@ -662,9 +668,19 @@ impl Computers {
         let rules = match policy.mode {
             Mode::Internet => return Ok(None),
             Mode::Offline => mirrors.rules.clone(),
-            Mode::Restricted => policy.rules.iter().chain(&mirrors.rules).cloned().collect(),
+            Mode::Restricted => {
+                let missing = mirrors.rules.iter().filter(|rule| {
+                    !policy
+                        .check(&rule.destination, rule.protocol, rule.port, &[])
+                        .is_ok_and(|decision| decision.allowed)
+                });
+                policy.rules.iter().chain(missing).cloned().collect()
+            }
         };
-        let widened = Policy::restricted(rules).normalize()?.policy;
+        let widened = Policy::restricted(rules)
+            .denying(policy.denied_hosts)
+            .normalize()?
+            .policy;
         self.set_mirrors(id, boot, saved.revision, Some(widened.to_json()?), &widened)
             .await
             .map(Some)
@@ -742,7 +758,7 @@ impl Computers {
                 self.apply_to_one(target, policy, source).await
             }
             FirewallAction::Block { target } => {
-                let policy = Policy::offline();
+                let policy = self.without_internet(target.id).await?;
                 let source = FirewallSource::Own(policy.to_json()?);
                 self.apply_to_one(target, policy, source).await
             }

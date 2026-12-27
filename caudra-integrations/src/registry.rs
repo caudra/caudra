@@ -41,6 +41,7 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+    use crate::api::path_segments;
     use crate::connection::CredentialSource;
     use crate::integration::ViewedFilesMode;
 
@@ -101,6 +102,25 @@ mod tests {
                 .files
                 .contains(&template)
         );
+    }
+
+    #[test_case("github", "repos/octo/hello/issues", Some("octo/hello"); "a_repository")]
+    #[test_case("github", "search/code", None; "a_search")]
+    #[test_case("github", "graphql", None; "a_query")]
+    #[test_case("github", "repositories/12/issues", None; "a_repository_by_its_number")]
+    #[test_case("gitea", "repos/octo/hello", Some("octo/hello"); "a_repository_of_a_forge")]
+    #[test_case("gitea", "repos/issues/search", None; "a_search_of_every_repository")]
+    #[test_case("gitlab", "projects/12/issues", None; "a_project_by_its_number")]
+    #[test_case("jira", "issue/proj-12/comment", Some("PROJ"); "an_issue")]
+    #[test_case("jira", "issue/picker", None; "a_search_of_every_issue")]
+    fn a_request_stays_in_the_repository_its_path_names(
+        id: &str,
+        path: &str,
+        repository: Option<&str>,
+    ) {
+        let segments = path_segments(path).unwrap();
+        let found = integration(id).unwrap().repository_of(&segments);
+        assert_eq!(found.as_deref(), repository);
     }
 
     #[test_case("gitea", RequestPolicy::DEFAULT; "gitea")]

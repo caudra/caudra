@@ -1,15 +1,14 @@
-use std::iter;
 use std::path::Path;
 use std::sync::Arc;
 
-use caudra_config::AgentConfig;
-use caudra_providers::model::{Model, ModelPurpose};
-use caudra_providers::provider::{Provider, custom_default, from_model_async, signed_in_defaults};
+use caudra_config::spaces::SpaceContext;
+use caudra_config::{AgentConfig, ModelPolicy};
+use caudra_providers::model::Model;
+use caudra_providers::provider::{Provider, available_default, from_model_async};
 use caudra_providers::{CacheKey, RequestOptions, ThinkingConfig};
 use caudra_storage::StateDir;
 use caudra_storage::model::read_model;
 use caudra_storage::prefs::SelectionPrefs;
-use caudra_storage::projects::project_document_dirs;
 use caudra_storage::sessions::StoredMode;
 use caudra_storage::usage_ledger::LedgerPurpose;
 
@@ -20,9 +19,10 @@ use crate::memory::baseline::MemoryBaseline;
 use crate::memory::collections::Collections;
 use crate::permissions::PermissionManager;
 use crate::prompt::ResolvedSlots;
+use crate::spaces;
 use crate::template::env_vars_at;
 use crate::tools::execution::{configure_declared, execution_slots};
-use crate::tools::native::memory::folder_rules;
+use crate::tools::native::memory::permission_rules;
 use crate::tools::{
     DescriptionContext, FileReadTracker, ToolAudience, ToolContext, ToolFilter, standalone_tool_ctx,
 };
@@ -30,7 +30,6 @@ use crate::{AgentMode, CancelToken, EventSender, McpSession, PermissionsConfig};
 
 const PURPOSE: &str = LedgerPurpose::Incognito.storage_name();
 const NO_MODEL: &str = "No model is available. Sign in to a provider or choose a model.";
-const MODEL_NOT_ALLOWED: &str = "Your model policy does not allow";
 const INVALID_MODEL: &str = "Not a valid model";
 const PERMISSIONS_UNREADABLE: &str = "Cannot read the permission settings";
 const SETUP_STOPPED: &str = "The chat stopped before it started.";
@@ -49,7 +48,16 @@ pub(super) async fn prepare(
     events: EventSender,
     cancel: CancelToken,
 ) -> Result<(ToolContext, RequestPrefix), String> {
-    let mut model = chosen_model(&host)?;
+    let space = cancel
+        .race(smol::unblock({
+            let (state, cwd) = (host.state.clone(), cwd.to_path_buf());
+            move || spaces::enter(&state, None, host.space, &cwd)
+        }))
+        .await
+        .map_err(|_| SETUP_STOPPED.to_owned())?
+        .map_err(|error| error.to_string())?;
+    let model_policy = Arc::new(host.model_policy.within(&space));
+    let mut model = chosen_model(&host, &model_policy)?;
     let provider: Arc<dyn Provider> = Arc::from(
         cancel
             .race(from_model_async(&mut model, host.timeouts))
@@ -67,7 +75,8 @@ pub(super) async fn prepare(
     };
     let mut project = smol::unblock({
         let (state, cwd, config) = (host.state.clone(), cwd.to_path_buf(), config.clone());
-        move || read_project(&state, &cwd, &config)
+        let space = space.clone();
+        move || read_project(&state, &cwd, &config, &space)
     })
     .await?;
     project.permissions.yolo = (project.permissions.yolo || host.yolo) && allows_yolo;
@@ -76,6 +85,7 @@ pub(super) async fn prepare(
         cwd.to_path_buf(),
         host.plugin_rules,
     );
+    permissions.enter(&space);
     let mut ctx = standalone_tool_ctx(
         &AgentMode::ReadOnly,
         &events,
@@ -90,17 +100,18 @@ pub(super) async fn prepare(
     ctx.chat_provider = Arc::clone(&provider);
     ctx.model = Arc::clone(&model);
     ctx.chat_model = Arc::clone(&model);
-    ctx.task_environment = env_vars_at(cwd);
+    ctx.task_environment = env_vars_at(cwd).within(space.shown().space());
     ctx.loaded_instructions = project.instructions.loaded;
     ctx.mcp = host
         .mcp
-        .map(|handle| McpSession::new(handle).with_config_tools(&config));
+        .map(|handle| McpSession::new(handle, &space).with_config_tools(&config));
     ctx.timeouts = host.timeouts;
-    ctx.model_policy = host.model_policy;
+    ctx.model_policy = model_policy;
     ctx.opts = RequestOptions {
         thinking,
-        ..RequestOptions::for_purpose(PURPOSE)
+        ..RequestOptions::for_purpose(PURPOSE, &space)
     };
+    ctx.space = space;
     ctx.tool_ceiling = ToolFilter::ceiling_from_config(&config, &[]);
     ctx.config = config;
     ctx.tool_filter = super::filter(&ctx);
@@ -113,6 +124,7 @@ pub(super) async fn prepare(
                 filter: &ctx.tool_filter,
                 audience: ToolAudience::MAIN,
                 permissions: Some(&ctx.permissions),
+                space: Some(&ctx.space.shown()),
             },
             model.supports_tool_examples(),
             &ctx.profile_tool_policy,
@@ -140,21 +152,19 @@ pub(super) async fn prepare(
     Ok((ctx, prefix))
 }
 
-fn chosen_model(host: &Host) -> Result<Model, String> {
-    let policy = &host.model_policy;
-    let spec = host
-        .model
-        .clone()
-        .or_else(|| read_model(&host.state, StoredMode::Build).filter(|spec| policy.allows(spec)))
-        .or_else(|| host.default_model.clone());
-    match spec {
-        Some(spec) if !policy.allows(&spec) => Err(format!("{MODEL_NOT_ALLOWED} {spec}.")),
-        Some(spec) => Model::from_spec(&spec).map_err(|error| format!("{INVALID_MODEL}: {error}")),
-        None => [ModelPurpose::Best, ModelPurpose::Fast]
+fn chosen_model(host: &Host, policy: &ModelPolicy) -> Result<Model, String> {
+    let spec = host.model.clone().or_else(|| {
+        read_model(&host.state, StoredMode::Build)
             .into_iter()
-            .find_map(|purpose| signed_in_defaults(purpose, policy).next())
-            .or_else(|| custom_default(policy))
-            .ok_or_else(|| NO_MODEL.to_owned()),
+            .chain(host.default_model.clone())
+            .find(|spec| policy.allows(spec))
+    });
+    match spec {
+        Some(spec) => {
+            policy.check(&spec).map_err(|refusal| refusal.to_string())?;
+            Model::from_spec(&spec).map_err(|error| format!("{INVALID_MODEL}: {error}"))
+        }
+        None => available_default(policy).ok_or_else(|| NO_MODEL.to_owned()),
     }
 }
 
@@ -179,19 +189,24 @@ fn thinking(host: &Host, model: &Model) -> Result<ThinkingConfig, String> {
         .unwrap_or_default())
 }
 
-fn read_project(state: &StateDir, cwd: &Path, config: &AgentConfig) -> Result<Project, String> {
+fn read_project(
+    state: &StateDir,
+    cwd: &Path,
+    config: &AgentConfig,
+    space: &SpaceContext,
+) -> Result<Project, String> {
     let mut permissions = caudra_config::try_load_permissions(cwd)
         .map_err(|error| format!("{PERMISSIONS_UNREADABLE}: {error}"))?;
-    let collections = Collections::open_read_only(state, cwd, config.no_global_memory);
-    let [_, notes] = project_document_dirs(state, cwd);
-    permissions.rules.extend(folder_rules(
-        iter::once(notes).chain(collections.shared_dirs()),
-    ));
+    let mut collections = Collections::open_read_only(state, cwd, space);
+    if config.no_global_memory {
+        collections = collections.without_shared();
+    }
+    permissions.rules.extend(permission_rules(&collections));
     let memory = MemoryBaseline::adopt(collections, None, config.memory.index)
         .view()
         .map(str::to_owned);
     Ok(Project {
-        instructions: load_instructions(&cwd.to_string_lossy()),
+        instructions: load_instructions(&cwd.to_string_lossy(), space),
         memory,
         permissions,
     })

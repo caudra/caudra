@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use async_io::Timer;
 use async_lock::Mutex as AsyncMutex;
+use caudra_config::limits::LimitPart;
 use caudra_config::{CODE_TOOL_NAME, ToolKey};
 use caudra_storage::StateDir;
 use caudra_storage::tool_ledger::ToolOutcome as LedgerOutcome;
@@ -53,6 +54,7 @@ use super::types::{Fallback, Param, Type};
 use crate::agent::change_recording::{self, Recording};
 use crate::agent::tool_dispatch::{self, CONTENT_CAUTION, Emit, Screened, error_type};
 use crate::cancel::{CancelToken, CancelTrigger};
+use crate::mcp::SEPARATOR;
 use crate::mcp::code::module::{DOC as MCP_DOC, McpModule};
 use crate::mcp::code::naming::closest;
 use crate::mcp::output::{McpBlock, McpInteraction, McpOutput};
@@ -60,6 +62,7 @@ use crate::permissions::{
     PermissionExecutorKind, PermissionManager, PermissionSubject, guard_tool_call,
 };
 use crate::restart::RunDeadline;
+use crate::spaces::space_block;
 use crate::tools::native::batch::child_tool_use_id;
 use crate::tools::registry::PermissionIntent;
 use crate::tools::{READ_ONLY_TOOL_RESTRICTED, ToolContext, ToolEffect, ToolFailure};
@@ -86,12 +89,13 @@ const NOT_ON_TYPE: &str = "' does not exist on type '";
 /// What the checker says of a value put into an empty array literal, which it types `never[]`.
 const NEVER_TYPE: &str = "type 'never";
 pub(crate) const EMPTY_ARRAY_HINT: &str = "An empty array `[]` without a type is `never[]`, so nothing fits into it. Declare its type, as in `const ids: string[] = []`, or with a type a module declares, as in `const ops: graph.PatchOp[] = []`.";
-const GUARD_NAME_SEPARATOR: &str = ":";
+pub(crate) const GUARD_NAME_SEPARATOR: &str = ":";
 const NO_MCP: &str = "mcp is unavailable: no MCP server is enabled; add one in mcp.toml";
 const HELP_PARAMS: &[&str] = &[HELP_TOPIC];
 const HELP_TOPIC: &str = "topic";
 const HELP_INDEX: &str = "Modules (`help(\"<module>\")` for one, `help(\"<module>.<name>\")` for a call, `help(\"<server>\")` for an MCP server):";
 const AVAILABLE: &str = "available";
+const BLOCKED_IN_SPACE: &str = "blocked in this space: ";
 /// Follows the call on the row of a durable call a resume waits on again.
 pub(super) const RESUMED_SUFFIX: &str = ", resumed";
 const NO_HANDLE: &str = "started work but its answer names nothing to wait on";
@@ -309,7 +313,7 @@ async fn modules(ctx: &ToolContext) -> Option<Vec<Arc<dyn HostModule>>> {
         .iter()
         .flat_map(|module| module.namespaces())
         .collect();
-    modules.push(apps::module(taken).await);
+    modules.push(apps::module(taken, ctx.space.clone()).await);
     Some(modules)
 }
 
@@ -684,7 +688,8 @@ impl Gateway {
         (printed, result_repeats(&output.result, &answers))
     }
 
-    fn begin(&self, call: CodeCall) -> usize {
+    fn begin(&self, module: &str, mut call: CodeCall) -> usize {
+        call.module = Some(module.to_owned());
         let index = {
             let mut calls = self.calls();
             calls.push(call.clone());
@@ -707,10 +712,16 @@ impl Gateway {
                 output,
                 mut interactions,
                 error,
+                from_server,
                 hosted,
             } = ending;
             call.status = status;
             call.failure = failure;
+            call.refusal = error
+                .as_deref()
+                .filter(|_| !from_server)
+                .and_then(|error| self.0.ctx.space.refusal_in(error))
+                .map(Box::new);
             call.error = error;
             call.hosted = hosted;
             call.output = output.map(|mut output| {
@@ -822,10 +833,10 @@ impl Gateway {
         } = plan;
         self.within_allowance()?;
         let name = row.qualified_name();
-        let guarded = guard_name(module, &row);
+        let guarded = guard_name(module, &row.server, &row.tool);
         let input = row.input.clone();
-        let picked = self.0.ctx.permissions.picked(&row.server);
-        let index = self.begin(row);
+        let picked = module == MCP_MODULE && self.0.ctx.permissions.picked(&row.server);
+        let index = self.begin(module, row);
         let mut child = self.child(index);
         let started = Instant::now();
         let authorized = authorize(
@@ -895,10 +906,15 @@ impl Gateway {
     /// session's mode, asks under the tool's own rules and records what it changes, as it would a
     /// call the model made. The row keeps the tool's own result for its card and the ledger.
     /// `timeout` counts from the tool's start, which follows its permission prompt.
-    async fn run_tool(self, plan: ToolCallPlan, timeout: Option<Duration>) -> ScriptReply {
+    async fn run_tool(
+        self,
+        module: &str,
+        plan: ToolCallPlan,
+        timeout: Option<Duration>,
+    ) -> ScriptReply {
         let ToolCallPlan { row, tool, input } = plan;
         let name = row.called_as.clone();
-        let index = match self.begin_tool(row, tool, &input) {
+        let index = match self.begin_tool(module, row, tool, &input) {
             Ok(index) => index,
             Err(reply) => return reply,
         };
@@ -927,7 +943,7 @@ impl Gateway {
             handle,
         } = plan;
         let name = row.called_as.clone();
-        let index = match self.begin_tool(row, tool, &input) {
+        let index = match self.begin_tool(module.doc().namespace, row, tool, &input) {
             Ok(index) => index,
             Err(reply) => return reply,
         };
@@ -973,7 +989,7 @@ impl Gateway {
         } = plan;
         row.title = Some(format!("{}{RESUMED_SUFFIX}", row.called_as));
         row.hosted = Some(Box::new(HostedResult::pending(tool)));
-        let index = self.begin(row);
+        let index = self.begin(module.doc().namespace, row);
         self.wait_out(module, index, Instant::now(), &call, handle)
             .await
     }
@@ -1057,21 +1073,28 @@ impl Gateway {
         }
     }
 
-    /// Shows a module's call of `tool` as a row, unless the run has used its calls, or read-only
-    /// mode refuses `input`, when its reply is the refusal.
+    /// Shows a call of `module` that `tool` answers as a row, unless the run has used its calls,
+    /// or the session's space or read-only mode refuses it, when its reply is the refusal.
     fn begin_tool(
         &self,
+        module: &str,
         mut row: CodeCall,
         tool: &'static str,
         input: &Value,
     ) -> Result<usize, ScriptReply> {
         self.within_allowance().map_err(Err)?;
+        let guarded = guard_name(module, &row.server, &row.tool);
+        let mut refusal = within_space(&self.0.ctx, &guarded).err();
         if self.0.ctx.policy().is_read_only() && changes_state(&self.0.ctx, tool, input) {
-            let error = ScriptError::new(
-                ScriptErrorKind::Permission,
-                format!("{READ_ONLY_TOOL_RESTRICTED}: {}", row.called_as),
-            );
-            let index = self.begin(row);
+            refusal.get_or_insert_with(|| {
+                ScriptError::new(
+                    ScriptErrorKind::Permission,
+                    format!("{READ_ONLY_TOOL_RESTRICTED}: {}", row.called_as),
+                )
+            });
+        }
+        if let Some(error) = refusal {
+            let index = self.begin(module, row);
             return Err(self.refused(index, Instant::now(), error));
         }
         row.title = Some(self.0.ctx.registry.resolve_header(
@@ -1080,7 +1103,7 @@ impl Gateway {
             &self.0.ctx.permissions.project_cwd(),
         ));
         row.hosted = Some(Box::new(HostedResult::pending(tool)));
-        Ok(self.begin(row))
+        Ok(self.begin(module, row))
     }
 
     /// Runs `tool` with `input` through tool dispatch for the row at `index`, for at most
@@ -1095,10 +1118,18 @@ impl Gateway {
         timeout: Option<Duration>,
         hosting: Hosting,
     ) -> Result<HostedAnswer, ScriptReply> {
-        let prompt = self.calls().get(index).map_or_else(String::new, |row| {
-            prompt_action(&row.called_as, &row.input, None)
-        });
-        let hosted = HostedCall::new(tool, prompt).in_run(self.0.hosted.clone());
+        let (prompt, guarded) = self
+            .calls()
+            .get(index)
+            .map(|row| {
+                let module = row.module.as_deref().unwrap_or_default();
+                let guarded = guard_name(module, &row.server, &row.tool);
+                (prompt_action(&row.called_as, &row.input, None), guarded)
+            })
+            .unwrap_or_default();
+        let hosted = HostedCall::new(tool, prompt)
+            .guarded_as(guarded)
+            .in_run(self.0.hosted.clone());
         let hosted = match hosting {
             Hosting::Call => hosted,
             Hosting::Outcome { .. } => hosted.covered(),
@@ -1286,10 +1317,14 @@ impl Gateway {
                     doc.member_help(member)
                 }
             };
-            return Ok(Value::String(match module.unavailable() {
+            let mut page = match module.unavailable() {
                 Some(reason) => format!("{page}\n\nNot available now: {reason}"),
                 None => page,
-            }));
+            };
+            if let Some(blocked) = self.blocked_in_space(doc) {
+                page.push_str(&format!("\n\n{blocked}"));
+            }
+            return Ok(Value::String(page));
         }
         self.0
             .modules
@@ -1335,11 +1370,67 @@ impl Gateway {
         )
     }
 
+    /// Refuses, in a row of its own, a call of a member `doc` lists that the session's space
+    /// blocks, before the module looks at anything for it. The tool of a server or an app is held
+    /// once its module planned it.
+    fn blocked(&self, doc: &ModuleDoc, call: &ScriptCall) -> Option<ScriptError> {
+        if call.namespace.as_deref() != Some(doc.namespace) {
+            return None;
+        }
+        let member = doc.member(&call.name)?;
+        let refusal = within_space(&self.0.ctx, &member_call(doc, member.name)).err()?;
+        if let Err(spent) = self.within_allowance() {
+            return Some(spent);
+        }
+        let index = self.begin(doc.namespace, unplanned_row(doc, call));
+        self.refused(index, Instant::now(), refusal).err()
+    }
+
+    /// Hands on why `call` got no plan. A module that found the call refused by the session's
+    /// space leaves a row, where the user can lift that; the model reads only what the call throws.
+    /// A server that is unavailable may say why in its own words, which name no refusal.
+    fn unplanned(&self, doc: &ModuleDoc, call: &ScriptCall, error: ScriptError) -> ScriptError {
+        let ctx = &self.0.ctx;
+        if error.code != Some(ErrorCode::Unavailable)
+            && !ctx.call_allowance.is_spent()
+            && ctx.space.refusal_in(&error.message).is_some()
+        {
+            let index = self.begin(doc.namespace, unplanned_row(doc, call));
+            self.settle(
+                index,
+                Instant::now(),
+                Ending {
+                    status: CodeCallStatus::Refused,
+                    error: Some(error.message.clone()),
+                    ..Ending::default()
+                },
+            );
+        }
+        error
+    }
+
+    /// Which calls of the module `doc` describes the session's space blocks.
+    fn blocked_in_space(&self, doc: &ModuleDoc) -> Option<String> {
+        let space = self.0.ctx.space.shown();
+        let blocked: Vec<&str> = doc
+            .member_names()
+            .filter(|member| {
+                !space
+                    .limits()
+                    .allows(LimitPart::Tool, &member_call(doc, member))
+            })
+            .collect();
+        (!blocked.is_empty()).then(|| format!("{BLOCKED_IN_SPACE}{}", blocked.join(", ")))
+    }
+
     fn help_index(&self) -> String {
         let mut index = HELP_INDEX.to_owned();
         for module in &self.0.modules {
             let doc = module.doc();
-            let state = module.unavailable().unwrap_or_else(|| AVAILABLE.to_owned());
+            let mut state = module.unavailable().unwrap_or_else(|| AVAILABLE.to_owned());
+            if let Some(blocked) = self.blocked_in_space(doc) {
+                state.push_str(&format!("; {blocked}"));
+            }
             let members: Vec<&str> = doc.member_names().collect();
             index.push_str(&format!(
                 "\n- {}: {} ({state})",
@@ -1538,6 +1629,8 @@ struct Ending {
     output: Option<McpOutput>,
     interactions: Vec<McpInteraction>,
     error: Option<String>,
+    /// As [`CallFailure::from_server`].
+    from_server: bool,
     hosted: Option<Box<HostedResult>>,
 }
 
@@ -1549,6 +1642,7 @@ impl From<CallFailure> for Ending {
             output: failure.output.map(|output| *output),
             interactions: failure.interactions,
             error: Some(failure.error),
+            from_server: failure.from_server,
             hosted: None,
         }
     }
@@ -1581,29 +1675,36 @@ impl ScriptHost for Gateway {
             Ok(module) => module,
             Err(error) => return ScriptInvocation::Ready(Err(error)),
         };
-        if let Some(refusal) = self.unread(module.doc(), &call) {
+        let doc = module.doc();
+        let refused = self.blocked(doc, &call).or_else(|| self.unread(doc, &call));
+        if let Some(refusal) = refused {
             return ScriptInvocation::Ready(Err(refusal));
         }
-        let namespace = module.doc().namespace;
+        let namespace = doc.namespace;
         let timeout = call.timeout;
+        let asked = call.clone();
         match module.prepare(&self.0.ctx, call) {
             Prepared::Answer(invocation) => invocation,
             Prepared::Plan(plan) => {
                 let gateway = self.clone();
                 ScriptInvocation::Deferred(Box::pin(async move {
-                    gateway.execute(namespace, *plan?, timeout).await
+                    let plan = plan.map_err(|error| gateway.unplanned(doc, &asked, error))?;
+                    gateway.execute(namespace, *plan, timeout).await
                 }))
             }
             Prepared::Later(plan) => {
                 let gateway = self.clone();
                 ScriptInvocation::Deferred(Box::pin(async move {
-                    gateway.execute(namespace, *plan.await?, timeout).await
+                    let plan = plan
+                        .await
+                        .map_err(|error| gateway.unplanned(doc, &asked, error))?;
+                    gateway.execute(namespace, *plan, timeout).await
                 }))
             }
             Prepared::Tool(plan) => {
                 let gateway = self.clone();
                 ScriptInvocation::Deferred(Box::pin(async move {
-                    gateway.run_tool(*plan, timeout).await
+                    gateway.run_tool(namespace, *plan, timeout).await
                 }))
             }
             Prepared::Durable(plan) => {
@@ -1624,6 +1725,9 @@ impl ScriptHost for Gateway {
             Ok(module) => Arc::clone(module),
             Err(error) => return ScriptInvocation::Ready(Err(error)),
         };
+        if let Some(refusal) = self.blocked(module.doc(), &call) {
+            return ScriptInvocation::Ready(Err(refusal));
+        }
         match module.prepare(&self.0.ctx, call) {
             Prepared::Durable(plan) => {
                 let gateway = self.clone();
@@ -1799,15 +1903,45 @@ fn changes_state(ctx: &ToolContext, tool: &str, input: &Value) -> bool {
     })
 }
 
-/// The name a tool guard knows a module call by: `mcp:<server>.<tool>` for a server's tool, and
-/// `<module>:<call>` for any other, such as `history:search`.
-fn guard_name(module: &str, row: &CodeCall) -> String {
-    let call = match module {
-        MCP_MODULE => row.qualified_name(),
-        APPS_MODULE if row.server != APPS_MODULE => row.qualified_name(),
-        _ => row.tool.clone(),
-    };
-    format!("{module}{GUARD_NAME_SEPARATOR}{call}")
+/// The name limits and tool guards know a module call by: `mcp:<server>.<tool>` for a server's
+/// tool, `apps:<app>.<tool>` for an app's, and `<module>:<call>` for any other, such as
+/// `history:search`.
+pub(crate) fn guard_name(module: &str, server: &str, tool: &str) -> String {
+    let with_server = module == MCP_MODULE || (module == APPS_MODULE && server != APPS_MODULE);
+    match with_server {
+        true => format!("{module}{GUARD_NAME_SEPARATOR}{server}{SEPARATOR}{tool}"),
+        false => format!("{module}{GUARD_NAME_SEPARATOR}{tool}"),
+    }
+}
+
+/// The row of a call its module planned none for. The tool of a server or an app takes one object
+/// of options, and `doc` lists what any other call takes.
+fn unplanned_row(doc: &ModuleDoc, call: &ScriptCall) -> CodeCall {
+    let server = call.namespace.clone().unwrap_or_default();
+    let listed = doc.member(&call.name).filter(|_| server == doc.namespace);
+    CodeCall {
+        tool: call.name.clone(),
+        called_as: format!("{server}{SEPARATOR}{}", call.name),
+        input: match listed {
+            Some(member) => {
+                bind(member.name, &member.param_names(), call).map_or(Value::Null, Value::Object)
+            }
+            None => Value::Object(call.kwargs.clone()),
+        },
+        server,
+        ..CodeCall::default()
+    }
+}
+
+/// The name limits and guards know a call of the `member` that `doc` lists by.
+pub(crate) fn member_call(doc: &ModuleDoc, member: &str) -> String {
+    format!("{}{GUARD_NAME_SEPARATOR}{member}", doc.namespace)
+}
+
+/// Refuses the module call a guard knows as `guarded` while the session's space is paused or its
+/// limits block the call.
+fn within_space(ctx: &ToolContext, guarded: &str) -> Result<(), ScriptError> {
+    Ok(ctx.space.check(LimitPart::Tool, guarded)?)
 }
 
 /// Why the session's mode refuses `name`, a call that changes something: plan mode and a
@@ -1822,8 +1956,10 @@ pub(super) fn mode_refusal(ctx: &ToolContext, name: &str) -> Option<ScriptError>
         .then(|| refuse(format!("{READ_ONLY_TOOL_RESTRICTED}: {name}")))
 }
 
-/// Holds a call to the session's mode and the plugins' tool guards, then asks as its plan says.
-/// Mode and permissions let a call to a `picked` MCP server through.
+/// Holds a call to the session's space, its mode and the plugins' tool guards, then asks as its
+/// plan says. The space may change while the question is open, so it holds the call again after a
+/// yes. The user consented to the calls of a `picked` MCP server, so no mode holds them and nobody
+/// is asked.
 async fn authorize(
     ctx: &ToolContext,
     name: &str,
@@ -1834,14 +1970,15 @@ async fn authorize(
     picked: bool,
 ) -> Result<(), ScriptError> {
     let refuse = |message: String| ScriptError::new(ScriptErrorKind::Permission, message);
+    within_space(ctx, &guarded)?;
     let admitted = read_only || picked || permission.vouched_read_only(&ctx.permissions);
     if !admitted && let Some(refusal) = mode_refusal(ctx, name) {
         return Err(refusal);
     }
-    guard_tool_call(ctx, || guarded, input)
+    guard_tool_call(ctx, || guarded.clone(), input)
         .await
         .map_err(|denial| refuse(denial.to_string()))?;
-    let Some(enforcement) = permission.0.filter(|_| !picked) else {
+    let Some(enforcement) = permission.0 else {
         return Ok(());
     };
     let Enforcement {
@@ -1850,12 +1987,25 @@ async fn authorize(
         identity,
         context,
     } = *enforcement;
+    if picked {
+        let refusal = ctx.permissions.refusal_unasked(
+            &key,
+            &intent.scopes,
+            Some(&intent),
+            input,
+            identity,
+            false,
+            None,
+        );
+        return refusal.map_or(Ok(()), |refusal| Err(refuse(refusal.to_string())));
+    }
     if let Some(refusal) = ctx.outside_read_roots(&intent) {
         return Err(refuse(refusal.to_owned()));
     }
     if matches!(key, ToolKey::Native(_)) {
         intent = intent.with_action(prompt_action(name, input, context.as_deref()));
     }
+    intent.space_block = space_block(&ctx.space, &guarded);
     ctx.permissions
         .enforce_with_intent(
             &key,
@@ -1870,7 +2020,8 @@ async fn authorize(
             false,
         )
         .await
-        .map_err(|error| refuse(error.to_string()))
+        .map_err(|error| refuse(error.to_string()))?;
+    within_space(ctx, &guarded)
 }
 
 /// The call as the snippet made it, `history.read(ref="…", limit=5000)`, then the module's
@@ -1927,6 +2078,8 @@ mod tests {
 
     use async_trait::async_trait;
     use caudra_config::decisions::{DecisionFeatures, DecisionsConfig};
+    use caudra_config::limits::{ModelUse, Refusal};
+    use caudra_config::spaces::SpaceContext;
     use caudra_config::{DefaultEffect, Effect, PermissionRule, PermissionsConfig};
     use caudra_decision::{
         Answer, ChoiceAnswer, DecisionEngine, DecisionError, DecisionRequest as EngineRequest,
@@ -1934,6 +2087,10 @@ mod tests {
     };
     use caudra_providers::{ContentBlock, Message, Role};
     use caudra_storage::StateDir;
+    use caudra_storage::id::{SessionId, SessionRef};
+    use caudra_storage::spaces::limits::{ItemSet, Limits};
+    use caudra_storage::spaces::{GENERAL, Space};
+    use caudra_storage::tool_outputs::ToolOutputStore;
     use caudra_storage::usage_ledger::LedgerPurpose;
     use caudra_workspace::RecordScope;
     use serde_json::{Map, json};
@@ -1944,48 +2101,68 @@ mod tests {
     use crate::AgentMode;
     use crate::agent::aside::ASIDE_TOOLS_SPENT;
     use crate::agent::change_recording::fixture::{FakeChanges, Step};
+    use crate::agent::tool_dispatch::tests::background_shell;
     use crate::code::CodeSession;
     use crate::code::board;
     use crate::code::decide;
     use crate::code::history::{self, UNSAVED};
     use crate::code::module::{CallRun, MemberDoc, Reach, UNREAD_NOTE};
     use crate::code::names::HISTORY_MODULE;
-    use crate::code::names::{DECIDE_HELPER, DECISIONS_MODULE, RERANK_HELPER, SEARCH_HELPER};
+    use crate::code::names::{
+        DECIDE_HELPER, DECISIONS_MODULE, EMBEDDINGS_MODULE, MODELS_MODULE, RANK_HELPER,
+        READ_RESOURCE_HELPER, RERANK_HELPER, RESOURCES_HELPER, SEARCH_HELPER, SERVERS_HELPER,
+    };
     use crate::code::runner::ScriptException;
     use crate::code::runner::{ReplState, ScriptRunner, install};
     use crate::code::types::TS_MEMBER_INDENT;
     use crate::decisions::Decisions;
+    use crate::history::HistoryStore;
+    use crate::hold::tests::{change, pause};
+    use crate::learning::runner::BACKGROUND_TOOLS;
     use crate::mcp::code::signature::SERVER_INTERFACE;
     use crate::mcp::output::{DecisionHelper, McpHelper};
+    use crate::mcp::resources::ResourceLists;
     use crate::mcp::{
-        McpSession, SEPARATOR, STUB_AUTHORITY, recognised_stub_session, stub_session_replying,
+        McpSession, STUB_AUTHORITY, recognised_stub_session, resource_stub_session,
+        start_with_config, stub_session, stub_session_replying,
     };
     use crate::permissions::testing::RecordingGuard;
     use crate::permissions::{
-        PERMISSION_DENIED_PREFIX, PermissionManager, PermissionMode, PermissionResource,
-        PermissionResourceAccess, PermissionResourceKind, PermissionRisk,
+        PERMISSION_DENIED_PREFIX, PermissionAnswer, PermissionManager, PermissionMode,
+        PermissionResource, PermissionResourceAccess, PermissionResourceKind, PermissionRisk,
     };
     use std::borrow::Cow;
 
-    use crate::EventSender;
-    use crate::code::names::{HOST_MODULE, IMAGE_MODULE};
+    use crate::code::names::{HOST_MODULE, IMAGE_MODULE, RENDER_MODULE};
+    use crate::code::render::RenderHost;
     use crate::code::tool_module::READ_ONLY_UNAVAILABLE;
+    use crate::session::persist::tool_calls;
+    use crate::spaces::activity::tests::offered;
+    use crate::spaces::tests::offered_block;
+    use crate::structured::tests::{HAIKU, ITEM, gated};
+    use crate::tools::native;
+    use crate::tools::native::batch::BatchTool;
     use crate::tools::native::image_generate::ImageGenerate;
     use crate::tools::registry::{
-        ExecFuture, HeaderFuture, HeaderResult, ParseError, PermissionScopes, Tool, ToolExecResult,
-        ToolInvocation, ToolRegistry,
+        BoxFuture, ExecFuture, HeaderFuture, HeaderResult, ParseError, PermissionScopes, Tool,
+        ToolError, ToolExecResult, ToolInvocation, ToolRegistry,
     };
     use crate::tools::test_support::{
-        guarded_permissions, stub_ctx, stub_ctx_with, stub_ctx_with_permissions,
+        NamedMock, guarded_permissions, stub_ctx, stub_ctx_with, stub_ctx_with_permissions,
     };
-    use crate::tools::{CODE_TOOL_NAME, DescriptionContext, ToolSource};
+    use crate::tools::{
+        BATCH_TOOL_NAME, CODE_TOOL_NAME, DescriptionContext, FILE_WRITE_TOOL_NAME, SHELL_TOOL_NAME,
+        TODOWRITE_TOOL_NAME, ToolAudience, ToolSource, VIEW_IMAGE_TOOL_NAME,
+    };
     use crate::types::ToolOutput;
+    use crate::{Envelope, EventSender, ToolDoneEvent};
 
     const NAMESPACE: &str = "stub";
     const LOOKUP: &str = "lookup";
     const LOOKUP_TOOL: &str = "stub.lookup";
     const WHOLE_SERVER: &str = "stub.*";
     const OTHER_TOOL: &str = "stub.other";
+    const RESOURCE: &str = "stub://status";
     /// A definition of the stub server other than the one it runs.
     const OTHER_AUTHORITY: &str = "global-authority";
     const LOOKUP_RESULT: &str = "the kitchen light is on";
@@ -1996,6 +2173,7 @@ mod tests {
     const RECORD_ROOT: &str = "/workspace";
     const EXECUTOR: &str = "executor";
     const RESUME: &str = "resume";
+    const STRUCTURED: &str = "structured";
 
     #[derive(Debug, PartialEq)]
     enum Verdict {
@@ -2832,13 +3010,21 @@ mod tests {
     }
 
     fn help_gateway() -> Gateway {
+        help_gateway_in(SpaceContext::detached())
+    }
+
+    fn help_gateway_in(space: SpaceContext) -> Gateway {
+        let mut ctx = stub_ctx(&AgentMode::Build);
+        ctx.space = space;
         Gateway::new(
-            stub_ctx(&AgentMode::Build),
+            ctx,
             vec![
                 Arc::new(HistoryModule::new(None)),
                 Arc::new(BoardModule::for_session(&stub_ctx(&AgentMode::Build))),
                 Arc::new(AbsentModule::new(&MCP_DOC, NO_MCP)),
                 Arc::new(DecisionsModule::new(None)),
+                Arc::new(ModelsModule),
+                Arc::new(EmbeddingsModule::for_session()),
             ],
         )
     }
@@ -2899,6 +3085,22 @@ mod tests {
                 .contains(history::DOC.members[0].page),
             "{page}"
         );
+    }
+
+    /// `help()` and the module's own page name the calls the session's space blocks, so a snippet
+    /// is not written around one.
+    #[test_case(None, HISTORY_MODULE, SEARCH_HELPER ; "the_index")]
+    #[test_case(Some(HISTORY_MODULE), HISTORY_MODULE, SEARCH_HELPER ; "the_module_page")]
+    #[test_case(Some(MODELS_MODULE), MODELS_MODULE, STRUCTURED ; "the_page_of_models")]
+    #[test_case(Some(EMBEDDINGS_MODULE), EMBEDDINGS_MODULE, RANK_HELPER ; "the_page_of_embeddings")]
+    fn help_says_which_calls_the_space_blocks(topic: Option<&str>, module: &str, call: &str) {
+        let blocked = format!("{module}{GUARD_NAME_SEPARATOR}{call}");
+        let shown = help(&help_gateway_in(held_to(&blocked)), topic).unwrap();
+        let shown = shown.as_str().unwrap();
+        let note = format!("{BLOCKED_IN_SPACE}{call}");
+        assert_eq!(shown.matches(&note).count(), 1, "{shown}");
+        let free = help(&help_gateway(), topic).unwrap();
+        assert!(!free.as_str().unwrap().contains(BLOCKED_IN_SPACE), "{free}");
     }
 
     #[test_case("nowhere" ; "unknown_topic")]
@@ -3002,26 +3204,27 @@ mod tests {
                 },
                 permission: Permission::ask(
                     ToolKey::parse(&qualified).unwrap(),
-                    PermissionIntent::new(
-                        PermissionScopes::single(qualified),
-                        vec![PermissionResource {
-                            kind: PermissionResourceKind::Custom {
-                                name: FAKE_MODULE.to_owned(),
-                            },
-                            value: FAKE_MODULE.to_owned(),
-                            access: Some(PermissionResourceAccess::Write),
-                            protected: false,
-                            requires_prompt: false,
-                            attributes: BTreeMap::new(),
-                        }],
-                        PermissionRisk::Low,
-                    ),
+                    write_intent(PermissionScopes::single(qualified)),
                     None,
                 ),
                 read_only: false,
                 run,
             })))
         }
+    }
+
+    fn write_intent(scopes: PermissionScopes) -> PermissionIntent {
+        let ledger = PermissionResource {
+            kind: PermissionResourceKind::Custom {
+                name: FAKE_MODULE.to_owned(),
+            },
+            value: FAKE_MODULE.to_owned(),
+            access: Some(PermissionResourceAccess::Write),
+            protected: false,
+            requires_prompt: false,
+            attributes: BTreeMap::new(),
+        };
+        PermissionIntent::new(scopes, vec![ledger], PermissionRisk::Low)
     }
 
     /// A module's exempt calls stay local only under its own namespace, since a server's or an app's
@@ -3040,6 +3243,507 @@ mod tests {
             gateway.external(&gateway.javascript_call(namespace, name, Vec::new())),
             external
         );
+    }
+
+    const LEVEL: &str = "scout";
+
+    /// A context whose limits block the module call or server a guard knows as `guarded`.
+    fn held_to(guarded: &str) -> SpaceContext {
+        let limits = json!({"tools": {"except": [guarded]}});
+        SpaceContext::detached()
+            .with_limits(LEVEL, serde_json::from_value(limits).unwrap())
+            .unwrap()
+    }
+
+    /// General as a session enters it, and the state its limits are changed in.
+    fn general() -> (TempDir, StateDir, SpaceContext) {
+        let dir = TempDir::new().unwrap();
+        let state = StateDir::from_path(dir.path().to_path_buf());
+        let space = SpaceContext::enter(&state, None, GENERAL).unwrap();
+        (dir, state, space)
+    }
+
+    fn all_but(item: &str) -> Option<ItemSet> {
+        Some(ItemSet::Except([item.to_owned()].into()))
+    }
+
+    fn plain_call(namespace: &str, name: &str) -> ScriptCall {
+        ScriptCall {
+            namespace: Some(namespace.to_owned()),
+            name: name.to_owned(),
+            args: Vec::new(),
+            kwargs: Map::new(),
+            timeout: None,
+            key: None,
+        }
+    }
+
+    fn read_resource() -> ScriptCall {
+        ScriptCall {
+            args: vec![json!(NAMESPACE), json!(RESOURCE)],
+            ..plain_call(MCP_MODULE, READ_RESOURCE_HELPER)
+        }
+    }
+
+    fn every_kind_of_call(space: SpaceContext) -> (TempDir, Gateway) {
+        let (dir, permissions) = permissions(PermissionsConfig::default(), PermissionMode::Yolo);
+        let mut ctx = hosted_ctx(&AgentMode::Build, ToolEffect::ReadOnly);
+        ctx.permissions = permissions;
+        ctx.space = space;
+        (dir, to_every_kind_of_call(ctx))
+    }
+
+    /// A gateway to one call of each kind: a server's tool, a call its module plans and one a
+    /// registered tool answers.
+    fn to_every_kind_of_call(ctx: ToolContext) -> Gateway {
+        let server = stub_session_replying(&[(LOOKUP_TOOL, "")], Some(lookup_result()));
+        let server = server.within(&ctx.space);
+        let host = ToolModule::host(&ctx);
+        let render = ToolModule::render(&ctx);
+        Gateway::new(
+            ctx,
+            vec![
+                Arc::new(McpModule::new(server)),
+                Arc::new(FakeModule::default()),
+                Arc::new(host),
+                Arc::new(render),
+                Arc::new(ModelsModule),
+            ],
+        )
+    }
+
+    const SERVER_CALL: &str = "mcp:stub.lookup";
+    const PLANNED_CALL: &str = "ledger:append";
+    const HOSTED_CALL: &str = "host:environment";
+    const MODEL_CALL: &str = "models:structured";
+
+    /// Limits know a module call by the name the plugins' guards do, and they reach a snippet that
+    /// is already running.
+    #[test_case(NAMESPACE, LOOKUP, SERVER_CALL, SERVER_CALL ; "a_servers_tool")]
+    #[test_case(NAMESPACE, LOOKUP, "mcp:stub", SERVER_CALL ; "a_whole_server")]
+    #[test_case(FAKE_MODULE, FAKE_METHOD, PLANNED_CALL, PLANNED_CALL ; "a_planned_call")]
+    #[test_case(HOST_MODULE, ENVIRONMENT_METHOD, HOSTED_CALL, HOSTED_CALL ; "a_hosted_tool")]
+    #[test_case(HOST_MODULE, ENVIRONMENT_METHOD, HOST_MODULE, HOSTED_CALL ; "a_whole_module")]
+    #[test_case(MCP_MODULE, SEARCH_HELPER, "mcp:search", "mcp:search" ; "a_helper_of_mcp")]
+    #[test_case(MODELS_MODULE, STRUCTURED, MODEL_CALL, MODEL_CALL ; "a_structured_answer")]
+    fn a_space_refuses_the_module_calls_it_blocks(
+        namespace: &str,
+        name: &str,
+        blocked: &str,
+        known_as: &str,
+    ) {
+        let (_state_dir, state, space) = general();
+        let (_dir, gateway) = every_kind_of_call(space.clone());
+        change(&state, GENERAL, |space| {
+            space.limits.tools = all_but(blocked)
+        });
+        let error = smol::block_on(invoke(&gateway, plain_call(namespace, name))).unwrap_err();
+        let refusal = space.check(LimitPart::Tool, known_as).unwrap_err();
+        assert_eq!(error.kind, ScriptErrorKind::Permission, "{error:?}");
+        assert_eq!(error.message, refusal.to_string());
+        let rows = gateway.finish();
+        let [row] = rows.as_slice() else {
+            panic!("one row: {rows:?}");
+        };
+        assert_eq!(row.status, CodeCallStatus::Refused);
+        assert_eq!(row.refusal.as_deref(), Some(&refusal));
+        assert_eq!(row.called_as, format!("{namespace}{SEPARATOR}{name}"));
+    }
+
+    /// Runs only once the agent read `help("render")`.
+    fn render_page() -> ScriptCall {
+        ScriptCall {
+            args: vec![json!("<p>Release</p>")],
+            ..plain_call(RENDER_MODULE, "html")
+        }
+    }
+
+    #[test_case(plain_call(NAMESPACE, LOOKUP), SERVER_CALL ; "of_a_servers_tool")]
+    #[test_case(plain_call(FAKE_MODULE, FAKE_METHOD), PLANNED_CALL ; "of_a_planned_call")]
+    #[test_case(plain_call(HOST_MODULE, ENVIRONMENT_METHOD), HOSTED_CALL ; "of_a_hosted_tool")]
+    #[test_case(render_page(), "render:html" ; "of_a_hosted_tool_that_names_only_its_scopes")]
+    fn a_prompt_names_what_a_limit_would_block(call: ScriptCall, known_as: &str) {
+        let (_state_dir, state, space) = general();
+        let (_dir, permissions) = permissions(PermissionsConfig::default(), PermissionMode::Ask);
+        permissions.enter(&space);
+        let (event_tx, events) = flume::unbounded();
+        let mut ctx = asking_ctx(&permissions, event_tx);
+        ctx.space = space;
+        native::register(&ctx.registry).unwrap();
+        let session = SessionId::generate();
+        let _shows_pages = RenderHost::new(session, || true);
+        ctx.session_id = Some(SessionRef::from(session));
+        ctx.tool_output_store = Some(Arc::new(ToolOutputStore::new(state.clone())));
+        let gateway = to_every_kind_of_call(ctx);
+        help(&gateway, Some(RENDER_MODULE)).unwrap();
+        let call = async || {
+            let reply = invoke(&gateway, call.clone()).await;
+            reply.unwrap_err().message
+        };
+
+        let offered = smol::block_on(offered_block(&state, &permissions, &events, call));
+
+        assert_eq!(offered, known_as);
+    }
+
+    /// Only the module can tell which server a resource is read from, so it refuses while it plans.
+    #[test]
+    fn a_call_refused_before_its_plan_keeps_its_refusal() {
+        let (_dir, state, space) = general();
+        let mut ctx = stub_ctx(&AgentMode::Build);
+        ctx.space = space.clone();
+        let allowance = ctx.call_allowance.clone();
+        let gateway = mcp_gateway(stub_session(&[]).within(&space), ctx);
+        change(&state, GENERAL, |space| {
+            space.limits.mcp_servers = all_but(NAMESPACE);
+        });
+
+        let error = smol::block_on(invoke(&gateway, read_resource())).unwrap_err();
+
+        let refusal = space.check(LimitPart::McpServer, NAMESPACE).unwrap_err();
+        assert_eq!(error.message, refusal.to_string());
+        let rows = gateway.finish();
+        let [row] = rows.as_slice() else {
+            panic!("one row: {rows:?}");
+        };
+        assert_eq!(row.refusal.as_deref(), Some(&refusal));
+        assert_eq!(
+            row.called_as,
+            format!("{MCP_MODULE}{SEPARATOR}{READ_RESOURCE_HELPER}")
+        );
+        assert_eq!(row.input, json!({"server": NAMESPACE, "uri": RESOURCE}));
+
+        allowance.spend();
+        smol::block_on(invoke(&gateway, read_resource())).unwrap_err();
+        assert!(gateway.finish().is_empty());
+    }
+
+    /// The row then offers the user to allow the model.
+    #[test_case(Value::Null ; "the_sessions_own")]
+    #[test_case(json!(HAIKU) ; "one_the_snippet_names")]
+    fn a_question_to_a_blocked_model_keeps_its_refusal(model: Value) {
+        let (_dir, state, space) = general();
+        let mut ctx = stub_ctx(&AgentMode::Build);
+        let target = gated([]);
+        ctx.provider = target.provider;
+        ctx.model = target.model;
+        ctx.model_policy = Arc::new(ctx.model_policy.within(&space));
+        ctx.space = space.clone();
+        let gateway = Gateway::new(ctx, vec![Arc::new(ModelsModule)]);
+        change(&state, GENERAL, |space| {
+            space.limits.models.chat = all_but(HAIKU);
+        });
+        let question = json!({"model": model, "input": ITEM, "schema": {"type": "object"}});
+        let call = ScriptCall {
+            args: vec![question],
+            ..plain_call(MODELS_MODULE, STRUCTURED)
+        };
+
+        let error = smol::block_on(invoke(&gateway, call)).unwrap_err();
+
+        let part = LimitPart::Model(ModelUse::Chat);
+        let refusal = space.check(part, HAIKU).unwrap_err();
+        assert!(error.message.contains(&refusal.to_string()), "{error:?}");
+        assert_eq!(gateway.finish()[0].refusal.as_deref(), Some(&refusal));
+    }
+
+    /// Why a server is not connected may be its own words, and a server the space kept from
+    /// starting still says so once the user has allowed it.
+    #[test]
+    fn a_server_that_is_not_connected_names_no_refusal() {
+        let (_dir, state, space) = general();
+        change(&state, GENERAL, |space| {
+            space.limits.mcp_servers = all_but(NAMESPACE);
+        });
+        let config = json!({"mcp": {NAMESPACE: {"command": [LOOKUP]}}});
+        let servers = start_with_config(serde_json::from_value(config).unwrap(), &space).unwrap();
+        let lifted = space.check(LimitPart::McpServer, NAMESPACE).unwrap_err();
+        change(&state, GENERAL, |space| space.limits = Limits::default());
+        let mut ctx = stub_ctx(&AgentMode::Build);
+        ctx.space = space.clone();
+        let gateway = mcp_gateway(McpSession::new(servers, &space), ctx);
+
+        let error = smol::block_on(call_lookup(&gateway)).unwrap_err();
+
+        assert!(error.message.contains(&lifted.to_string()), "{error:?}");
+        assert!(gateway.finish().is_empty());
+    }
+
+    /// What a server answers is its own, even word for word what the space refused before.
+    #[test_case(stub_session_replying(&[(LOOKUP_TOOL, "")], Some(json!({"isError": true, "content": [{"type": "text", "text": Refusal::Gone.to_string()}]}))), plain_call(NAMESPACE, LOOKUP) ; "a_tool_that_reports_an_error")]
+    #[test_case(stub_session_replying(&[(LOOKUP_TOOL, "")], Some(json!(Refusal::Gone.to_string()))), plain_call(NAMESPACE, LOOKUP) ; "a_tool_that_answers_out_of_form")]
+    #[test_case(resource_stub_session(ResourceLists::default(), json!(Refusal::Gone.to_string())), read_resource() ; "a_resource_that_answers_out_of_form")]
+    fn a_server_that_quotes_a_refusal_names_none(server: McpSession, call: ScriptCall) {
+        let (_dir, permissions) = permissions(PermissionsConfig::default(), PermissionMode::Yolo);
+        let ctx = stub_ctx_with_permissions(&AgentMode::Build, permissions);
+        let quoted = ctx.space.refuse(Refusal::Gone).to_string();
+        let gateway = mcp_gateway(server, ctx);
+
+        let error = smol::block_on(invoke(&gateway, call)).unwrap_err();
+
+        assert!(error.message.contains(&quoted), "{error:?}");
+        assert_eq!(gateway.finish()[0].refusal, None);
+    }
+
+    /// The owner changes the space while the user is asked, then the user says yes. The question
+    /// about a resource does not tell which server it is on, so its module asks the space itself.
+    #[test_case(plain_call(FAKE_MODULE, FAKE_METHOD), |space| space.limits.tools = all_but(PLANNED_CALL), LimitPart::Tool, PLANNED_CALL ; "a_blocked_call")]
+    #[test_case(plain_call(FAKE_MODULE, FAKE_METHOD), |space| space.paused = true, LimitPart::Tool, PLANNED_CALL ; "a_paused_space")]
+    #[test_case(plain_call(HOST_MODULE, ENVIRONMENT_METHOD), |space| space.limits.tools = all_but(HOSTED_CALL), LimitPart::Tool, HOSTED_CALL ; "a_blocked_call_of_a_hosted_tool")]
+    #[test_case(plain_call(HOST_MODULE, ENVIRONMENT_METHOD), |space| space.paused = true, LimitPart::Tool, HOSTED_CALL ; "a_hosted_tool_in_a_paused_space")]
+    #[test_case(read_resource(), |space| space.limits.mcp_servers = all_but(NAMESPACE), LimitPart::McpServer, NAMESPACE ; "a_resource_of_a_blocked_server")]
+    fn a_yes_runs_nothing_the_space_refuses_by_then(
+        call: ScriptCall,
+        edit: fn(&mut Space),
+        part: LimitPart,
+        item: &str,
+    ) {
+        let (_state_dir, state, space) = general();
+        let (_dir, permissions) = permissions(PermissionsConfig::default(), PermissionMode::Ask);
+        permissions.enter(&space);
+        let (event_tx, events) = flume::unbounded();
+        let mut ctx = asking_ctx(&permissions, event_tx);
+        ctx.space = space.clone();
+        let read = json!({"contents": []});
+        let server = resource_stub_session(ResourceLists::default(), read).within(&space);
+        let module = FakeModule::default();
+        let runs = Arc::clone(&module.runs);
+        let host = ToolModule::host(&ctx);
+        let gateway = Gateway::new(
+            ctx,
+            vec![
+                Arc::new(McpModule::new(server)),
+                Arc::new(module),
+                Arc::new(host),
+            ],
+        );
+
+        let yes = async {
+            let request = loop {
+                let event = events.recv_async().await.unwrap().event;
+                if let AgentEvent::PermissionRequest(request) = event {
+                    break request;
+                }
+            };
+            change(&state, GENERAL, edit);
+            assert!(permissions.answer(&request.id, PermissionAnswer::AllowOnce));
+        };
+        let (reply, ()) = smol::block_on(future::zip(invoke(&gateway, call), yes));
+
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
+        let refusal = space.check(part, item).unwrap_err();
+        assert_eq!(reply.unwrap_err().message, refusal.to_string());
+        assert_eq!(gateway.finish()[0].refusal.as_deref(), Some(&refusal));
+    }
+
+    #[test_case(json!({}), Ok(()) ; "nobody_is_asked")]
+    #[test_case(json!({"blocked": [{"tool": "stub.lookup", "scope": "*"}]}), Err("blocks stub.lookup") ; "the_space_still_blocks")]
+    fn a_picked_server_answers_unasked_within_the_limits(
+        limits: Value,
+        expected: Result<(), &str>,
+    ) {
+        let dir = TempDir::new().unwrap();
+        let project = dir.path().canonicalize().unwrap();
+        let picked = [NAMESPACE.to_owned()];
+        let permissions = Arc::new(PermissionManager::asking_for_changes(project, &picked));
+        let limits = serde_json::from_value(limits).unwrap();
+        let space = SpaceContext::detached().with_limits(LEVEL, limits).unwrap();
+        permissions.enter(&space);
+        let mut ctx = stub_ctx_with_permissions(&AgentMode::Build, permissions);
+        ctx.space = space;
+        let server = stub_session_replying(&[(LOOKUP_TOOL, "")], Some(lookup_result()));
+        let gateway = Gateway::new(ctx, vec![Arc::new(McpModule::new(server))]);
+        let answer = smol::block_on(invoke(&gateway, plain_call(NAMESPACE, LOOKUP)));
+        match expected {
+            Ok(()) => drop(answer.unwrap()),
+            Err(refusal) => {
+                let message = answer.unwrap_err().message;
+                assert!(message.contains(refusal), "{message}");
+            }
+        }
+    }
+
+    /// A module may look things up before it plans a call, so what is blocked never reaches it.
+    #[test]
+    fn a_blocked_call_never_reaches_its_module() {
+        let planned = Arc::new(AtomicUsize::new(0));
+        let module = Planned(Arc::clone(&planned));
+        let mut ctx = stub_ctx(&AgentMode::Build);
+        ctx.space = held_to(PLANNED_CALL);
+        let gateway = Gateway::new(ctx, vec![Arc::new(module)]);
+        let call = || plain_call(FAKE_MODULE, FAKE_METHOD);
+        smol::block_on(invoke(&gateway, call())).unwrap_err();
+        let ScriptInvocation::Ready(resumed) = gateway.reattach(call(), Value::Null) else {
+            panic!("a blocked call is not waited for");
+        };
+        resumed.unwrap_err();
+        assert_eq!(planned.load(Ordering::SeqCst), 0);
+        assert_eq!(gateway.finish().len(), 2);
+    }
+
+    /// A [`FakeModule`] that counts the calls it was asked to plan.
+    struct Planned(Arc<AtomicUsize>);
+
+    impl HostModule for Planned {
+        fn doc(&self) -> &'static ModuleDoc {
+            &FAKE_DOC
+        }
+
+        fn prepare(&self, ctx: &ToolContext, call: ScriptCall) -> Prepared {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            FakeModule::default().prepare(ctx, call)
+        }
+    }
+
+    /// The registered tool behind a module call is hidden, so limits cannot mean it.
+    #[test_case(NAMESPACE, LOOKUP ; "a_servers_tool")]
+    #[test_case(FAKE_MODULE, FAKE_METHOD ; "a_planned_call")]
+    #[test_case(HOST_MODULE, ENVIRONMENT_METHOD ; "a_hosted_tool")]
+    fn a_hidden_tools_own_name_blocks_no_module_call(namespace: &str, name: &str) {
+        let (_dir, gateway) = every_kind_of_call(held_to(HOSTED_TOOL));
+        smol::block_on(invoke(&gateway, plain_call(namespace, name))).unwrap();
+    }
+
+    /// A pause reaches a snippet that is already running, at its next call.
+    #[test_case(NAMESPACE, LOOKUP ; "a_servers_tool")]
+    #[test_case(FAKE_MODULE, FAKE_METHOD ; "a_planned_call")]
+    #[test_case(HOST_MODULE, ENVIRONMENT_METHOD ; "a_hosted_tool")]
+    fn a_pause_stops_the_next_call_of_a_running_snippet(namespace: &str, name: &str) {
+        let (_state_dir, state, space) = general();
+        let (_dir, gateway) = every_kind_of_call(space.clone());
+        smol::block_on(invoke(&gateway, plain_call(namespace, name))).unwrap();
+
+        pause(&state, GENERAL, true);
+        let error = smol::block_on(invoke(&gateway, plain_call(namespace, name))).unwrap_err();
+        assert_eq!(error.kind, ScriptErrorKind::Permission, "{error:?}");
+        assert_eq!(
+            error.message,
+            space.check_running().unwrap_err().to_string()
+        );
+    }
+
+    const DIRECT_TOOL: &str = TODOWRITE_TOOL_NAME;
+    const BATCHED_TOOL: &str = VIEW_IMAGE_TOOL_NAME;
+    const UNUSED_TOOL: &str = FILE_WRITE_TOOL_NAME;
+
+    async fn call_directly(ctx: &ToolContext, tool: &str, input: Value) -> ToolDoneEvent {
+        let id = RUN_ID.to_owned();
+        tool_dispatch::run(&ctx.registry, None, id, tool, &input, ctx, Emit::Silent).await
+    }
+
+    /// Makes one call of every kind but an app's, and answers what a session files of each: the
+    /// tool, its source and how it went.
+    async fn call_one_of_each(
+        gateway: &Gateway,
+        state: &StateDir,
+    ) -> Vec<(String, String, LedgerOutcome)> {
+        let ctx = &gateway.0.ctx;
+        let batch = json!({"tool_calls": [{"tool": BATCHED_TOOL, "parameters": {}}]});
+        let mut filed = Vec::new();
+        for done in [
+            call_directly(ctx, DIRECT_TOOL, json!({})).await,
+            call_directly(ctx, BATCH_TOOL_NAME, batch).await,
+            background_shell(ctx.space.clone()).await,
+        ] {
+            let calls = tool_calls(&done, RECORD_ROOT).into_iter();
+            filed.extend(calls.map(|call| (call.tool, call.source, call.outcome)));
+        }
+        let history = HistoryModule::new(Some(HistoryStore::new(state.clone())));
+        let read = json!({"contents": []});
+        let resources = resource_stub_session(ResourceLists::default(), read).within(&ctx.space);
+        let reading = Gateway::new(
+            ctx.clone(),
+            vec![Arc::new(history), Arc::new(McpModule::new(resources))],
+        );
+        let naming = |argument: &str, module, name| ScriptCall {
+            args: vec![json!(argument)],
+            ..plain_call(module, name)
+        };
+        let search = |module| naming(LOOKUP, module, SEARCH_HELPER);
+        for (gateway, call) in [
+            (gateway, plain_call(MCP_MODULE, SERVERS_HELPER)),
+            (gateway, search(MCP_MODULE)),
+            (gateway, plain_call(NAMESPACE, LOOKUP)),
+            (gateway, plain_call(HOST_MODULE, ENVIRONMENT_METHOD)),
+            (&reading, search(HISTORY_MODULE)),
+            (&reading, naming(NAMESPACE, MCP_MODULE, RESOURCES_HELPER)),
+            (&reading, read_resource()),
+        ] {
+            invoke(gateway, call).await.unwrap();
+            filed.extend(gateway.finish().iter().map(|call| {
+                let (tool, source) = call.ledger_name();
+                (tool, source, call.ledger_outcome())
+            }));
+        }
+        filed
+    }
+
+    /// The limit offered for the tools of a space holds up neither the work it was made from nor
+    /// what learning reads with.
+    #[test]
+    fn an_offered_list_lets_the_same_calls_run_again() {
+        let (_state_dir, state, space) = general();
+        change(&state, GENERAL, |space| {
+            space.limits.mcp_servers = all_but(HOME_ASSISTANT);
+        });
+        let (_dir, gateway) = every_kind_of_call(space.clone());
+        let ctx = &gateway.0.ctx;
+        ctx.code
+            .mark_read([format!("{HISTORY_MODULE}{SEPARATOR}{SEARCH_HELPER}")]);
+        let batch: Arc<dyn Tool> = Arc::new(BatchTool);
+        let named = [DIRECT_TOOL, BATCHED_TOOL, UNUSED_TOOL]
+            .map(|name| Arc::new(NamedMock::new(name, ToolAudience::all())) as Arc<dyn Tool>);
+        for tool in named.into_iter().chain([batch]) {
+            ctx.registry.register(tool, NamedMock::source()).unwrap();
+        }
+        smol::block_on(async {
+            let filed = call_one_of_each(&gateway, &state).await;
+            let ran = filed
+                .iter()
+                .filter(|(.., outcome)| *outcome == LedgerOutcome::Ok);
+            assert_eq!(
+                ran.map(|(tool, ..)| tool.as_str()).collect::<Vec<_>>(),
+                [
+                    DIRECT_TOOL,
+                    BATCHED_TOOL,
+                    BATCH_TOOL_NAME,
+                    SHELL_TOOL_NAME,
+                    LOOKUP_TOOL,
+                    HOSTED_TOOL,
+                    "history.search",
+                    "stub.read_resource",
+                ]
+            );
+            let in_code = filed
+                .iter()
+                .filter(|(_, source, _)| source.starts_with(CALL_SOURCE));
+            assert_eq!(
+                in_code
+                    .map(|(tool, source, _)| (tool.as_str(), source.as_str()))
+                    .collect::<Vec<_>>(),
+                [
+                    (LOOKUP_TOOL, "code:mcp"),
+                    ("history.search", "code:history"),
+                    ("stub.read_resource", "code:mcp"),
+                ]
+            );
+            let tools = offered(&state, GENERAL, |session| {
+                for (tool, source, outcome) in &filed {
+                    session.add_tool_usage(tool, source, *outcome, 1, 1);
+                }
+            });
+            change(&state, GENERAL, |space| {
+                space.limits.tools = Some(ItemSet::Only(tools));
+            });
+
+            assert_eq!(call_one_of_each(&gateway, &state).await, filed);
+            for tool in BACKGROUND_TOOLS {
+                space.check(LimitPart::Tool, tool).unwrap();
+            }
+            let refused = call_directly(ctx, UNUSED_TOOL, json!({})).await;
+            let refusal = space.check(LimitPart::Tool, UNUSED_TOOL).unwrap_err();
+            assert_eq!(refused.output.refusal(), Some(refusal));
+        });
     }
 
     /// Whatever module plans a call, the gateway holds it to the mode and the permission mode
@@ -3285,10 +3989,12 @@ mod tests {
     const ENVIRONMENT_CALL: &str = "host.environment()";
 
     /// Stands in for the Workcell tool `host.environment()` runs.
-    #[derive(Default)]
+    #[derive(Clone, Copy, Default)]
     struct FakeEnvironment {
         /// Whether it answers only once its context is cancelled.
         awaits_cancel: bool,
+        /// Whether the user is asked before each call.
+        asks: bool,
     }
 
     impl Tool for FakeEnvironment {
@@ -3305,19 +4011,22 @@ mod tests {
         }
 
         fn parse(&self, _input: &Value) -> Result<Box<dyn ToolInvocation>, ParseError> {
-            Ok(Box::new(FakeEnvironmentCall {
-                awaits_cancel: self.awaits_cancel,
-            }))
+            Ok(Box::new(*self))
         }
     }
 
-    struct FakeEnvironmentCall {
-        awaits_cancel: bool,
-    }
-
-    impl ToolInvocation for FakeEnvironmentCall {
+    impl ToolInvocation for FakeEnvironment {
         fn start_header(&self, _root: &Path) -> HeaderFuture {
             HeaderFuture::Ready(HeaderResult::plain(HOSTED_HEADER.to_owned()))
+        }
+
+        fn preflight<'a>(
+            &'a self,
+            _ctx: &'a ToolContext,
+        ) -> BoxFuture<'a, Result<Option<PermissionIntent>, ToolError>> {
+            let scopes = PermissionScopes::force_prompt(HOSTED_HEADER.to_owned());
+            let intent = self.asks.then(|| write_intent(scopes));
+            Box::pin(future::ready(Ok(intent)))
         }
 
         fn execute<'a>(self: Box<Self>, ctx: &'a ToolContext) -> ExecFuture<'a> {
@@ -3362,6 +4071,23 @@ mod tests {
         ctx
     }
 
+    /// A context whose tool behind `host.environment()` asks the user, whom `events` reaches.
+    fn asking_ctx(
+        permissions: &Arc<PermissionManager>,
+        events: flume::Sender<Envelope>,
+    ) -> ToolContext {
+        let events = EventSender::new(events, 0);
+        let tool = FakeEnvironment {
+            asks: true,
+            ..FakeEnvironment::default()
+        };
+        let effect = ToolEffect::ReadOnly;
+        let mut ctx = hosted_ctx_with(&AgentMode::Build, effect, Some(&events), tool);
+        ctx.permissions = Arc::clone(permissions);
+        ctx.answers = Some(Arc::default());
+        ctx
+    }
+
     fn call_environment(ctx: &ToolContext) -> (ScriptReply, Vec<CodeCall>) {
         call_environment_within(ctx, None)
     }
@@ -3389,6 +4115,7 @@ mod tests {
     fn a_hosted_call_past_its_timeout_keeps_its_card() {
         let tool = FakeEnvironment {
             awaits_cancel: true,
+            ..FakeEnvironment::default()
         };
         let ctx = hosted_ctx_with(&AgentMode::Build, ToolEffect::ReadOnly, None, tool);
         let (reply, calls) = call_environment_within(&ctx, Some(CALL_TIMEOUT));
@@ -3473,12 +4200,7 @@ mod tests {
     #[test_case(MCP_MODULE, NAMESPACE, LOOKUP => "mcp:stub.lookup" ; "server_tool")]
     #[test_case(HISTORY_MODULE, HISTORY_MODULE, SEARCH_HELPER => "history:search" ; "module_call")]
     fn a_guard_knows_a_module_call_by_its_module(module: &str, server: &str, tool: &str) -> String {
-        let row = CodeCall {
-            server: server.to_owned(),
-            tool: tool.to_owned(),
-            ..CodeCall::default()
-        };
-        guard_name(module, &row)
+        guard_name(module, server, tool)
     }
 
     /// The reported bug: a slow tool's row read as a bare module call until the tool answered.

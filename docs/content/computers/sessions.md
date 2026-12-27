@@ -49,7 +49,7 @@ Turning on Caudra installs it in a private disk of the computer. It spends nothi
 **Allow models** on the **Sessions** tab chooses which models the computer's sessions may use and what they may cost. Until you save it, no session can start.
 
 - The list shows models with a known price, context window, and output limit. Anthropic needs an account with an API key. Your own [custom providers](/docs/providers/#providers-toml) work too, and a local one may have a price of zero. Subscription sign-ins and Amazon Bedrock are not offered.
-- You can allow up to 16 models. The first is used when a program in the computer names none.
+- You can allow up to 16 models. If a program in the computer names none, Caudra uses the first one that the computer's [space](/docs/spaces/) allows.
 - **Limits for one turn** and **Limits for one day** cap the cost. **More limits** caps tokens, requests, and requests at once.
 - The hub refuses a request before it sends it when the request could go over a limit. It counts a long conversation by its size, so set a turn limit well above the cost of one request. A request that was cut off counts with the most it may have cost, because its real cost is unknown.
 - Saving a change stops a session that is answering in the computer. **Remove access** ends all model use and leaves Caudra installed.
@@ -61,7 +61,7 @@ Turning on Caudra installs it in a private disk of the computer. It spends nothi
 | `You and the computer` | Programs in the computer can [ask for a turn](#ask-from-inside-the-computer), within the same limits. Suggested for computers you keep |
 | `Only you` | Turns start only from the hub. Suggested for disposables |
 
-[Usage](/docs/serve/usage/#computers) shows what each computer spent.
+[Usage](/docs/serve/usage/#computers) shows what each computer spent. If the computer belongs to a [space](/docs/spaces/computers/#sessions-in-a-computer-of-a-space), the limits and the budget of that space hold as well.
 
 ## Start and continue a session in a computer
 
@@ -154,7 +154,7 @@ cd ~/workspace/shop
 |---|---|
 | `--directory DIR` | Work in this folder of the workspace. Defaults to the current one |
 | `--session ID` | Continue this session of the computer |
-| `--model MODEL` | Use one of the allowed models. Defaults to the first |
+| `--model MODEL` | Use one of the allowed models. Defaults to the first one that the computer's [space](/docs/spaces/) allows |
 | `--allow-changes` | Let the agent change files and run commands. You approve each call on the hub, never in the computer |
 
 The command prints the answer as it arrives and exits with 1 when the turn did not finish. The session appears on the **Sessions** tab like any other. The hub applies the limits, so no program in the computer can raise them.

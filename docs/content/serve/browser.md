@@ -149,7 +149,7 @@ A project `caudra.toml` cannot set `[browser]`.
 
 When the server finds no browser, opening a browser tab starts a download of full Chrome for Testing, which has DevTools. The download is 100 to 200 MB, depending on platform and version, and the tab shows its progress.
 
-- If the download fails, `Download browser` tries again, and `Download options` picks the smaller headless shell instead.
+- If the download fails, `Download browser` tries again, and `Download options` picks the smaller headless shell instead. Agents whose space [limits websites](/docs/spaces/computers/#browser-profiles-of-a-space) cannot use the headless shell.
 - `Download options` also says why the server found no browser.
 - The server downloads Chrome for Testing only when a signed-in browser sends `POST /api/n/self/browser/install` with `"consent": true`. The agent and the server secret cannot start a download.
 
@@ -184,8 +184,11 @@ Browser calls ask for [approval](/docs/permissions/) by kind:
 | Asks like | Calls |
 | --- | --- |
 | a read | `status`, `observe`, `read`, `console`, `network`, `wait_for` |
-| an edit | `open`, `navigate`, `perform`, `evaluate`, `dialog`, `run`, `step`, `handoff`, and a screenshot |
+| an edit | `open`, `navigate`, `perform`, `evaluate`, `dialog`, `run`, `step`, `handoff` |
+| a write of the file it saves | `screenshot`, `save` |
 | a read of each file it sends | an [upload](#browser-uploads) |
+
+In [Auto mode](/docs/permissions/auto-mode/), `screenshot` and `save` write in the project and in the [scratch directory](/docs/configuration/#directory-layout) without asking. A rule that allows the `browser` tool lets them write anywhere. Caudra still asks before they write a protected file such as `.env` or a file in `.git`.
 
 ### Tab ids
 
@@ -212,7 +215,7 @@ caudra browser profile use            # back to the project's own profile
 caudra browser profile delete work    # deletes its cookies, history, and downloads
 ```
 
-The agent opens a tab in a named profile with `browser.open(url, { profile: "work" })`, and `browser.status()` names the project's profile and lists the named ones.
+The agent opens a tab in a named profile with `browser.open(url, { profile: "work" })`, and `browser.status()` names the project's profile and lists the named ones. Agents of a [space](/docs/spaces/computers/#browser-profiles-of-a-space) see only its own named profiles and those shared with it.
 
 - A second Caudra process cannot run or delete a profile that one process uses.
 - The state directory must sit on a file system with file locks. On one without them, the browser refuses to start.
@@ -262,6 +265,7 @@ Once the page settles, `perform` reports navigation, dialogs, new tabs, download
 
 - `frames` lists the `id`, `url`, and `origin` of each frame the agent read. The text of a frame follows a line `[frame f1 https://origin]`.
 - An observation reads up to 16 frames of at least 24 by 24 pixels. Frames in view come first, then the largest. `left_out.frames` lists the origins of the others.
+- If the agent's space [limits websites](/docs/spaces/limits/#limit-websites), it neither reads nor acts in a frame from a blocked website.
 - The agent never reads or clicks inside a captcha. `challenge: "captcha"` reports it, and the agent [hands the tab to you](#take-over-and-hand-back).
 - When a frame loads another document, its ids stop working. Observe again.
 - `browser.evaluate(expression, { frame: "f1" })` runs JavaScript in that frame.

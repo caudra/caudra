@@ -7,22 +7,23 @@ use std::time::Duration;
 use agent_client_protocol_schema::v1::{InitializeRequest, SessionId};
 use caudra_agent::card::{CardPolicy, Tense};
 use caudra_agent::code::CODE_LANGUAGE;
-use caudra_agent::code::output::CodeProgressEvent;
+use caudra_agent::code::output::{CodeCall, CodeCallStatus, CodeOutput, CodeProgressEvent};
 use caudra_agent::decisions::{
     DecisionFeature, DecisionNote, NoteAnchor, NoteOutcome, PendingDecision, PendingPhase,
     ScreeningVerdict,
 };
 use caudra_agent::notice::NoticeLogs;
-use caudra_agent::tools::{CODE_TOOL_NAME, ToolEffect, ToolRegistry};
+use caudra_agent::tools::{CODE_TOOL_NAME, ToolEffect, ToolFailure, ToolRegistry};
 use caudra_agent::types::{AutopilotEvent, ToolInput};
 use caudra_agent::{
     AgentEvent, AgentInput, AgentMode, BatchProgressEvent, GuidanceOrigin, History, ImageMediaType,
-    ImageSource, QueueItemId, RequestWait, StoredSession, ToolDoneEvent, ToolOutput,
+    ImageSource, QueueItemId, RequestWait, StoredSession, TextOutput, ToolDoneEvent, ToolOutput,
     ToolStartEvent,
 };
 use caudra_config::UiConfig;
 use caudra_config::config_file::project_config_path;
 use caudra_config::decisions::FeatureMode;
+use caudra_config::limits::{Blocked, LevelOwner, LimitPart, Refusal};
 use caudra_providers::{
     Billing, ContentBlock, Message, PeerAudience, PeerMessageOrigin, PeerScreening,
     PeerScreeningKind, Role, TokenUsage,
@@ -31,6 +32,8 @@ use caudra_storage::StateDir;
 use caudra_storage::id::MessageId;
 use caudra_storage::media::{MediaHash, MediaStore};
 use caudra_storage::sessions::{SESSIONS_DB_FILE, SessionDatabase};
+use caudra_storage::spaces::GENERAL;
+use caudra_storage::tool_ledger::ToolOutcome;
 use caudra_storage::usage_ledger::LedgerPurpose;
 use caudra_terminal_host::status::RequestDelay;
 use rusqlite::Connection;
@@ -39,8 +42,8 @@ use tempfile::TempDir;
 use test_case::test_case;
 
 use super::{
-    CAPABILITY, INLINE_BYTES, OutputRequest, PAGE_BYTES, RENDERS, RETRY_TOLD_FROM_MS, TAIL_LINES,
-    bounded, bounded_output, handle, page, preview, request_delay, request_wait_later,
+    CAPABILITY, INLINE_BYTES, OutputRequest, PAGE_BYTES, REFUSALS, RENDERS, RETRY_TOLD_FROM_MS,
+    TAIL_LINES, bounded, bounded_output, handle, page, preview, request_delay, request_wait_later,
     stored_output,
 };
 use crate::asks::ClientProfile;
@@ -62,6 +65,10 @@ const EVENT_SESSION: &str = "event-session";
 const GOAL: &str = "finish the review";
 const EVENT_RUN: u64 = 7;
 const SHELL: &str = "shell";
+const SPACE: &str = "General";
+const MODULE: &str = "sheet";
+const MODULE_TOOL: &str = "set";
+const MODULE_CALL: &str = "sheet:set";
 const DRAFTING: &str = "drafting";
 const WRITING_COMMAND: &str = "Writing command";
 const CALL_UPDATE: &str = "tool_call_update";
@@ -334,6 +341,52 @@ fn structured_output_contract(_: ()) {
 fn structured_output_shape_contract(name: &str, sample: Value) {
     let output: ToolOutput = serde_json::from_value(sample).unwrap();
     transports(|wire| golden(wire, name, json!({"output": output})));
+}
+
+/// A refused call carries its refusal, whether the model made it or a snippet did.
+#[test_case(
+    "refused",
+    SHELL,
+    |refusal| refused_output(&refusal);
+    "a_call"
+)]
+#[test_case(
+    "code-refused",
+    MODULE_CALL,
+    |refusal| ToolOutput::Code(CodeOutput {
+        code: SNIPPET.into(),
+        calls: vec![CodeCall {
+            server: MODULE.into(),
+            tool: MODULE_TOOL.into(),
+            input: json!({}),
+            status: CodeCallStatus::Refused,
+            error: Some(refusal.to_string()),
+            failure: Some(ToolFailure::Denied),
+            refusal: Some(Box::new(refusal)),
+            ..CodeCall::default()
+        }],
+        ..CodeOutput::default()
+    });
+    "a_call_in_code"
+)]
+fn structured_refusal_contract(name: &str, tool: &str, refused: fn(Refusal) -> ToolOutput) {
+    let output = refused(blocked(tool));
+    transports(|wire| golden(wire, name, json!({"output": output})));
+}
+
+fn blocked(tool: &str) -> Refusal {
+    Refusal::Blocked(Blocked {
+        part: LimitPart::Tool,
+        item: tool.into(),
+        by: LevelOwner::Space {
+            id: GENERAL,
+            name: SPACE.into(),
+        },
+    })
+}
+
+fn refused_output(refusal: &Refusal) -> ToolOutput {
+    ToolOutput::Plain(TextOutput::refused(refusal.to_string(), refusal))
 }
 
 #[test_case((); "every_preview_field")]
@@ -812,6 +865,7 @@ fn structured_settlement_contract() {
         done.is_error = false;
         done.tool = Arc::from(SHELL);
         done.accounting.source = Some(Arc::from(SHELL));
+        done.accounting.outcome = Some(ToolOutcome::Ok);
         done.accounting.duration_ms = SETTLED_MS;
         done.accounting.result_tokens = Some(SETTLED_TOKENS);
         let update =
@@ -890,6 +944,39 @@ fn deferred_output_lists_the_renders_it_holds(_: ()) {
         stub[RENDERS],
         json!([{"path": [1, 0], "output": svg_render()}, {"path": [1, 2], "output": html}])
     );
+}
+
+/// The refused calls of a batch and of a `code` run inside it, which a client offers to lift before
+/// it reads the pages. The last call shares its refusal with the tool behind it.
+#[test_case((); "nested_refusals")]
+fn deferred_output_lists_the_refusals_it_holds(_: ()) {
+    let (shell, module) = (blocked(SHELL), blocked(MODULE_CALL));
+    let output: ToolOutput = serde_json::from_value(json!({"Batch": {"text": BODY, "entries": [
+        {"tool": SHELL, "summary": BODY, "status": "Success", "effect": "read_only", "output": {"Plain": {"text": UNICODE.repeat(INLINE_BYTES)}}},
+        {"tool": SHELL, "summary": BODY, "status": "Error", "effect": "mutating", "output": refused_output(&shell)},
+        {"tool": "code", "summary": SNIPPET, "status": "Success", "effect": "isolated", "output": {"Code": {"code": SNIPPET, "outcome": {"status": "completed"}, "calls": [
+            {"server": MODULE, "tool": "help", "input": {}, "status": "success"},
+            {"server": MODULE, "tool": MODULE_TOOL, "input": {}, "status": "refused", "refusal": module},
+            {"server": MODULE, "tool": MODULE_TOOL, "input": {}, "status": "error", "refusal": module, "hosted": {"tool": MODULE, "effect": "mutating", "output": refused_output(&module)}}
+        ]}}}
+    ]}}))
+    .unwrap();
+
+    let (stub, _) = bounded_output(&output).unwrap();
+
+    assert_eq!(
+        stub[REFUSALS],
+        json!([{"path": [1], "refusal": shell}, {"path": [2, 1], "refusal": module}, {"path": [2, 2], "refusal": module}])
+    );
+    transports(|wire| golden(wire, "deferred-refused", json!({"output": stub})));
+}
+
+#[test_case((); "its_own_refusal")]
+fn deferred_output_lists_what_refused_it(_: ()) {
+    let refusal = blocked(SHELL);
+    let long = TextOutput::refused(UNICODE.repeat(INLINE_BYTES), &refusal);
+    let (stub, _) = bounded_output(&ToolOutput::Plain(long)).unwrap();
+    assert_eq!(stub[REFUSALS], json!([{"path": [], "refusal": refusal}]));
 }
 
 #[test_case((); "small_output")]

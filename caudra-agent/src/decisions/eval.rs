@@ -32,6 +32,7 @@ use caudra_config::api_key::ApiKeySetting;
 use caudra_config::decisions::{
     DecisionEndpointDef, DecisionProtocol, FeatureMode, RawDecisionsConfig,
 };
+use caudra_config::spaces::SpaceContext;
 use caudra_decision::{Answer, QuestionSet};
 use caudra_providers::ModelPurpose;
 use caudra_storage::StateDir;
@@ -889,7 +890,9 @@ fn service_with(url: &str, state_dir: StateDir, index_mode: FeatureMode) -> Deci
     features.compaction_retention = FeatureMode::Enforce;
     features.output_pointers = FeatureMode::Advise;
     features.task_outcome = FeatureMode::Enforce;
-    Decisions::new(config, &state_dir).expect(SERVICE_INVALID)
+    Decisions::new(config, &state_dir)
+        .expect(SERVICE_INVALID)
+        .in_space(&SpaceContext::detached())
 }
 
 async fn run<C: DeserializeOwned, F: Future<Output = Scored>>(

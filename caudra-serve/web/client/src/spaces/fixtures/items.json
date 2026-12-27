@@ -1,0 +1,39 @@
+{
+  "revision": 7,
+  "items": [
+    {
+      "kind": "project",
+      "item": "prj_01kd0000000000000000000003",
+      "name": "caudra",
+      "detail": "/work/caudra",
+      "home": "spc_01kd0000000000000000000001",
+      "shared": []
+    },
+    {
+      "kind": "memory",
+      "item": "default",
+      "name": "default",
+      "detail": "Your own preferences and habits that hold in every project",
+      "home": "spc_00000000000000000000000002",
+      "shared": [
+        {
+          "space": "spc_01kd0000000000000000000001",
+          "access": "read"
+        }
+      ]
+    },
+    {
+      "kind": "app",
+      "item": "builds",
+      "name": "builds",
+      "detail": "",
+      "home": "spc_00000000000000000000000002",
+      "shared": [
+        {
+          "space": "spc_01kd0000000000000000000002",
+          "access": "use"
+        }
+      ]
+    }
+  ]
+}

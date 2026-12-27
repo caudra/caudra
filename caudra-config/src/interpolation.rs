@@ -14,7 +14,7 @@ use thiserror::Error;
 use toml::Spanned;
 use toml::de::{DeTable, DeValue, Deserializer, Error as TomlError};
 
-use crate::{ENV_FILE, collect_env_vars, env_file_var_is_allowed, inherited_env_value};
+use crate::{env_file_var_is_allowed, env_file_vars, inherited_env_value};
 
 pub const ENV_OPEN: &str = "{env:";
 pub const FILE_OPEN: &str = "{file:";
@@ -291,11 +291,7 @@ impl Global<'_> {
         }
         let file = self.file;
         self.dotenv
-            .get_or_insert_with(|| {
-                let mut vars = HashMap::new();
-                collect_env_vars(&file.with_file_name(ENV_FILE), &mut vars);
-                vars
-            })
+            .get_or_insert_with(|| env_file_vars(file.parent().unwrap_or(file)))
             .get(name)
             .filter(|_| env_file_var_is_allowed(name))
             .cloned()
@@ -334,7 +330,7 @@ fn home_relative(path: &str) -> Option<&str> {
 
 /// Its contents, trimmed. Only a regular file is opened, so a FIFO cannot
 /// hold up loading config.
-fn read_referenced_file(path: &Path) -> Result<String, FileProblem> {
+pub fn read_referenced_file(path: &Path) -> Result<String, FileProblem> {
     if !fs::metadata(path)?.is_file() {
         return Err(FileProblem::NotAFile);
     }
@@ -555,11 +551,11 @@ mod tests {
     use toml::de::{DeTable, Deserializer};
 
     use super::{
-        ConfigTextError, ENV_FILE, ENV_OPEN, FILE_OPEN, Fault, FileProblem, InterpolationError,
-        Kind, Lookup, MAX_REFERENCED_FILE_BYTES, Reference, expand_str, expand_table, file_path,
-        from_str, from_str_deferring,
+        ConfigTextError, ENV_OPEN, FILE_OPEN, Fault, FileProblem, InterpolationError, Kind, Lookup,
+        MAX_REFERENCED_FILE_BYTES, Reference, expand_str, expand_table, file_path, from_str,
+        from_str_deferring,
     };
-    use crate::{PROJECT_DIR, load_env_files_scoped};
+    use crate::{ENV_FILE, load_env_file};
 
     const CONFIG: &str = "caudra.toml";
     const TOKEN: &str = "TOKEN";
@@ -588,12 +584,9 @@ mod tests {
     const FROM_DOTENV: &str = "from-dotenv";
     const FROM_PROCESS: &str = "from-process";
     const FROM_EDIT: &str = "from-edit";
-    const FROM_PROJECT: &str = "from-project";
     const EDITED: &str = "CAUDRA_TEST_INTERPOLATION_EDITED";
     const REMOVED: &str = "CAUDRA_TEST_INTERPOLATION_REMOVED";
     const INHERITED: &str = "CAUDRA_TEST_INTERPOLATION_INHERITED";
-    const PROJECT_ONLY: &str = "CAUDRA_TEST_INTERPOLATION_PROJECT_ONLY";
-    const PROJECT_SHADOWS: &str = "CAUDRA_TEST_INTERPOLATION_PROJECT_SHADOWS";
     const KEY: &str = "a";
     const DEFERRED: &str = "key";
     const KEY_FILE: &str = "key";
@@ -655,30 +648,24 @@ mod tests {
         value.map_or_else(String::new, |value| format!("{name}={value}\n"))
     }
 
-    /// At startup `name` is `process` in the environment, `global` in the
-    /// global `.env` and `project` in the project's; then the global `.env`
-    /// changes to `edited` and the global file is parsed again.
-    #[test_case(EDITED, None, Some(FROM_DOTENV), None, Some(FROM_EDIT), Some(FROM_EDIT); "edited_global_dotenv_is_reread")]
-    #[test_case(REMOVED, None, Some(FROM_DOTENV), None, None, None; "removed_global_key_is_unset")]
-    #[test_case(INHERITED, Some(FROM_PROCESS), Some(FROM_DOTENV), None, Some(FROM_EDIT), Some(FROM_PROCESS); "inherited_value_beats_the_dotenv")]
-    #[test_case(PROJECT_ONLY, None, None, Some(FROM_PROJECT), None, None; "project_dotenv_never_feeds_a_global_file")]
-    #[test_case(PROJECT_SHADOWS, None, Some(FROM_DOTENV), Some(FROM_PROJECT), Some(FROM_EDIT), Some(FROM_EDIT); "shadowed_global_key_is_reread")]
+    /// At startup `name` is `process` in the environment and `global` in the
+    /// global `.env`, which then changes to `edited` before the global file is
+    /// parsed again.
+    #[test_case(EDITED, None, Some(FROM_DOTENV), Some(FROM_EDIT), Some(FROM_EDIT); "edited_global_dotenv_is_reread")]
+    #[test_case(REMOVED, None, Some(FROM_DOTENV), None, None; "removed_global_key_is_unset")]
+    #[test_case(INHERITED, Some(FROM_PROCESS), Some(FROM_DOTENV), Some(FROM_EDIT), Some(FROM_PROCESS); "inherited_value_beats_the_dotenv")]
     fn reparse_reads_the_current_global_dotenv(
         name: &str,
         process: Option<&str>,
         global: Option<&str>,
-        project: Option<&str>,
         edited: Option<&str>,
         expected: Option<&str>,
     ) {
         let dir = global_dir(&dotenv(name, global));
-        let project_dir = dir.path().join(PROJECT_DIR);
-        fs::create_dir_all(&project_dir).unwrap();
-        fs::write(project_dir.join(ENV_FILE), dotenv(name, project)).unwrap();
         if let Some(value) = process {
             unsafe { std::env::set_var(name, value) };
         }
-        load_env_files_scoped(dir.path(), Some(dir.path()), true);
+        load_env_file(dir.path());
         fs::write(dir.path().join(ENV_FILE), dotenv(name, edited)).unwrap();
 
         let source = format!("{KEY} = '{{env:{name}}}'\n");

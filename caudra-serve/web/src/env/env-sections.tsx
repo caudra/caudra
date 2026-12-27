@@ -1,6 +1,7 @@
 import { useId, useState, type FormEvent, type ReactNode } from "react"
 import { Link } from "@tanstack/react-router"
 import { PlusIcon, SearchIcon, XIcon } from "lucide-react"
+import { useShallow } from "zustand/react/shallow"
 
 import { ConfirmAction } from "#web/components/surfaces/confirm-action"
 import { RowMenu, type RowAction } from "#web/components/surfaces/list-card"
@@ -68,6 +69,7 @@ import {
   forwardLabel,
   forwardingDetail,
   hubUseText,
+  inSpace,
   lentStatusText,
   nameProblem,
   passMatches,
@@ -77,6 +79,11 @@ import {
 } from "@/env/text"
 import { hostGroup, hostGroups, switchable, type NodeEnv } from "@/headless/use-node-env"
 import { SELF_NODE, type NodeId } from "@/lib/node"
+import { GENERAL, type SpaceId } from "@/spaces/api"
+import { divided } from "@/spaces/model"
+import { sharingSpace } from "@/spaces/place"
+import { spaceLabel } from "@/spaces/text"
+import { useApp } from "@/store"
 
 const STATUS_TONES: Record<LentStatus["state"], PillTone> = { active: "ok", overridden: "warn", unavailable: "muted", refused: "error" }
 const ROW = "flex flex-wrap items-center gap-x-3 gap-y-1 py-2.5"
@@ -96,10 +103,10 @@ export function Section({ title, detail, actions, testId, children }: { title: s
   )
 }
 
-export function Field({ id, label, hint, problem, children }: { id: string; label: string; hint?: string; problem: string | null; children: ReactNode }) {
+export function Field({ id, label, hideLabel = false, hint, problem, children }: { id: string; label: string; hideLabel?: boolean; hint?: string; problem: string | null; children: ReactNode }) {
   return (
     <div className="flex flex-col gap-1 text-sm">
-      <label htmlFor={id} className="font-medium">{label}</label>
+      <label htmlFor={id} className={hideLabel ? "sr-only" : "font-medium"}>{label}</label>
       {children}
       {(problem ?? hint) && <span id={`${id}-hint`} className={problem === null ? "text-xs text-muted-foreground" : "text-xs text-destructive"}>{problem ?? hint}</span>}
     </div>
@@ -217,7 +224,7 @@ function VariablesSection({ env, rows }: { env: NodeEnv; rows: readonly SetRow[]
               <span className={NAME_TEXT}>{row.name}</span>
               {row.value.kind === "reference"
                 ? <span className="font-mono text-xs break-all text-muted-foreground" data-testid="env-variable-reference">{row.value.reference}</span>
-                : <MaskedValue reveal={env.canReveal ? () => env.reveal(row.name) : null} testId="env-variable-value-shown" />}
+                : <MaskedValue reveal={env.canReveal && row.value.kind === "literal" ? () => env.reveal(row.name) : null} testId="env-variable-value-shown" />}
               <HubUsePill hub={row.hub} />
               {env.canWrite && <span className="ml-auto"><RowMenu label={ACTIONS_FOR(row.name)} actions={actions(row)} testId="env-variable-menu" /></span>}
             </li>
@@ -242,6 +249,8 @@ function VariablesSection({ env, rows }: { env: NodeEnv; rows: readonly SetRow[]
 interface SecretTarget {
   name: string
   scope: SecretScope
+  /** The space whose sessions alone get it, where the list names one. */
+  space: string | null
 }
 
 /** Saves a secret's value, which lives in this dialog's field until it closes and goes nowhere else. When a variable
@@ -272,7 +281,7 @@ function SecretDialog({ env, target, onClose }: { env: NodeEnv; target: SecretTa
       <DialogContent className="sm:max-w-md" data-testid="env-secret-form">
         <form className="contents" onSubmit={(event) => { event.preventDefault(); void save(false) }} noValidate>
           <DialogHeader>
-            <DialogTitle>{target ? REPLACE_SECRET : ADD_SECRET}</DialogTitle>
+            <DialogTitle>{target ? inSpace(REPLACE_SECRET, target.space) : ADD_SECRET}</DialogTitle>
             <DialogDescription>{SECRETS_DETAIL}</DialogDescription>
           </DialogHeader>
           <DialogBody className="flex flex-col gap-3">
@@ -301,8 +310,15 @@ function SecretDialog({ env, target, onClose }: { env: NodeEnv; target: SecretTa
 interface SecretRow {
   name: string
   scope: SecretScope
+  /** A space other than General, whose sessions get the secret. */
+  space?: { id: SpaceId; path: string }
   session?: { id: string; title?: string | null; expiresAtMs: number; expired: boolean }
   hub?: SetRow["hub"]
+}
+
+/** Says whose sessions get a saved secret: all of them, or those of `space` where it names one. */
+function SavedFor({ space }: { space: string | null }) {
+  return <StatusPill size="sm" label={inSpace(ALL_SESSIONS, space)} className={space === null ? undefined : "h-auto max-w-full whitespace-normal wrap-anywhere"} data-testid="env-secret-scope" />
 }
 
 function SecretsSection({ env, node, rows }: { env: NodeEnv; node: NodeId; rows: readonly SecretRow[] }) {
@@ -310,17 +326,22 @@ function SecretsSection({ env, node, rows }: { env: NodeEnv; node: NodeId; rows:
   const [target, setTarget] = useState<SecretTarget | null | undefined>(undefined)
   const [deleting, setDeleting] = useState<SecretRow | null>(null)
   const [moving, setMoving] = useState<SecretRow | null>(null)
+  const sharing = useApp(useShallow((state) => Object.fromEntries(rows.flatMap(({ session }) => (session ? [[session.id, sharingSpace(state, session.id)]] : [])))))
+  const moveLabel = (session: string) => inSpace(MOVE, sharing[session] ?? null)
+  const spaces = useApp((state) => state.spaces)
+  /** The space whose sessions get a saved secret, once there is one besides General. */
+  const savedIn = ({ session, space }: SecretRow) => (session ? null : (spaces !== null && divided(spaces) && spaceLabel(spaces, space?.id ?? GENERAL)) || space?.path || null)
   const move = async (row: SecretRow, replace: boolean) => {
     if (!row.session) return
-    const outcome = await env.moveSecret(row.name, row.session.id, replace)
+    const outcome = await env.moveSecret(row.name, row.session.id, replace, sharing[row.session.id] ?? null)
     setMoving(!outcome.done && outcome.foreign ? row : null)
   }
   const sessionActions = (row: SecretRow, session: NonNullable<SecretRow["session"]>): RowAction[] => [
     { label: RENEW, onSelect: () => void env.renewSecret(row.name, session.id), testId: "env-secret-renew" },
-    ...(session.expired ? [] : [{ label: MOVE, onSelect: () => void move(row, false), testId: "env-secret-move" }]),
+    ...(session.expired ? [] : [{ label: moveLabel(session.id), onSelect: () => void move(row, false), testId: "env-secret-move" }]),
   ]
   const actions = (row: SecretRow): RowAction[] => [
-    { label: REPLACE, onSelect: () => setTarget({ name: row.name, scope: row.scope }), movesFocus: true, testId: "env-secret-replace-open" },
+    { label: REPLACE, onSelect: () => setTarget({ name: row.name, scope: row.scope, space: savedIn(row) }), movesFocus: true, testId: "env-secret-replace-open" },
     ...(row.session ? sessionActions(row, row.session) : []),
     { label: DELETE, onSelect: () => setDeleting(row), destructive: true, movesFocus: true, testId: "env-secret-delete" },
   ]
@@ -338,16 +359,16 @@ function SecretsSection({ env, node, rows }: { env: NodeEnv; node: NodeId; rows:
       {rows.length === 0 ? <p className="text-sm text-muted-foreground">{NO_SECRETS}</p> : (
         <ul className="flex flex-col divide-y">
           {rows.map((row) => (
-            <li key={`${row.session?.id ?? ""}:${row.name}`} className={ROW} data-testid="env-secret" data-name={row.name} data-session={row.session?.id}>
+            <li key={`${(row.session ?? row.space)?.id ?? ""}:${row.name}`} className={ROW} data-testid="env-secret" data-name={row.name} data-session={row.session?.id}>
               <span className={NAME_TEXT}>{row.name}</span>
               {row.session
                 ? node === SELF_NODE
                   ? <Link to="/sessions/$sessionId" params={{ sessionId: row.session.id }} className="text-xs text-primary underline-offset-2 hover:underline" data-testid="env-secret-scope">{sessionScope(row.session.title, row.session.id)}</Link>
                   : <StatusPill size="sm" label={sessionScope(row.session.title, row.session.id)} data-testid="env-secret-scope" />
-                : <StatusPill size="sm" label={ALL_SESSIONS} data-testid="env-secret-scope" />}
+                : <SavedFor space={savedIn(row)} />}
               {row.session && <StatusPill size="sm" tone={row.session.expired ? "error" : "muted"} label={row.session.expired ? EXPIRED : timeLeft(row.session.expiresAtMs, now)} data-testid="env-secret-expiry" />}
               <HubUsePill hub={row.hub} />
-              {env.canWrite && <span className="ml-auto"><RowMenu label={ACTIONS_FOR(row.name)} actions={actions(row)} testId="env-secret-menu" /></span>}
+              {env.canWrite && <span className="ml-auto"><RowMenu label={inSpace(ACTIONS_FOR(row.name), savedIn(row))} actions={actions(row)} testId="env-secret-menu" /></span>}
             </li>
           ))}
         </ul>
@@ -356,7 +377,7 @@ function SecretsSection({ env, node, rows }: { env: NodeEnv; node: NodeId; rows:
       <ConfirmAction
         open={deleting !== null}
         onOpenChange={(open) => { if (!open) setDeleting(null) }}
-        title={deleteSecretTitle(deleting?.name ?? "")}
+        title={deleteSecretTitle(deleting?.name ?? "", deleting && savedIn(deleting))}
         detail={DELETE_SECRET_DETAIL}
         confirm={DELETE}
         onConfirm={() => { if (deleting !== null) void env.deleteSecret(deleting.name, deleting.scope) }}
@@ -365,7 +386,7 @@ function SecretsSection({ env, node, rows }: { env: NodeEnv; node: NodeId; rows:
       <ConfirmAction
         open={moving !== null}
         onOpenChange={(open) => { if (!open) setMoving(null) }}
-        title={MOVE}
+        title={moveLabel(moving?.session?.id ?? "")}
         detail={FOREIGN_ENTRY}
         confirm={REPLACE}
         onConfirm={() => { if (moving !== null) void move(moving, true) }}
@@ -450,6 +471,7 @@ function ForwardedSection({ env, report }: { env: NodeEnv; report: Pick<EnvReply
 export function EnvSections({ env, node, report }: { env: NodeEnv; node: NodeId; report: EnvReply }) {
   const secrets: SecretRow[] = [
     ...report.remembered.map((row): SecretRow => ({ name: row.name, scope: "remembered", hub: row.hub })),
+    ...report.space_secrets.map((row): SecretRow => ({ name: row.name, scope: { space: row.space }, space: { id: row.space, path: row.path } })),
     ...report.session_secrets.map((row): SecretRow => ({
       name: row.name, scope: { session: row.session_id }, session: { id: row.session_id, title: row.title, expiresAtMs: row.expires_at_ms, expired: row.expired },
     })),

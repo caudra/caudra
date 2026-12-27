@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use caudra_config::spaces::CallerSpace;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::time;
@@ -22,9 +23,10 @@ use crate::frames::{self, FRAME_GONE, Locus, Page};
 use crate::hold::{AWAIT_SLICE, HandBack, Held};
 use crate::names;
 use crate::network::{Filter, Secrets};
-use crate::observe::{self, Op};
+use crate::observe::{self, Lens, Op};
 use crate::perform::{self, Action};
 use crate::performance::{self, Activity, CaptureOptions};
+use crate::policy::{self, RequestPolicy};
 use crate::prerender::{self, NetworkRules};
 use crate::render::{self, Frame};
 use crate::routes::{Effect, Fulfill, Removal, Route};
@@ -43,9 +45,12 @@ pub const NO_MATCH: &str = "no element of the page matches the selector";
 pub const ONE_CONDITION: &str = "a wait takes one of text, selector and url";
 pub const ONE_ACTION: &str = "measure takes exactly one of reload, navigate and perform";
 pub const NO_FRAME: &str = "frame takes the id of a frame that observe listed, such as f1";
+/// Nothing turns off what chrome-headless-shell loads ahead of a visit, and interception never sees
+/// it.
+pub const SHELL_PASSES_LIMITS: &str = "This space limits websites, but chrome-headless-shell can load pages without Caudra checking them. Install Chrome for Testing from the Browser panel of the web UI, or set [browser] executable to Chrome or Chromium";
 /// What a terminal and the server it reaches over the control socket say to each other about the
 /// agent's calls. Raise it when [`AgentCall`] or [`AgentReply`] changes shape or meaning.
-pub const AGENT_PROTOCOL_VERSION: u32 = 23;
+pub const AGENT_PROTOCOL_VERSION: u32 = 24;
 /// Where a terminal posts an [`AgentCall`], with the server's secret, below the prefix of the
 /// server's own node.
 pub const AGENT_PATH: &str = "/browser/agent";
@@ -511,6 +516,10 @@ pub struct AgentCall {
     /// The session whose agent makes the call, which waits for a tab the user takes from it.
     #[serde(default)]
     pub session: Option<String>,
+    /// The space the agent works in. A session the server has stored counts in the space it is
+    /// stored under instead.
+    #[serde(default)]
+    pub space: CallerSpace,
     pub request: AgentRequest,
 }
 
@@ -707,15 +716,47 @@ impl AgentRequest {
     }
 }
 
-/// Runs `request` of session `session` on project `project`'s tabs of `supervisor`'s browser,
-/// starting it unless the request only asks for status or awaits a hand-back. A call that waits
-/// for a page stuck in script or elsewhere ends with [`BrowserError::Busy`], which says where.
-pub async fn run(
+/// Whose agent makes a call, and what its tabs may load.
+#[derive(Clone, Default)]
+pub struct Caller<'a> {
+    pub session: Option<&'a str>,
+    /// Holds every request of a tab the agent uses, besides the profile's filters, and every page
+    /// it reads.
+    pub policy: Option<Arc<dyn RequestPolicy>>,
+}
+
+impl<'a> From<Option<&'a str>> for Caller<'a> {
+    fn from(session: Option<&'a str>) -> Self {
+        Self {
+            session,
+            policy: None,
+        }
+    }
+}
+
+impl Caller<'_> {
+    /// Refuses tab `tab` while it shows a page the policy would not let it load: one from before
+    /// the policy, from the page cache, or from the time the user controlled the tab.
+    fn check_page(&self, browser: &Browser, tab: &str) -> Result<(), BrowserError> {
+        let refused = self.policy.as_deref().and_then(|policy| {
+            let url = browser.with_tab(tab, |tab| tab.url.clone())?;
+            policy::refusal(policy, &url)
+        });
+        refused.map_or(Ok(()), |reason| Err(BrowserError::Refused(reason)))
+    }
+}
+
+/// Runs `request` of `caller` on project `project`'s tabs of `supervisor`'s browser, starting it
+/// unless the request only asks for status or awaits a hand-back. A call that waits for a page
+/// stuck in script or elsewhere ends with [`BrowserError::Busy`], which says where.
+pub async fn run<'a>(
     supervisor: &Arc<Supervisor>,
     project: &str,
-    session: Option<&str>,
+    caller: impl Into<Caller<'a>>,
     request: AgentRequest,
 ) -> Result<Value, BrowserError> {
+    let caller = caller.into();
+    let session = caller.session;
     if let Some(tab) = request.tab() {
         names::parse(tab)?;
     }
@@ -749,6 +790,9 @@ pub async fn run(
         }
         _ => {}
     }
+    if caller.policy.is_some() && supervisor.executable().flavor == Flavor::HeadlessShell {
+        return Err(BrowserError::Refused(SHELL_PASSES_LIMITS.to_owned()));
+    }
     let browser = supervisor.browser().await?;
     if opens_without_a_tab(&request)
         && let Some(held) = browser.awaited_by(project, session)
@@ -761,7 +805,7 @@ pub async fn run(
         .flatten();
     let watcher = Arc::clone(&browser);
     // The calls of every op together outgrow a thread's stack.
-    let answered = Box::pin(dispatch(supervisor, browser, project, session, request));
+    let answered = Box::pin(dispatch(supervisor, browser, project, &caller, request));
     let Some(tab) = watched else {
         return answered.await;
     };
@@ -771,14 +815,15 @@ pub async fn run(
     }
 }
 
-/// Runs `request` of session `session` on project `project`'s tabs of `browser`.
+/// Runs `request` of `caller` on project `project`'s tabs of `browser`.
 async fn dispatch(
     supervisor: &Arc<Supervisor>,
     browser: Arc<Browser>,
     project: &str,
-    session: Option<&str>,
+    caller: &Caller<'_>,
     request: AgentRequest,
 ) -> Result<Value, BrowserError> {
+    let session = caller.session;
     match request {
         AgentRequest::Status => Ok(status(supervisor, project)),
         AgentRequest::ForgetWait { tab, .. } => Ok(json!({ "tab": tab })),
@@ -800,13 +845,7 @@ async fn dispatch(
             let tab = browser
                 .open_blank(&url, Owner::Agent, project, incognito, naming)
                 .await?;
-            let takeovers = browser.claim_for_agent(&tab, session)?;
-            let admitted = Admitted {
-                browser: &browser,
-                session,
-                tab,
-                takeovers,
-            };
+            let admitted = claimed(&browser, project, caller, Some(&tab)).await?;
             match url == BLANK {
                 true => admitted.arrived(wait_for).await,
                 false => admitted.navigated(&url, wait_for).await,
@@ -815,7 +854,8 @@ async fn dispatch(
         AgentRequest::Navigate { tab, url, wait_for } => {
             let url = reachable(&url)?;
             wait_for.as_ref().map(Until::condition).transpose()?;
-            agents(&browser, project, session, tab.as_deref())?
+            claimed(&browser, project, caller, tab.as_deref())
+                .await?
                 .navigated(&url, wait_for)
                 .await
         }
@@ -826,22 +866,26 @@ async fn dispatch(
             run,
             origins,
         } => {
-            let admitted = readable(&browser, project, session, tab.as_deref())?;
-            let mut observation = admitted.kept(
-                observe::observe(&browser, &admitted.tab, marks, &crops, origins.as_deref()).await,
-            )?;
+            let admitted = readable(&browser, project, caller, tab.as_deref())?;
+            let lens = Lens {
+                origins: origins.as_deref(),
+                policy: caller.policy.as_deref(),
+                ..Lens::default()
+            };
+            let observing = observe::observe(&browser, &admitted.tab, marks, &crops, &lens);
+            let mut observation = admitted.kept(observing.await)?;
             observation.run = browser.run_control(&admitted.tab, run.as_deref());
             Ok(json!(observation))
         }
         AgentRequest::Html { tab, selector } => {
-            let admitted = readable(&browser, project, session, tab.as_deref())?;
+            let admitted = readable(&browser, project, caller, tab.as_deref())?;
             admitted.kept(html(&browser, &admitted.tab, selector.as_deref()).await)
         }
         AgentRequest::Download { guid } => {
             downloaded(browser.agent_download(&guid, project), &guid)
         }
         AgentRequest::Screenshot { tab } => {
-            let admitted = readable(&browser, project, session, tab.as_deref())?;
+            let admitted = readable(&browser, project, caller, tab.as_deref())?;
             let view = view(&browser, &admitted.tab).await;
             let shot = admitted
                 .kept(screenshot(&browser, &admitted.tab, json!({ "format": "png" })).await)?;
@@ -864,7 +908,7 @@ async fn dispatch(
             to,
             approve,
         } => {
-            let admitted = agents(&browser, project, session, tab.as_deref())?;
+            let admitted = agents(&browser, project, caller, tab.as_deref()).await?;
             let action = Action {
                 op,
                 element,
@@ -889,7 +933,7 @@ async fn dispatch(
             selector,
             files,
         } => {
-            let admitted = agents(&browser, project, session, tab.as_deref())?;
+            let admitted = agents(&browser, project, caller, tab.as_deref()).await?;
             let tab = &admitted.tab;
             let target = upload::Target {
                 element,
@@ -921,7 +965,7 @@ async fn dispatch(
             expression,
             frame,
         } => {
-            let admitted = agents(&browser, project, session, tab.as_deref())?;
+            let admitted = agents(&browser, project, caller, tab.as_deref()).await?;
             let tab = &admitted.tab;
             let evaluated = match frame {
                 Some(frame) => {
@@ -933,18 +977,18 @@ async fn dispatch(
             admitted.kept(evaluated)
         }
         AgentRequest::StopScript { tab } => {
-            let admitted = agents(&browser, project, session, tab.as_deref())?;
+            let admitted = agents(&browser, project, caller, tab.as_deref()).await?;
             admitted.kept(browser.stop_script(&admitted.tab).await)
         }
         AgentRequest::Console { tab } => {
-            let admitted = readable(&browser, project, session, tab.as_deref())?;
+            let admitted = readable(&browser, project, caller, tab.as_deref())?;
             let entries = browser.with_tab(&admitted.tab, |tab| json!(tab.console));
             admitted.kept(Ok(
                 json!({ "tab": admitted.tab, "entries": entries, "untrusted": true }),
             ))
         }
         AgentRequest::Network { tab, filter } => {
-            let admitted = readable(&browser, project, session, tab.as_deref())?;
+            let admitted = readable(&browser, project, caller, tab.as_deref())?;
             admitted.kept(browser.network_answer(&admitted.tab, &filter))
         }
         AgentRequest::Request {
@@ -953,7 +997,7 @@ async fn dispatch(
             body,
             reveal,
         } => {
-            let admitted = readable(&browser, project, session, tab.as_deref())?;
+            let admitted = readable(&browser, project, caller, tab.as_deref())?;
             if let Some(reason) = reveal {
                 return admitted.revealed(id, body, &reason).await;
             }
@@ -967,7 +1011,7 @@ async fn dispatch(
             filter,
             bodies,
         } => {
-            let admitted = readable(&browser, project, session, tab.as_deref())?;
+            let admitted = readable(&browser, project, caller, tab.as_deref())?;
             let answer = browser
                 .har_answer(&admitted.tab, session, &filter, bodies)
                 .await;
@@ -980,7 +1024,7 @@ async fn dispatch(
             url,
             timeout_ms,
         } => {
-            let admitted = readable(&browser, project, session, tab.as_deref())?;
+            let admitted = readable(&browser, project, caller, tab.as_deref())?;
             let until = Until {
                 text,
                 selector,
@@ -998,14 +1042,14 @@ async fn dispatch(
             }
         }
         AgentRequest::Dialog { tab, accept, text } => {
-            let admitted = agents(&browser, project, session, tab.as_deref())?;
+            let admitted = agents(&browser, project, caller, tab.as_deref()).await?;
             let text = text.as_deref().unwrap_or_default();
             admitted.kept(Ok(()))?;
             browser.answer_dialog(&admitted.tab, accept, text).await?;
             Ok(json!({ "tab": admitted.tab, "ok": true }))
         }
         AgentRequest::Render { page, frame, svg } => {
-            render::screenshot(&browser, &page, frame, svg).await
+            render::screenshot(&browser, &page, frame, svg, caller.policy.clone()).await
         }
         AgentRequest::DrawingExport { .. } => {
             Err(BrowserError::Refused(EXPORT_NEEDS_SERVER.to_owned()))
@@ -1017,7 +1061,7 @@ async fn dispatch(
         } => {
             let within = Duration::from_millis(timeout_ms);
             Ok(json!(
-                prerender::prerender(&browser, &url, rules, within).await?
+                prerender::prerender(&browser, &url, rules, caller.policy.clone(), within).await?
             ))
         }
         AgentRequest::CaptureStatus { capture } => Ok(browser
@@ -1032,7 +1076,7 @@ async fn dispatch(
         }
         AgentRequest::CaptureStart { tab, kind, options } => {
             performance::recordable(kind)?;
-            let admitted = agents(&browser, project, session, tab.as_deref())?;
+            let admitted = agents(&browser, project, caller, tab.as_deref()).await?;
             let started = browser
                 .capture_start(&admitted.tab, session, kind, &options)
                 .await;
@@ -1049,7 +1093,7 @@ async fn dispatch(
             browser.inspect(project, session, &capture, query).await
         }
         AgentRequest::Metrics { tab } => {
-            let admitted = readable(&browser, project, session, tab.as_deref())?;
+            let admitted = readable(&browser, project, caller, tab.as_deref())?;
             admitted.kept(performance::metrics(&browser, &admitted.tab).await)
         }
         AgentRequest::Measure {
@@ -1070,7 +1114,7 @@ async fn dispatch(
             for kind in &kinds {
                 performance::recordable(*kind)?;
             }
-            let admitted = agents(&browser, project, session, tab.as_deref())?;
+            let admitted = agents(&browser, project, caller, tab.as_deref()).await?;
             measure(
                 &browser, &admitted, project, &kinds, &options, step, wait_for,
             )
@@ -1078,13 +1122,13 @@ async fn dispatch(
         }
         AgentRequest::Memory { tab, gc } => {
             let admitted = match gc {
-                true => agents(&browser, project, session, tab.as_deref())?,
-                false => readable(&browser, project, session, tab.as_deref())?,
+                true => agents(&browser, project, caller, tab.as_deref()).await?,
+                false => readable(&browser, project, caller, tab.as_deref())?,
             };
             admitted.kept(performance::memory(&browser, &admitted.tab, gc).await)
         }
         AgentRequest::HeapSnapshot { tab, gc } => {
-            let admitted = agents(&browser, project, session, tab.as_deref())?;
+            let admitted = agents(&browser, project, caller, tab.as_deref()).await?;
             let capture = browser.heap_snapshot(&admitted.tab, session, gc).await;
             let capture = admitted.kept(capture)?;
             let mut answer = browser
@@ -1104,7 +1148,7 @@ async fn dispatch(
             reset,
         } => {
             let change = Change::of(network, cpu, cache, reset)?;
-            let admitted = agents(&browser, project, session, tab.as_deref())?;
+            let admitted = agents(&browser, project, caller, tab.as_deref()).await?;
             let emulation = admitted
                 .acting(browser.emulate(&admitted.tab, session, admitted.takeovers, &change))
                 .await?;
@@ -1120,7 +1164,7 @@ async fn dispatch(
             times,
         } => {
             let route = Route::new(url, method, Effect::of(block, fulfill, delay_ms)?, times)?;
-            let admitted = agents(&browser, project, session, tab.as_deref())?;
+            let admitted = agents(&browser, project, caller, tab.as_deref()).await?;
             let (route, routes) = admitted
                 .acting(browser.add_route(&admitted.tab, session, admitted.takeovers, route))
                 .await?;
@@ -1128,7 +1172,7 @@ async fn dispatch(
         }
         AgentRequest::Unroute { tab, route, all } => {
             let removal = Removal::of(route, all)?;
-            let admitted = agents(&browser, project, session, tab.as_deref())?;
+            let admitted = agents(&browser, project, caller, tab.as_deref()).await?;
             let routes = admitted
                 .acting(browser.remove_routes(&admitted.tab, session, admitted.takeovers, &removal))
                 .await?;
@@ -1582,38 +1626,54 @@ impl Drop for Withdraw<'_> {
     }
 }
 
-/// A tab of project `project` the agent of `session` may read: any but one the user controls.
+/// A tab of project `project` the agent of `caller` may read: any but one the user controls or
+/// one that shows a page the caller's policy blocks.
 fn readable<'a>(
     browser: &'a Arc<Browser>,
     project: &str,
-    session: Option<&'a str>,
+    caller: &Caller<'a>,
     tab: Option<&str>,
 ) -> Result<Admitted<'a>, BrowserError> {
     let tab = browser.resolve(project, tab)?;
-    let takeovers = browser.readable(&tab, session)?;
+    let takeovers = browser.readable(&tab, caller.session)?;
+    caller.check_page(browser, &tab)?;
     Ok(Admitted {
         browser,
-        session,
+        session: caller.session,
         tab,
         takeovers,
     })
 }
 
-/// A tab of project `project` the agent of `session` may change, which it controls from then on.
-fn agents<'a>(
+/// A tab of project `project` the agent of `caller` controls from then on, whose requests are held
+/// to the caller's policy.
+async fn claimed<'a>(
     browser: &'a Arc<Browser>,
     project: &str,
-    session: Option<&'a str>,
+    caller: &Caller<'a>,
     tab: Option<&str>,
 ) -> Result<Admitted<'a>, BrowserError> {
     let tab = browser.resolve(project, tab)?;
-    let takeovers = browser.claim_for_agent(&tab, session)?;
+    let takeovers = browser.claim_for_agent(&tab, caller.session)?;
+    browser.hold_to(&tab, caller.policy.clone()).await?;
     Ok(Admitted {
         browser,
-        session,
+        session: caller.session,
         tab,
         takeovers,
     })
+}
+
+/// A [`claimed`] tab the agent may change, unless it shows a page the caller's policy blocks.
+async fn agents<'a>(
+    browser: &'a Arc<Browser>,
+    project: &str,
+    caller: &Caller<'a>,
+    tab: Option<&str>,
+) -> Result<Admitted<'a>, BrowserError> {
+    let admitted = claimed(browser, project, caller, tab).await?;
+    caller.check_page(browser, &admitted.tab)?;
+    Ok(admitted)
 }
 
 /// `Page.captureScreenshot` of `tab` with `params`. A capture that a navigation overtook, or that

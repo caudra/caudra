@@ -111,7 +111,7 @@ async fn delegate_caveat(
     chat_model: Arc<Model>,
     policy: Arc<ModelPolicy>,
 ) -> Option<AutopilotCaveat> {
-    let binding = model_registry::binding(ModelPurpose::Autopilot)?;
+    let binding = model_registry::usable_binding(ModelPurpose::Autopilot, &policy)?;
     smol::unblock(move || bound_caveat(&binding, &chat_model, &policy)).await
 }
 

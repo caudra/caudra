@@ -6,6 +6,7 @@ use agent_client_protocol_schema::v1::{Error as AcpError, McpServer};
 use caudra_agent::mcp::config::{McpServerStatus, RawHttpFields, RawStdioFields, RawTransport};
 use caudra_agent::mcp::{self, McpHandle};
 use caudra_config::MAX_SERVER_NAME_LEN;
+use caudra_config::spaces::SpaceContext;
 use tracing::warn;
 
 use crate::errors::invalid_params;
@@ -33,6 +34,7 @@ fn injected_servers(servers: &[McpServer]) -> Vec<(String, RawTransport)> {
                         .chain(stdio.args.iter().cloned())
                         .collect(),
                     environment: pairs(&stdio.env, |e| (&e.name, &e.value)),
+                    ..RawStdioFields::default()
                 }),
             )),
             _ => {
@@ -65,8 +67,12 @@ fn pairs<T>(items: &[T], split: impl Fn(&T) -> (&String, &String)) -> HashMap<St
 /// Returns as soon as the config is read, the first prompt waits for the tools.
 /// A session with no servers still holds a manager, which a reread of the
 /// files fills.
-pub(crate) async fn start_mcp(cwd: &Path, servers: &[McpServer]) -> Option<McpHandle> {
-    let (handle, errors) = mcp::start_with_extra(cwd, injected_servers(servers)).await;
+pub(crate) async fn start_mcp(
+    cwd: &Path,
+    servers: &[McpServer],
+    space: &SpaceContext,
+) -> Option<McpHandle> {
+    let (handle, errors) = mcp::start_with_extra(cwd, injected_servers(servers), space).await;
     if !errors.is_empty() {
         warn!(%errors, "MCP config errors");
     }
@@ -87,8 +93,13 @@ pub(crate) async fn start_mcp(cwd: &Path, servers: &[McpServer]) -> Option<McpHa
     Some(handle)
 }
 
-pub(crate) async fn preflight_mcp(cwd: &Path, servers: &[McpServer]) -> Result<(), AcpError> {
-    let (awaiting, errors) = mcp::pending_startup_trust(cwd, injected_servers(servers)).await;
+pub(crate) async fn preflight_mcp(
+    cwd: &Path,
+    servers: &[McpServer],
+    space: &SpaceContext,
+) -> Result<(), AcpError> {
+    let (awaiting, errors) =
+        mcp::pending_startup_trust(cwd, injected_servers(servers), space).await;
     if !errors.is_empty() {
         warn!(%errors, "MCP config errors");
     }

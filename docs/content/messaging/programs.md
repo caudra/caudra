@@ -180,6 +180,7 @@ The response gives `acked_seq`. After 256 unacknowledged events, the stream wait
 Each stream ends after an hour, so the program opens a new one. A stream always resumes after the stored `acked_seq`. The hub ignores `Last-Event-ID`, so an event the program received but never acknowledged comes again.
 
 - Each new stream increments `generation` and ends the previous stream with `superseded`. Old acknowledgements fail.
+- Deleting the token's space also increments `generation` and ends the stream with `superseded`. The next stream reads the space that took over.
 - Revoking the token or removing the subscription ends the stream.
 - The hub keeps events for at least 7 days and longer until every subscription acknowledges them. Beyond 100,000 events it drops the oldest, even unacknowledged ones.
 - If events you need have expired, the stream ends with `cursor_expired`, including `acked_seq`, `floor`, and `generation`. Acknowledge `floor - 1` with that generation and reconnect to start at the oldest remaining event.

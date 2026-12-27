@@ -4,9 +4,11 @@
 use std::mem;
 use std::path::{Path, PathBuf};
 
-use caudra_agent::secrets::scope::{delete, forget_to_session, remember, replace};
+use caudra_agent::secrets::scope::{delete, forget_to_session, remember, replace, space_of};
 use caudra_agent::secrets::{SecretError, SecretScope, SecretVaults, SessionSecrets};
 use caudra_config::shell_env::{GlobalShellEnvFile, ShellEnvEdit};
+use caudra_storage::id::SpaceId;
+use caudra_storage::spaces::scoped;
 use flume::{Receiver, TryRecvError};
 
 use super::App;
@@ -17,6 +19,7 @@ use crate::repaint::Dirty;
 const NO_CONFIG_DIRECTORY: &str =
     "Caudra cannot resolve its configuration directory, so there is no global caudra.toml to edit.";
 const WORKER_STOPPED: &str = "The background read stopped before it answered; reopen /env.";
+const MOVED: &str = "This session works in another space now. Nothing was changed, and the list shows the secrets of that space.";
 
 /// What `/env` edits for this session, and the work it has in flight.
 pub(crate) struct ShellEnvLink {
@@ -46,17 +49,16 @@ pub(super) struct Completion {
 enum Effect {
     LoadLocal {
         path: Option<PathBuf>,
-        vault: SessionSecrets,
     },
     EditLocal {
         file: Box<GlobalShellEnvFile>,
         edit: ShellEnvEdit,
-        vault: SessionSecrets,
     },
     EditSecret {
         path: Option<PathBuf>,
-        vault: SessionSecrets,
         edit: SecretEdit,
+        /// The space whose secrets the user saw.
+        listed: Option<SpaceId>,
     },
 }
 
@@ -95,27 +97,31 @@ impl App {
         Vec::new()
     }
 
+    /// Runs `request` in the space the session is stored under now, which another process may have
+    /// changed since the tab opened.
     fn start_env_request(&mut self, request: EnvRequest) {
         let link = &self.shell_env;
         let effect = match request {
             EnvRequest::LoadLocal => Effect::LoadLocal {
                 path: link.config_path.clone(),
-                vault: self.session_secrets(),
             },
-            EnvRequest::EditLocal { file, edit } => Effect::EditLocal {
-                file,
-                edit,
-                vault: self.session_secrets(),
-            },
+            EnvRequest::EditLocal { file, edit } => Effect::EditLocal { file, edit },
             EnvRequest::Secret(edit) => Effect::EditSecret {
                 path: link.config_path.clone(),
-                vault: self.session_secrets(),
                 edit,
+                listed: self.env_modal.listed_space(),
             },
         };
+        let vault = self.session_secrets();
+        let session = &self.state.session;
+        let (session, held) = (session.id, session.space());
         let (sender, receiver) = flume::bounded(1);
-        smol::spawn(async move {
-            let _ = sender.send(run(effect).await);
+        smol::unblock(move || {
+            let completion = match space_of(vault.state_dir(), session, held) {
+                Ok(space) => run(effect, &vault, space),
+                Err(error) => unavailable(error.to_string()),
+            };
+            let _ = sender.send(completion);
         })
         .detach();
         self.shell_env.reply = Some(receiver);
@@ -128,7 +134,7 @@ impl App {
         let completion = match receiver.try_recv() {
             Ok(completion) => completion,
             Err(TryRecvError::Empty) => return Dirty::NO,
-            Err(TryRecvError::Disconnected) => stopped(),
+            Err(TryRecvError::Disconnected) => unavailable(WORKER_STOPPED),
         };
         self.shell_env.reply = None;
         self.receive_env(completion);
@@ -144,30 +150,30 @@ impl App {
     #[cfg(test)]
     pub(crate) fn finish_env_work(&mut self) {
         if let Some(receiver) = self.shell_env.reply.take() {
-            let completion = receiver.recv().unwrap_or_else(|_| stopped());
+            let completion = receiver
+                .recv()
+                .unwrap_or_else(|_| unavailable(WORKER_STOPPED));
             self.receive_env(completion);
         }
     }
 }
 
-fn stopped() -> Completion {
+/// Shows `reason` in place of the environment.
+fn unavailable(reason: impl Into<String>) -> Completion {
     local(EnvReply::Local {
-        environment: Err(WORKER_STOPPED.to_owned()),
+        environment: Err(reason.into()),
         error: None,
     })
 }
 
-async fn run(effect: Effect) -> Completion {
+fn run(effect: Effect, vault: &SessionSecrets, space: SpaceId) -> Completion {
     match effect {
-        Effect::LoadLocal { path, vault } => {
-            local(smol::unblock(move || load_local(path, &vault)).await)
+        Effect::LoadLocal { path } => local(load_local(path, vault, space, None)),
+        Effect::EditLocal { file, edit } => local(edit_local(&file, edit, vault, space)),
+        Effect::EditSecret { path, listed, .. } if listed != Some(space) => {
+            local(load_local(path, vault, space, Some(MOVED.to_owned())))
         }
-        Effect::EditLocal { file, edit, vault } => {
-            local(smol::unblock(move || edit_local(&file, edit, &vault)).await)
-        }
-        Effect::EditSecret { path, vault, edit } => {
-            smol::unblock(move || edit_secret(path, &vault, edit)).await
-        }
+        Effect::EditSecret { path, edit, .. } => edit_secret(path, vault, space, edit),
     }
 }
 
@@ -178,42 +184,58 @@ fn local(reply: EnvReply) -> Completion {
     }
 }
 
-fn load_local(path: Option<PathBuf>, vault: &SessionSecrets) -> EnvReply {
+fn load_local(
+    path: Option<PathBuf>,
+    vault: &SessionSecrets,
+    space: SpaceId,
+    error: Option<String>,
+) -> EnvReply {
     EnvReply::Local {
         environment: path
             .ok_or_else(|| NO_CONFIG_DIRECTORY.to_owned())
-            .and_then(|path| capture(&path, vault)),
-        error: None,
+            .and_then(|path| capture(&path, vault, space)),
+        error,
     }
 }
 
-fn capture(path: &Path, vault: &SessionSecrets) -> Result<Box<LocalEnvironment>, String> {
+fn capture(
+    path: &Path,
+    vault: &SessionSecrets,
+    space: SpaceId,
+) -> Result<Box<LocalEnvironment>, String> {
     GlobalShellEnvFile::load(path)
-        .map(|file| Box::new(LocalEnvironment::capture(file, vault)))
+        .map(|file| Box::new(LocalEnvironment::capture(file, vault, space)))
         .map_err(|error| error.to_string())
 }
 
 /// A refused write reloads the file, so a conflict shows what is there now.
-fn edit_local(file: &GlobalShellEnvFile, edit: ShellEnvEdit, vault: &SessionSecrets) -> EnvReply {
+fn edit_local(
+    file: &GlobalShellEnvFile,
+    edit: ShellEnvEdit,
+    vault: &SessionSecrets,
+    space: SpaceId,
+) -> EnvReply {
     match file.apply(edit) {
         Ok(saved) => EnvReply::Local {
-            environment: Ok(Box::new(LocalEnvironment::capture(saved, vault))),
+            environment: Ok(Box::new(LocalEnvironment::capture(saved, vault, space))),
             error: None,
         },
         Err(error) => EnvReply::Local {
-            environment: capture(file.path(), vault),
+            environment: capture(file.path(), vault, space),
             error: Some(error.to_string()),
         },
     }
 }
 
 /// Runs one secret write, then lists the environment as it reads now, whatever happened.
-fn edit_secret(path: Option<PathBuf>, vault: &SessionSecrets, edit: SecretEdit) -> Completion {
+fn edit_secret(
+    path: Option<PathBuf>,
+    vault: &SessionSecrets,
+    space: SpaceId,
+    edit: SecretEdit,
+) -> Completion {
     let Some(path) = path else {
-        return local(EnvReply::Local {
-            environment: Err(NO_CONFIG_DIRECTORY.to_owned()),
-            error: None,
-        });
+        return unavailable(NO_CONFIG_DIRECTORY);
     };
     let remembered_file = matches!(
         edit,
@@ -222,23 +244,24 @@ fn edit_secret(path: Option<PathBuf>, vault: &SessionSecrets, edit: SecretEdit) 
             ..
         }
     );
+    let key = |name: &str| scoped(space, name);
     let written = match edit {
-        SecretEdit::Save { name, scope, value } => replace(vault, &path, &name, scope, value),
-        SecretEdit::Delete { name, scope } => delete(vault, &path, &name, scope),
+        SecretEdit::Save { name, scope, value } => replace(vault, &path, &key(&name), scope, value),
+        SecretEdit::Delete { name, scope } => delete(vault, &path, &key(&name), scope),
         SecretEdit::Move {
             name,
             from: SecretScope::Session,
             foreign,
-        } => remember(vault, &path, &name, foreign),
+        } => remember(vault, &path, &key(&name), foreign),
         SecretEdit::Move {
             name,
             from: SecretScope::Remembered,
             ..
-        } => forget_to_session(vault, &path, &name),
+        } => forget_to_session(vault, &path, &key(&name)),
         SecretEdit::Extend { name } => vault.extend(&name),
     };
     let settings_stale = remembered_file && written.is_ok();
-    let environment = capture(&path, vault);
+    let environment = capture(&path, vault, space);
     let reply = match written {
         Ok(()) => EnvReply::Local {
             environment,
@@ -265,12 +288,14 @@ mod tests {
     use caudra_config::config_file::{CONFIG_FILE, CONFIG_VERSION};
     use caudra_storage::StateDir;
     use caudra_storage::id::SessionId;
+    use caudra_storage::spaces::GENERAL;
     use tempfile::TempDir;
     use test_case::test_case;
 
     use super::*;
 
     const NAME: &str = "CLOUDFLARE_API_TOKEN";
+    const GENERALS: &str = "GH_TOKEN";
     const VALUE: &str = "secret-canary-4711";
     const FOREIGN: &str = "configured-elsewhere";
 
@@ -291,6 +316,7 @@ mod tests {
         let completion = edit_secret(
             Some(path),
             &vault,
+            GENERAL,
             SecretEdit::Move {
                 name: NAME.to_owned(),
                 from: SecretScope::Session,
@@ -325,6 +351,46 @@ mod tests {
         assert!(!completion.settings_stale);
     }
 
+    /// General remembers `GENERALS` and the session, in another space, moves `NAME` there.
+    #[test]
+    fn a_space_lists_its_own_remembered_secrets_and_not_generals() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join(CONFIG_FILE);
+        fs::write(&path, format!("version = {CONFIG_VERSION}\n")).unwrap();
+        let state = StateDir::from_path(temp.path().join("state"));
+        let vault = SecretVaults::for_session(&state, SessionId::generate());
+        for name in [GENERALS, NAME] {
+            vault.set(name, SecretValue::new(VALUE.to_owned())).unwrap();
+        }
+        remember(&vault, &path, GENERALS, ForeignEntry::Refuse).unwrap();
+
+        let completion = edit_secret(
+            Some(path),
+            &vault,
+            SpaceId::generate(),
+            SecretEdit::Move {
+                name: NAME.to_owned(),
+                from: SecretScope::Session,
+                foreign: ForeignEntry::Refuse,
+            },
+        );
+
+        let EnvReply::Local {
+            environment,
+            error: None,
+        } = completion.reply
+        else {
+            panic!("unexpected reply");
+        };
+        let environment = environment.unwrap();
+        let [listed] = environment.secrets.try_into().unwrap();
+        assert_eq!(
+            (listed.name.as_str(), listed.scope),
+            (NAME, SecretScope::Remembered)
+        );
+        assert_eq!(environment.references, [GENERALS]);
+    }
+
     #[test]
     fn extending_lists_the_later_expiry() {
         let temp = TempDir::new().unwrap();
@@ -338,6 +404,7 @@ mod tests {
         let completion = edit_secret(
             Some(path),
             &vault,
+            GENERAL,
             SecretEdit::Extend {
                 name: NAME.to_owned(),
             },

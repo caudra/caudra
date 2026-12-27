@@ -17,6 +17,7 @@ const TERMINAL_PROMPT_VAR: &str = "GIT_TERMINAL_PROMPT";
 const PROMPT_DISABLED: &str = "0";
 const NO_LAZY_FETCH_VAR: &str = "GIT_NO_LAZY_FETCH";
 const LAZY_FETCH_DISABLED: &str = "1";
+const NO_FILE_MONITOR: [&str; 2] = ["-c", "core.fsmonitor=false"];
 /// Git's messages untranslated, so the refusals below read the same in every
 /// locale, while every other category stays as the user has it.
 const MESSAGES_VAR: &str = "LC_MESSAGES";
@@ -265,7 +266,8 @@ pub struct Git<'a> {
     dir: &'a Path,
     /// Runs each command in a process group of its own, tracked there.
     apart: Option<&'a ProcessGroups>,
-    /// Never fetches an object a partial clone lacks from its promisor remote.
+    /// Never fetches an object a partial clone lacks from its promisor
+    /// remote, nor asks the program the repository names for changed files.
     offline: bool,
 }
 
@@ -285,7 +287,8 @@ impl<'a> Git<'a> {
     }
 
     /// Git in `dir` that reads only what the repository holds locally: an
-    /// object a partial clone lacks reads as missing instead of being fetched.
+    /// object a partial clone lacks reads as missing instead of being fetched,
+    /// and no program of the repository's `core.fsmonitor` starts.
     pub fn offline(dir: &'a Path) -> Self {
         Self {
             offline: true,
@@ -609,11 +612,12 @@ impl<'a> Git<'a> {
         let mut git = Command::new(GIT);
         git.arg("-C")
             .arg(self.dir)
-            .args(args)
             .env(TERMINAL_PROMPT_VAR, PROMPT_DISABLED);
         if self.offline {
-            git.env(NO_LAZY_FETCH_VAR, LAZY_FETCH_DISABLED);
+            git.args(NO_FILE_MONITOR)
+                .env(NO_LAZY_FETCH_VAR, LAZY_FETCH_DISABLED);
         }
+        git.args(args);
         untranslated(&mut git);
         match self.apart {
             Some(groups) => bounded_process::run_apart(git, timeout, groups),
@@ -896,6 +900,14 @@ mod tests {
     const HOOK_CHATTER_LINE: &str = "cache already exists";
     #[cfg(unix)]
     const EXECUTABLE: u32 = 0o755;
+    #[cfg(unix)]
+    const LS_FILES: &str = "ls-files";
+    #[cfg(unix)]
+    const MONITOR: &str = "monitor";
+    #[cfg(unix)]
+    const MONITOR_KEY: &str = "core.fsmonitor";
+    #[cfg(unix)]
+    const STARTED: &str = "started";
 
     #[test]
     fn a_fresh_commit_is_clean_and_an_edit_is_dirty() {
@@ -1176,6 +1188,34 @@ mod tests {
         let hook = hooks.join(POST_CHECKOUT);
         fs::write(&hook, script).unwrap();
         fs::set_permissions(&hook, Permissions::from_mode(EXECUTABLE)).unwrap();
+    }
+
+    /// The repository names the program, so whoever may write its files would
+    /// choose what an unprompted read starts.
+    #[cfg(unix)]
+    #[test_case(false => true ; "a_plain_one")]
+    #[test_case(true => false ; "an_offline_one")]
+    fn a_read_starts_the_file_monitor_of_the_repository(offline: bool) -> bool {
+        let repository = Repository::new();
+        let root = &repository.root;
+        let started = repository.sibling(STARTED);
+        let monitor = repository.sibling(MONITOR);
+        fs::write(
+            &monitor,
+            format!("#!/bin/sh\n: > '{}'\n", started.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&monitor, Permissions::from_mode(EXECUTABLE)).unwrap();
+        git(root, &["config", MONITOR_KEY, &monitor.to_string_lossy()]);
+        let reader = if offline {
+            Git::offline(root)
+        } else {
+            repository.git()
+        };
+
+        reader.read(LS_FILES, &[LS_FILES]).unwrap();
+
+        started.exists()
     }
 
     /// A hook git starts, here under a user's `LC_ALL` and `LANGUAGE`, sees

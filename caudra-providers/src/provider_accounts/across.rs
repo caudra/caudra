@@ -6,12 +6,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use caudra_config::ModelPolicy;
+use caudra_config::limits::EffectiveLimits;
 use caudra_config::providers::ProvidersConfig;
-use caudra_storage::provider_accounts::ProviderAccountSelection;
 
 use super::health::QUOTA_STALE;
 use super::policy::{self, Assessment, Candidate};
-use super::registry::{PoolSnapshot, SlugState, peer_state, percent, pool_status, slug_state};
+use super::registry::{
+    PoolSnapshot, SlugState, peer_state, percent, pool_status_within, slug_state,
+};
 use super::route::{ProviderAccountTier, Reroute, RerouteReason};
 use crate::model::{Model, ModelPurpose};
 use crate::model_registry;
@@ -140,23 +142,23 @@ pub(crate) fn subscription_standing(
     state: &SlugState,
     snapshot: &PoolSnapshot,
     model_id: &str,
+    limits: Option<&EffectiveLimits>,
     now_ms: u64,
 ) -> Option<(ProviderAccountTier, Option<Assessment>)> {
+    let pinned = state.pinned(snapshot, limits);
     let subscriptions: Vec<_> = snapshot
         .provider_accounts
         .iter()
         .filter(|slot| slot.billing().is_subscription())
-        .filter(|slot| match &snapshot.selection {
-            ProviderAccountSelection::Auto => true,
-            ProviderAccountSelection::Pinned(name) => slot.name == *name,
-        })
+        .filter(|slot| pinned.is_none_or(|name| slot.name == *name))
+        .filter(|slot| limits.is_none_or(|limits| slot.check(limits, &state.slug).is_ok()))
         .collect();
     if subscriptions.is_empty() {
         return None;
     }
     let best = subscriptions
         .into_iter()
-        .filter(|slot| state.unusable(slot, model_id).is_none())
+        .filter(|slot| state.unusable(slot, model_id, limits).is_none())
         .map(|slot| {
             let health = state.health.get(slot.name.as_str());
             policy::assess(
@@ -190,6 +192,7 @@ pub(crate) fn subscription_standing(
 pub(crate) struct Departure<'a> {
     pub state: &'a SlugState,
     pub model_id: &'a str,
+    pub limits: Option<&'a EffectiveLimits>,
     pub cold: bool,
     pub cached_tokens: u32,
 }
@@ -200,12 +203,16 @@ pub(crate) struct Departure<'a> {
 pub(crate) fn worth_weighing(departure: &Departure, cross: &CrossRoute) -> bool {
     let state = departure.state;
     let snapshot = state.snapshot();
-    if matches!(snapshot.selection, ProviderAccountSelection::Pinned(_)) {
+    if state.pinned(&snapshot, departure.limits).is_some() {
         return false;
     }
-    let Some((tier, _)) =
-        subscription_standing(state, &snapshot, departure.model_id, state.now_ms())
-    else {
+    let Some((tier, _)) = subscription_standing(
+        state,
+        &snapshot,
+        departure.model_id,
+        departure.limits,
+        state.now_ms(),
+    ) else {
         return false;
     };
     let home = cross.home == spec(&state.slug, departure.model_id);
@@ -221,11 +228,17 @@ pub(crate) fn worth_weighing(departure: &Departure, cross: &CrossRoute) -> bool 
 pub(crate) fn weigh(departure: &Departure, cross: &CrossRoute) -> Option<Reroute> {
     let state = departure.state;
     let snapshot = state.snapshot();
-    if matches!(snapshot.selection, ProviderAccountSelection::Pinned(_)) {
+    if state.pinned(&snapshot, departure.limits).is_some() {
         return None;
     }
     let now_ms = state.now_ms();
-    let (tier, assessment) = subscription_standing(state, &snapshot, departure.model_id, now_ms)?;
+    let (tier, assessment) = subscription_standing(
+        state,
+        &snapshot,
+        departure.model_id,
+        departure.limits,
+        now_ms,
+    )?;
     let preference = cross.preference();
     let current = preference
         .iter()
@@ -240,7 +253,8 @@ pub(crate) fn weigh(departure: &Departure, cross: &CrossRoute) -> Option<Reroute
             let (slug, model_id) = spec.split_once(SPEC_SEPARATOR)?;
             let peer: Arc<SlugState> = peer_state(slug)?;
             let peer_snapshot = peer.snapshot();
-            subscription_standing(&peer, &peer_snapshot, model_id, now_ms).map(|(tier, _)| tier)
+            subscription_standing(&peer, &peer_snapshot, model_id, departure.limits, now_ms)
+                .map(|(tier, _)| tier)
         })
         .collect();
     let target = decide_across(&AcrossInput {
@@ -272,20 +286,25 @@ pub(crate) fn weigh(departure: &Departure, cross: &CrossRoute) -> Option<Reroute
 }
 
 /// When `model`'s quota comes back, in Unix milliseconds, while the provider
-/// account a new conversation gets waits for it and no provider of `cross`
-/// takes over. `None` where a request may go through: only a refusal counts,
-/// as an account at its limit may still serve, and only a recent one, as the
-/// quota may have come back early. Blocks on storage.
-pub fn spent_until(model: &Model, cross: Option<&CrossRoute>) -> Option<u64> {
-    let pool = pool_status(&model.provider, Some(&model.id)).ok()?;
-    let name = match &pool.selection {
-        ProviderAccountSelection::Pinned(name) => name.as_str(),
-        ProviderAccountSelection::Auto => {
+/// account a new conversation held to `limits` gets waits for it and no
+/// provider of `cross` takes over. `None` where a request may go through: only
+/// a refusal counts, as an account at its limit may still serve, and only a
+/// recent one, as the quota may have come back early. Blocks on storage.
+pub fn spent_until(
+    model: &Model,
+    cross: Option<&CrossRoute>,
+    limits: Option<&EffectiveLimits>,
+) -> Option<u64> {
+    let pool = pool_status_within(&model.provider, Some(&model.id), limits).ok()?;
+    let state = slug_state(&model.provider).ok()?;
+    let snapshot = state.snapshot();
+    let name = match state.pinned(&snapshot, limits) {
+        Some(name) => name.as_str(),
+        None => {
             let next = pool.next.as_ref().filter(|next| next.exhausted)?;
             next.name.as_str()
         }
     };
-    let state = slug_state(&model.provider).ok()?;
     let account = pool
         .provider_accounts
         .iter()
@@ -297,6 +316,7 @@ pub fn spent_until(model: &Model, cross: Option<&CrossRoute>) -> Option<u64> {
     let departure = Departure {
         state: &state,
         model_id: &model.id,
+        limits,
         cold: true,
         cached_tokens: 0,
     };
