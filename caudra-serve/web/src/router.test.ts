@@ -4,7 +4,7 @@ import { createMemoryHistory } from "@tanstack/react-router"
 import { SELF_NODE } from "@/lib/node"
 import { ALL_SPACES } from "@/spaces/api"
 import { testNodeId } from "@/test/ids"
-import { RELEASE } from "@/test/spaces"
+import { RELEASE, spacesHub, storeOn } from "@/test/spaces"
 import { appRouter, followFocusedChat, onFleetPage, routedSession, routerSessionRoute, syncSessionRoute, takePromptLink } from "#web/router"
 import type { AppState, AppStore } from "@/store"
 
@@ -230,4 +230,19 @@ test("the shown session stays put on a fleet page, and another one leaves it wit
   expect(routedSession(router)).toBe(OTHER_SESSION)
   expect(history.length).toBe(3)
   expect(resume).toHaveBeenCalledTimes(1)
+})
+
+test.each(["retarget", "tab"] as const)("a session loads behind the page in front of it, which gives way once the user opens the session with %s", async (placement) => {
+  const history = createMemoryHistory({ initialEntries: [`/sessions/${SESSION}`] })
+  const router = appRouter(history)
+  await router.load()
+  await router.navigate({ to: "/spaces/$space/memory", params: { space: RELEASE } })
+  const store = storeOn(spacesHub(), { route: routerSessionRoute(router, storage) })
+
+  store.getState().resume()
+  expect(router.latestLocation.pathname).toBe(`/spaces/${RELEASE}/memory`)
+  store.getState().open({ id: SESSION, cwd: null, title: null }, placement)
+  await router.load()
+
+  expect([router.latestLocation.pathname, history.length]).toEqual([`/sessions/${SESSION}`, 3])
 })

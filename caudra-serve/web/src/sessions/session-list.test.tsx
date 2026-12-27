@@ -1,4 +1,5 @@
-import { afterEach, beforeEach, expect, jest, mock, test } from "bun:test"
+import { afterEach, expect, jest, mock, spyOn, test } from "bun:test"
+import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-router"
 import { act, Profiler, StrictMode, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
 import { renderToStaticMarkup } from "react-dom/server"
@@ -15,6 +16,7 @@ import { SELF_NODE } from "@/lib/node"
 import { testNodeId } from "@/test/ids"
 import { undoHistory } from "@/lib/undo"
 import { PLACE_SEPARATOR, type Project, type SessionGroup } from "@/projects/api"
+import { appRouter } from "#web/router"
 import {
   heldPath,
   searchPath,
@@ -22,16 +24,18 @@ import {
   type SessionMatch,
   type SessionPage,
 } from "@/sessions/api"
+import { NeedsYou, WorkingEverywhere } from "#web/sessions/across-spaces"
 import { ATTENTION_LABELS, planSteps, type Organized } from "@/sessions/organization"
 import {
   INDEXING,
   NO_SESSIONS,
   noMatches,
   SEARCH_LABEL,
+  SelectionBar,
   SessionList,
   SHOW_MORE,
+  SidebarScroller,
 } from "#web/sessions/session-list"
-import { RECENT_SHELF, SHELF_KEY, SHELF_OPEN } from "#web/sessions/shelves"
 import { deleteItemLabel, HELD_IN_TERMINAL } from "#web/sessions/delete-sessions"
 import { selectedLabel } from "#web/sessions/selection"
 import { OPEN_BESIDE, OPEN_IN_CHAT_TAB } from "#web/sessions/session-actions"
@@ -97,6 +101,8 @@ const listedIn = (id: string, cwd: string): ListedSession => ({
   title: null,
   name: `session ${id}`,
 })
+/** A pin keeps its place, and its row says everything, whatever its session does. */
+const pinnedIn = (id: string, cwd: string): ListedSession => ({ ...listedIn(id, cwd), pinned: true })
 /** Newest first, as the server lists them. */
 const NEWEST_FIRST = [listedIn("s3", DOCS), listedIn("s2", APP), listedIn("s1", DOCS)]
 const onePage = (sessions: ListedSession[]): SessionPage => ({ sessions, nextCursor: null })
@@ -121,11 +127,6 @@ declare global {
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 const mounted: Root[] = []
-
-/** Most tests read Recent's rows, so Recent starts open as the user left it. */
-beforeEach(() => {
-  localStorage.setItem(`${SHELF_KEY}${RECENT_SHELF}`, SHELF_OPEN)
-})
 
 afterEach(() => {
   jest.useRealTimers()
@@ -180,17 +181,29 @@ function answering(matches: SessionMatch[] = []): Answer {
 
 const heldAnswer = answering()
 
+/** Every list of sessions the sidebar holds. */
+const LISTS = (
+  <SidebarScroller>
+    <NeedsYou />
+    <WorkingEverywhere />
+    <SelectionBar />
+    <SessionList />
+  </SidebarScroller>
+)
+
 function withStore(store: AppStore, node: ReactNode) {
   return (
-    <StoreContext.Provider value={store}>
-      <SidebarProvider>{node}</SidebarProvider>
-    </StoreContext.Provider>
+    <RouterContextProvider router={appRouter(createMemoryHistory({ initialEntries: ["/"] }))}>
+      <StoreContext.Provider value={store}>
+        <SidebarProvider>{node}</SidebarProvider>
+      </StoreContext.Provider>
+    </RouterContextProvider>
   )
 }
 
 function sessionList(store: AppStore): string {
   store.getInitialState = store.getState
-  return renderToStaticMarkup(withStore(store, <SessionList />))
+  return renderToStaticMarkup(withStore(store, LISTS))
 }
 
 function mount(store: AppStore, node: ReactNode): HTMLElement {
@@ -269,12 +282,16 @@ const statusOf = (session: string, state: SessionStatus["state"], more = 0, shel
   shells,
 })
 const sectionsOf = (container: HTMLElement) =>
-  [...container.querySelectorAll('[data-testid="sessions"] [data-section]')].map((section) => [
+  [...container.querySelectorAll('[data-section]:not([data-section="archived"])')].map((section) => [
     section.getAttribute("data-section"),
     [...section.querySelectorAll(SESSION_ROW)].map((row) => row.getAttribute("data-session-id")),
   ])
 
-test("what needs the user lists first, pins keep their place while they work, and working sessions list above the rest", async () => {
+/** What a one-line row says after the title of the session `id`: its space and, for a screen reader, its status. */
+const endOf = (container: HTMLElement, id: string) =>
+  container.querySelector(`${SESSION_ROW}[data-session-id="${id}"] [data-testid="session-space"]`)?.textContent
+
+test("what needs the user lists first, then what works, above the pins, which keep their place while they work, and the rest", async () => {
   const rows = ["idle", "busy", "asks", "failed", "planned", "stalled", "pin"].map((id) => listedIn(id, APP))
   const { store } = sessionsStore(heldAnswer, async () => onePage([...rows.slice(0, 6), { ...rows[6]!, pinned: true }]))
   await store.getState().refreshSessions()
@@ -289,17 +306,16 @@ test("what needs the user lists first, pins keep their place while they work, an
     },
   })
 
-  const container = mount(store, <SessionList />)
+  const container = mount(store, LISTS)
 
   expect(sectionsOf(container)).toEqual([
-    ["needs", ["asks", "failed", "planned", "stalled"]],
-    ["pinned", ["pin"]],
+    ["needs", ["asks", "failed", "planned"]],
     ["working", ["busy"]],
+    ["pinned", ["pin"]],
     ["recent", ["idle"]],
   ])
-  expect(container.querySelector('[data-section="needs"] summary')).toBeNull()
-  expect(container.querySelectorAll('[data-testid="sessions"] details[data-section]')).toHaveLength(3)
-  expect(container.querySelector(`${SESSION_ROW}[data-session-id="planned"] [data-testid="attention-pill"]`)?.textContent).toBe(ATTENTION_LABELS.plan)
+  expect(container.querySelector('[data-testid="needs-you-count"]')?.textContent).toBe("4")
+  expect(endOf(container, "planned")).toBe(ATTENTION_LABELS.plan)
 })
 
 test("a session waiting for a secret lists under what needs the user, with a key and its own word", async () => {
@@ -307,7 +323,7 @@ test("a session waiting for a secret lists under what needs the user, with a key
   await store.getState().refreshSessions()
   store.setState({ statuses: { token: statusOf("token", { blocked: "secret" }) } })
 
-  const container = mount(store, <SessionList />)
+  const container = mount(store, LISTS)
 
   expect(sectionsOf(container)).toEqual([
     ["needs", ["token"]],
@@ -315,7 +331,7 @@ test("a session waiting for a secret lists under what needs the user, with a key
   ])
   const row = container.querySelector(`${SESSION_ROW}[data-session-id="token"]`)!
   expect(row.getAttribute("data-attention")).toBe("secret")
-  expect(row.querySelector('[data-testid="attention-pill"]')?.textContent).toBe(ATTENTION_LABELS.secret)
+  expect(endOf(container, "token")).toBe(ATTENTION_LABELS.secret)
   expect(row.querySelector("svg.lucide-key-round")).not.toBeNull()
 })
 
@@ -324,7 +340,7 @@ test("working sessions keep their rows while a newer list reorders them, and one
   const { store } = sessionsStore(heldAnswer, async () => onePage(rows))
   await store.getState().refreshSessions()
   store.setState({ statuses: { first: statusOf("first", "working"), second: statusOf("second", "working") } })
-  const container = mount(store, <SessionList />)
+  const container = mount(store, LISTS)
   const working = () => sectionsOf(container).find(([name]) => name === "working")?.[1]
   expect(working()).toEqual(["first", "second"])
 
@@ -348,26 +364,21 @@ function setOpen(shelf: HTMLDetailsElement, open: boolean) {
 
 /** An idle pinned session, an idle unpinned one, and one that waits on the user. */
 async function threeSections() {
-  const rows = [listedIn("asks", APP), { ...listedIn("pin", APP), pinned: true }, listedIn("idle", APP)]
+  const rows = [listedIn("asks", APP), pinnedIn("pin", APP), listedIn("idle", APP)]
   const { store } = sessionsStore(heldAnswer, async () => onePage(rows))
   await store.getState().refreshSessions()
   store.setState({ statuses: { asks: statusOf("asks", { blocked: "permission" }) } })
   return store
 }
 
-test("Pinned starts open and Recent folded, and each stays as the user left it", async () => {
-  localStorage.clear()
+test.each(["pinned", "recent"])("the %s section starts open, and stays folded as the user left it", async (name) => {
   const store = await threeSections()
-  const first = mount(store, <SessionList />)
-  expect(shelfOf(first, "pinned").open).toBe(true)
-  expect(shelfOf(first, "recent").open).toBe(false)
+  const first = mount(store, LISTS)
+  expect(shelfOf(first, name).open).toBe(true)
 
-  setOpen(shelfOf(first, "pinned"), false)
-  setOpen(shelfOf(first, "recent"), true)
+  setOpen(shelfOf(first, name), false)
 
-  const again = mount(store, <SessionList />)
-  expect(shelfOf(again, "pinned").open).toBe(false)
-  expect(shelfOf(again, "recent").open).toBe(true)
+  expect(shelfOf(mount(store, LISTS), name).open).toBe(false)
 })
 
 test("the archived section starts folded, lists its sessions only once opened, and stays open as the user left it", async () => {
@@ -375,19 +386,19 @@ test("the archived section starts folded, lists its sessions only once opened, a
   const listSessions = mock(async (_cursor?: string, only?: boolean) => onePage(only ? [archived] : NEWEST_FIRST))
   const { store } = sessionsStore(heldAnswer, listSessions)
   await store.getState().refreshSessions()
-  const first = mount(store, <SessionList />)
+  const first = mount(store, LISTS)
   expect(shelfOf(first, "archived").open).toBe(false)
   expect(listSessions.mock.calls.some(([, only]) => only)).toBe(false)
 
   setOpen(shelfOf(first, "archived"), true)
 
   expect(await loaded(first, `details[data-section="archived"] ${SESSION_ROW}[data-session-id="old"]`)).not.toBeNull()
-  expect(shelfOf(mount(store, <SessionList />), "archived").open).toBe(true)
+  expect(shelfOf(mount(store, LISTS), "archived").open).toBe(true)
 })
 
 test("switching to a session in the folded pinned section opens it", async () => {
   const store = await threeSections()
-  const container = mount(store, <SessionList />)
+  const container = mount(store, LISTS)
   setOpen(shelfOf(container, "pinned"), false)
 
   act(() => store.setState({ activeSessionId: "pin" }))
@@ -396,9 +407,9 @@ test("switching to a session in the folded pinned section opens it", async () =>
 })
 
 test("the open session stays in sight under folded Recent, which shows it once when opened", async () => {
-  localStorage.clear()
   const store = await threeSections()
-  const container = mount(store, <SessionList />)
+  const container = mount(store, LISTS)
+  setOpen(shelfOf(container, "recent"), false)
   const rows = () => [...container.querySelectorAll<HTMLElement>(`${SESSION_ROW}[data-session-id="idle"]`)]
   const shown = () => rows().filter((row) => row.closest("details:not([open])") === null)
   expect(shown()).toHaveLength(0)
@@ -425,7 +436,7 @@ test("a session that finished unseen lists under Done, between Working and Recen
     unseenSessions: { done: true },
     markLooked: (id: string) => void looked.push(id),
   })
-  const container = mount(store, <SessionList />)
+  const container = mount(store, LISTS)
   const sections = () => [...container.querySelectorAll<HTMLElement>("[data-section]")].map((section) => section.dataset.section)
   const done = () => container.querySelector('section[data-section="done"]')
   expect(sections()).toEqual(["working", "done", "recent", "archived"])
@@ -440,10 +451,9 @@ test("a session that finished unseen lists under Done, between Working and Recen
 
 test("arrow keys and Shift skip the rows of a folded section", async () => {
   const store = await threeSections()
-  const container = mount(store, <SessionList />)
+  const container = mount(store, LISTS)
   const row = (id: string) => container.querySelector<HTMLElement>(`${SESSION_ROW}[data-session-id="${id}"]`)!
   setOpen(shelfOf(container, "pinned"), false)
-  setOpen(shelfOf(container, "recent"), true)
   row("asks").focus()
 
   press(row("asks"), "ArrowDown")
@@ -458,7 +468,7 @@ test("a session dropped on the folded pinned section's heading moves to the end 
   const store = await threeSections()
   const reorderPin = mock(async (_id: string, _before: string | null) => undefined)
   store.setState({ reorderPin })
-  const container = mount(store, <SessionList />)
+  const container = mount(store, LISTS)
   const shelf = shelfOf(container, "pinned")
   setOpen(shelf, false)
   const drop = new Event("drop", { bubbles: true, cancelable: true })
@@ -480,7 +490,7 @@ test.each<[string, string, string | null]>([
   await store.getState().refreshSessions()
   const reorderPin = mock(async (_id: string, _before: string | null) => undefined)
   store.setState({ reorderPin })
-  const container = mount(store, <SessionList />)
+  const container = mount(store, LISTS)
   const row = container.querySelector<HTMLElement>(`${SESSION_ROW}[data-session-id="${moved}"]`)!
 
   act(() => void row.dispatchEvent(new KeyboardEvent("keydown", { key, altKey: true, shiftKey: true, bubbles: true })))
@@ -494,29 +504,26 @@ test("Show more folds away with the recent section", async () => {
   store.setState({ group: APP_GROUP })
   await store.getState().refreshSessions()
 
-  const container = mount(store, <SessionList />)
+  const container = mount(store, LISTS)
 
   expect(container.querySelector(SHOW_MORE_BUTTON)?.closest("details")).toBe(shelfOf(container, "recent"))
 })
 
-test("the working shelf stays folded as the user left it", async () => {
+test.each<[string, SessionStatus["state"]]>([
+  ["needs-you", { blocked: "permission" }],
+  ["working", "working"],
+])("the %s section stays folded as the user left it", async (name, state) => {
   const { store } = sessionsStore(heldAnswer, async () => onePage([listedIn("busy", APP)]))
   await store.getState().refreshSessions()
-  store.setState({ statuses: { busy: statusOf("busy", "working") } })
-  const shelf = (container: HTMLElement) => container.querySelector<HTMLDetailsElement>('details[data-section="working"]')!
-  const first = mount(store, <SessionList />)
-  expect(shelf(first).open).toBe(true)
+  store.setState({ statuses: { busy: statusOf("busy", state) } })
+  const toggle = (container: HTMLElement) => container.querySelector(`[data-testid="${name}-toggle"]`)!
+  const first = mount(store, LISTS)
+  expect([toggle(first).getAttribute("aria-expanded"), rowIds(first)]).toEqual(["true", ["busy"]])
 
-  act(() => {
-    shelf(first).open = false
-    shelf(first).dispatchEvent(new Event("toggle"))
-  })
+  click(toggle(first))
 
-  try {
-    expect(shelf(mount(store, <SessionList />)).open).toBe(false)
-  } finally {
-    localStorage.clear()
-  }
+  const again = mount(store, LISTS)
+  expect([toggle(again).getAttribute("aria-expanded"), rowIds(again)]).toEqual(["false", []])
 })
 
 test("a working session's spinner takes the colour of the mode its agent works in", async () => {
@@ -524,7 +531,7 @@ test("a working session's spinner takes the colour of the mode its agent works i
   await store.getState().refreshSessions()
   store.setState({ statuses: { builds: statusOf("builds", "working"), plans: { ...statusOf("plans", "working"), mode: "plan" } } })
 
-  const container = mount(store, <SessionList />)
+  const container = mount(store, LISTS)
 
   const spinner = (id: string) => container.querySelector<HTMLElement>(`${SESSION_ROW}[data-session-id="${id}"] [data-testid="status-spinner"]`)!
   expect(spinner("builds").dataset.mode).toBe("build")
@@ -532,31 +539,26 @@ test("a working session's spinner takes the colour of the mode its agent works i
   expect(spinner("plans").getAttribute("class")).toContain(MODE_TONES.plan)
 })
 
-test("switching to a session in the folded working shelf opens it, and the sidebar scrolls as little as it takes to show the row", async () => {
-  const { store } = sessionsStore(heldAnswer, async () => onePage([listedIn("busy", APP), listedIn("idle", DOCS)]))
+test("switching to a session in the folded Working shows its row alone, and the sidebar scrolls as little as it takes to show it", async () => {
+  const { store } = sessionsStore(heldAnswer, async () => onePage([listedIn("busy", APP), listedIn("other", APP), listedIn("idle", DOCS)]))
   await store.getState().refreshSessions()
-  store.setState({ statuses: { busy: statusOf("busy", "working") } })
-  const container = mount(store, <div data-testid="scroller" style={{ overflowY: "auto" }}><SessionList /></div>)
+  store.setState({ statuses: { busy: statusOf("busy", "working"), other: statusOf("other", "working") } })
+  const container = mount(store, <div data-testid="scroller" style={{ overflowY: "auto" }}>{LISTS}</div>)
   const list = container.querySelector<HTMLElement>('[data-testid="scroller"]')!
   let scrollTop = 0
   Object.defineProperty(list, "scrollTop", { get: () => scrollTop, set: (value: number) => { scrollTop = value } })
   Object.defineProperty(list, "clientHeight", { value: LIST_BOX.height })
   Object.defineProperty(list, "scrollHeight", { value: LIST_BOX.height + ROW_BELOW_PX + ROW_HEIGHT_PX })
   list.getBoundingClientRect = () => new DOMRect(0, 0, LIST_BOX.width, LIST_BOX.height)
-  const busy = container.querySelector<HTMLElement>(`${SESSION_ROW}[data-session-id="busy"]`)!
-  busy.getBoundingClientRect = () => new DOMRect(0, LIST_BOX.height + ROW_BELOW_PX, LIST_BOX.width, ROW_HEIGHT_PX)
-  const shelf = container.querySelector<HTMLDetailsElement>('details[data-section="working"]')!
-  act(() => {
-    shelf.open = false
-    shelf.dispatchEvent(new Event("toggle"))
-  })
+  const rowBox = spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(new DOMRect(0, LIST_BOX.height + ROW_BELOW_PX, LIST_BOX.width, ROW_HEIGHT_PX))
+  click(container.querySelector('[data-testid="working-toggle"]'))
 
   try {
     act(() => store.setState({ activeSessionId: "busy" }))
-    expect(shelf.open).toBe(true)
+    expect(sectionsOf(container)[0]).toEqual(["working", ["busy"]])
     expect(scrollTop).toBe(ROW_BELOW_PX + ROW_HEIGHT_PX)
   } finally {
-    localStorage.clear()
+    rowBox.mockRestore()
   }
 })
 
@@ -585,7 +587,7 @@ const SR_ONLY = ".sr-only"
 
 test("a row says where its session works, what it does in a word, and how many subagents and shells it runs", async () => {
   const { store } = sessionsStore(heldAnswer, async () =>
-    onePage([listedIn("busy", `${WORKTREE}/src`), listedIn("planned", APP), listedIn("ending", APP), listedIn("quiet", APP)])
+    onePage([pinnedIn("busy", `${WORKTREE}/src`), pinnedIn("planned", APP), pinnedIn("ending", APP), listedIn("quiet", APP)])
   )
   await store.getState().refreshSessions()
   store.setState({
@@ -598,7 +600,7 @@ test("a row says where its session works, what it does in a word, and how many s
     },
   })
 
-  const container = mount(store, <SessionList />)
+  const container = mount(store, LISTS)
   const row = (id: string) => container.querySelector(`${SESSION_ROW}[data-session-id="${id}"]`)!
 
   expect(row("busy").querySelector('[data-testid="session-place"]')?.textContent).toBe(`App${PLACE_SEPARATOR}feature`)
@@ -632,7 +634,7 @@ test("a row leaves its prompts and model to its card", () => {
   const { store } = sessionsStore(heldAnswer, async () => onePage([row]))
   store.setState({ listed: [row] })
 
-  const text = mount(store, <SessionList />).querySelector(SESSION_ROW)?.textContent ?? ""
+  const text = mount(store, LISTS).querySelector(SESSION_ROW)?.textContent ?? ""
 
   expect(text).not.toContain(FIRST_PROMPT)
   expect(text).not.toContain("claude-opus-5-5")
@@ -653,7 +655,7 @@ test("Recent heads each day group its rows span, in their order, and draws no he
   ]
   const { store } = sessionsStore(heldAnswer, async () => onePage(rows))
   store.setState({ listed: rows })
-  const container = mount(store, <SessionList />)
+  const container = mount(store, LISTS)
 
   expect([...container.querySelectorAll(RECENT_DIVIDER)].map((divider) => divider.textContent)).toEqual([
     "Today",
@@ -679,7 +681,7 @@ test("a minute passing leaves Recent undrawn while its day groups stay the same"
   const { store } = sessionsStore(heldAnswer, async () => onePage(rows))
   store.setState({ listed: rows })
   let draws = 0
-  mount(store, <Profiler id="list" onRender={() => draws++}><SessionList /></Profiler>)
+  mount(store, <Profiler id="list" onRender={() => draws++}>{LISTS}</Profiler>)
   draws = 0
 
   act(() => jest.advanceTimersByTime(MINUTE_MS))
@@ -688,11 +690,11 @@ test("a minute passing leaves Recent undrawn while its day groups stay the same"
 })
 
 test("the open row counts its subagents and shells on one line, as every other row does", async () => {
-  const { store } = sessionsStore(heldAnswer, async () => onePage([listedIn("busy", APP)]))
+  const { store } = sessionsStore(heldAnswer, async () => onePage([pinnedIn("busy", APP)]))
   await store.getState().refreshSessions()
   store.setState({ statuses: { busy: statusOf("busy", "working", SUBAGENTS, SHELLS) }, activeSessionId: "busy" })
 
-  const container = mount(store, <SessionList />)
+  const container = mount(store, LISTS)
   const item = container.querySelector(SESSION_ROW)!.closest("li")!
 
   expect(item.querySelector(`${SUBAGENT_COUNT} ${SR_ONLY}`)?.textContent).toBe(subagentsLabel(SUBAGENTS))
@@ -803,7 +805,7 @@ test("a row with more sessions than a page lists one page, and Show more adds th
   const { store, fetched } = sessionsStore(answer, listSessions)
   store.setState({ group: APP_GROUP })
   await store.getState().refreshSessions()
-  const container = mount(store, <SessionList />)
+  const container = mount(store, LISTS)
   expect(rowIds(container)).toEqual(sessions.slice(0, PAGE).map((session) => session.id))
 
   click(container.querySelector(SHOW_MORE_BUTTON))
@@ -918,7 +920,7 @@ test("a search the server cannot answer says why", async () => {
 test("a search's matches show under their own label, and clearing it lists again", async () => {
   const { store } = sessionsStore(answering([MATCH]), async () => onePage(NEWEST_FIRST))
   await store.getState().refreshSessions()
-  const container = mount(store, <SessionList />)
+  const container = mount(store, LISTS)
   expect(container.querySelector(GROUP_LABEL)).toBeNull()
 
   await act(() => store.getState().searchSessions("build"))
@@ -936,7 +938,7 @@ test("clicking a listed session or a search match opens it in the directory it r
   const open = mock((_session: Parameters<ReturnType<AppStore["getState"]>["open"]>[0]) => undefined)
   await store.getState().refreshSessions()
   store.setState({ open })
-  const container = mount(store, <SessionList />)
+  const container = mount(store, LISTS)
 
   click(container.querySelector(`${SESSION_ROW}[data-session-id="s3"]`))
   await act(() => store.getState().searchSessions("build"))
@@ -961,7 +963,7 @@ test("a page that holds none of the project's sessions still offers the next one
   expect(markup).not.toContain(NO_SESSIONS)
 })
 
-test("Action required follows the picked project while global waits are still learned once", async () => {
+test("what needs the user and what works list whatever project is picked, and one no list held is learned once", async () => {
   const { answer } = groupedUnderApp(1)
   let everywhere = NEWEST_FIRST
   const listSessions = mock(async (_cursor?: string) => onePage(everywhere))
@@ -977,9 +979,10 @@ test("Action required follows the picked project while global waits are still le
     },
   })
 
-  const container = mount(store, <SessionList />)
+  const container = mount(store, LISTS)
 
   expect(sectionsOf(container)).toEqual([
+    ["needs", ["s3"]],
     ["working", ["s1"]],
     ["recent", ["g0"]],
   ])
@@ -991,7 +994,7 @@ test("Action required follows the picked project while global waits are still le
   act(() => store.setState({ statuses: { ...store.getState().statuses, fresh: statusOf("fresh", { blocked: "question" }) } }))
   await landed()
 
-  expect(sectionsOf(container)[0]).toEqual(["working", ["s1"]])
+  expect(sectionsOf(container)[0]).toEqual(["needs", ["s3", "fresh"]])
   expect(store.getState().known.fresh?.cwd).toBe(DOCS)
   expect(listSessions).toHaveBeenCalledTimes(2)
 })
@@ -1004,7 +1007,7 @@ test("a working session no list held yet is asked for again once the list change
   store.getState().pickProject(APP_GROUP)
   await landed()
   store.setState({ statuses: { fresh: statusOf("fresh", "working") } })
-  const container = mount(store, <SessionList />)
+  const container = mount(store, LISTS)
   await landed()
 
   expect(sectionsOf(container)).toEqual([["recent", ["g0"]]])
@@ -1060,7 +1063,7 @@ test("after a reload in a picked row, a working session a linked process holds l
     },
   })
 
-  const container = mount(store, <SessionList />)
+  const container = mount(store, LISTS)
   await landed()
 
   expect(sectionsOf(container)).toEqual([
@@ -1095,7 +1098,7 @@ test("a row its list gave no title shows the title its open chat was told, not i
   const { store } = sessionsStore(heldAnswer, async () => onePage([untitled]))
   store.setState({ listed: [untitled], sessions: { s1: { ...emptySession("s1", DOCS), title: OPEN_TITLE } } })
 
-  const container = mount(store, <SessionList />)
+  const container = mount(store, LISTS)
 
   expect(container.querySelector(`${SESSION_ROW}[data-session-id="s1"]`)?.textContent).toContain(OPEN_TITLE)
 })
@@ -1118,7 +1121,7 @@ async function listedRows() {
   const { answer, changes } = placing()
   const { store } = sessionsStore(answer, async () => onePage(NEWEST_FIRST))
   await store.getState().refreshSessions()
-  const container = mount(store, <SessionList />)
+  const container = mount(store, LISTS)
   const row = (id: string) => container.querySelector<HTMLElement>(`${SESSION_ROW}[data-session-id="${id}"]`)!
   return { store, container, changes, row }
 }
@@ -1159,7 +1162,7 @@ test.each([
 ])("a pointer pressing the actions button of %s opens its menu, also under StrictMode", async (_, pinned) => {
   const { store } = sessionsStore(heldAnswer, async () => onePage(NEWEST_FIRST.map((row) => ({ ...row, pinned: pinned && row.id === "s2" }))))
   await store.getState().refreshSessions()
-  const container = mount(store, <StrictMode><SessionList /></StrictMode>)
+  const container = mount(store, <StrictMode>{LISTS}</StrictMode>)
   const trigger = container.querySelector<HTMLElement>(`${SESSION_ROW}[data-session-id="s2"]`)!.closest("li")!.querySelector<HTMLElement>(ACTIONS_BUTTON)!
 
   await mouseClick(trigger)
@@ -1171,7 +1174,7 @@ test("a row keeps its place and its open menu while its session stops working, a
   const { store } = sessionsStore(heldAnswer, async () => onePage(NEWEST_FIRST))
   await store.getState().refreshSessions()
   store.setState({ statuses: { s2: statusOf("s2", "working") } })
-  const container = mount(store, <SessionList />)
+  const container = mount(store, LISTS)
   const row = () => container.querySelector(`${SESSION_ROW}[data-session-id="s2"]`)
   const opened = row()!
   await mouseClick(opened.closest("li")!.querySelector<HTMLElement>(ACTIONS_BUTTON)!)
@@ -1377,7 +1380,7 @@ test("a row's menu lists what its session runs, and each shows it in the chat", 
 test("a row a terminal holds offers no Delete, and says why", async () => {
   const { store } = sessionsStore(heldAnswer, async () => onePage(NEWEST_FIRST))
   await store.getState().refreshSessions()
-  const container = mount(store, <SessionList />)
+  const container = mount(store, LISTS)
 
   await openMenu(container.querySelector<HTMLElement>(`${SESSION_ROW}[data-session-id="s2"]`)!)
   const item = menuItem(deleteItemLabel(1))

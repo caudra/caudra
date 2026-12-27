@@ -83,15 +83,16 @@ export default function SessionStarter({
   const at = target && checkoutAt(target.cwd, projects ?? [])
   const tree = at?.worktree
   const spaces = useApp(state => state.spaces)
-  const [opensIn, setOpensIn] = useState<SpaceId | null>(null)
+  const [spaceChosen, setSpaceChosen] = useState<SpaceId | null>(null)
   const opening = useApp(state => target ? openingSpace(state, node, target.cwd) : undefined)
-  const mayOpenIn = target ? spacesFor(spaces, at?.project) : []
+  const mayOpenIn = target && projects ? spacesFor(spaces, at?.project) : []
+  const opensIn = mayOpenIn.find(space => space === spaceChosen) ?? null
   const pinned = card && projects?.find(project => project.worktrees?.some(item => item.id === card.origin.worktree.worktree))
   const wrongProject = card && (!pinned || pinned.id !== at?.project.id || node !== card.origin.worktree.node || !tree)
   const source = at && tree && !tree.folder ? { source: tree.id, project: at.project.id, expected_branch: tree.branch } : undefined
   if (previousScope !== scope) {
     setPreviousScope(scope)
-    setOpensIn(null)
+    setSpaceChosen(null)
     if (!place && !text && !busy && !fresh && !error) {
       setChosen(null)
       setModel(undefined)
@@ -146,7 +147,7 @@ export default function SessionStarter({
       setMode(undefined)
     }
     setChosen(picked)
-    setOpensIn(null)
+    setSpaceChosen(null)
     setFresh(null)
     setUncertain(false)
     setError(null)
@@ -248,7 +249,7 @@ export default function SessionStarter({
         </div>
       </form>
       <div className="flex min-w-0 flex-wrap items-center gap-1 text-sm">
-        {spaces && mayOpenIn.length > 0 && <SpaceChoice view={spaces} options={mayOpenIn} value={opensIn ?? opening ?? GENERAL} disabled={busy} choose={setOpensIn} />}
+        {spaces && mayOpenIn.length > 0 && <SpaceChoice view={spaces} options={mayOpenIn} value={opensIn ?? opening ?? GENERAL} disabled={busy} choose={setSpaceChosen} />}
         <Button type="button" variant="ghost" size="sm" className="min-w-0 max-w-full gap-1.5 text-muted-foreground pointer-coarse:min-h-11"
           aria-expanded={picking} aria-busy={target === null && !listed} data-testid="place-chip" ref={placeChip}
           title={target?.cwd} disabled={busy || (!!card && !pinned)} onClick={() => setChoosing(picking ? "closed" : "explicit")}>

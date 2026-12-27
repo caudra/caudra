@@ -241,17 +241,18 @@ export function routerSessionRoute(router: AppRouter, storage: TokenStorage): Se
   return {
     read: () => routedSession(router),
     readNode: () => nodeIdSchema.safeParse(panelSearch(workspaceAt(router, router.latestLocation).search).sessionNode).data,
-    write: (sessionId, takesOver = false, node) => {
+    write: (sessionId, takesOver = false, node, asked = false) => {
       const routed = routedSession(router)
-      if (routed === sessionId) {
-        const current = router.latestLocation
+      const { pathname, search } = router.latestLocation
+      const covered = onFleetPage(router, pathname)
+      if (routed === sessionId && !(asked && covered)) {
         const sessionNode = node === SELF_NODE ? undefined : node
-        if (node !== undefined && !onFleetPage(router, current.pathname) && panelSearch(current.search).sessionNode !== sessionNode) {
+        if (node !== undefined && !covered && panelSearch(search).sessionNode !== sessionNode) {
           void router.navigate({ to: ".", search: (previous) => ({ ...previous, sessionNode }), replace: true })
         }
         return
       }
-      showSession(router, storage, sessionId, takesOver && routed === null && !onFleetPage(router, router.latestLocation.pathname), node)
+      showSession(router, storage, sessionId, takesOver && routed === null && !covered, node)
     },
   }
 }
@@ -331,10 +332,7 @@ export function syncSessionRoute(router: AppRouter, store: AppStore) {
  * behind it shows. */
 export function useOpenSession(): (sessionId: string) => void {
   const router = useRouter()
-  return (sessionId) => {
-    if (onFleetPage(router, router.latestLocation.pathname)) showSession(router, localStorage, sessionId, false)
-    else routerSessionRoute(router, localStorage).write(sessionId)
-  }
+  return (sessionId) => routerSessionRoute(router, localStorage).write(sessionId, false, undefined, true)
 }
 
 /** Shows the home route in the panel the workspace shows, leaving any open session. */

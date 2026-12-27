@@ -68,7 +68,6 @@ import {
   useSubagents,
 } from "#web/status/session-status"
 import { SpaceLine } from "#web/spaces/space-line"
-import { GENERAL } from "@/spaces/api"
 import { pickedHome, sessionPlace } from "@/spaces/place"
 import { sessionSpace } from "@/spaces/scope"
 import { usePageShown } from "#web/spaces/space-pages"
@@ -85,7 +84,7 @@ const sortedPins = new WeakMap<ListedSession[], ListedSession[]>()
 export const ARCHIVE = "Archive"
 export const SESSION_ARCHIVED = "Session archived"
 export const ARCHIVE_KEY = "e"
-export const SESSION_LIST = '[data-testid="sessions"]'
+const SESSION_LIST = '[data-testid="sidebar-scroller"]'
 export const SESSION_ROW = '[data-testid="session-row"]'
 /** Keeps the row of the session `id` where it lists until the returned
  * release runs. Null where rows never move between sections. */
@@ -192,12 +191,21 @@ function useArchive(session: ListedSession): (() => void) | null {
     : null
 }
 
-/** Moves the focus off `row` to the row after it, else the one before, so
- * the keyboard keeps its place once `row` leaves the list. */
-function focusNeighbour(row: HTMLElement) {
-  const rows = [...(row.closest(SESSION_LIST)?.querySelectorAll<HTMLElement>(SESSION_ROW) ?? [])]
-  const at = rows.indexOf(row)
-  ;(rows[at + 1] ?? rows[at - 1])?.focus()
+/** The rows of the sidebar around `element` that nothing hides, from the top
+ * down. None around a row that stands elsewhere, as beside the tasks. */
+export function visibleRows(element: Element): HTMLElement[] {
+  const rows = element.closest(SESSION_LIST)?.querySelectorAll<HTMLElement>(SESSION_ROW) ?? []
+  return [...rows].filter((row) => row.closest("details:not([open]), [hidden]") === null)
+}
+
+/** Where the keyboard goes once the rows `leaving` leave the sidebar around
+ * `element`: the first row shown after them that stays, else the last one
+ * before them. */
+export function rowAfter(element: Element, leaving: ReadonlySet<string>): HTMLElement | null {
+  const rows = visibleRows(element)
+  const stays = (row: HTMLElement) => !leaving.has(row.dataset.sessionId!)
+  const last = rows.findLastIndex((row) => !stays(row))
+  return rows.slice(last + 1).find(stays) ?? rows.slice(0, last).findLast(stays) ?? null
 }
 
 /** `count` as an icon and a number, in words for a tooltip and a screen
@@ -282,9 +290,10 @@ export function useSessionLabel(session: ListedSession): string {
   return sessionLabel(session, openTitle)
 }
 
-/** `compact` takes one line and ends with the space of the session, for the lists over every space. */
-export const SessionRow = memo(function SessionRow({ session, compact = false }: { session: ListedSession; compact?: boolean }) {
-  const home = useApp((state) => (compact ? placeText(state.spaces, sessionSpace(state, session) ?? GENERAL) : null))
+/** `compact` takes one line and ends with the space of the session, for the lists over every space. A click runs `visit`
+ * where the session waits for something in particular. */
+export const SessionRow = memo(function SessionRow({ session, compact = false, visit }: { session: ListedSession; compact?: boolean; visit?: () => void }) {
+  const home = useApp((state) => (compact ? placeText(state.spaces, sessionSpace(state, session)) : null))
   const updated = useClock((now) => session.updatedAt && age(session.updatedAt, now))
   const open = useApp((state) => state.open)
   const active = useApp((state) => state.activeSessionId === session.id)
@@ -357,7 +366,8 @@ export const SessionRow = memo(function SessionRow({ session, compact = false }:
           return
         }
         selection?.clear()
-        open(session)
+        if (visit) visit()
+        else open(session)
         if (isMobile) setOpenMobile(false)
       }}
       onKeyDown={(event) => {
@@ -368,7 +378,7 @@ export const SessionRow = memo(function SessionRow({ session, compact = false }:
           setRenaming(true)
         } else if (event.key === ARCHIVE_KEY && archive !== null) {
           event.preventDefault()
-          focusNeighbour(event.currentTarget)
+          rowAfter(event.currentTarget, new Set([session.id]))?.focus()
           archive()
         }
       }}
@@ -386,7 +396,7 @@ export const SessionRow = memo(function SessionRow({ session, compact = false }:
             {title}
           </span>
           {compact && (
-            <span className={cn("max-w-2/5 shrink-0 truncate text-xs font-normal text-muted-foreground", !touch && UNDER_ACTIONS)} data-testid="session-space" title={home ?? undefined}>
+            <span className={cn("max-w-2/5 shrink-0 truncate text-xs font-normal text-muted-foreground", !touch && UNDER_ACTIONS)} data-testid="session-space">
               {home}
               {word && <span className="sr-only">{home && ", "}{word}</span>}
             </span>
