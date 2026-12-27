@@ -8,7 +8,9 @@
 //! They are rebuilt only where the cache is cold anyway: when the conversation
 //! was replaced, when what the prefix is keyed on changed, and once the
 //! provider's cache has expired, unless Anthropic thinking in the history is
-//! signed over the prefix.
+//! signed over the prefix. Only a tool that the session's space blocked when
+//! they were fixed and allows now rebuilds them on a warm cache, because the
+//! model could not call it otherwise.
 
 use std::collections::BTreeMap;
 use std::fmt::Write;

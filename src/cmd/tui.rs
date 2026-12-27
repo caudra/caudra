@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
 use std::fs;
-use std::io::{self, IsTerminal, Read};
+use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -11,7 +11,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use color_eyre::Result;
-use color_eyre::eyre::{Context, bail, eyre};
+use color_eyre::eyre::{Context, bail, ensure, eyre};
 use flume::{RecvTimeoutError as PatternRecvError, Sender as ChannelSender};
 
 use caudra_acp::STOP_WITHIN;
@@ -20,28 +20,33 @@ use caudra_agent::command::{self, CustomCommand};
 use caudra_agent::decisions::{Decisions, resolve_active_decisions};
 use caudra_agent::headless;
 use caudra_agent::incognito::Host as IncognitoHost;
+use caudra_agent::origin_capture::SESSION_VARIABLE;
 use caudra_agent::peers::topics::add_patterns;
 use caudra_agent::peers::{MAX_MEMBERSHIPS, PeerHost, TOO_MANY_MEMBERSHIPS, parse_handle};
 use caudra_agent::permissions::pattern_recognition::{PatternCandidate, RecognitionExclusion};
+use caudra_agent::projects::operator;
 use caudra_agent::prompt::profile::{PromptProfileCatalog, SystemPromptProfile};
 use caudra_agent::session::changes::ChangeStores;
 use caudra_agent::session::turn::SlotContext;
+use caudra_agent::spaces::{self, EnterError, Guess};
 use caudra_agent::tools::native::skill;
 use caudra_agent::tools::{DescriptionContext, ToolAudience, ToolFilter, ToolRegistry};
 use caudra_agent::worktree::Backend;
 use caudra_config::providers::{ProvidersConfig, builtin_provider};
-use caudra_config::{Config, SkillPacks, StorageConfig};
+use caudra_config::spaces::SpaceContext;
+use caudra_config::{Config, SkillPacks, StorageConfig, global_env_value};
 use caudra_lua::PluginHost;
 use caudra_providers::Timeouts;
 use caudra_providers::model::Model;
 use caudra_serve::MailLink;
 use caudra_storage::history_search::HistoryScope;
-use caudra_storage::id::SessionId;
+use caudra_storage::id::{SessionId, SpaceId};
 use caudra_storage::sessions::sweep::{SweepPolicy, sweep_if_due};
 use caudra_storage::sessions::{
     SessionDatabase, SessionError, SessionLease, SessionLocation, SessionOpenRetry,
     SessionRelocation, SessionRelocationResult,
 };
+use caudra_storage::spaces::GENERAL;
 use caudra_storage::state::{WorkspaceTabs, read_workspace_tabs};
 use caudra_storage::version::{self, UpdateChannel};
 use caudra_storage::{StateClass, StateDir, hold_instance};
@@ -105,14 +110,12 @@ const RELOCATION_DESTINATION_CHANGED: &str =
     "Destination directory changed; refresh the relocation preview";
 const RELOCATION_ROLLBACK_FAILED: &str =
     "Could not restore the original working directory; the UI was not restarted";
-const PROJECT_ENV_PATH: &str = ".caudra/.env";
 const MESSAGING_UNAVAILABLE: &str = "Agent messaging unavailable";
 const LAUNCH_NEEDS_LOCAL_MESSAGING: &str = "--name, --topic, and --receive-broadcasts need agent messaging, which only local sessions support";
-const RELOCATION_ENV_RESTART: &str =
-    "Run caudra --continue from the destination to load its environment safely";
 const RELOCATION_USAGE_UNCHANGED: &str = "Historical project usage attribution was left unchanged";
 const RELOCATION_USAGE_EMPTY: &str =
     "No historical project usage was recorded for the source directory";
+const OWN_SPACE: &str = "An agent can start a session only in its own space.";
 const UPDATE_FAILED: &str = "Update not installed";
 const UPDATE_NOT_NEWER: &str = "GitHub lists no newer release for this channel";
 const UPDATE_NO_RESTART: &str =
@@ -777,7 +780,6 @@ fn build_stack(
         caudra_providers::model_data::start_refresh(&config.models);
         caudra_providers::provider_accounts::start_provider_account_refresh();
     }
-    super::install_native_permission_rules(&plugin_host.plugin_rules(), cwd);
     skill::refresh(ToolRegistry::global());
 
     let commands = discover_commands(cli.no_commands, &config.agent.builtin_skills.packs());
@@ -815,11 +817,166 @@ fn build_stack(
     ))
 }
 
+/// The session whose shell started this process.
+fn calling_session() -> Option<SessionId> {
+    global_env_value(SESSION_VARIABLE).ok()??.parse().ok()
+}
+
+/// The space a new session is to work in: the one `--space` named, if any. One
+/// that an agent starts works where the agent does.
+fn asked_space(
+    named: Option<&str>,
+    caller: Option<SessionId>,
+    storage: &StateDir,
+) -> Result<Option<SpaceId>> {
+    if named.is_none() && caller.is_none() {
+        return Ok(None);
+    }
+    let database = SessionDatabase::open_state(&storage.for_class(StateClass::Persistent))?;
+    let spaces = database.spaces();
+    let tree = spaces.tree()?;
+    let Some(caller) = caller else {
+        return Ok(named.map(|space| tree.find(space)).transpose()?);
+    };
+    let home = spaces.settled_space(caller)?;
+    let asked = named.map_or(home, |space| tree.find(space).ok());
+    ensure!(home.is_some() && asked == home, OWN_SPACE);
+    Ok(home)
+}
+
+/// Enters the space an agent started in `cwd` works in, or `session` if it is
+/// stored under one.
+pub(super) fn working_space(
+    cli: &Cli,
+    storage: &StateDir,
+    session: Option<SessionId>,
+    cwd: &Path,
+) -> Result<SpaceContext> {
+    let named = cli.space.as_deref();
+    settled_space(named, calling_session(), storage, session, cwd, |_| {
+        Ok(None)
+    })
+}
+
+/// [`working_space`], where `ask` settles whether a folder belongs to the
+/// project Caudra matched it with. Without an answer the session does not start.
+/// An answer that comes after the folder was settled elsewhere changes nothing,
+/// and the folder is looked at again.
+fn settled_space(
+    named: Option<&str>,
+    caller: Option<SessionId>,
+    storage: &StateDir,
+    session: Option<SessionId>,
+    cwd: &Path,
+    mut ask: impl FnMut(&Guess) -> io::Result<Option<bool>>,
+) -> Result<SpaceContext> {
+    let asked = asked_space(named, caller, storage)?;
+    loop {
+        match spaces::enter(storage, session, asked, cwd) {
+            Err(
+                EnterError::Elsewhere { .. }
+                | EnterError::NotShared { .. }
+                | EnterError::Unconfirmed(_),
+            ) if caller.is_some() => bail!(OWN_SPACE),
+            Err(EnterError::Unconfirmed(guess)) => {
+                let Some(belongs) = ask(&guess)? else {
+                    bail!(guess.commands());
+                };
+                operator::answer_folder(storage, &guess.local_id, guess.project, belongs)?;
+            }
+            entered => return Ok(entered?),
+        }
+    }
+}
+
+/// Asks the user at the terminal, if there is one, for [`settled_space`].
+fn ask_at_terminal(guess: &Guess) -> io::Result<Option<bool>> {
+    if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
+        return Ok(None);
+    }
+    belongs(guess, &mut io::stdin().lock(), &mut io::stderr())
+}
+
+/// Asks whether a folder belongs to the project of `guess`, until the answer is
+/// yes or no or the input ends. The answer is remembered, so an empty line does
+/// not count as a no.
+fn belongs(
+    guess: &Guess,
+    input: &mut impl BufRead,
+    out: &mut impl Write,
+) -> io::Result<Option<bool>> {
+    loop {
+        write!(
+            out,
+            "Does {:?} belong to the project {:?} in {:?}?\nCaudra will remember your choice for this folder. [y/n] ",
+            guess.folder, guess.name, guess.home
+        )?;
+        out.flush()?;
+        let mut answer = String::new();
+        if input.read_line(&mut answer)? == 0 {
+            return Ok(None);
+        }
+        match answer.trim().to_ascii_lowercase().as_str() {
+            "y" | "yes" => return Ok(Some(true)),
+            "n" | "no" => return Ok(Some(false)),
+            _ => {}
+        }
+    }
+}
+
+/// The space a one-shot run or an SDK session works in. It runs on another
+/// model or prompt profile than the stack's where the space blocks that one.
+fn enter_space(
+    cli: &Cli,
+    stack: &mut Stack,
+    storage: &StateDir,
+    session: Option<SessionId>,
+    cwd: &Path,
+) -> Result<SpaceContext> {
+    let space = working_space(cli, storage, session, cwd)?;
+    let Config { provider, ui, .. } = &mut stack.config;
+    provider.model_policy = provider.model_policy.within(&space);
+    if !provider.model_policy.allows(&stack.model.spec()) {
+        let explicit = cli.model.as_deref();
+        stack.model = setup::resolve_model(explicit, provider, storage, ui.default_mode)?;
+    }
+    if cli.system_prompt_profile.is_none() {
+        let configured = stack.default_prompt_profile.as_deref();
+        let configured = configured.map(SystemPromptProfile::name);
+        let shown = space.shown();
+        let name = stack
+            .prompt_profiles
+            .starting(None, configured, shown.limits());
+        stack.default_prompt_profile = stack
+            .prompt_profiles
+            .resolve(Some(name))
+            .context("resolve system prompt profile")?;
+    }
+    Ok(space)
+}
+
+/// Has `--continue` name the session it resumes, the newest one stored under
+/// `space`, or under any space without one.
+fn continue_latest(
+    cli: &mut Cli,
+    cwd: &Path,
+    space: Option<SpaceId>,
+    storage: &StateDir,
+) -> Result<()> {
+    if cli.continue_session && cli.session.is_none() {
+        let latest =
+            SessionDatabase::open_state(storage)?.latest_id(&cwd.to_string_lossy(), space)?;
+        cli.session = latest.map(|session| session.to_string());
+    }
+    Ok(())
+}
+
 fn resolve_session(
     continue_session: bool,
     session_id: Option<&str>,
     model: &str,
     cwd: &str,
+    space: Option<SpaceId>,
     storage: &StateDir,
 ) -> Result<SessionTab> {
     if let Some(raw) = session_id {
@@ -838,13 +995,9 @@ fn resolve_session(
         });
     }
     if continue_session {
-        if let Some(summary) = SessionDatabase::open_state(storage)?
-            .list(cwd)?
-            .into_iter()
-            .next()
-        {
-            let lease = Arc::new(SessionLease::acquire(storage, summary.id)?);
-            let (session, cursor) = setup::load_session_with_cursor(summary.id, storage)?;
+        if let Some(id) = SessionDatabase::open_state(storage)?.latest_id(cwd, space)? {
+            let lease = Arc::new(SessionLease::acquire(storage, id)?);
+            let (session, cursor) = setup::load_session_with_cursor(id, storage)?;
             setup::report_session_start(caudra_otel::emit::START_CONTINUE, Some(session.id));
             return Ok(SessionTab {
                 session,
@@ -874,9 +1027,16 @@ struct ResolvedSessions {
     warnings: Vec<String>,
 }
 
-/// A new session for a UI generation left without a tab.
-fn fresh_tab(model_spec: &str, cwd: &Path, storage: &StateDir) -> Result<SessionTab> {
-    let session = AppSession::new(model_spec, &cwd.to_string_lossy());
+/// A new session for a UI generation left without a tab, in the `space` the
+/// last one worked in.
+fn fresh_tab(
+    model_spec: &str,
+    cwd: &Path,
+    space: Option<SpaceId>,
+    storage: &StateDir,
+) -> Result<SessionTab> {
+    let mut session = AppSession::new(model_spec, &cwd.to_string_lossy());
+    session.set_space(space);
     let lease = Arc::new(SessionLease::acquire(storage, session.id)?);
     setup::report_session_start(caudra_otel::emit::START_FRESH, Some(session.id));
     Ok(SessionTab {
@@ -886,6 +1046,29 @@ fn fresh_tab(model_spec: &str, cwd: &Path, storage: &StateDir) -> Result<Session
         cursor: None,
         stopping: None,
     })
+}
+
+fn focused_space(tabs: &[SessionTab], focused: usize) -> Option<SpaceId> {
+    tabs.get(focused)?.session.space()
+}
+
+/// The space a restart has to name to go on where the focused tab worked. A
+/// saved session is reopened in its own, and General alone needs no name. A
+/// database that does not answer stops no restart: a tab with a message counts
+/// as saved then.
+fn space_to_name(tabs: &[SessionTab], focused: usize, storage: &StateDir) -> Option<SpaceId> {
+    let space = focused_space(tabs, focused)?;
+    let named = needs_its_space(tabs, storage).unwrap_or_else(|error| {
+        tracing::warn!(%error, "could not read whether a restart has to name its space");
+        space != GENERAL && tabs.iter().all(|tab| tab.session.messages().is_empty())
+    });
+    named.then_some(space)
+}
+
+fn needs_its_space(tabs: &[SessionTab], storage: &StateDir) -> Result<bool> {
+    let database = SessionDatabase::open_state(&storage.for_class(StateClass::Persistent))?;
+    let saved = database.saved_among(tabs.iter().map(|tab| tab.session.id))?;
+    Ok(saved.is_empty() && database.spaces().tree()?.is_divided())
 }
 
 fn local_runtime_cwd(
@@ -925,13 +1108,6 @@ fn resumed_session_cwd(cli: &Cli, storage: &StateDir) -> Result<(Option<PathBuf>
     Ok((cwd.map(PathBuf::from).filter(|path| path.is_dir()), moved))
 }
 
-fn project_env_present(cwd: &Path) -> bool {
-    match fs::symlink_metadata(cwd.join(PROJECT_ENV_PATH)) {
-        Ok(_) => true,
-        Err(error) => error.kind() != io::ErrorKind::NotFound,
-    }
-}
-
 /// The messaging host of a `--print` run or an SDK session, linked to the hub
 /// that holds this machine's mail when one does.
 fn linked_messaging(
@@ -949,7 +1125,8 @@ fn linked_messaging(
 /// startup instead of leaving scripts to address an unnamed session.
 fn reserve_launch_name(host: &PeerHost, session: &mut AppSession, name: &str) -> Result<()> {
     let handle = parse_handle(name).map_err(|error| eyre!(error))?;
-    smol::block_on(host.reserve_handle(session.id, &handle)).map_err(|error| eyre!(error))?;
+    smol::block_on(host.reserve_handle(session.id, &handle, session.space().unwrap_or(GENERAL)))
+        .map_err(|error| eyre!(error))?;
     session.meta.peer_controls.get_or_insert_default().handle = Some(handle);
     if setup::session_history_head(session).is_none() {
         session.set_title_if_auto(name.to_owned());
@@ -982,7 +1159,8 @@ fn join_launch_groups(host: &PeerHost, session: &mut AppSession, groups: &[Strin
     if groups.is_empty() {
         return Ok(());
     }
-    smol::block_on(host.check_groups(groups)).map_err(|error| eyre!(error))?;
+    smol::block_on(host.check_groups(groups, session.space().unwrap_or(GENERAL)))
+        .map_err(|error| eyre!(error))?;
     let current = session
         .meta
         .peer_controls
@@ -1015,22 +1193,6 @@ fn relocation_moves_live_tabs(tabs: &[SessionTab], request: &SessionRelocation) 
             .iter()
             .any(|expected| expected.id == tab.session.id && expected.cwd != request.destination)
     })
-}
-
-fn relocation_requires_env_restart(
-    tabs: &[SessionTab],
-    request: &SessionRelocation,
-    startup_cwd: &Path,
-    startup_project_env: bool,
-) -> bool {
-    relocation_moves_live_tabs(tabs, request)
-        && (startup_project_env
-            || project_env_present(startup_cwd)
-            || project_env_present(Path::new(&request.destination))
-            || request
-                .sessions
-                .iter()
-                .any(|source| project_env_present(Path::new(&source.cwd))))
 }
 
 fn rebase_relocation_versions(
@@ -1341,11 +1503,40 @@ fn restore_workspace_tabs(
     }
 }
 
+/// The tabs of `stored`, those of `cwd`, whose sessions belong to `space`. The
+/// newest of them has the focus where the one that had it does not.
+fn tabs_in(
+    space: SpaceId,
+    stored: WorkspaceTabs,
+    cwd: &str,
+    storage: &StateDir,
+) -> Result<WorkspaceTabs> {
+    let database = SessionDatabase::open_state(storage)?;
+    let mut open = Vec::new();
+    for id in stored.open {
+        if database.spaces().session_space(id)?.unwrap_or(GENERAL) == space {
+            open.push(id);
+        }
+    }
+    let focused = match stored.focused.filter(|id| open.contains(id)) {
+        None => database
+            .list(cwd)?
+            .into_iter()
+            .map(|session| session.id)
+            .find(|id| open.contains(id)),
+        kept => kept,
+    };
+    Ok(WorkspaceTabs { open, focused })
+}
+
+/// The sessions a start opens. Those `--continue` finds belong to `space`, if
+/// one was asked for.
 fn resolve_sessions(
     continue_session: bool,
     session_id: Option<&str>,
     model: &str,
     cwd: &Path,
+    space: Option<SpaceId>,
     storage: &StateDir,
 ) -> Result<ResolvedSessions> {
     let cwd_str = cwd.to_string_lossy();
@@ -1354,6 +1545,10 @@ fn resolve_sessions(
         if !storage.is_ephemeral() {
             match read_workspace_tabs(storage, cwd) {
                 Ok(Some(stored)) => {
+                    let stored = match space {
+                        Some(space) => tabs_in(space, stored, &cwd_str, storage)?,
+                        None => stored,
+                    };
                     let restored = restore_workspace_tabs(stored, cwd, storage);
                     warnings.extend(restored.warnings);
                     if !restored.tabs.is_empty() {
@@ -1370,7 +1565,7 @@ fn resolve_sessions(
                 ),
             }
         }
-        let tab = resolve_session(true, None, model, &cwd_str, storage)?;
+        let tab = resolve_session(true, None, model, &cwd_str, space, storage)?;
         return Ok(ResolvedSessions {
             tabs: vec![tab],
             focused: 0,
@@ -1379,7 +1574,7 @@ fn resolve_sessions(
     }
     Ok(ResolvedSessions {
         tabs: vec![resolve_session(
-            false, session_id, model, &cwd_str, storage,
+            false, session_id, model, &cwd_str, space, storage,
         )?],
         focused: 0,
         warnings: Vec::new(),
@@ -1422,12 +1617,28 @@ fn run_incognito(cli: Cli) -> Result<Finish> {
     let config = resolve_config(settings, &ConfigFlags::of(&cli), &[], &cwd)?;
     super::configure_native_tools(&config);
     skill::refresh(ToolRegistry::global());
+    let named = cli.space.as_deref();
+    let space = settled_space(
+        named,
+        calling_session(),
+        &storage,
+        None,
+        &cwd,
+        ask_at_terminal,
+    )?;
+    let host = incognito_host(config, storage, &space);
+    caudra_ui::run_incognito(host, cwd.to_string_lossy().into_owned(), cli.model)?;
+    Ok(Finish::Exit(ExitCode::SUCCESS))
+}
+
+fn incognito_host(config: Config, storage: StateDir, space: &SpaceContext) -> IncognitoHost {
     let mut host = IncognitoHost::new(
         storage,
         Arc::clone(ToolRegistry::global_arc()),
         config.agent,
         Arc::new(config.provider.model_policy),
     );
+    host.space = Some(space.held().space());
     host.default_model = config.provider.default_model;
     host.thinking = config
         .always_thinking
@@ -1436,8 +1647,7 @@ fn run_incognito(cli: Cli) -> Result<Finish> {
         connect: config.provider.connect_timeout,
         stream: config.provider.stream_timeout,
     };
-    caudra_ui::run_incognito(host, cwd.to_string_lossy().into_owned(), cli.model)?;
-    Ok(Finish::Exit(ExitCode::SUCCESS))
+    host
 }
 
 pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
@@ -1484,7 +1694,6 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
         })?;
         cwd = session_cwd;
     }
-    let startup_project_env = project_env_present(&cwd);
 
     let workcell_runtime = Arc::new(super::workcell_runtime::WorkcellRuntime::initialize(
         &cwd,
@@ -1520,11 +1729,13 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
     super::adopt_checkout_state(&storage, &cwd);
     moved_back.extend(super::reconcile_worktrees(&storage, &cwd));
 
-    let seed_permission_mode = permission_mode_override
-        .clone()
-        .unwrap_or_else(|| super::permission_mode_seed(&stack.config));
+    let configured_mode = super::permission_mode_seed(&stack.config);
 
+    let asked = asked_space(cli.space.as_deref(), calling_session(), &storage)?;
     if cli.is_sdk_mode() {
+        continue_latest(&mut cli, &cwd, asked, &storage)?;
+        let resumed = cli.session.as_deref().and_then(|id| id.parse().ok());
+        let space = enter_space(&cli, &mut stack, &storage, resumed, &cwd)?;
         let fast = stack.config.always_fast && stack.model.supports_fast();
         let thinking =
             structured::agent_thinking(&cli, stack.config.always_thinking.as_ref(), &stack.model)?;
@@ -1536,11 +1747,12 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
         let (peer_host, _mail_link) = linked_messaging(&stack.config, &storage);
         let ran = crate::sdk_mode::run(crate::sdk_mode::SdkParams {
             cli,
+            space: space.held().space(),
             model: stack.model,
             config: stack.config.agent,
             permissions_config: stack.config.permissions,
             decisions_config: stack.config.decisions,
-            seed_permission_mode: Some(seed_permission_mode),
+            seed_permission_mode: Some(configured_mode),
             snapshots: stack.config.storage.snapshots,
             change_stores: workcell_runtime.change_stores(&storage, &ChangeStores::default()),
             timeouts,
@@ -1569,12 +1781,19 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
         for notice in &config_notices {
             eprintln!("note: {notice}");
         }
+        let session = SessionId::generate();
+        let space = enter_space(&cli, &mut stack, &storage, Some(session), &cwd)?;
+        let starting_mode = permission_mode_override
+            .or_else(|| space.default_mode())
+            .unwrap_or(configured_mode);
         let fast = stack.config.always_fast && stack.model.supports_fast();
         let thinking =
             structured::agent_thinking(&cli, stack.config.always_thinking.as_ref(), &stack.model)?;
         let timeouts = stack.timeouts();
         let (peer_host, _mail_link) = linked_messaging(&stack.config, &storage);
         let ran = crate::print::run(
+            session,
+            space,
             &stack.model,
             initial_prompt,
             cli.images,
@@ -1583,7 +1802,7 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
             stack.config.agent,
             stack.config.permissions,
             stack.config.decisions,
-            Some(seed_permission_mode),
+            Some(starting_mode),
             stack.config.storage.snapshots,
             workcell_runtime.change_stores(&storage, &ChangeStores::default()),
             timeouts,
@@ -1609,6 +1828,7 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
         cli.session.as_deref(),
         &stack.model.spec(),
         &cwd,
+        asked,
         &storage,
     )?;
     let resolve_sessions_ms = lap();
@@ -1629,6 +1849,16 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
     if let Some(mode) = &permission_mode_override {
         tabs[focused].session.meta.permission_mode = Some(mode.clone());
     }
+    let session = &mut tabs[focused].session;
+    let space = settled_space(
+        cli.space.as_deref(),
+        calling_session(),
+        &storage,
+        Some(session.id),
+        Path::new(&session.cwd),
+        ask_at_terminal,
+    )?;
+    session.set_space(Some(space.held().space()));
     let mut warnings = resolved.warnings;
     warnings.extend(stack_warnings);
     warnings.extend(config_notices);
@@ -1724,11 +1954,9 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
                 stack.plugin_host.plugin_rules(),
             ),
         );
-        permissions.set_seed_mode(
-            permission_mode_override
-                .clone()
-                .unwrap_or_else(|| super::permission_mode_seed(&stack.config)),
-        );
+        permissions.set_seed_mode(configured_mode.clone());
+        permissions.set_session_mode(permission_mode_override.clone());
+        permissions.enter(&SpaceContext::enter(&storage, None, GENERAL)?);
         permissions.set_decisions(Some(
             resolve_active_decisions(&stack.config.decisions, &storage, ProvidersConfig::load)
                 .and_then(|config| Decisions::new(config, &storage))
@@ -1749,6 +1977,7 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
                     filter: &tool_filter,
                     audience: ToolAudience::MAIN,
                     permissions: None,
+                    space: None,
                 };
                 let tool_filter = registry.profile_filter(
                     &description,
@@ -1920,6 +2149,7 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
                 match install_update(channel, &mut warnings) {
                     Updated::Current => (stopped, stopped_focus, None, None),
                     finished => {
+                        let space = space_to_name(&stopped, stopped_focus, &storage);
                         drop(stopped);
                         drop(sweeper);
                         drop(stack);
@@ -1929,7 +2159,8 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
                         }
                         return Ok(match finished {
                             Updated::Installed(binary) if !storage.is_ephemeral() => {
-                                match restart::restart_command(&binary, env::args_os(), &attach) {
+                                let argv = env::args_os();
+                                match restart::restart_command(&binary, argv, &attach, space) {
                                     Ok(command) => Finish::Restart(Restart::resuming(command)),
                                     Err(error) => {
                                         eprintln!("{UPDATE_NO_RESTART}: {error}");
@@ -1953,7 +2184,8 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
                     .ok_or_else(|| RELAUNCH_UNKNOWN.to_owned())
                     .and_then(|binary| {
                         restart::binary_runs(binary)?;
-                        Restart::relaunching(binary, env::args_os(), &attach)
+                        let space = space_to_name(&stopped, stopped_focus, &storage);
+                        Restart::relaunching(binary, env::args_os(), &attach, space)
                             .map_err(|error| error.to_string())
                     });
                 match relaunch {
@@ -1983,6 +2215,7 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
                 focused: stopped_focus,
                 request,
             } => {
+                let space = focused_space(&stopped, stopped_focus);
                 let Executed { handled, notes } =
                     worktree::execute(request, stopped, stopped_focus, &storage, &worktrees);
                 warnings.extend(notes);
@@ -1994,7 +2227,8 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
                         tabs = kept;
                         focused = kept_focus;
                         if tabs.is_empty() {
-                            tabs.push(fresh_tab(&stack.model.spec(), &runtime_cwd, &storage)?);
+                            let model = stack.model.spec();
+                            tabs.push(fresh_tab(&model, &runtime_cwd, space, &storage)?);
                         }
                         stack.commands = discover_commands(
                             cli.no_commands,
@@ -2025,14 +2259,7 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
             }
         };
         let started = Instant::now();
-        let restart_for_env = relocation.as_ref().is_some_and(|relocation| {
-            relocation_requires_env_restart(
-                &reloaded,
-                &relocation.request,
-                &cwd,
-                startup_project_env,
-            )
-        });
+        let space = focused_space(&reloaded, f);
         let relocation = match relocation {
             Some(relocation) if !relocation_moves_live_tabs(&reloaded, &relocation.request) => {
                 let original_cwd = env::current_dir().unwrap_or_else(|_| runtime_cwd.clone());
@@ -2089,7 +2316,6 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
             )?;
             tabs = resolved.tabs;
             focused = resolved.focused;
-            let worktree_change = follow_up.is_some();
             warnings.extend(match follow_up {
                 Some(follow_up) => {
                     follow_up.finish(resolved.warnings, committed.is_some(), &worktrees, &storage)
@@ -2097,20 +2323,6 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
                 None => resolved.warnings,
             });
             committed_relocation = committed;
-            if restart_for_env && let Some(committed) = &committed_relocation {
-                drop(sweeper);
-                teardown.join();
-                if let Some(reporter) = host_reporter.take() {
-                    reporter.release();
-                }
-                if worktree_change {
-                    for warning in &warnings {
-                        eprintln!("{warning}");
-                    }
-                }
-                eprintln!("{committed}. {RELOCATION_ENV_RESTART}.");
-                return Ok(ExitCode::SUCCESS.into());
-            }
         } else {
             teardown.defer(move || drop(stack));
             tabs = reloaded;
@@ -2132,7 +2344,8 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
             None => "rebuild runtime".into(),
         })?;
         if tabs.is_empty() {
-            tabs.push(fresh_tab(&new_stack.model.spec(), &reload_cwd, &storage)?);
+            let model = new_stack.model.spec();
+            tabs.push(fresh_tab(&model, &reload_cwd, space, &storage)?);
         }
         sweeper = RetentionSweeper::spawn(storage.clone(), new_stack.config.storage);
         stack = new_stack;
@@ -2178,17 +2391,25 @@ fn exit_report(summary: &ExitSummary, rich: bool) -> String {
 mod tests {
     use super::*;
     use crate::cmd::load_config;
+    use caudra_agent::History;
+    use caudra_agent::engine::run_in_process;
     use caudra_agent::permissions::pattern_recognition::{
         CandidateEvidence, InvocationOutcome, ObservationProvenance, SupportCount,
     };
+    use caudra_agent::projects;
     use caudra_config::RawConfig;
-    use caudra_providers::{HistoryItem, HistoryItemKind};
-    use caudra_storage::id::{ItemId, MessageId};
+    use caudra_providers::{HistoryItem, HistoryItemKind, Message};
+    use caudra_storage::id::{AgentId, ItemId, MessageId};
+    use caudra_storage::mail_journal::{MailJournal, WokenAgent};
     use caudra_storage::permission_patterns::{
         ArgumentRole, PATTERN_SCHEMA_VERSION, PatternContext, PatternDefinition, PatternToken,
         SlotCombinations,
     };
-    use caudra_storage::sessions::{LedgerEntry, StoredTokenUsage};
+    use caudra_storage::project_identity::ProjectId;
+    use caudra_storage::project_registry::{DecidedBy, LOCAL_NODE, ProjectKind};
+    use caudra_storage::sessions::{LedgerEntry, SESSIONS_DB_FILE, StoredTokenUsage};
+    use caudra_storage::spaces::ItemKind;
+    use caudra_storage::spaces::limits::Limits;
     use caudra_storage::state::write_workspace_tabs;
     use caudra_storage::usage_ledger::{BUCKET_SECONDS, LedgerPurpose};
     use caudra_ui::SessionAddress;
@@ -2201,11 +2422,20 @@ mod tests {
     use std::os::unix::fs::symlink;
     use std::slice;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tempfile::TempDir;
     use test_case::test_case;
 
     const TEST_MODEL: &str = "test/model";
     const TEST_CWD: &str = "/tmp";
+    const PROMPT: &str = "Fix the parser";
     const PATTERN_TEST_WAIT: Duration = Duration::from_secs(10);
+    const NAMED: &str = "named";
+    const OUTER_SPACE: &str = "Caudra";
+    const OTHER_SPACE: &str = "Client";
+    const PROJECT: &str = "website";
+    const ASKED_AN_AGENT: &str = "an agent was asked where the folder belongs";
+    const ASKED_AGAIN: &str = "the folder was asked about a second time";
+    const UNBIND: &str = "caudra project unbind";
     const PATTERN_TEST_SOURCE: &str = "history-test";
     const PATTERN_TEST_ANALYSIS: &str = "test-analysis/v1";
     const PATTERN_TEST_COMMAND: &str = "fixture-command";
@@ -2768,6 +2998,313 @@ mod tests {
         );
     }
 
+    /// Two spaces, a folder `decided_by` bound to a project of the second one,
+    /// and a session that works in the first.
+    struct Divided {
+        _temp: TempDir,
+        storage: StateDir,
+        folder: PathBuf,
+        outer: SpaceId,
+        other: SpaceId,
+        caller: SessionId,
+    }
+
+    impl Divided {
+        fn new(decided_by: DecidedBy) -> Self {
+            run_in_process();
+            let temp = tempfile::tempdir().unwrap();
+            let storage = StateDir::from_path(temp.path().join("storage"));
+            let folder = temp.path().join("folder");
+            fs::create_dir(storage.path()).unwrap();
+            fs::create_dir(&folder).unwrap();
+            let database = SessionDatabase::open_state(&storage).unwrap();
+            let [outer, other] =
+                [OUTER_SPACE, OTHER_SPACE].map(|name| database.spaces().made(name));
+            let mut session = AppSession::new(TEST_MODEL, TEST_CWD);
+            session.set_space(Some(outer));
+            session.save(&storage).unwrap();
+            let divided = Self {
+                _temp: temp,
+                storage,
+                folder,
+                outer,
+                other,
+                caller: session.id,
+            };
+            divided.bind_to_project_of(other, decided_by);
+            divided
+        }
+
+        /// Binds the folder to a new project that belongs to `space`.
+        fn bind_to_project_of(&self, space: SpaceId, decided_by: DecidedBy) {
+            let database = SessionDatabase::open_state(&self.storage).unwrap();
+            let project = database
+                .project_registry()
+                .create(PROJECT, ProjectKind::Folder, LOCAL_NODE, false)
+                .unwrap()
+                .id;
+            database
+                .spaces()
+                .set_home(ItemKind::Project, &project.to_string(), space, TEST_MODEL)
+                .unwrap();
+            projects::bind(&self.storage, &self.folder, project, decided_by).unwrap();
+        }
+
+        /// Saves a session of `space` in the folder, as of `saved_at`.
+        fn save_session(&self, space: SpaceId, saved_at: u64) -> SessionId {
+            let mut session = AppSession::new(TEST_MODEL, &self.folder.to_string_lossy());
+            session.set_space(Some(space));
+            session.updated_at = saved_at;
+            let mut database = SessionDatabase::open_state(&self.storage).unwrap();
+            database.save(&session, None).unwrap();
+            session.id
+        }
+
+        /// The space a session the user starts in the folder works in.
+        fn started(&self, ask: impl FnMut(&Guess) -> io::Result<Option<bool>>) -> Result<SpaceId> {
+            settled_space(None, None, &self.storage, None, &self.folder, ask)
+                .map(|space| space.held().space())
+        }
+
+        /// The space a session that `caller` starts in the folder works in.
+        fn started_by(&self, caller: SessionId, named: Option<&str>) -> Result<SpaceId> {
+            let ask = |_: &Guess| panic!("{ASKED_AN_AGENT}");
+            settled_space(named, Some(caller), &self.storage, None, &self.folder, ask)
+                .map(|space| space.held().space())
+        }
+    }
+
+    #[test_case(None, false => None ; "neither")]
+    #[test_case(Some(OUTER_SPACE), false => Some(true) ; "named")]
+    #[test_case(None, true => Some(true) ; "called_from_a_session")]
+    #[test_case(Some(OUTER_SPACE), true => Some(true) ; "named_as_the_caller_works_in")]
+    fn a_run_works_in_the_space_it_was_asked_to(named: Option<&str>, called: bool) -> Option<bool> {
+        let spaces = Divided::new(DecidedBy::Operator);
+        asked_space(named, called.then_some(spaces.caller), &spaces.storage)
+            .unwrap()
+            .map(|asked| asked == spaces.outer)
+    }
+
+    #[test_case(DecidedBy::Operator, |spaces| spaces.started_by(spaces.caller, Some(OTHER_SPACE)); "a_foreign_name")]
+    #[test_case(DecidedBy::Operator, |spaces| spaces.started_by(spaces.caller, Some(NAMED)); "an_unknown_name")]
+    #[test_case(DecidedBy::Operator, |spaces| spaces.started_by(spaces.caller, None); "a_foreign_folder")]
+    #[test_case(DecidedBy::Auto, |spaces| spaces.started_by(spaces.caller, None); "a_guessed_folder")]
+    #[test_case(DecidedBy::Operator, |spaces| spaces.started_by(SessionId::generate(), None); "a_caller_nobody_stored")]
+    fn an_agent_learns_nothing_about_other_spaces(
+        decided_by: DecidedBy,
+        start: fn(&Divided) -> Result<SpaceId>,
+    ) {
+        let refused = start(&Divided::new(decided_by)).unwrap_err();
+        assert_eq!(refused.to_string(), OWN_SPACE);
+    }
+
+    #[test_case(true; "yes")]
+    #[test_case(false; "no")]
+    fn a_guessed_project_is_asked_about_once(belongs: bool) {
+        let spaces = Divided::new(DecidedBy::Auto);
+        let expected = if belongs { spaces.other } else { GENERAL };
+        let unanswered = spaces.started(|_| Ok(None)).unwrap_err();
+        assert!(unanswered.to_string().contains(UNBIND), "{unanswered}");
+
+        let first = spaces.started(|_| Ok(Some(belongs))).unwrap();
+        let second = spaces.started(|_| panic!("{ASKED_AGAIN}")).unwrap();
+
+        assert_eq!([first, second], [expected; 2]);
+    }
+
+    #[test_case(DecidedBy::Operator, true, 1; "a_yes_once_the_user_settled_it")]
+    #[test_case(DecidedBy::Operator, false, 1; "a_no_once_the_user_settled_it")]
+    #[test_case(DecidedBy::Auto, true, 2; "a_yes_once_another_project_matched")]
+    fn an_answer_that_comes_too_late_changes_nothing(
+        decided_by: DecidedBy,
+        belongs: bool,
+        questions: usize,
+    ) {
+        let spaces = Divided::new(DecidedBy::Auto);
+        let mut asked = 0;
+
+        let started = spaces.started(|_| {
+            asked += 1;
+            if asked == 1 {
+                spaces.bind_to_project_of(spaces.outer, decided_by);
+            }
+            Ok(Some(belongs))
+        });
+
+        assert_eq!(started.unwrap(), spaces.outer);
+        assert_eq!(asked, questions);
+    }
+
+    #[test]
+    fn a_session_opened_by_hand_is_held_to_the_limits_of_its_agent() {
+        const EFFORT: &str = "low";
+        let spaces = Divided::new(DecidedBy::Operator);
+        let session = spaces.save_session(spaces.outer, 1);
+        let woken = WokenAgent {
+            id: &AgentId::generate(),
+            generation: 1,
+            name: PROJECT,
+            space: spaces.outer,
+            limits: &Limits {
+                effort: Some(EFFORT.to_owned()),
+                ..Limits::default()
+            },
+        };
+        MailJournal::open(&spaces.storage)
+            .and_then(|mut journal| journal.bind_session(&woken, &session, 0))
+            .unwrap();
+
+        let ask = |_: &Guess| Ok(None);
+        let opened = settled_space(
+            None,
+            None,
+            &spaces.storage,
+            Some(session),
+            &spaces.folder,
+            ask,
+        )
+        .unwrap();
+
+        assert_eq!(opened.held().limits().max_effort(), Some(EFFORT));
+    }
+
+    #[test]
+    fn an_incognito_chat_works_in_the_space_it_was_started_for() {
+        let spaces = Divided::new(DecidedBy::Operator);
+        let space = SpaceContext::enter(&spaces.storage, None, spaces.outer).unwrap();
+
+        let host = incognito_host(test_config(), spaces.storage.clone(), &space);
+
+        assert_eq!(host.space, Some(spaces.outer));
+    }
+
+    #[test_case(|_| None, true; "in_any_space")]
+    #[test_case(|spaces| Some(spaces.outer), false; "in_the_space_asked_for")]
+    fn continue_resumes_the_newest_session(asked: fn(&Divided) -> Option<SpaceId>, newest: bool) {
+        let spaces = Divided::new(DecidedBy::Operator);
+        let [ours, theirs] = [(spaces.outer, 1), (spaces.other, 2)]
+            .map(|(space, at)| spaces.save_session(space, at));
+        let (folder, storage) = (&spaces.folder, &spaces.storage);
+        let expected = if newest { theirs } else { ours };
+        let mut cli = Cli::parse_from(["caudra", "--continue"]);
+
+        continue_latest(&mut cli, folder, asked(&spaces), storage).unwrap();
+        let resolved =
+            resolve_sessions(true, None, TEST_MODEL, folder, asked(&spaces), storage).unwrap();
+
+        assert_eq!(cli.session, Some(expected.to_string()));
+        assert_eq!(resolved.tabs[0].session.id, expected);
+    }
+
+    #[test]
+    fn continue_opens_no_tab_of_another_space() {
+        let spaces = Divided::new(DecidedBy::Operator);
+        let [older, newer, theirs] = [(spaces.outer, 1), (spaces.outer, 2), (spaces.other, 3)]
+            .map(|(space, at)| spaces.save_session(space, at));
+        let _without_a_tab = spaces.save_session(spaces.outer, 4);
+        let (folder, storage) = (&spaces.folder, &spaces.storage);
+        let tabs = WorkspaceTabs {
+            open: vec![theirs, older, newer],
+            focused: Some(theirs),
+        };
+        write_workspace_tabs(storage, folder, &tabs).unwrap();
+
+        let asked = Some(spaces.outer);
+        let resolved = resolve_sessions(true, None, TEST_MODEL, folder, asked, storage).unwrap();
+
+        let open: Vec<_> = resolved.tabs.iter().map(|tab| tab.session.id).collect();
+        assert_eq!(open, [older, newer]);
+        assert_eq!(open[resolved.focused], newer);
+        assert!(resolved.warnings.is_empty(), "{:?}", resolved.warnings);
+    }
+
+    #[test_case(false, true; "of_a_tab_nobody_saved")]
+    #[test_case(true, false; "of_no_saved_tab")]
+    fn a_restart_names_the_space(saved: bool, named: bool) {
+        let spaces = Divided::new(DecidedBy::Operator);
+        let (folder, storage) = (&spaces.folder, &spaces.storage);
+        let mut tab = fresh_tab(TEST_MODEL, folder, Some(spaces.outer), storage).unwrap();
+        if saved {
+            tab.session.save(storage).unwrap();
+        }
+
+        let space = space_to_name(&[tab], 0, storage);
+
+        assert_eq!(space, named.then_some(spaces.outer));
+    }
+
+    #[test_case(false; "nothing_was_said")]
+    #[test_case(true; "a_tab_holds_a_message")]
+    fn a_restart_without_a_database_names_the_space_of_an_empty_tab(said: bool) {
+        let spaces = Divided::new(DecidedBy::Operator);
+        let mut tabs = [spaces.outer, GENERAL].map(|space| {
+            fresh_tab(TEST_MODEL, &spaces.folder, Some(space), &spaces.storage).unwrap()
+        });
+        if said {
+            let prompt = Message::user(PROMPT.into());
+            tabs[1]
+                .session
+                .replace_messages(History::new(vec![prompt]).into_items());
+        }
+        let broken = StateDir::from_path(spaces.storage.path().with_file_name("broken"));
+        fs::create_dir_all(broken.path().join(SESSIONS_DB_FILE)).unwrap();
+
+        let named = [0, 1].map(|focused| space_to_name(&tabs, focused, &broken));
+
+        assert_eq!(named, [(!said).then_some(spaces.outer), None]);
+    }
+
+    #[test]
+    fn a_restart_names_no_space_while_general_is_the_only_one() {
+        let temp = tempfile::tempdir().unwrap();
+        let storage = StateDir::from_path(temp.path().join("storage"));
+        fs::create_dir(storage.path()).unwrap();
+        let tab = fresh_tab(TEST_MODEL, Path::new(TEST_CWD), Some(GENERAL), &storage).unwrap();
+
+        assert_eq!(space_to_name(&[tab], 0, &storage), None);
+    }
+
+    #[test_case("\nmaybe\ny\n", Some(true), 3; "only_a_word_that_answers_counts")]
+    #[test_case("NO\n", Some(false), 1; "no")]
+    #[test_case("", None, 1; "the_input_ends")]
+    fn only_yes_or_no_settles_a_folder(typed: &str, answer: Option<bool>, questions: usize) {
+        let guess = Guess {
+            folder: TEST_CWD.into(),
+            local_id: String::new(),
+            project: ProjectId::generate(),
+            name: PROJECT.to_owned(),
+            space: SpaceId::generate(),
+            home: OTHER_SPACE.to_owned(),
+            otherwise: (GENERAL, String::new()),
+        };
+        let mut shown = Vec::new();
+
+        let answered = belongs(&guess, &mut typed.as_bytes(), &mut shown).unwrap();
+
+        assert_eq!(answered, answer);
+        let shown = String::from_utf8(shown).unwrap();
+        assert_eq!(shown.matches(PROJECT).count(), questions);
+    }
+
+    #[test_case(&[], |_| None ; "a_new_session")]
+    #[test_case(&["--continue"], |latest| Some(latest.to_string()) ; "the_latest")]
+    #[test_case(&["--continue", "--session", NAMED], |_| Some(NAMED.to_owned()) ; "the_one_named")]
+    fn an_sdk_session_knows_what_it_resumes(
+        flags: &[&str],
+        resumed: fn(SessionId) -> Option<String>,
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        let storage = StateDir::from_path(temp.path().join("storage"));
+        fs::create_dir(storage.path()).unwrap();
+        let mut session = AppSession::new(TEST_MODEL, TEST_CWD);
+        session.save(&storage).unwrap();
+        let mut cli = Cli::parse_from(["caudra"].iter().chain(flags));
+
+        continue_latest(&mut cli, Path::new(TEST_CWD), None, &storage).unwrap();
+
+        assert_eq!(cli.session, resumed(session.id));
+    }
+
     fn relocation_test_tab(storage: &StateDir, cwd: &Path) -> SessionTab {
         let mut session = AppSession::new(TEST_MODEL, &cwd.to_string_lossy());
         session.save(storage).unwrap();
@@ -2814,73 +3351,6 @@ mod tests {
         }
     }
 
-    #[test_case(PROJECT_ENV_PATH, true; "project_env")]
-    #[test_case(".env", false; "root_env_is_not_project_env")]
-    #[test_case(".caudra/config.lua", false; "other_project_file")]
-    fn project_env_detection_is_scoped_to_project_env(relative: &str, expected: bool) {
-        let temp = tempfile::tempdir().unwrap();
-        assert!(!project_env_present(temp.path()));
-        let path = temp.path().join(relative);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, "").unwrap();
-        assert_eq!(project_env_present(temp.path()), expected);
-        fs::remove_file(path).unwrap();
-        assert!(!project_env_present(temp.path()));
-    }
-
-    #[cfg(unix)]
-    #[test_case(false; "existing_target")]
-    #[test_case(true; "dangling_target")]
-    fn project_env_detection_is_conservative_for_symlinks(dangling: bool) {
-        let temp = tempfile::tempdir().unwrap();
-        let target = temp.path().join("target");
-        if !dangling {
-            fs::write(&target, "").unwrap();
-        }
-        let path = temp.path().join(PROJECT_ENV_PATH);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        symlink(target, path).unwrap();
-        assert!(project_env_present(temp.path()));
-    }
-
-    #[test_case(None, true, false; "no_project_env")]
-    #[test_case(Some("source"), true, true; "source_project_env")]
-    #[test_case(Some("destination"), true, true; "destination_project_env")]
-    #[test_case(Some("startup"), true, true; "startup_project_env_appeared")]
-    #[test_case(None, false, false; "missing_source_without_env")]
-    #[test_case(Some("destination"), false, true; "missing_source_destination_env")]
-    #[test_case(Some("startup"), false, true; "missing_source_startup_env")]
-    fn live_relocation_checks_project_environments(
-        env_directory: Option<&str>,
-        source_exists: bool,
-        expected: bool,
-    ) {
-        let temp = tempfile::tempdir().unwrap();
-        let storage = StateDir::from_path(temp.path().join("state"));
-        let source = temp.path().join("source");
-        let destination = temp.path().join("destination");
-        let startup = temp.path().join("startup");
-        for directory in [&destination, &startup] {
-            fs::create_dir(directory).unwrap();
-        }
-        if source_exists {
-            fs::create_dir(&source).unwrap();
-        }
-        let startup_project_env = project_env_present(&startup);
-        if let Some(directory) = env_directory {
-            let path = temp.path().join(directory).join(PROJECT_ENV_PATH);
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            fs::write(path, "").unwrap();
-        }
-        let tabs = vec![relocation_test_tab(&storage, &source)];
-        let handoff = relocation_handoff(&storage, &tabs, &source, &destination, false);
-        assert!(relocation_moves_live_tabs(&tabs, &handoff.request));
-        assert_eq!(
-            relocation_requires_env_restart(&tabs, &handoff.request, &startup, startup_project_env),
-            expected
-        );
-    }
-
     #[test_case(&[], true, true ; "tui_adopts_the_session_directory")]
     #[test_case(&["--print"], true, false ; "print_mode_stays")]
     #[test_case(&["--ephemeral"], true, false ; "ephemeral_run_stays")]
@@ -2906,40 +3376,6 @@ mod tests {
             resumed_session_cwd(&cli, &storage).unwrap(),
             (adopted.then_some(project), Vec::new())
         );
-    }
-
-    #[test_case(false; "startup_env_removed")]
-    #[test_case(true; "startup_directory_removed")]
-    fn live_relocation_remembers_captured_startup_environment(remove_directory: bool) {
-        let temp = tempfile::tempdir().unwrap();
-        let storage = StateDir::from_path(temp.path().join("state"));
-        let source = temp.path().join("missing source");
-        let destination = temp.path().join("destination");
-        fs::create_dir(&destination).unwrap();
-        let startup = temp.path().join("startup");
-        let path = startup.join(PROJECT_ENV_PATH);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, "").unwrap();
-        let startup_project_env = project_env_present(&startup);
-        if remove_directory {
-            fs::remove_dir_all(&startup).unwrap();
-        } else {
-            fs::remove_file(path).unwrap();
-        }
-        let tabs = vec![relocation_test_tab(&storage, &source)];
-        let handoff = relocation_handoff(&storage, &tabs, &source, &destination, false);
-        assert!(!relocation_requires_env_restart(
-            &tabs,
-            &handoff.request,
-            &startup,
-            false,
-        ));
-        assert!(relocation_requires_env_restart(
-            &tabs,
-            &handoff.request,
-            &startup,
-            startup_project_env,
-        ));
     }
 
     #[test_case(false, false; "current_only_new_layout")]
@@ -2983,6 +3419,7 @@ mod tests {
         }
         let mut handoff = relocation_handoff(&storage, &tabs, &source, &destination, bulk);
         handoff.donor = Some((donor, destination.to_string_lossy().into_owned()));
+        assert!(relocation_moves_live_tabs(&tabs, &handoff.request));
         let mut old_lineage = tabs[0].session.clone();
         old_lineage.save(&storage).unwrap();
         let mut installed = Vec::new();
@@ -3042,7 +3479,7 @@ mod tests {
                 .unwrap_err();
         assert_eq!(error.to_string(), INJECTED_CONFIG_FAILURE);
         drop(resolved);
-        let restored = resolve_sessions(true, None, TEST_MODEL, &destination, &storage).unwrap();
+        let restored = continued(&destination, &storage).unwrap();
         assert_eq!(
             restored
                 .tabs
@@ -3159,11 +3596,9 @@ mod tests {
         }
     }
 
-    #[test_case(false, false; "closed_source")]
-    #[test_case(true, false; "empty_source")]
-    #[test_case(false, true; "closed_source_with_project_env")]
-    #[test_case(true, true; "empty_source_with_project_env")]
-    fn relocation_of_other_source_keeps_invoking_tabs_and_cwd(empty: bool, with_env: bool) {
+    #[test_case(false; "closed_source")]
+    #[test_case(true; "empty_source")]
+    fn relocation_of_other_source_keeps_invoking_tabs_and_cwd(empty: bool) {
         let temp = tempfile::tempdir().unwrap();
         let storage = StateDir::from_path(temp.path().join("state"));
         let source = temp.path().join("deleted source");
@@ -3182,20 +3617,7 @@ mod tests {
         };
         write_workspace_tabs(&storage, &destination, &destination_tabs).unwrap();
         let handoff = relocation_handoff(&storage, &tabs, &source, &destination, true);
-        if with_env {
-            for directory in [&source, &destination, &invoking] {
-                let path = directory.join(PROJECT_ENV_PATH);
-                fs::create_dir_all(path.parent().unwrap()).unwrap();
-                fs::write(path, "").unwrap();
-            }
-        }
         assert!(!relocation_moves_live_tabs(&tabs, &handoff.request));
-        assert!(!relocation_requires_env_restart(
-            &tabs,
-            &handoff.request,
-            &invoking,
-            project_env_present(&invoking),
-        ));
         let (resolved, committed) =
             relocate_stopped_sessions(tabs, 1, handoff, &storage, &invoking, |_| {
                 panic!("closed-source migration must not change process cwd")
@@ -3240,16 +3662,7 @@ mod tests {
             relocation_test_tab(&storage, &cwd),
         ];
         let handoff = relocation_handoff(&storage, &tabs, &cwd, &cwd, bulk);
-        let path = cwd.join(PROJECT_ENV_PATH);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, "").unwrap();
         assert!(!relocation_moves_live_tabs(&tabs, &handoff.request));
-        assert!(!relocation_requires_env_restart(
-            &tabs,
-            &handoff.request,
-            &cwd,
-            project_env_present(&cwd),
-        ));
         let layout = WorkspaceTabs {
             open: tabs.iter().map(|tab| tab.session.id).collect(),
             focused: Some(tabs[1].session.id),
@@ -3586,6 +3999,7 @@ mod tests {
             Some(&id.to_string()),
             "test/model",
             "/project",
+            None,
             &storage,
         )
         .unwrap();
@@ -3595,6 +4009,7 @@ mod tests {
             Some(&id.to_string()),
             "test/model",
             "/project",
+            None,
             &storage,
         )
         .err()
@@ -3608,10 +4023,16 @@ mod tests {
                 Some(&id.to_string()),
                 "test/model",
                 "/project",
+                None,
                 &storage,
             )
             .is_ok()
         );
+    }
+
+    /// What `--continue` opens in `folder`.
+    fn continued(folder: &Path, storage: &StateDir) -> Result<ResolvedSessions> {
+        resolve_sessions(true, None, TEST_MODEL, folder, None, storage)
     }
 
     #[test]
@@ -3620,12 +4041,9 @@ mod tests {
         let storage = StateDir::from_path(temp.path().to_path_buf());
         let mut session = AppSession::new(TEST_MODEL, "/project");
         session.save(&storage).unwrap();
-        let first =
-            resolve_sessions(true, None, TEST_MODEL, Path::new("/project"), &storage).unwrap();
+        let first = continued(Path::new("/project"), &storage).unwrap();
 
-        let error = resolve_sessions(true, None, TEST_MODEL, Path::new("/project"), &storage)
-            .err()
-            .unwrap();
+        let error = continued(Path::new("/project"), &storage).err().unwrap();
 
         assert!(error.to_string().contains("already open"), "{error}");
         drop(first);
@@ -3653,7 +4071,7 @@ mod tests {
         )
         .unwrap();
 
-        let resolved = resolve_sessions(true, None, TEST_MODEL, &workspace, &storage).unwrap();
+        let resolved = continued(&workspace, &storage).unwrap();
 
         assert_eq!(
             resolved
@@ -3741,6 +4159,7 @@ mod tests {
                 OsString::from(format!("--attach={launched}")),
             ],
             &attached,
+            None,
         )
         .unwrap();
         let resumed =
@@ -3751,6 +4170,7 @@ mod tests {
             resumed.session.as_deref(),
             TEST_MODEL,
             &workspace,
+            None,
             &storage,
         )
         .unwrap();
@@ -3787,7 +4207,7 @@ mod tests {
         )
         .unwrap();
 
-        let resolved = resolve_sessions(true, None, TEST_MODEL, &workspace, &storage).unwrap();
+        let resolved = continued(&workspace, &storage).unwrap();
 
         assert_eq!(resolved.tabs.len(), 1);
         assert_eq!(resolved.tabs[0].session.id, newest);
@@ -3912,7 +4332,7 @@ mod tests {
         use test_case::test_case;
 
         use super::super::{add_groups, join_launch_groups, reserve_launch_name, subscribe_launch};
-        use super::{TEST_CWD, TEST_MODEL};
+        use super::{PROMPT, TEST_CWD, TEST_MODEL};
 
         const LAUNCH_NAME: &str = "ci-watcher";
         const LAUNCH_HANDLE: &str = "peer_ci-watcher";
@@ -3920,7 +4340,6 @@ mod tests {
         const STORED_TOPIC: &str = "deploy";
         const LAUNCH_GROUP: &str = "reviewers";
         const STORED_GROUP: &str = "auditors";
-        const RESUMED_PROMPT: &str = "Fix the parser";
 
         fn peer_host(directory: &TempDir) -> PeerHost {
             PeerHost::start_in(directory.path().to_owned(), Arc::default()).unwrap()
@@ -3933,7 +4352,7 @@ mod tests {
             let mut session = AppSession::new(TEST_MODEL, TEST_CWD);
             if resumed {
                 session.replace_messages(
-                    History::new(vec![Message::user(RESUMED_PROMPT.into())]).into_items(),
+                    History::new(vec![Message::user(PROMPT.into())]).into_items(),
                 );
             }
             let title = session.title.clone();

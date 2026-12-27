@@ -30,11 +30,12 @@ use super::{
 
 const HOSTS: &str = "/api/session-hosts";
 const ACP_TICKET: &str = "/api/acp/ticket";
-const LOCAL_ACP: &str = "/api/acp?node=self";
+const NODE_ACP: &str = "/api/acp?node=";
+const SELF_NODE: &str = "self";
 const ACP_PROTOCOL: &str = "caudra.acp";
 const INITIALIZE: u64 = 1;
 const OPEN: u64 = 2;
-const TURN: u64 = 3;
+pub(super) const TURN: u64 = 3;
 const LIST: u64 = 4;
 const OBSERVE: u64 = 5;
 const DELETE: u64 = 6;
@@ -266,7 +267,7 @@ fn refused_busy(results: &Value, session: &str) {
     );
 }
 
-struct Acp<'a> {
+pub(super) struct Acp<'a> {
     runtime: &'a Runtime,
     socket: WebSocketStream<SocketStream>,
     answer: String,
@@ -274,9 +275,21 @@ struct Acp<'a> {
 
 impl<'a> Acp<'a> {
     fn connect(runtime: &'a Runtime, chats: &Chats) -> Self {
-        let socket = chats
-            .browser
-            .socket(runtime, ACP_TICKET, LOCAL_ACP, ACP_PROTOCOL);
+        Self::signed_in(runtime, &chats.browser)
+    }
+
+    pub(super) fn signed_in(runtime: &'a Runtime, browser: &Browser) -> Self {
+        Self::on(runtime, browser, SELF_NODE)
+    }
+
+    /// Chats with the machine `node` through the server that `browser` is signed in to.
+    pub(super) fn on(runtime: &'a Runtime, browser: &Browser, node: &str) -> Self {
+        let socket = browser.socket(
+            runtime,
+            ACP_TICKET,
+            &format!("{NODE_ACP}{node}"),
+            ACP_PROTOCOL,
+        );
         let mut acp = Self {
             runtime,
             socket,
@@ -292,14 +305,22 @@ impl<'a> Acp<'a> {
     }
 
     fn create(&mut self, cwd: &Path) -> String {
-        self.send(OPEN, "session/new", json!({"cwd": cwd, "mcpServers": []}));
+        self.create_with(cwd, json!({}))
+    }
+
+    pub(super) fn create_with(&mut self, cwd: &Path, meta: Value) -> String {
+        self.send(
+            OPEN,
+            "session/new",
+            json!({"cwd": cwd, "mcpServers": [], "_meta": meta}),
+        );
         self.result(OPEN)["sessionId"]
             .as_str()
             .expect("new session")
             .to_owned()
     }
 
-    fn load(&mut self, cwd: &Path, session: &str) -> Value {
+    pub(super) fn load(&mut self, cwd: &Path, session: &str) -> Value {
         self.send(
             OPEN,
             "session/load",
@@ -308,25 +329,33 @@ impl<'a> Acp<'a> {
         self.until(|frame, _| frame["id"] == OPEN)
     }
 
+    pub(super) fn begin(&mut self, session: &str, text: &str) {
+        self.send(
+            TURN,
+            "session/prompt",
+            json!({"sessionId": session, "prompt": [{"type": "text", "text": text}]}),
+        );
+    }
+
     fn delete(&mut self, session: &str) -> Value {
         self.send(DELETE, SESSION_DELETE, json!({"sessionId": session}));
         self.until(|frame, _| frame["id"] == DELETE)
     }
 
-    fn send(&mut self, id: u64, method: &str, params: Value) {
+    pub(super) fn send(&mut self, id: u64, method: &str, params: Value) {
         let frame = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
         self.runtime
             .block_on(self.socket.send(Message::text(frame.to_string())))
             .expect("send ACP");
     }
 
-    fn result(&mut self, id: u64) -> Value {
+    pub(super) fn result(&mut self, id: u64) -> Value {
         let frame = self.until(|frame, _| frame["id"] == id);
         assert!(frame["result"].is_object(), "{frame}");
         frame["result"].clone()
     }
 
-    fn until(&mut self, done: impl Fn(&Value, &str) -> bool) -> Value {
+    pub(super) fn until(&mut self, done: impl Fn(&Value, &str) -> bool) -> Value {
         self.runtime.block_on(async {
             time::timeout(WAIT, async {
                 loop {
@@ -366,14 +395,32 @@ fn provider(runtime: &Runtime) -> TcpListener {
 /// Accept exactly one completion. Closing the listener means only the original
 /// HTTP stream can deliver the second half of the answer after replacement.
 fn begin_answer(runtime: &Runtime, provider: TcpListener) -> TcpStream {
-    let (stream, _) = runtime
-        .block_on(async { time::timeout(WAIT, provider.accept()).await })
-        .expect("no completion request")
-        .expect("accept");
-    let mut stream = stream.into_std().expect("mock stream");
-    stream.set_nonblocking(false).expect("blocking");
+    let (mut stream, request) = loop {
+        let (stream, _) = runtime
+            .block_on(async { time::timeout(WAIT, provider.accept()).await })
+            .expect("no completion request")
+            .expect("accept");
+        let mut stream = stream.into_std().expect("mock stream");
+        stream.set_nonblocking(false).expect("blocking");
+        if let Some(request) = completion(&mut stream) {
+            break (stream, request);
+        }
+    };
+    assert!(request.contains(PROMPT));
+    chunk(
+        &mut stream,
+        json!({"role": "assistant", "content": BEFORE}),
+        None,
+    );
+    stream
+}
+
+/// Reads the completion `stream` asks for, and starts the answer to it. A
+/// request without a body, such as one that looks for open ports, asks for
+/// none.
+pub(super) fn completion(stream: &mut TcpStream) -> Option<String> {
     stream.set_read_timeout(Some(WAIT)).expect("timeout");
-    let mut reader = BufReader::new(&stream);
+    let mut reader = BufReader::new(&*stream);
     let mut length = None;
     for line in reader.by_ref().lines() {
         let line = line.expect("HTTP header");
@@ -386,23 +433,17 @@ fn begin_answer(runtime: &Runtime, provider: TcpListener) -> TcpStream {
             length = Some(value.trim().parse().expect("request length"));
         }
     }
-    let mut body = vec![0; length.expect("content length")];
+    let mut body = vec![0; length?];
     reader.read_exact(&mut body).expect("completion");
-    assert!(String::from_utf8_lossy(&body).contains(PROMPT));
     write!(
         stream,
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
     )
     .expect("SSE headers");
-    chunk(
-        &mut stream,
-        json!({"role": "assistant", "content": BEFORE}),
-        None,
-    );
-    stream
+    Some(String::from_utf8(body).expect("JSON"))
 }
 
-fn chunk(stream: &mut TcpStream, delta: Value, finish: Option<&str>) {
+pub(super) fn chunk(stream: &mut TcpStream, delta: Value, finish: Option<&str>) {
     let event = json!({"id": "scripted", "object": "chat.completion.chunk", "model": "scripted",
         "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]});
     write!(stream, "data: {event}\n\n").expect("SSE chunk");
@@ -410,7 +451,11 @@ fn chunk(stream: &mut TcpStream, delta: Value, finish: Option<&str>) {
 
 fn finish_answer(mut stream: TcpStream) {
     chunk(&mut stream, json!({"content": AFTER}), None);
-    chunk(&mut stream, json!({}), Some("stop"));
+    finish(stream, "stop");
+}
+
+pub(super) fn finish(mut stream: TcpStream, reason: &str) {
+    chunk(&mut stream, json!({}), Some(reason));
     write!(stream, "data: [DONE]\n\n").expect("end stream");
 }
 
@@ -424,11 +469,7 @@ fn active_turn_survives_serve(restart: Restart) {
     let mut original = Acp::connect(&runtime, &chats);
     let session = original.create(chats.home.0.path());
     let idle = Acp::connect(&runtime, &chats).create(chats.home.0.path());
-    original.send(
-        TURN,
-        "session/prompt",
-        json!({"sessionId": session, "prompt": [{"type": "text", "text": PROMPT}]}),
-    );
+    original.begin(&session, PROMPT);
     let stream = begin_answer(&runtime, listener);
     original.until(|_, answer| answer == BEFORE);
     let active_host = chats.running(&session, true);
@@ -551,11 +592,7 @@ fn migration_consent_cannot_interrupt_a_busy_chat_or_drain_its_idle_peer() {
     let mut viewer = Acp::connect(&runtime, &chats);
     let session = viewer.create(chats.home.0.path());
     let idle = Acp::connect(&runtime, &chats).create(chats.home.0.path());
-    viewer.send(
-        TURN,
-        "session/prompt",
-        json!({"sessionId": session, "prompt": [{"type": "text", "text": PROMPT}]}),
-    );
+    viewer.begin(&session, PROMPT);
     let stream = begin_answer(&runtime, listener);
     viewer.until(|_, answer| answer == BEFORE);
     let original = chats.running(&session, true);
@@ -780,11 +817,7 @@ fn deleting_a_working_host_stops_it_before_removing_the_session() {
     let chats = Chats::new(&listener, true);
     let mut viewer = Acp::connect(&runtime, &chats);
     let session = viewer.create(chats.home.0.path());
-    viewer.send(
-        TURN,
-        "session/prompt",
-        json!({"sessionId": session, "prompt": [{"type": "text", "text": PROMPT}]}),
-    );
+    viewer.begin(&session, PROMPT);
     let _stream = begin_answer(&runtime, listener);
     viewer.until(|_, answer| answer == BEFORE);
     chats.running(&session, true);

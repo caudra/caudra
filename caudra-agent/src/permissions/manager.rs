@@ -17,6 +17,8 @@ use super::{
 };
 use crate::autopilot::AutopilotHandle;
 use crate::decisions::{DecisionContext, Decisions};
+use caudra_config::limits::{LimitPart, Refusal};
+use caudra_config::spaces::SpaceContext;
 use caudra_config::{Effect, PermissionRule, PermissionsConfig, ToolKey};
 use caudra_storage::id::SessionId;
 use caudra_storage::permission_patterns::PatternDefinition;
@@ -231,33 +233,39 @@ impl Drop for ObservedPatterns<'_> {
     }
 }
 
+/// What a session's agents may do. A clone is the same manager: both see each
+/// change to the rules, the mode and the project.
+#[derive(Clone)]
 pub struct PermissionManager {
     pub(super) id: u64,
-    pub(super) context_revision: RwLock<u64>,
-    pub(super) structured_conversation_rules: Mutex<Vec<PermissionRuleRecord>>,
-    pub(super) conversation_policy_error: Mutex<Option<String>>,
-    pub(super) conversation_snapshot: Mutex<Option<PermissionSnapshot>>,
-    pub(super) publication: RwLock<Option<Arc<dyn PermissionPublication>>>,
-    pub(super) editor_provider: RwLock<Option<Arc<dyn PermissionAuthorityProvider>>>,
-    last_permission_poll: Mutex<Option<Instant>>,
-    external_generation: Mutex<Option<PermissionGeneration>>,
+    pub(super) context_revision: Arc<RwLock<u64>>,
+    pub(super) structured_conversation_rules: Arc<Mutex<Vec<PermissionRuleRecord>>>,
+    pub(super) conversation_policy_error: Arc<Mutex<Option<String>>>,
+    pub(super) conversation_snapshot: Arc<Mutex<Option<PermissionSnapshot>>>,
+    pub(super) publication: Arc<RwLock<Option<Arc<dyn PermissionPublication>>>>,
+    pub(super) editor_provider: Arc<RwLock<Option<Arc<dyn PermissionAuthorityProvider>>>>,
+    last_permission_poll: Arc<Mutex<Option<Instant>>>,
+    external_generation: Arc<Mutex<Option<PermissionGeneration>>>,
     pub(super) broker: Arc<PermissionBroker>,
-    pub(super) configured: RwLock<ConfiguredPolicy>,
-    permission_mode: Mutex<PermissionModeState>,
+    pub(super) configured: Arc<RwLock<ConfiguredPolicy>>,
+    permission_mode: Arc<Mutex<PermissionModeState>>,
+    /// The space the session works in, once it entered one.
+    space: Arc<RwLock<Option<SpaceContext>>>,
     decisions: Arc<RwLock<Option<Decisions>>>,
-    pub(super) project: Mutex<ProjectContext>,
+    pub(super) project: Arc<Mutex<ProjectContext>>,
     pub(super) policy: Option<Arc<SharedPermissionState>>,
     pub(super) plugin_rules: Arc<PluginRuleStore>,
-    /// Owners in `plugin_rules` whose rules this manager leaves out.
-    pub(super) withheld_plugin_rules: Vec<&'static str>,
+    /// What lets the session's agents work in the folders of the memory it
+    /// sees without asking. No other session holds these rules.
+    memory_rules: Arc<RwLock<Vec<PermissionRule>>>,
     patterns: Arc<Mutex<BTreeMap<PathBuf, PatternDiscovery>>>,
     pattern_dismissals: Arc<Mutex<PatternDismissals>>,
     /// The session's autopilot, which every agent sharing this manager asks.
     /// A fork starts without it, so no other session inherits an engagement.
-    autopilot: RwLock<Option<AutopilotHandle>>,
+    autopilot: Arc<RwLock<Option<AutopilotHandle>>>,
     /// What let each hook arming through, by request id, until its tool reads it: the arming
     /// keeps whether a person approved it.
-    arm_settlements: Mutex<HashMap<String, &'static str>>,
+    arm_settlements: Arc<Mutex<HashMap<String, &'static str>>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -382,21 +390,19 @@ impl PermissionManager {
     /// A manager that asks for every change, scratch files included, and for every read outside
     /// `project`, which must be canonical. Calls to the MCP servers in `picked_servers` never ask.
     pub fn asking_for_changes(project: PathBuf, picked_servers: &[String]) -> Self {
-        let mut manager = Self::new_nonpersistent(
+        let manager = Self::new_nonpersistent(
             PermissionsConfig::default(),
             project.clone(),
             Arc::default(),
         );
-        let context = manager
-            .project
-            .get_mut()
-            .unwrap_or_else(|error| error.into_inner());
+        let mut context = manager.project();
         context.builtin_rules = project_read_rules(&project);
         if !picked_servers.is_empty() {
             context.builtin_rules.push(code_run_rule());
         }
         context.picked_servers = picked_servers.to_vec();
         context.read_roots = Arc::new(ReadRoots::project(project));
+        drop(context);
         manager
     }
 
@@ -452,38 +458,36 @@ impl PermissionManager {
         plugin_rules.observe(&broker);
         Self {
             id: NEXT_PERMISSION_MANAGER_ID.fetch_add(1, Ordering::Relaxed),
-            context_revision: RwLock::new(0),
-            structured_conversation_rules: Mutex::new(Vec::new()),
-            conversation_policy_error: Mutex::new(None),
-            conversation_snapshot: Mutex::new(None),
-            publication: RwLock::new(None),
-            editor_provider: RwLock::new(None),
-            last_permission_poll: Mutex::new(None),
-            external_generation: Mutex::new(None),
+            context_revision: Arc::default(),
+            structured_conversation_rules: Arc::default(),
+            conversation_policy_error: Arc::default(),
+            conversation_snapshot: Arc::default(),
+            publication: Arc::default(),
+            editor_provider: Arc::default(),
+            last_permission_poll: Arc::default(),
+            external_generation: Arc::default(),
             broker,
-            configured: RwLock::new(configured),
-            permission_mode: Mutex::new(PermissionModeState { seed, stored: None }),
+            configured: Arc::new(RwLock::new(configured)),
+            permission_mode: Arc::new(Mutex::new(PermissionModeState { seed, stored: None })),
+            space: Arc::default(),
             decisions: Arc::default(),
-            project: Mutex::new(project),
+            project: Arc::new(Mutex::new(project)),
             policy,
             plugin_rules,
-            withheld_plugin_rules: Vec::new(),
+            memory_rules: Arc::default(),
             patterns: Arc::default(),
             pattern_dismissals: Arc::new(Mutex::new(pattern_dismissals)),
-            autopilot: RwLock::new(None),
-            arm_settlements: Mutex::default(),
+            autopilot: Arc::default(),
+            arm_settlements: Arc::default(),
         }
     }
 
-    pub(super) fn with_canonical_project(mut self, canonical_project: Option<PathBuf>) -> Self {
+    pub(super) fn with_canonical_project(self, canonical_project: Option<PathBuf>) -> Self {
         self.configured
-            .get_mut()
+            .write()
             .unwrap_or_else(|error| error.into_inner())
             .project_config_root = canonical_project.clone();
-        self.project
-            .get_mut()
-            .unwrap_or_else(|error| error.into_inner())
-            .canonical_project = canonical_project;
+        self.project().canonical_project = canonical_project;
         self
     }
 
@@ -563,31 +567,40 @@ impl PermissionManager {
         let configured = self.configured().clone();
         Self {
             id: NEXT_PERMISSION_MANAGER_ID.fetch_add(1, Ordering::Relaxed),
-            context_revision: RwLock::new(0),
-            structured_conversation_rules: Mutex::new(Vec::new()),
-            conversation_policy_error: Mutex::new(None),
-            conversation_snapshot: Mutex::new(None),
-            publication: RwLock::new(None),
-            editor_provider: RwLock::new(
+            context_revision: Arc::default(),
+            structured_conversation_rules: Arc::default(),
+            conversation_policy_error: Arc::default(),
+            conversation_snapshot: Arc::default(),
+            publication: Arc::default(),
+            editor_provider: Arc::new(RwLock::new(
                 self.editor_provider
                     .read()
                     .unwrap_or_else(|error| error.into_inner())
                     .clone(),
-            ),
-            last_permission_poll: Mutex::new(None),
-            external_generation: Mutex::new(None),
+            )),
+            last_permission_poll: Arc::default(),
+            external_generation: Arc::default(),
             broker: Arc::clone(&self.broker),
-            configured: RwLock::new(configured),
-            permission_mode: Mutex::new(self.permission_mode().clone()),
+            configured: Arc::new(RwLock::new(configured)),
+            permission_mode: Arc::new(Mutex::new(self.permission_mode().clone())),
+            space: Arc::new(RwLock::new(self.space())),
             decisions: Arc::clone(&self.decisions),
-            project: Mutex::new(project),
+            project: Arc::new(Mutex::new(project)),
             policy: self.policy.clone(),
             plugin_rules: Arc::clone(&self.plugin_rules),
-            withheld_plugin_rules: self.withheld_plugin_rules.clone(),
+            memory_rules: Arc::new(RwLock::new(self.memory_rules())),
             patterns: Arc::clone(&self.patterns),
             pattern_dismissals: Arc::clone(&self.pattern_dismissals),
-            autopilot: RwLock::new(None),
-            arm_settlements: Mutex::default(),
+            autopilot: Arc::default(),
+            arm_settlements: Arc::default(),
+        }
+    }
+
+    /// This manager for a subagent with limits of its own, which `space` holds.
+    pub fn held_to(&self, space: &SpaceContext) -> Self {
+        Self {
+            space: Arc::new(RwLock::new(Some(space.clone()))),
+            ..self.clone()
         }
     }
 
@@ -619,17 +632,36 @@ impl PermissionManager {
         manager
     }
 
-    /// This manager, and every fork of it, without the rules `owner`
-    /// registered in the plugin rule store.
-    pub fn withholding_plugin_rules(mut self, owner: &'static str) -> Self {
-        self.withheld_plugin_rules.push(owner);
+    /// This manager with `rules` for the folders of its memory.
+    pub fn with_memory_rules(mut self, rules: Vec<PermissionRule>) -> Self {
+        self.memory_rules = Arc::new(RwLock::new(rules));
         self
     }
 
-    /// Replaces the rules `owner` registered in the plugin rule store, which
-    /// every manager sharing that store sees.
-    pub fn replace_plugin_rules(&self, owner: &str, rules: Vec<PermissionRule>) {
-        self.plugin_rules.replace(owner, rules);
+    /// Replaces the rules for the folders of the memory the session sees.
+    /// The rules it already holds change nothing, so no pending request is
+    /// looked at again.
+    pub fn grant_memory(&self, rules: Vec<PermissionRule>) {
+        let _mutation = self
+            .broker
+            .mutation_gate
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if self.memory_rules() == rules {
+            return;
+        }
+        *self
+            .memory_rules
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = rules;
+        self.notify_policy_changed("");
+    }
+
+    pub(super) fn memory_rules(&self) -> Vec<PermissionRule> {
+        self.memory_rules
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
     }
 
     /// Every decision a call site asks for names the canonical project, which
@@ -673,11 +705,38 @@ impl PermissionManager {
         self.permission_mode().mode()
     }
 
-    pub fn decisions(&self) -> Option<Decisions> {
-        self.decisions
+    /// Has what this manager answers for work in `space` from now on.
+    pub fn enter(&self, space: &SpaceContext) {
+        *self
+            .space
+            .write()
+            .unwrap_or_else(|error| error.into_inner()) = Some(space.clone());
+    }
+
+    /// Whether the space the session works in allows `item` now.
+    pub fn check_space(&self, part: LimitPart, item: &str) -> Result<(), Refusal> {
+        self.space().map_or(Ok(()), |space| space.check(part, item))
+    }
+
+    /// The space entered last, if any.
+    pub fn space(&self) -> Option<SpaceContext> {
+        self.space
             .read()
             .unwrap_or_else(|error| error.into_inner())
             .clone()
+    }
+
+    /// The decision service, whose calls are made in the space entered.
+    pub fn decisions(&self) -> Option<Decisions> {
+        let decisions = self
+            .decisions
+            .read()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()?;
+        Some(match self.space() {
+            Some(space) => decisions.in_space(&space),
+            None => decisions,
+        })
     }
 
     pub fn set_decisions(&self, decisions: Option<Decisions>) {
@@ -1413,6 +1472,7 @@ mod tests {
         PermissionAnswer, PermissionLifetime, PermissionManager, PermissionMode, PermissionRequest,
         PermissionRuleRecord, PluginRuleStore,
     };
+    use caudra_config::spaces::SpaceContext;
     use caudra_config::{Effect, PermissionsConfig, ToolKey};
     use caudra_storage::StateDir;
     use caudra_storage::id::SessionId;
@@ -1597,21 +1657,38 @@ mod tests {
     }
 
     #[test]
-    fn withheld_plugin_rules_stay_out_of_the_manager_and_its_forks() {
-        const WITHHELD: &str = "memory-shared";
-        let store = Arc::new(PluginRuleStore::default());
-        let mgr = PermissionManager::new_nonpersistent(
-            PermissionsConfig::default(),
-            PathBuf::from("/tmp"),
-            Arc::clone(&store),
-        )
-        .withholding_plugin_rules(WITHHELD);
-        let fork = mgr.fork();
-        store.replace(WITHHELD, vec![plugin_edit_rule("/x/**", Effect::Allow)]);
-        for manager in [&mgr, &fork] {
+    fn memory_rules_reach_a_subagent_but_no_other_session() {
+        let session = default_mgr();
+        let subagent = session.held_to(&SpaceContext::detached());
+        let other = session.fork();
+        let allows = |manager: &PermissionManager| {
             let request = legacy_request(manager, ToolKey::native("edit"), &[PLUGIN_EDIT_PATH]);
-            assert!(!allows_without_prompt(manager, &request));
-        }
+            allows_without_prompt(manager, &request)
+        };
+
+        session.grant_memory(vec![plugin_edit_rule("/x/**", Effect::Allow)]);
+        let later = session.fork();
+        assert_eq!(
+            [&session, &subagent, &later, &other].map(allows),
+            [true, true, true, false]
+        );
+
+        session.grant_memory(Vec::new());
+        assert_eq!([&session, &subagent].map(allows), [false, false]);
+    }
+
+    #[test]
+    fn granting_the_memory_rules_already_held_wakes_no_request() {
+        let manager = default_mgr();
+        let revision = || manager.broker.revision.load(Ordering::Acquire);
+        let rules = vec![plugin_edit_rule("/x/**", Effect::Allow)];
+        manager.grant_memory(rules.clone());
+        let granted = revision();
+
+        manager.grant_memory(rules);
+        assert_eq!(revision(), granted);
+        manager.grant_memory(Vec::new());
+        assert!(revision() > granted);
     }
 
     #[test]

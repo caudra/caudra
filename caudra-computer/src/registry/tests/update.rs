@@ -19,7 +19,7 @@ use super::{
 use crate::backend::{Cancel, ComputerBackend, ImageInfo};
 use crate::catalog::UPDATE_HOSTS_LABEL;
 use crate::fake::{CannedExec, FakeBackend};
-use crate::firewall::{Policy, update_access};
+use crate::firewall::{MAX_RULES, Policy, Rule, update_access};
 use crate::microsandbox::node::NodeTransport;
 use crate::registry::update::{
     CHANGE_LIMIT, CHECK, DIRECT, FOLLOWER_CHANGED, MAX_WARNINGS, MIRRORS, MIRRORS_BLOCKED,
@@ -198,6 +198,72 @@ fn a_restricted_firewall_reaches_only_the_mirrors_while_upgrading(
         }
         assert_eq!(saved_policy(&computers, NAME).await, github);
         assert_eq!(fixture.backend.enforced_policy(NAME), Some(github));
+    });
+}
+
+#[test_case("github@1", UpdateResult::Skipped { reason: MIRRORS_BLOCKED.to_owned() }; "mirrors_blocked")]
+#[test_case("github@1+ubuntu@1", UpdateResult::Updated; "mirrors_open")]
+fn an_update_that_keeps_the_firewall_opens_no_mirrors(presets: &str, expected: UpdateResult) {
+    let fixture = Fixture::new();
+    ubuntu(&fixture, MIRRORS, 0);
+    block_on(async {
+        let computers = fixture.open().await;
+        let policy = Policy::from_presets(presets)
+            .unwrap()
+            .denying([UPDATE_HOST]);
+        computers.create(online(NAME, Some(policy))).await.unwrap();
+        let mut plan = computers
+            .plan_update(Some(&[NAME.to_owned()]))
+            .await
+            .unwrap();
+        plan.targets[0].keeps_firewall = true;
+        let results = computers
+            .update_all(&plan.targets, &|_, _| {}, &Cancel::never())
+            .await;
+        assert_eq!(results, [expected]);
+    });
+}
+
+#[test]
+fn a_full_firewall_that_allows_the_mirrors_lets_an_update_run() {
+    let fixture = Fixture::new();
+    ubuntu(&fixture, MIRRORS, 0);
+    let mirrors = Policy::from_presets("ubuntu@1").unwrap().rules;
+    let others = (mirrors.len()..MAX_RULES).map(|index| Rule {
+        destination: format!("{index}.test"),
+        ..mirrors[0].clone()
+    });
+    let full = Policy::restricted(mirrors.iter().cloned().chain(others).collect());
+    block_on(async {
+        let computers = fixture.open().await;
+        computers
+            .create(online(NAME, Some(full.clone())))
+            .await
+            .unwrap();
+        let (_, results) = update(&computers, &[NAME]).await;
+        assert_eq!(results, [UpdateResult::Updated]);
+        assert_eq!(saved_policy(&computers, NAME).await, full);
+    });
+}
+
+#[test]
+fn opened_mirrors_leave_denied_hosts_denied() {
+    let fixture = Fixture::new();
+    block_on(async {
+        let computers = fixture.open().await;
+        let policy = Policy::offline().denying([UPDATE_HOST]);
+        let vm = computers.create(online(NAME, Some(policy))).await.unwrap();
+        let saved = computers.stored_firewall(vm.record.id).await.unwrap();
+        let mirrors = update_access(Some("ubuntu"), &[UPDATE_HOST.to_owned()]).unwrap();
+        computers
+            .open_mirrors(vm.record.id, vm.lifecycle.boot, &saved.unwrap(), &mirrors)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            fixture.backend.enforced_policy(NAME).unwrap().denied_hosts,
+            [UPDATE_HOST]
+        );
     });
 }
 

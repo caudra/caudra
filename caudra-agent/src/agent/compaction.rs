@@ -5,6 +5,7 @@ use std::env;
 use std::slice;
 use std::sync::Arc;
 
+use caudra_config::spaces::SpaceContext;
 use caudra_config::{
     AgentConfig, CompactionBuffer, DEFAULT_COMPACTION_BUFFER,
     DEFAULT_INPUT_BUDGET_COMPACTION_BUFFER, ModelPolicy,
@@ -256,6 +257,7 @@ pub(super) struct CompactionContext<'a> {
     pub cancel: &'a CancelToken,
     pub retry_now: &'a Nudge,
     pub config: &'a AgentConfig,
+    pub space: &'a SpaceContext,
     pub extractor: Option<&'a SideModel>,
     pub retention: Option<Retention>,
     pub session: Option<BackgroundReminderContext<'a>>,
@@ -272,6 +274,7 @@ pub(super) async fn compact_history(
         cancel,
         retry_now,
         config,
+        space,
         extractor,
         retention,
         session,
@@ -280,7 +283,8 @@ pub(super) async fn compact_history(
         .as_ref()
         .is_some_and(|session| session.had_context(history));
     let mut prepared = prepare_compaction(
-        provider, model, history, event_tx, config, extractor, retention, None, cancel, retry_now,
+        provider, model, history, event_tx, config, space, extractor, retention, None, cancel,
+        retry_now,
     )
     .await?;
     prepared.had_background = had_background;
@@ -335,6 +339,7 @@ pub async fn prepare_compaction(
     history: &History,
     event_tx: &EventSender,
     config: &AgentConfig,
+    space: &SpaceContext,
     extractor: Option<&SideModel>,
     retention: Option<Retention>,
     cache: Option<CachePrefix<'_>>,
@@ -404,7 +409,7 @@ pub async fn prepare_compaction(
                 event_tx,
                 cancel,
                 retry_now,
-                RequestOptions::for_purpose(LedgerPurpose::Compaction.storage_name()),
+                RequestOptions::for_purpose(LedgerPurpose::Compaction.storage_name(), space),
                 None,
                 None,
                 CallIds::default(),
@@ -443,8 +448,15 @@ pub async fn prepare_compaction(
         let extractor = extractor?;
         let input = input.as_ref().filter(|input| !input.is_empty())?;
         Some(
-            requirements::extract(&*extractor.provider, &extractor.model, input, None, cancel)
-                .await,
+            requirements::extract(
+                &*extractor.provider,
+                &extractor.model,
+                space,
+                input,
+                None,
+                cancel,
+            )
+            .await,
         )
     };
     let (summary, extraction) = futures_lite::future::zip(summarize, extract).await;
@@ -889,6 +901,7 @@ pub async fn compact_with_session(
         history,
         event_tx,
         CompactionContext {
+            space: &SpaceContext::detached(),
             cancel: &cancel,
             retry_now: &Nudge::default(),
             config,
@@ -1746,6 +1759,7 @@ mod tests {
                 &history,
                 &events,
                 &config,
+                &SpaceContext::detached(),
                 None,
                 None,
                 None,
@@ -1764,6 +1778,7 @@ mod tests {
             let tools = crate::tools::ToolFilter::Only(Vec::new());
             let state = crate::agent::StandingState {
                 environment: Some(FRESH_ENVIRONMENT),
+                space: &SpaceContext::detached().held(),
                 instructions: None,
                 memory: None,
                 configuration: None,
@@ -1843,6 +1858,7 @@ mod tests {
                 &history,
                 &EventSender::new(raw_tx, 0),
                 &AgentConfig::default(),
+                &SpaceContext::detached(),
                 None,
                 None,
                 None,
@@ -2162,6 +2178,7 @@ mod tests {
                 &mut history,
                 &EventSender::new(raw_tx, 0),
                 CompactionContext {
+                    space: &SpaceContext::detached(),
                     cancel: &CancelToken::none(),
                     retry_now: &Nudge::default(),
                     config: &AgentConfig::default(),
@@ -2616,6 +2633,7 @@ mod tests {
                 &mut history,
                 &EventSender::new(raw_tx, 0),
                 CompactionContext {
+                    space: &SpaceContext::detached(),
                     cancel: &CancelToken::none(),
                     retry_now: &Nudge::default(),
                     config: &AgentConfig::default(),
@@ -2666,6 +2684,7 @@ mod tests {
                 &mut history,
                 &EventSender::new(raw_tx, 0),
                 CompactionContext {
+                    space: &SpaceContext::detached(),
                     cancel: &CancelToken::none(),
                     retry_now: &Nudge::default(),
                     config: &AgentConfig::default(),

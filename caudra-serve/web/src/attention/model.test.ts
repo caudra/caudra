@@ -12,7 +12,7 @@ const risk: QuotaRisk = {
   machines: [{ node: SELF_NODE, account: "work" }, { node: remote, account: "work (hub)" }],
   machineLabel: "Hub", left: 8, spent: false, window: "Weekly", observedAt: null, resetsAt: null, stale: false,
 }
-const summary = { held: 2, commission: 0, commission_failed: 0, work_review: 0, approvals: [{ node: SELF_NODE, session: "a", block: "permission" }] }
+const summary = { held: 2, commission: 0, commission_failed: 0, work_review: 0, budget: 0, approvals: [{ node: SELF_NODE, session: "a", block: "permission" }] }
 const blocked = { session: "a", holder: "server", state: { blocked: "permission" }, more: 0 } as const
 
 test("the sidebar counts issues rather than groups, pages, approvals or borrowers", () => {
@@ -44,6 +44,12 @@ test("as held reviews clear, only quota paths remain until the final reset", () 
     expect(index.marks.get("nodes")?.total).toBe(1)
   }
   expect(attentionIndex(issues([], null, [], [], []))).toEqual({ groups: [], marks: new Map(), total: 0 })
+})
+
+test("a spent budget waits with the inbox's other reviews", () => {
+  const { groups, marks } = attentionIndex(issues([], { ...summary, budget: 2, approvals: [] }, null, [], []))
+  expect(groups.map(({ priority, label }) => [priority, label])).toEqual([["waiting", "2 spent budgets"], ["waiting", "2 messages held"]])
+  expect(marks.get("inbox")).toMatchObject({ total: 4, priority: "waiting" })
 })
 
 test("an ended login needs fixing, one that ends soon is at risk, and both mark the machine's account", () => {

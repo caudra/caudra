@@ -57,6 +57,7 @@ fn provider_request(url: &str) -> WebHttpRequest {
         max_body_bytes: 1024,
         cancellation: CancellationToken::new(),
         private: Arc::default(),
+        hop_check: None,
     }
 }
 

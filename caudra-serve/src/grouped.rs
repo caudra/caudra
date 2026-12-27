@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::{self, RawQuery, State};
-use caudra_storage::id::SessionRef;
+use caudra_storage::id::{SessionRef, SpaceId};
 use caudra_storage::sessions::{ListingKey, SessionArrangement, SessionDatabase, SessionPreview};
 use jiff::Timestamp;
 use serde::Serialize;
@@ -35,7 +35,7 @@ pub(crate) struct SessionPage {
 
 /// A session as the sidebar lists it, named by its first prompt, where it
 /// was saved working, when, with which model, its first and last prompts,
-/// and where the user placed it.
+/// its space as a [`ProjectSession`] names it, and where the user placed it.
 #[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct GroupedSession {
@@ -51,6 +51,8 @@ pub(crate) struct GroupedSession {
     pub last_prompt: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_reply: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub space: Option<Option<SpaceId>>,
     #[serde(flatten)]
     pub arrangement: Arrangement,
 }
@@ -170,6 +172,7 @@ fn listed(database: &SessionDatabase, row: Arranged) -> GroupedSession {
         first_prompt: preview.first_prompt,
         last_prompt: preview.last_prompt,
         last_reply: preview.last_reply,
+        space: session.space,
         arrangement: arrangement.into(),
     }
 }
@@ -220,6 +223,7 @@ mod tests {
                     title: String::new(),
                     cwd: CWD.to_owned(),
                     updated_at,
+                    space: None,
                 },
                 arrangement: SessionArrangement {
                     pin_order,

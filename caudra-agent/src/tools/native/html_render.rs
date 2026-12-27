@@ -1,5 +1,4 @@
 use std::borrow::Cow;
-use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -7,6 +6,8 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use caudra_browser::agent::AgentRequest;
 use caudra_browser::render::{Frame, MAX_SIDE, MIN_SIDE, SIZE_REFUSED, Theme};
+use caudra_config::limits::LimitPart;
+use caudra_config::spaces::SpaceContext;
 use caudra_storage::media::{MediaHash, MediaStore, StoredMedia};
 use caudra_storage::{StateDir, atomic_write_permissions};
 use serde_json::{Value, json};
@@ -34,11 +35,15 @@ pub const DEFAULT_TITLE: &str = "HTML preview";
 pub const SELF_MEDIA_PREFIX: &str = "/api/n/self/media/";
 const MAX_TITLE_BYTES: usize = 256;
 const PREVIEW_FILE_MODE: u32 = 0o600;
-const PREVIEW_DIRECTORY: &str = "renders";
+const RENDERS_DIRECTORY: &str = "renders";
+const HTML_EXTENSION: &str = "html";
+const SVG_EXTENSION: &str = "svg";
 const TOO_LARGE: &str =
     "The rendered file exceeds 2 MiB. Reduce the data or use sheet for a large table.";
 const INVALID_TITLE: &str = "The title must be at most 256 bytes and contain no control characters";
 const HTML_CSP: &str = "default-src 'none'; script-src https: 'unsafe-inline'; style-src https: 'unsafe-inline'; img-src https: data:; connect-src 'none'; base-uri 'none'; form-action 'none'";
+/// [`HTML_CSP`] without anything from the web.
+const OFFLINE_CSP: &str = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'";
 const HASH_MISMATCH: &str = "The preview failed its content hash check";
 const SVG_FIELD: &str = "svg";
 const CHART_ACTION: &str = "chart";
@@ -207,7 +212,7 @@ impl Document {
     }
 
     fn html(html: &str) -> Result<Self, String> {
-        let page = framed(html);
+        let page = framed(HTML_CSP, html);
         if page.len() > MAX_HTML_BYTES {
             return Err(TOO_LARGE.into());
         }
@@ -215,6 +220,19 @@ impl Document {
             page,
             view_box: None,
         })
+    }
+
+    /// This document as `space` shows it: a page loads nothing from the web
+    /// where websites are limited, since a page can send what it knows with
+    /// the address of an image.
+    fn held_to(mut self, space: &SpaceContext) -> Result<Self, String> {
+        let view = space.current().map_err(|refusal| refusal.to_string())?;
+        if view.limits().limits_part(LimitPart::Website)
+            && let Some(html) = self.page.strip_prefix(&framed(HTML_CSP, ""))
+        {
+            self.page = framed(OFFLINE_CSP, html);
+        }
+        Ok(self)
     }
 }
 
@@ -249,15 +267,21 @@ impl ToolInvocation for RenderCall {
                 return ToolExecResult::failed(ToolFailure::Other, UNAVAILABLE);
             };
             let store = MediaStore::new(outputs.state_dir());
-            ToolExecResult::from(smol::unblock(move || self.publish(&store)).await)
+            let space = ctx.space.clone();
+            let mut call = *self;
+            let published = smol::unblock(move || {
+                call.document = call.document.held_to(&space)?;
+                call.publish(&store)
+            });
+            ToolExecResult::from(published.await)
         })
     }
 }
 
 /// `html` as it is stored: under the policy the page itself declares.
-fn framed(html: &str) -> String {
+fn framed(policy: &str, html: &str) -> String {
     format!(
-        "<!doctype html><meta http-equiv=\"Content-Security-Policy\" content=\"{HTML_CSP}\">{html}"
+        "<!doctype html><meta http-equiv=\"Content-Security-Policy\" content=\"{policy}\">{html}"
     )
 }
 
@@ -267,7 +291,7 @@ fn stored_page(store: &MediaStore, hash: &MediaHash) -> Result<String, String> {
     if fs::metadata(&path)
         .map_err(|error| error.to_string())?
         .len()
-        > (MAX_HTML_BYTES + framed("").len()) as u64
+        > (MAX_HTML_BYTES + framed(HTML_CSP, "").len()) as u64
     {
         return Err(TOO_LARGE.into());
     }
@@ -345,7 +369,10 @@ impl Source {
         match self {
             Self::Media(hash) => {
                 let page = stored_page(store, &hash)?;
-                let document = if page.starts_with(&framed("")) {
+                let is_html = [HTML_CSP, OFFLINE_CSP]
+                    .iter()
+                    .any(|policy| page.starts_with(&framed(policy, "")));
+                let document = if is_html {
                     Document {
                         page,
                         view_box: None,
@@ -381,18 +408,22 @@ impl ToolInvocation for ScreenshotCall {
             let Some(outputs) = ctx.tool_output_store.as_ref().filter(|_| available(ctx)) else {
                 return ToolExecResult::failed(ToolFailure::Other, UNAVAILABLE);
             };
-            let Some(scratch) = scratch::local_dir() else {
+            let Some(scratch) = scratch::local_dir(ctx.space.shown().space()) else {
                 return ToolExecResult::failed(ToolFailure::Other, NO_LOCAL_SCRATCH);
             };
             let store = MediaStore::new(outputs.state_dir());
+            let space = ctx.space.clone();
             let ScreenshotCall {
                 source,
                 mut frame,
                 auto_height,
             } = *self;
             let shot = async {
-                let (hash, Document { page, view_box }) =
-                    smol::unblock(move || source.page(&store)).await?;
+                let (hash, Document { page, view_box }) = smol::unblock(move || {
+                    let (hash, document) = source.page(&store)?;
+                    Ok::<_, String>((hash, document.held_to(&space)?))
+                })
+                .await?;
                 if auto_height && let Some([_, _, width, height]) = view_box {
                     frame.height = (f64::from(frame.width) * (height / width))
                         .round()
@@ -400,7 +431,7 @@ impl ToolInvocation for ScreenshotCall {
                         as u32;
                 }
                 let path = scratch
-                    .join(PREVIEW_DIRECTORY)
+                    .join(RENDERS_DIRECTORY)
                     .join(screenshot_name(&hash, &frame));
                 let shot = browser::ask(
                     ctx,
@@ -455,37 +486,49 @@ pub fn url(media: &StoredMedia) -> String {
 
 /// A local wrapper preserves the iframe sandbox even when opened as a file.
 pub fn local_preview(media: &StoredMedia) -> Result<PathBuf, String> {
-    let directory = env::temp_dir().join(PREVIEW_DIRECTORY);
-    let path = directory.join(format!("{}.html", media.sha256));
+    let path = preview_path(media, HTML_EXTENSION)?;
     if path.is_file() {
         return Ok(path);
     }
     let state = StateDir::resolve().map_err(|error| error.to_string())?;
     let source = stored_page(&MediaStore::new(&state), &media.sha256)?;
-    fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
-    let source = source
-        .replace('&', "&amp;")
-        .replace('"', "&quot;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;");
-    let page = format!(
-        "<!doctype html><meta charset=\"utf-8\"><title>HTML preview</title><iframe sandbox=\"allow-scripts\" referrerpolicy=\"no-referrer\" style=\"border:0;width:100%;height:98vh\" srcdoc=\"{source}\"></iframe>"
-    );
-    atomic_write_permissions(&path, page.as_bytes(), PREVIEW_FILE_MODE)
+    atomic_write_permissions(&path, wrapper(&source).as_bytes(), PREVIEW_FILE_MODE)
         .map_err(|error| error.to_string())?;
     Ok(path)
 }
 
+/// The document that shows `page` in a sandboxed frame. Around a page that loads
+/// nothing from the web it has the same policy, so the page cannot open another
+/// address in its frame either.
+fn wrapper(page: &str) -> String {
+    let source = page
+        .replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    let frame = format!(
+        "<meta charset=\"utf-8\"><title>HTML preview</title><iframe sandbox=\"allow-scripts\" referrerpolicy=\"no-referrer\" style=\"border:0;width:100%;height:98vh\" srcdoc=\"{source}\"></iframe>"
+    );
+    if page.starts_with(&framed(OFFLINE_CSP, "")) {
+        framed(OFFLINE_CSP, &frame)
+    } else {
+        format!("<!doctype html>{frame}")
+    }
+}
+
 pub fn local_svg_preview(media: &StoredMedia) -> Result<PathBuf, String> {
-    let directory = env::temp_dir().join(PREVIEW_DIRECTORY);
-    let path = directory.join(format!("{}.svg", media.sha256));
+    let path = preview_path(media, SVG_EXTENSION)?;
     let state = StateDir::resolve().map_err(|error| error.to_string())?;
     let source = stored_page(&MediaStore::new(&state), &media.sha256)?;
     svg::validate(&source)?;
-    fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
     atomic_write_permissions(&path, source.as_bytes(), PREVIEW_FILE_MODE)
         .map_err(|error| error.to_string())?;
     Ok(path)
+}
+
+fn preview_path(media: &StoredMedia, extension: &str) -> Result<PathBuf, String> {
+    let directory = scratch::previews().map_err(|error| error.to_string())?;
+    Ok(directory.join(format!("{}.{extension}", media.sha256)))
 }
 
 pub fn local_preview_target(target: &str) -> Option<PathBuf> {
@@ -494,8 +537,8 @@ pub fn local_preview_target(target: &str) -> Option<PathBuf> {
         return None;
     }
     let path = url.to_file_path().ok()?;
-    if path.parent()? != env::temp_dir().join(PREVIEW_DIRECTORY)
-        || !matches!(path.extension()?.to_str()?, "html" | "svg")
+    if path.parent()? != scratch::previews().ok()?
+        || !matches!(path.extension()?.to_str()?, HTML_EXTENSION | SVG_EXTENSION)
     {
         return None;
     }
@@ -507,23 +550,26 @@ pub fn local_preview_target(target: &str) -> Option<PathBuf> {
 mod tests {
     use super::{
         HASH_MISMATCH, HEIGHT_FIELD, HTML_CSP, HTML_FIELD, HtmlRender, INVALID_FULL_PAGE,
-        INVALID_MEDIA, INVALID_THEME, MAX_HTML_BYTES, ONE_SOURCE, PATH_FIELD, PNG_FIELD,
-        PREVIEW_DIRECTORY, RenderCall, ScreenshotCall, Source, TOO_LARGE, UNKNOWN_ACTION,
-        WIDTH_FIELD, local_preview_target, save_png, screenshot_name, url,
+        INVALID_MEDIA, INVALID_THEME, MAX_HTML_BYTES, OFFLINE_CSP, ONE_SOURCE, PATH_FIELD,
+        PNG_FIELD, RENDERS_DIRECTORY, RenderCall, ScreenshotCall, Source, TOO_LARGE,
+        UNKNOWN_ACTION, WIDTH_FIELD, framed, local_preview_target, save_png, screenshot_name, url,
+        wrapper,
     };
     use crate::AgentMode;
     use crate::ToolOutput;
     use crate::code::module::HostModule;
     use crate::code::render::RenderHost;
     use crate::code::tool_module::{ToolModule, output_value};
-    use crate::tools::Tool;
+    use crate::scratch;
     use crate::tools::test_support::stub_ctx;
+    use crate::tools::{Tool, ToolContext};
     use crate::types::RenderDisplay;
     use base64::Engine;
     use base64::engine::general_purpose::STANDARD;
     use caudra_browser::render::{
         Frame, MAX_FULL_PAGE_HEIGHT, MAX_SIDE, MIN_SIDE, SIZE_REFUSED, Theme,
     };
+    use caudra_config::spaces::SpaceContext;
     use caudra_storage::StateDir;
     use caudra_storage::id::{SessionId, SessionRef};
     use caudra_storage::media::{MediaHash, MediaStore};
@@ -542,15 +588,27 @@ mod tests {
     const TITLE: &str = "Preview";
     const MEDIA: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
     const PNG: &[u8] = b"\x89PNG fixture";
+    const LIMITED: &str = "limited";
+
+    /// A context that can publish as soon as a [`RenderHost`] shows its
+    /// session.
+    fn publishing(temp: &TempDir) -> (ToolContext, SessionId) {
+        let mut ctx = stub_ctx(&AgentMode::Build);
+        super::super::register(&ctx.registry).unwrap();
+        let session = SessionId::generate();
+        ctx.session_id = Some(SessionRef::from(session));
+        let state = StateDir::from_path(temp.path().to_owned());
+        ctx.tool_output_store = Some(Arc::new(ToolOutputStore::new(state)));
+        (ctx, session)
+    }
 
     #[test_case(true; "only_generated_preview_paths")]
     #[test_case(false; "other_files_are_refused")]
     fn preview_links_are_confined(preview: bool) {
-        let root = env::temp_dir();
         let directory = if preview {
-            root.join(PREVIEW_DIRECTORY)
+            scratch::previews().unwrap()
         } else {
-            root
+            env::temp_dir()
         };
         let path = directory.join(format!("{}.html", MediaHash::of(HTML.as_bytes())));
         let url = Url::from_file_path(&path).unwrap();
@@ -560,7 +618,8 @@ mod tests {
     #[test_case(MAX_HTML_BYTES, true; "at_cap")]
     #[test_case(MAX_HTML_BYTES + 1, false; "over_cap")]
     fn html_size_is_bounded(bytes: usize, accepted: bool) {
-        let parsed = HtmlRender.parse(&json!({"html": "x".repeat(bytes-super::framed("").len())}));
+        let parsed =
+            HtmlRender.parse(&json!({"html": "x".repeat(bytes - framed(HTML_CSP, "").len())}));
         assert_eq!(parsed.is_ok(), accepted);
         if let Err(error) = parsed {
             assert!(error.to_string().contains(TOO_LARGE));
@@ -600,17 +659,46 @@ mod tests {
     #[test_case(true; "capable_client")]
     fn module_requires_a_host(host: bool) {
         let temp = TempDir::new().unwrap();
-        let mut ctx = stub_ctx(&AgentMode::Build);
-        super::super::register(&ctx.registry).unwrap();
-        let session = SessionId::generate();
-        ctx.session_id = Some(SessionRef::from(session));
-        ctx.tool_output_store = Some(Arc::new(ToolOutputStore::new(StateDir::from_path(
-            temp.path().to_owned(),
-        ))));
+        let (ctx, session) = publishing(&temp);
         let guard = host.then(|| RenderHost::new(session, || true));
         assert_eq!(ToolModule::render(&ctx).unavailable().is_none(), host);
         drop(guard);
         assert!(ToolModule::render(&ctx).unavailable().is_some());
+    }
+
+    #[test_case(json!({}), HTML_CSP; "no_limit")]
+    #[test_case(json!({"tools": {"except": ["shell"]}}), HTML_CSP; "a_limit_on_tools")]
+    #[test_case(json!({"websites": {"only": ["docs.rs"]}}), OFFLINE_CSP; "the_only_websites")]
+    #[test_case(json!({"websites": {"except": ["docs.rs"]}}), OFFLINE_CSP; "a_blocked_website")]
+    fn a_page_loads_from_the_web_unless_websites_are_limited(limits: Value, policy: &str) {
+        let temp = TempDir::new().unwrap();
+        let (mut ctx, session) = publishing(&temp);
+        let _host = RenderHost::new(session, || true);
+        ctx.space = SpaceContext::detached()
+            .with_limits(LIMITED, serde_json::from_value(limits).unwrap())
+            .unwrap();
+        let call = HtmlRender.parse(&json!({"html": HTML})).unwrap();
+
+        let output = smol::block_on(call.execute(&ctx)).output.unwrap();
+
+        let ToolOutput::HtmlRender { media, .. } = output else {
+            panic!("expected HtmlRender")
+        };
+        let store = MediaStore::new(&StateDir::from_path(temp.path().to_owned()));
+        let (_, document) = Source::Media(media.sha256).page(&store).unwrap();
+        assert_eq!(document.page, framed(policy, HTML));
+        let open = ScreenshotCall::parse(&json!({"html": HTML})).unwrap();
+        let (_, draft) = open.source.page(&store).unwrap();
+        assert_eq!(draft.held_to(&ctx.space).unwrap(), document);
+    }
+
+    #[test_case(HTML_CSP, false; "a_page_from_the_web")]
+    #[test_case(OFFLINE_CSP, true; "a_page_that_loads_nothing")]
+    fn a_local_preview_has_the_policy_of_a_page_that_loads_nothing(policy: &str, kept: bool) {
+        let page = framed(policy, HTML);
+        let preview = wrapper(&page);
+        assert_eq!(preview.starts_with(&framed(OFFLINE_CSP, "")), kept);
+        assert!(preview.contains("srcdoc=\"&lt;!doctype html&gt;"));
     }
 
     #[test_case(json!({"action":"svg", "svg":SVG, "display":"artifact"}), RenderDisplay::Artifact; "expanded_svg")]
@@ -723,7 +811,7 @@ mod tests {
         let frame = Frame::new(None, None, true, Theme::Dark).unwrap();
         let path = temp
             .path()
-            .join(PREVIEW_DIRECTORY)
+            .join(RENDERS_DIRECTORY)
             .join(screenshot_name(&MediaHash::of(HTML.as_bytes()), &frame));
         let shot = json!({PNG_FIELD: STANDARD.encode(PNG), WIDTH_FIELD: frame.width, HEIGHT_FIELD: MAX_FULL_PAGE_HEIGHT});
 

@@ -222,6 +222,12 @@ pub trait Integration: Send + Sync {
         None
     }
 
+    /// The repository or project that a request for `path` stays in, as the
+    /// path names it. `None` when the request may reach others.
+    fn repository_of(&self, _path: &[&str]) -> Option<String> {
+        None
+    }
+
     fn media(&self) -> Option<&dyn Media> {
         None
     }

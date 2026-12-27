@@ -44,6 +44,10 @@ Herdr restores the pane with the resume command after a restart. Exiting Caudra 
 
 `caudra commissions` reads and acts on the hub's commissions as you. See [Messaging from the shell](/docs/cli/messaging/#caudra-commissions).
 
+## caudra space
+
+`caudra space` creates spaces, sets their limits, and moves or shares projects and other contents. See [Spaces from the shell](/docs/cli/spaces/).
+
 ## Flags by run path
 
 Without a subcommand, `--print` and `--input-format` determine which flags apply.
@@ -62,6 +66,7 @@ flowchart TD
 | `--prompt` | yes | yes | no (messages arrive on the wire) |
 | `-m` / `--model` | yes | yes | yes |
 | `--account` | yes | yes | yes |
+| `--space` | yes | yes | yes |
 | `--yolo` | yes | yes | yes (or `--permission-mode bypassPermissions`) |
 | `--auto` | yes | yes | yes (or `--permission-mode auto`) |
 | `--no-plugins` / `--no-commands` | yes | yes | yes |
@@ -101,8 +106,9 @@ Each flag below works on the run paths that [Flags by run path](#flags-by-run-pa
 | `--image <PATH>` | Attach an image in `--print` mode (repeatable). Paths must be png, jpeg, gif, or webp |
 | `-m`, `--model <SPEC>` | Model as `provider/model-id`. Falls back to the last used model, then `provider.default_model` in config, then a signed-in built-in provider, then a custom provider with a credential. See [Default model](/docs/quick-start/#default-model-optional) |
 | `--account <PROVIDER:NAME>` | Pin a provider [account](/docs/accounts/#choose-the-account) for this run, or use `PROVIDER:auto` to let Caudra choose. Repeat for other providers. Nothing is saved. `CAUDRA_ACCOUNT` takes the same values separated by commas, and the flag wins for a provider that both name |
+| `--space <SPACE>` | Work in this [space](/docs/spaces/#which-space-a-session-works-in), given by its name, path, or ID. Without it, a session works in the space of its folder's project. A resumed session keeps its space, and naming another one fails |
 | `--verbose` | Full turn-by-turn messages in `--print` output |
-| `-c`, `--continue` | Resume the most recent session in this directory |
+| `-c`, `--continue` | Resume the most recent session in this directory, from any space. With `--space`, resume the most recent one of that space |
 | `-s`, `--session` / `--resume <ID>` | Resume a specific session. The TUI opens a local session in its own directory, wherever you run the command, so project config, plugins, and MCP servers come from there. A session left in a removed worktree moves back to a remaining checkout first |
 | `--output-format <text\|json\|stream-json>` | Output shape for `--print` (default `text`) |
 | `--input-format <text\|stream-json>` | Defaults to `text`. Use `--print --input-format stream-json` for SDK mode |
@@ -121,8 +127,8 @@ Each flag below works on the run paths that [Flags by run path](#flags-by-run-pa
 | `--disallowed-tools <LIST>` | Comma-separated deny list. Alias: `--disallowedTools` |
 | `--system-prompt-profile <NAME>` | Select a profile from the user `system-prompts` config directory. Cannot be combined with `--system-prompt`. See [System Prompt Profiles](/docs/system-prompts/) |
 | `--max-turns <N>` | Cap agent turns |
-| `--session-id <ID>` | Session id for SDK mode |
-| `--fork-session` | Load a session's history under a new id (SDK) |
+| `--session-id <ID>` | ID of the new session (SDK). With `--continue` or `--session`, it names the copy that `--fork-session` makes, and another ID is refused without that flag |
+| `--fork-session` | With `--continue` or `--session`, copy that session into a new one and go on there (SDK) |
 | `--system-prompt <TEXT>` | Replace the system prompt in `--print` and SDK mode |
 | `--append-system-prompt <TEXT>` | Append to the built-in system prompt in `--print` and SDK mode |
 | `--json-schema <FILE\|JSON>` | Hold the final answer to a [JSON Schema](/docs/headless/structured/#schemas). Needs a [provider that takes one](/docs/headless/structured/#provider-support) |

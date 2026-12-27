@@ -102,6 +102,9 @@ pub enum DecisionError {
     Invalid(&'static str),
     #[error("decision request rejected: {0}")]
     Rejected(&'static str),
+    /// The space the request was made in does not let it out, for this reason.
+    #[error("{0}")]
+    Blocked(String),
 }
 
 /// What an engine reads beside text.

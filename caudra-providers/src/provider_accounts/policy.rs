@@ -51,6 +51,8 @@ pub enum Unusable {
     ModelUnsupported,
     /// Kept for the nodes a hub lends it to.
     LendOnly,
+    /// The space of the request does not allow it.
+    Blocked,
 }
 
 /// One provider account of the pool as the router knows it right now.
@@ -358,7 +360,7 @@ impl<'a> Pool<'a> {
         match candidate.unusable {
             Some(Unusable::ModelUnsupported) => return SwitchReason::ModelUnsupported,
             Some(Unusable::SignedOut | Unusable::AuthFailed) => return SwitchReason::AuthFailed,
-            Some(Unusable::LendOnly) => return SwitchReason::Selected,
+            Some(Unusable::LendOnly | Unusable::Blocked) => return SwitchReason::Selected,
             None if is_blocked(candidate, self.input.now_ms) => {
                 return SwitchReason::RateLimited {
                     until_ms: candidate.blocked_until,
@@ -386,7 +388,8 @@ impl<'a> Pool<'a> {
 
     /// Provider accounts of the lineage's billing kind. A metered lineage may move to
     /// anything; a subscription one reaches a metered `fallback` only once
-    /// every usable subscription is spent.
+    /// every usable subscription is spent. A lineage on an account that its space
+    /// blocks starts over like a new one.
     fn eligible(&self) -> Vec<usize> {
         let candidates = self.input.candidates;
         let anchor = match self.input.lineage {
@@ -395,6 +398,7 @@ impl<'a> Pool<'a> {
         };
         let on_subscription = anchor
             .and_then(|name| self.position(name))
+            .filter(|index| candidates[*index].unusable != Some(Unusable::Blocked))
             .or_else(|| self.usable_indices().next())
             .is_some_and(|index| candidates[index].billing.is_subscription());
         if !on_subscription {
@@ -775,6 +779,8 @@ mod tests {
     #[test_case(vec![sub(PRIMARY).unusable(Unusable::SignedOut), sub(SECONDARY)], Lineage::Warm { current: PRIMARY }, chose(1, Some(SwitchReason::AuthFailed)) ; "warm_leaves_a_signed_out_provider_account")]
     #[test_case(vec![sub(PRIMARY).unusable(Unusable::ModelUnsupported), sub(SECONDARY)], Lineage::Warm { current: PRIMARY }, chose(1, Some(SwitchReason::ModelUnsupported)) ; "warm_leaves_an_unsupported_model")]
     #[test_case(vec![sub(PRIMARY).unusable(Unusable::LendOnly), sub(SECONDARY)], Lineage::Warm { current: PRIMARY }, chose(1, Some(SwitchReason::Selected)) ; "warm_leaves_a_lend_only_provider_account")]
+    #[test_case(vec![sub(PRIMARY).unusable(Unusable::Blocked), metered(METERED)], Lineage::Warm { current: PRIMARY }, chose(1, Some(SwitchReason::Selected)) ; "warm_leaves_a_blocked_subscription_for_a_key")]
+    #[test_case(vec![sub(PRIMARY).unusable(Unusable::Blocked), metered(METERED)], Lineage::New { parent: Some(PRIMARY) }, chose(1, None) ; "child_ignores_a_blocked_parent")]
     #[test_case(vec![sub(PRIMARY).unusable(Unusable::LendOnly), sub(SECONDARY)], Lineage::New { parent: None }, chose(1, None) ; "new_lineage_skips_a_lend_only_primary")]
     #[test_case(vec![sub(PRIMARY).with(five_hour(97.0)), sub(SECONDARY).unusable(Unusable::LendOnly)], Lineage::Warm { current: PRIMARY }, waits(0, None) ; "a_spent_provider_account_never_fails_over_to_a_lend_only_one")]
     #[test_case(vec![sub(PRIMARY).unusable(Unusable::LendOnly), sub(SECONDARY).unusable(Unusable::LendOnly)], Lineage::New { parent: None }, Decision::NoProviderAccount { reason: NoProviderAccountReason::NothingUsable } ; "every_provider_account_lend_only")]

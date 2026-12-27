@@ -208,6 +208,7 @@ fn announce_under(
             },
             private: false,
             epoch: tenure,
+            space: None,
         })
         .collect();
     link.control()

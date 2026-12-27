@@ -226,6 +226,7 @@ fn a_code_hosted_tool_stays_callable_without_a_declaration() {
             filter: &ToolFilter::All,
             audience: ToolAudience::MAIN,
             permissions: None,
+            space: None,
         },
         false,
     );

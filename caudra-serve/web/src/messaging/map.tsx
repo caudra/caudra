@@ -8,8 +8,9 @@ import { StatusPill } from "#web/components/surfaces/status-pill"
 import { Button } from "#web/components/ui/button"
 import { Input } from "#web/components/ui/input"
 import { useReducedMotion } from "#web/hooks/use-reduced-motion"
+import { useApp } from "@/store"
 import type { Trace } from "@/store/messaging"
-import { focusOf, raised, routingGraph, senderName, traceGraph, type Caps, type Layer, type MapEdge, type MapGraph, type MapNode, type Tone } from "./map-model"
+import { focusOf, raised, readGraph, routingGraph, senderName, traceGraph, type Caps, type Layer, type MapEdge, type MapGraph, type MapNode, type Tone } from "./map-model"
 import type { MapEvents, MapRenderer } from "./map-render"
 import {
   canvasLabel, CANVAS_FAILED, CHANGE_MEMBERSHIP, CLOSE_DETAILS, DETAILS_LABEL, EMPTY_ROUTING, FIT, FOCUS_HERE, gone, HIDE_SESSIONS, KIND_NAMES,
@@ -18,11 +19,11 @@ import {
   SCOPE_MACHINE, SEARCH_MAP, SEARCH_PLACEHOLDER, SEND_BROADCAST, SEND_DIRECT, SHOW_EVERYTHING, SHOW_MORE, SHOW_SESSIONS, THREAD_LABEL, TRACE_HINT,
 } from "./map-words"
 import { MembershipEditor, NO_CONTROL, type Selection } from "./memberships"
-import { useTrace, type MessagingProps } from "./model"
+import { useReadNames, useTrace, type MessagingProps } from "./model"
 
 const loadRenderer = () => import("./map-render")
 
-const ITEM = "flex min-w-0 flex-1 items-baseline gap-1.5 truncate rounded px-2 py-1 text-left text-sm hover:bg-accent aria-pressed:bg-accent aria-pressed:font-medium focus-visible:outline-2 focus-visible:outline-ring pointer-coarse:py-2.5"
+const ITEM = "flex max-w-full min-w-0 flex-1 items-baseline gap-1.5 truncate rounded px-2 py-1 text-left text-sm hover:bg-accent aria-pressed:bg-accent aria-pressed:font-medium focus-visible:outline-2 focus-visible:outline-ring pointer-coarse:py-2.5"
 const ITEM_SELECTOR = "[data-map-item]"
 const EMPTY: ReadonlySet<string> = new Set()
 const LAYERS = Object.keys(LAYER_NAMES) as Layer[]
@@ -39,6 +40,8 @@ const editable = (selection: Selection) => selection.targets.some(target => targ
  * every action opens the same editors and views the tables do. */
 export function MapView({ data, search, go, compose, refresh }: MessagingProps) {
   const tracing = search.seq !== undefined
+  const spaces = useApp(state => state.spaces)
+  const read = useReadNames()
   const { trace, error } = useTrace(search.seq)
   const focus = useMemo(() => (tracing ? null : focusOf(data, search)), [data, search, tracing])
   const scope = tracing ? `trace:${search.seq}` : `routing:${focus?.id ?? ""}:${search.node ?? ""}`
@@ -55,9 +58,9 @@ export function MapView({ data, search, go, compose, refresh }: MessagingProps) 
   const [editing, setEditing] = useState<Selection | null>(null)
 
   const graph = useMemo(() => {
-    if (tracing) return trace ? traceGraph(trace, current.caps) : null
-    return routingGraph(data, { scope: search.node, focus: focus?.present ? focus.id : undefined, flipped: current.flipped, caps: current.caps, hidden })
-  }, [tracing, trace, data, search.node, focus, current.flipped, current.caps, hidden])
+    if (tracing) return trace ? readGraph(traceGraph(trace, current.caps), spaces) : null
+    return readGraph(routingGraph(data, { scope: search.node, focus: focus?.present ? focus.id : undefined, flipped: current.flipped, caps: current.caps, hidden }), spaces)
+  }, [tracing, trace, data, search.node, focus, current.flipped, current.caps, hidden, spaces])
   const needle = query.trim().toLowerCase()
   const matched = useMemo(() => new Set(needle && graph ? graph.nodes.filter(node => `${node.label} ${node.status}`.toLowerCase().includes(needle)).map(node => node.id) : []), [graph, needle])
   const nodes = useMemo(() => new Map(graph?.nodes.map(node => [node.id, node])), [graph])
@@ -119,10 +122,10 @@ export function MapView({ data, search, go, compose, refresh }: MessagingProps) 
         {(tracing ? LEGEND_TRACE : LEGEND_ROUTING).map(line => <span key={line}>{line}</span>)}
         {!tracing && <span>{TRACE_HINT} <button type="button" className="underline underline-offset-2 pointer-coarse:py-2" onClick={() => go({ view: "activity" })}>{OPEN_ACTIVITY}</button></span>}
       </div>
-      {focus && !focus.present && <Notice tone="warning" action={<Button size="xs" variant="outline" onClick={() => go(UNFOCUS)}>{SHOW_EVERYTHING}</Button>}>{gone(focus.name)}</Notice>}
+      {focus && !focus.present && <Notice tone="warning" action={<Button size="xs" variant="outline" onClick={() => go(UNFOCUS)}>{SHOW_EVERYTHING}</Button>}>{gone(read(focus.name))}</Notice>}
       {focus?.present && <div className="flex flex-wrap items-center gap-2 text-sm">
         <CrosshairIcon aria-hidden className="size-3.5 text-muted-foreground" />
-        <span>{focus.name}</span>
+        <span>{read(focus.name)}</span>
         <Button size="xs" variant="outline" className="pointer-coarse:min-h-11" onClick={() => go(UNFOCUS)}>{SHOW_EVERYTHING}</Button>
       </div>}
       {tracing && error && <Notice tone="danger">{error}</Notice>}
@@ -226,7 +229,7 @@ function MapList({ graph, needle, matched, selected, select, open }: ListProps) 
         {node.collapsed !== undefined ? <Button size="icon-xs" variant="ghost" className="pointer-coarse:size-11" aria-expanded={!node.collapsed} aria-label={`${node.collapsed ? SHOW_SESSIONS : HIDE_SESSIONS}: ${node.label}`} onClick={() => open(node.id)}>
           {node.collapsed ? <ChevronRightIcon /> : <ChevronDownIcon />}
         </Button> : <span aria-hidden className="w-6 shrink-0" />}
-        <button type="button" data-map-item className={ITEM} aria-pressed={selected === node.id} onClick={() => select(node.id)} onDoubleClick={() => open(node.id)}>
+        <button type="button" data-map-item className={cn(ITEM, "flex-wrap gap-y-0")} aria-pressed={selected === node.id} onClick={() => select(node.id)} onDoubleClick={() => open(node.id)}>
           <span className="truncate">{node.label}</span>
           <span className="shrink-0 text-xs font-normal text-muted-foreground">{KIND_NAMES[node.kind]}{node.status ? ` · ${node.status}` : ""}</span>
         </button>
@@ -311,9 +314,10 @@ function EdgeDetails({ edge, nodes, edit, close }: { edge: MapEdge; nodes: Reado
 
 /** The traced message itself, its thread, and a way back to its full record. */
 function TraceSummary({ trace, go }: { trace: Trace; go: MessagingProps["go"] }) {
+  const read = useReadNames()
   const { message } = trace
   return <div className="space-y-2">
-    <p className="text-xs text-muted-foreground">{message.kind}{message.topic ? ` · ${message.topic}` : ""}</p>
+    <p className="text-xs text-muted-foreground">{message.kind}{message.topic ? ` · ${read(message.topic)}` : ""}</p>
     <h3 className="font-medium">{senderName(message)}</h3>
     <p className="text-muted-foreground">{new Date(message.created_ms).toLocaleString()}</p>
     <Button size="sm" variant="outline" className="pointer-coarse:min-h-11" onClick={() => go({ view: "activity", seq: message.seq })}>{OPEN_IN_ACTIVITY}</Button>

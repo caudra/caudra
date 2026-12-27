@@ -8,7 +8,8 @@
 //! server that needs a sign-in fails until the user signs in on the MCP page.
 //!
 //! Apps reach no tool the user keeps from every agent: the global `disabled_tools` and
-//! `allowed_tools`, and a global deny rule naming the tool or its server. A tool counts as a read
+//! `allowed_tools`, and a global deny rule naming the tool or its server. The limits of the space
+//! an app runs in hold as well: a server they block does not start for it. A tool counts as a read
 //! only when a server Caudra recognises says so, or the user vouched for it in /permissions. What
 //! a server answers or fails with never shows the values its definition sends it.
 
@@ -24,6 +25,8 @@ use caudra_apps::bindings::{McpServer, McpTool};
 use caudra_apps::{
     FailureKind, HostFailure, McpAnswer, McpCall, McpCause, McpFailure, Redactor, Secret,
 };
+use caudra_config::limits::LimitPart;
+use caudra_config::spaces::SpaceContext;
 use caudra_config::{Effect, PermissionsConfig, ToolKey, load_global_permissions};
 use caudra_storage::StateDir;
 use futures_lite::future;
@@ -31,8 +34,10 @@ use serde_json::Value;
 use smol::Timer;
 use tracing::{info, warn};
 
-use super::ToolLists;
+use super::{ToolLists, refused};
 use crate::cancel::CancelToken;
+use crate::code::gateway::guard_name;
+use crate::code::names::MCP_MODULE;
 use crate::mcp::call::CallScope;
 use crate::mcp::config::{McpConfig, McpServerStatus, RawTransport, load_user_config};
 #[cfg(debug_assertions)]
@@ -44,7 +49,9 @@ use crate::mcp::protocol::INVALID_PARAMS;
 #[cfg(debug_assertions)]
 use crate::mcp::stub_server;
 use crate::mcp::{McpHandle, SEPARATOR, config_disables, config_disallows, start_in};
-use crate::permissions::PermissionManager;
+use crate::permissions::{
+    PermissionManager, PermissionRequest, check_limits, mcp_permission_intent,
+};
 use crate::tools::ToolFailure;
 
 /// How long a server runs without a call before it stops.
@@ -401,16 +408,18 @@ impl McpPool {
         Some((retained.unwrap_or(seen), calls))
     }
 
-    /// `name` as a publish, bind or rollback grants it: with the tools it lists, or disabled.
-    /// `None` when the user has no server of that name. A listing the pool saw under the same
-    /// authority serves; otherwise it starts the server, and blocks until it lists its tools,
-    /// `deadline` passes or `cancel` fires.
+    /// `name` as a publish, bind or rollback in `space` grants it: with the tools it lists, or
+    /// disabled. `None` when the user has no server of that name. A listing the pool saw under
+    /// the same authority serves; otherwise it starts the server, and blocks until it lists its
+    /// tools, `deadline` passes or `cancel` fires.
     pub fn server(
         &self,
+        space: &SpaceContext,
         name: &str,
         deadline: Instant,
         cancel: &CancelToken,
     ) -> Result<Option<McpServer>, McpFailure> {
+        space.check(LimitPart::McpServer, name).map_err(refused)?;
         let ReadConfig { config, .. } = self.servers.read();
         let Some(authority) = config.authority(name) else {
             return Ok(None);
@@ -452,10 +461,15 @@ impl McpPool {
         Ok(listing(&listed(&lease.handle, name)))
     }
 
-    /// Calls `call.tool` on `call.server` within `call.timeout`, the start included, once the
-    /// server is still defined as the binding granted it, still lists the tool as granted, and
-    /// the user keeps it from no agent. Blocks.
-    pub fn call(&self, call: McpCall, cancel: &CancelToken) -> Result<McpAnswer, McpFailure> {
+    /// Calls `call.tool` on `call.server` within `call.timeout`, the start included, once
+    /// `space` allows it, the server is still defined as the binding granted it, still lists the
+    /// tool as granted, and the user keeps it from no agent. Blocks.
+    pub fn call(
+        &self,
+        space: &SpaceContext,
+        call: McpCall,
+        cancel: &CancelToken,
+    ) -> Result<McpAnswer, McpFailure> {
         let McpCall {
             server,
             authority: granted,
@@ -465,6 +479,10 @@ impl McpPool {
             write,
         } = call;
         let deadline = Instant::now() + timeout;
+        let limited = guard_name(MCP_MODULE, &server, &tool);
+        space.check(LimitPart::Tool, &limited).map_err(refused)?;
+        let arguments = Value::Object(arguments);
+        check_blocked(space, &server, &tool, &arguments)?;
         let ReadConfig { config, .. } = self.servers.read();
         let server = server.as_str();
         let Some(authority) = config.authority(server) else {
@@ -499,7 +517,6 @@ impl McpPool {
         let lease = self
             .lease(server, &authority, &config)
             .map_err(|failure| redacted(&redactor, failure))?;
-        let arguments = Value::Object(arguments);
         let answered = smol::block_on(async {
             within(server, deadline, NOT_READY, cancel, ready(&lease)).await?;
             let bound = lease
@@ -774,7 +791,7 @@ fn stdio_config<'a>(servers: impl IntoIterator<Item = (&'a str, &'a str, bool)>)
                 timeout: STUB_TIMEOUT_MS,
                 transport: RawTransport::Stdio(RawStdioFields {
                     command: vec![command.to_owned()],
-                    environment: HashMap::new(),
+                    ..RawStdioFields::default()
                 }),
             },
         );
@@ -914,6 +931,24 @@ async fn within<T>(
     future::or(work, future::or(cancelled, timed_out)).await
 }
 
+/// Refuses a call the limits of `space` block. It names no file, so no folder matters to them.
+fn check_blocked(
+    space: &SpaceContext,
+    server: &str,
+    tool: &str,
+    arguments: &Value,
+) -> Result<(), HostFailure> {
+    let key = ToolKey::McpTool {
+        server: server.into(),
+        tool: tool.into(),
+    };
+    let folder = PathBuf::new();
+    let intent = mcp_permission_intent(&key, arguments, None);
+    let request = PermissionRequest::from_intent(String::new(), key, &intent, Value::Null, &folder);
+    check_limits(space, &request, &folder)
+        .map_err(|blocked| HostFailure::new(FailureKind::Refused, blocked.to_string()))
+}
+
 fn refusal(kind: FailureKind, subject: &str, reason: &str, cause: McpCause) -> McpFailure {
     McpFailure::new(HostFailure::new(kind, format!("{subject} {reason}")), cause)
 }
@@ -978,7 +1013,7 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     use caudra_config::PermissionRule;
-    use serde_json::json;
+    use serde_json::{Value, json};
     use test_case::test_case;
 
     use super::{
@@ -986,8 +1021,8 @@ mod tests {
         IDLE_SHUTDOWN, Instant, Lease, MAX_LIVE, McpAnswer, McpCall, McpCause, McpConfig, McpError,
         McpFailure, McpHandle, McpPool, McpServer, McpServerStatus, McpTool, Mutex, NOT_READY,
         Ordering, POOL_FULL, PermissionsConfig, RawTransport, ReadConfig, SEPARATOR, START_FAILED,
-        Servers, TOOL_DENIED, TOOL_DISABLED, TOOL_NOT_ALLOWED, ToolKey, ToolLists, ToolPolicy,
-        dispatched_failure, future, lock, redacted, redactor, started_in, stdio_config,
+        Servers, SpaceContext, TOOL_DENIED, TOOL_DISABLED, TOOL_NOT_ALLOWED, ToolKey, ToolLists,
+        ToolPolicy, dispatched_failure, future, lock, redacted, redactor, started_in, stdio_config,
         stub_server, within,
     };
 
@@ -1145,6 +1180,7 @@ mod tests {
         write: bool,
     ) -> Result<McpAnswer, McpFailure> {
         rig.pool.call(
+            &SpaceContext::detached(),
             McpCall {
                 server: server.to_owned(),
                 authority: granted,
@@ -1159,7 +1195,12 @@ mod tests {
 
     fn discover(rig: &Rig, server: &str) -> Option<McpServer> {
         rig.pool
-            .server(server, Instant::now() + TIMEOUT, &CancelToken::none())
+            .server(
+                &SpaceContext::detached(),
+                server,
+                Instant::now() + TIMEOUT,
+                &CancelToken::none(),
+            )
             .unwrap()
     }
 
@@ -1195,6 +1236,41 @@ mod tests {
         );
         assert_eq!(rig.servers.started(), 1);
         assert_eq!(rig.pool.observed(LINEAR).unwrap().calls, 0);
+    }
+
+    #[test_case(json!({"mcp_servers": {"except": [LINEAR]}}), false ; "a_server")]
+    #[test_case(json!({"tools": {"except": ["mcp:linear.create_issue"]}}), true ; "a_tool")]
+    #[test_case(json!({"blocked": [{"tool": "linear.create_issue", "scope": "*"}]}), true ; "a_call")]
+    fn what_a_space_blocks_neither_starts_nor_answers(limits: Value, others_answer: bool) {
+        let rig = rig(&[LINEAR]);
+        let limits = serde_json::from_value(limits).unwrap();
+        let space = SpaceContext::detached()
+            .with_limits(LINEAR, limits)
+            .unwrap();
+        let call = |tool: &str| {
+            let call = McpCall {
+                server: LINEAR.to_owned(),
+                authority: authority(&rig, LINEAR),
+                tool: tool.to_owned(),
+                arguments: serde_json::Map::new(),
+                timeout: TIMEOUT,
+                write: true,
+            };
+            rig.pool.call(&space, call, &CancelToken::none())
+        };
+
+        let refused = call(CREATE).unwrap_err();
+
+        assert_eq!(refused.failure.kind, FailureKind::Refused);
+        assert_eq!(rig.servers.started(), 0);
+        let listed = rig.pool.server(
+            &space,
+            LINEAR,
+            Instant::now() + TIMEOUT,
+            &CancelToken::none(),
+        );
+        assert_eq!(listed.is_ok(), others_answer);
+        assert_eq!(call(LIST).is_ok(), others_answer);
     }
 
     #[test]

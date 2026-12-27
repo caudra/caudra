@@ -168,8 +168,6 @@ fn written(path: &Option<PathBuf>) -> Written {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-
     use caudra_apps::bindings::McpTool;
     use serde_json::json;
     use test_case::test_case;
@@ -194,7 +192,7 @@ mod tests {
                 timeout: TIMEOUT_MS,
                 transport: RawTransport::Stdio(RawStdioFields {
                     command: vec![COMMAND.to_owned()],
-                    environment: HashMap::new(),
+                    ..RawStdioFields::default()
                 }),
             },
         );

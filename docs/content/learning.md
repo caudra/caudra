@@ -16,6 +16,7 @@ The learner runs while an interactive TUI, SDK, or ACP session is idle. Press `n
 - Each project gets up to 8 learner runs a day, excluding `skipped` runs and [dreams](#dreams).
 - Only one Caudra process learns a project at a time.
 - `--print` runs and ephemeral sessions never learn.
+- When you use [spaces](/docs/spaces/), only sessions in the space that holds the project learn, and nothing learns while that space is paused. The learner and dreams read only the sessions of that space.
 - The first run in a project reads the last 7 days. Each later run reads from where the last one stopped.
 - Learning works in any folder, including one of notes, documents, or research that is not a git repository. The checks that read git apply only in a repository.
 
@@ -69,7 +70,7 @@ The learner reports its findings, and Caudra checks every item before it writes 
 | --- | --- | --- |
 | `project` | The project's instruction file, `AGENTS.md` unless another one is already loaded | Conventions and facts true for anyone working on the project |
 | `local` | `AGENTS.local.md` beside it | Facts about your machine or setup in this project |
-| `global` | `~/.config/caudra/AGENTS.md` | Your own preferences, in every project |
+| `global` | `~/.config/caudra/AGENTS.md` | Your own preferences, in every project. Only sessions in the space `General` write it, and only while `General` sees the memory collection `default` |
 | `memory` | [Memory](/docs/memory/) notes | Detail too long or narrow for an always-loaded file |
 
 In a linked git worktree, the project and local files are the worktree's own, which its sessions load.
@@ -79,7 +80,7 @@ Each memory note names its [collection](/docs/memory/global/): `local`, the proj
 - The learner picks the collection whose description and rules fit the note, and keeps facts about this machine in `local`.
 - It writes to shared collections only while both `global` and `memory` are on.
 - It cannot read a shared collection's notes, so it only adds notes there, and Caudra drops a note whose name the collection already holds.
-- It writes nothing to a collection whose folder is missing.
+- It writes nothing to a collection whose folder is missing, or to one that belongs to another [space](/docs/memory/global/#collections-and-spaces).
 
 When at least 3 notes of one run belong together and no collection fits them, the learner can create a shared collection for them. It gives the collection a name, a description, what belongs in it, and optionally what it excludes and whether it is sensitive.
 
@@ -103,6 +104,7 @@ Caudra applies these rules:
 - A block holds at most 12 bullets. Each is one line of at most 240 bytes.
 - Every new or changed bullet and every note cites history references from this project.
 - A bullet in the committed project file needs evidence from at least two sessions.
+- In a [space](/docs/spaces/), agents read the block of the global `AGENTS.md` only when they see the [`default` collection](/docs/memory/global/#collections-and-spaces). The text you wrote in that file reaches every space.
 - Caudra refuses text that looks like a secret or contains a block marker.
 - A note is at most 4 KiB.
 - A file is created only when the learner has something to write to it.

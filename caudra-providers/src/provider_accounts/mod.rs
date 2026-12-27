@@ -31,9 +31,10 @@ pub use manage::{
     set_thresholds, sign_out, takes_fallback, takes_lend_only,
 };
 pub use quota::{QuotaWindow, WindowKind};
+pub(crate) use registry::no_account;
 pub use registry::{
     LOGIN_ENDS_SOON, LoginEnd, NextUp, PoolStatus, ProviderAccountKind,
-    ProviderAccountOverrideError, ProviderAccountStatus, api_key_provider_account,
+    ProviderAccountOverrideError, ProviderAccountStatus, api_key_provider_account, check_provider,
     fetch_provider_account_usage, fetch_quota, follow_hub_rename, implicit_provider_account,
     invalidate, lend_only_here, lent_slot_name, listed_providers, oauth_provider_account,
     parse_provider_account_override, parse_provider_account_overrides, pool_status,

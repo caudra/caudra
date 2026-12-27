@@ -34,7 +34,7 @@ const ESCAPE: u8 = b'\\';
 /// take (RFC 9110).
 const TOKEN_MARKS: &[u8] = b"!#$%&'*+-.^_`|~";
 pub(crate) const CONTINUE_REQUEST: &str = "Fetch.continueRequest";
-const FAIL_REQUEST: &str = "Fetch.failRequest";
+pub(crate) const FAIL_REQUEST: &str = "Fetch.failRequest";
 const FULFILL_REQUEST: &str = "Fetch.fulfillRequest";
 /// What the network log says of a request a route changed, before the route's id.
 pub const ROUTE_BLOCKED: &str = "blocked by agent route";

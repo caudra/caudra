@@ -97,6 +97,7 @@ const USER_CONTROL: &str = "the user through /hooks or the SDK client";
 const NON_ARMING_MODES: [&str; 2] = [PLAN_MODE, READ_ONLY_MODE];
 pub const MODE_REFUSES: &str = "the session's mode may not arm hooks";
 pub const RULE_REFUSES: &str = "a permission rule denies arming this hook";
+pub const SPACE_PAUSED: &str = "the space of this session is paused";
 /// Begins every reason a hook waits for an approval, which `hooks.list()` reports.
 pub const NEEDS_APPROVAL: &str = "needs approval, which only a `hooks.arm` call in the `code` tool asks for; allow it with a permission rule or arm it with that call";
 /// Begins the reason a hook armed without a person stops once nothing settles it silently,
@@ -1780,11 +1781,15 @@ impl Manager {
     }
 
     /// Puts a recorded event in its hook's queue, or records it as `paused` while the
-    /// latch holds.
+    /// latch holds or the session's space is paused.
     async fn enqueue(&mut self, queued: Queued) {
         let name = queued.summary.hook.clone();
-        if let Some(latch) = self.latch() {
-            self.end_waiting(queued.summary, FiringStatus::Paused, Some(latch.reason))
+        let paused = self
+            .latch()
+            .map(|latch| latch.reason)
+            .or_else(|| self.space_refusal());
+        if paused.is_some() {
+            self.end_waiting(queued.summary, FiringStatus::Paused, paused)
                 .await;
             self.publish(&name);
             return;
@@ -2768,8 +2773,21 @@ impl Manager {
             .is_some_and(|rules| rules.still_settles(by, scope, input))
     }
 
-    /// [`Self::acting_refusal`], disarming a hook that no longer has the approval it acts on.
+    /// Why no hook runs while the session's space is paused. A message queued before the pause
+    /// can still be claimed, since the turn that takes it is held until the space is resumed.
+    fn space_refusal(&self) -> Option<String> {
+        self.rules
+            .as_ref()?
+            .space_paused()
+            .then(|| SPACE_PAUSED.to_owned())
+    }
+
+    /// [`Self::space_refusal`], else [`Self::acting_refusal`], disarming a hook that no longer
+    /// has the approval it acts on.
     async fn recheck(&mut self, name: &str) -> Option<String> {
+        if let Some(paused) = self.space_refusal() {
+            return Some(paused);
+        }
         let refusal = self.acting_refusal(name)?;
         if let Refusal::Unapproved(reason) = &refusal {
             self.suspend(name, reason).await;
@@ -3059,6 +3077,7 @@ mod tests {
 
     use super::*;
     use crate::autopilot::AutopilotHandle;
+    use crate::hold::tests::pause;
     use crate::hooks::authorization::{arm_identity, arm_intent, arm_tool};
     use crate::hooks::clock::{FakeClock, Wake};
     use crate::hooks::entry::UNAVAILABLE_IN_SDK;
@@ -3077,10 +3096,12 @@ mod tests {
     };
     use crate::session_fork::{ForkStart, ForkTarget, fork_stored_session};
     use crate::{EventSender, History, StoredSession, open_stored_session};
+    use caudra_config::spaces::SpaceContext;
     use caudra_config::{Effect, PermissionRule, PermissionsConfig};
     use caudra_hooks::spec::ARM_SCOPE_PREFIX;
     use caudra_storage::autopilot::{AutopilotEnd, AutopilotStopper};
     use caudra_storage::id::{CommissionId, SessionRef};
+    use caudra_storage::spaces::GENERAL;
 
     const START_MS: i64 = 1_790_000_000_000;
     const ARMS: &str = "the runtime must arm a registered spec";
@@ -3219,6 +3240,8 @@ state.seen = seen;"#;
     const OTHER_REGISTRATION: &str = "another-registration";
     const PLAN_STOPS_HOOKS: &str = "plan mode must stop a hook armed before it from acting";
     const NOTHING_COMMITTED: &str = "a firing refused before it ended must commit no state";
+    const PAUSE_KEEPS_QUEUED: &str = "a paused space must keep what a hook queued before";
+    const PAUSED_NEVER_RUNS: &str = "an event of a paused space must not run after the resume";
     const REPLACED_HAS_NO_EFFECT: &str = "a firing of a replaced registration must deliver nothing";
     const PROMPT_KEPT_WHOLE: &str = "a queued prompt must survive a restart whole";
     const DELIVERY_FOLLOWS_SPEC: &str = "a prompt hook must deliver as its spec's delivery says";
@@ -4489,6 +4512,33 @@ state.seen = seen;"#
         });
     }
 
+    /// A permission manager whose rules let `name` arm.
+    fn allowing(fixture: &Fixture, name: &str) -> PermissionManager {
+        PermissionManager::new_nonpersistent(
+            PermissionsConfig {
+                rules: vec![PermissionRule {
+                    tool: arm_tool(),
+                    scope: Some(format!("{ARM_SCOPE_PREFIX}{name}")),
+                    effect: Effect::Allow,
+                }],
+                ..PermissionsConfig::default()
+            },
+            fixture.temp.path().join(PROJECT_DIR),
+            Arc::default(),
+        )
+    }
+
+    /// The runtime of a session that works in General, with `name` armed.
+    async fn in_general(fixture: &Fixture, name: &str) -> Live {
+        let manager = allowing(fixture, name);
+        manager.enter(&SpaceContext::enter(&fixture.state_dir, None, GENERAL).unwrap());
+        let deps = RuntimeDeps {
+            rules: Some(Arc::new(manager)),
+            ..fixture.deps()
+        };
+        fixture.spawn_with(deps, &[name]).await
+    }
+
     /// A session deny of the arming with permission `scope` whose arguments match `weighed` as
     /// `pointer` selects them, or whole when it selects none.
     fn argument_deny(
@@ -4534,18 +4584,7 @@ state.seen = seen;"#
         smol::block_on(async {
             let fixture = Fixture::new();
             fixture.script(COURIER, &[IDLE], &[], "");
-            let manager = Arc::new(PermissionManager::new_nonpersistent(
-                PermissionsConfig {
-                    rules: vec![PermissionRule {
-                        tool: arm_tool(),
-                        scope: Some(format!("{ARM_SCOPE_PREFIX}{COURIER}")),
-                        effect: Effect::Allow,
-                    }],
-                    ..PermissionsConfig::default()
-                },
-                fixture.temp.path().join(PROJECT_DIR),
-                Arc::default(),
-            ));
+            let manager = Arc::new(allowing(&fixture, COURIER));
             let deps = RuntimeDeps {
                 rules: Some(Arc::clone(&manager) as Arc<dyn HookRules>),
                 ..fixture.deps()
@@ -4630,6 +4669,58 @@ state.seen = seen;"#
                 json!({}),
                 "{NOTHING_COMMITTED}"
             );
+            live.stop().await;
+        });
+    }
+
+    #[test]
+    fn events_of_a_paused_space_end_as_paused() {
+        smol::block_on(async {
+            let fixture = Fixture::new();
+            fixture.script(COURIER, &[ARMED, IDLE], &[], &message_body());
+            let live = in_general(&fixture, COURIER).await;
+            live.firing(COURIER, FiringStatus::Completed).await;
+
+            pause(&fixture.state_dir, GENERAL, true);
+            live.signal(settled());
+            let paused = live.ended(COURIER).await;
+            let queued_before = live.claim(fixture.gate()).await;
+            pause(&fixture.state_dir, GENERAL, false);
+            live.signal(settled());
+            live.ended(COURIER).await;
+            live.barrier().await;
+            let fired: Vec<_> = (live.firings(COURIER).iter())
+                .map(|firing| firing.status)
+                .collect();
+
+            assert_eq!(paused.status, FiringStatus::Paused);
+            assert_eq!(paused.reason.as_deref(), Some(SPACE_PAUSED));
+            assert!(queued_before.is_some(), "{PAUSE_KEEPS_QUEUED}");
+            let around_the_pause = [
+                FiringStatus::Completed,
+                FiringStatus::Paused,
+                FiringStatus::Completed,
+            ];
+            assert_eq!(fired, around_the_pause, "{PAUSED_NEVER_RUNS}");
+            live.stop().await;
+        });
+    }
+
+    #[test]
+    fn a_running_firing_cannot_act_in_a_paused_space() {
+        smol::block_on(async {
+            let fixture = Fixture::new();
+            let body = format!("{HOLD_BODY}\n{}", message_body());
+            fixture.script(COURIER, &[ARMED], &[], &body);
+            let live = in_general(&fixture, COURIER).await;
+            live.held().await;
+
+            pause(&fixture.state_dir, GENERAL, true);
+            live.release();
+            let refused = live.firing(COURIER, FiringStatus::Failed).await;
+
+            assert_eq!(refused.error.expect(NO_ERROR).message, SPACE_PAUSED);
+            assert!(live.handle.state().outbox.is_empty());
             live.stop().await;
         });
     }
@@ -6380,6 +6471,36 @@ if (event.trigger !== "armed") {{ await message("{MESSAGE}"); }}"#
                 seen(&[spelled(TriggerKind::Schedule)])
             );
             second.stop().await;
+        });
+    }
+
+    #[test]
+    fn a_schedule_keeps_its_next_instant_over_a_pause() {
+        smol::block_on(async {
+            let fixture = Fixture::new();
+            fixture.script(HOURLY, &[EVERY_HOUR], &[IN_UTC], RECORD_BODY);
+            let live = in_general(&fixture, HOURLY).await;
+
+            pause(&fixture.state_dir, GENERAL, true);
+            fixture.clock.advance(Duration::from_millis(
+                (FIRST_HOUR_MS - START_MS).unsigned_abs(),
+            ));
+            let paused = live.ended(HOURLY).await;
+            live.barrier().await;
+            let next_due = live.snapshot(HOURLY).triggers[0].next_due;
+            pause(&fixture.state_dir, GENERAL, false);
+            fixture
+                .clock
+                .advance(Duration::from_millis(HOUR_MS.unsigned_abs()));
+            live.firing(HOURLY, FiringStatus::Completed).await;
+
+            assert_eq!(paused.status, FiringStatus::Paused);
+            assert_eq!(next_due, Some(FIRST_HOUR_MS + HOUR_MS));
+            assert_eq!(
+                live.state_of(HOURLY).await.value,
+                seen(&[spelled(TriggerKind::Schedule)])
+            );
+            live.stop().await;
         });
     }
 

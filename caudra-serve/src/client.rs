@@ -705,3 +705,48 @@ mod tests {
         assert_eq!(is_this_machine(ip, unlisted).ok(), known);
     }
 }
+
+#[cfg(all(test, caudra_computers))]
+mod session_tests {
+    use caudra_storage::sessions::{SessionDatabase, SessionLease};
+    use http::StatusCode;
+
+    use super::*;
+    use crate::agents::MESSAGING_STATUS_PATH;
+    use crate::link::local_hub;
+    use crate::test_server::TestServer;
+
+    const SPACE: &str = "Release";
+    const REPLY_WITHIN: Duration = Duration::from_secs(20);
+
+    #[test]
+    fn a_session_manages_messaging_only_while_general_is_the_only_space() {
+        let server = TestServer::start_claimed();
+        let session = SessionId::generate();
+        let _lease = SessionLease::acquire(&server.state_dir, session).unwrap();
+        let record = local_hub(&server.state_dir).unwrap().unwrap();
+        let client = Client::new().unwrap();
+        let status = || {
+            client.json_with::<Value, ()>(
+                &record,
+                Method::GET,
+                MESSAGING_STATUS_PATH,
+                Some((SESSION_HEADER, session.to_string())),
+                None,
+                REPLY_WITHIN,
+            )
+        };
+        assert!(status().is_ok());
+
+        let database = SessionDatabase::open_state(&server.state_dir).unwrap();
+        database.spaces().made(SPACE);
+
+        assert!(matches!(
+            status(),
+            Err(ServeError::Refused {
+                status: StatusCode::FORBIDDEN,
+                ..
+            })
+        ));
+    }
+}

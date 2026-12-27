@@ -4,6 +4,7 @@ use std::sync::Mutex;
 use caudra_storage::auth::{OAuthTokens, now_millis};
 use caudra_storage::provider_accounts::{AccountIdentity, ProviderAccountId, ProviderAccountName};
 use flume::Receiver;
+use serde_json::json;
 use test_case::test_case;
 
 use super::*;
@@ -59,6 +60,9 @@ const LENT: &str = "work";
 const LENT_SLOT: &str = "work-hub";
 const KEY: &str = "sk-test";
 const KEY_VARIABLE: &str = "TEST_API_KEY";
+const BLOCKING_TASK: &str = "scout";
+const ONLY: &str = "only";
+const EXCEPT: &str = "except";
 
 #[derive(Default)]
 struct Script {
@@ -112,6 +116,23 @@ impl Provider for FakeProviderAccount {
                 .and_then(VecDeque::pop_front)
                 .unwrap_or_default())
         })
+    }
+
+    /// Says which provider account was asked, as its [`Self::wire_request`] does.
+    fn refuses(&self, _model: &Model, _opts: &RequestOptions) -> Option<String> {
+        Some(self.name.clone())
+    }
+
+    fn wire_request(
+        &self,
+        _model: &Model,
+        _messages: &[Message],
+        _system: &str,
+        _tools: &Value,
+        _opts: &RequestOptions,
+        _cache_key: Option<&CacheKey>,
+    ) -> Result<WireRequest, AgentError> {
+        Ok(WireRequest::post(self.name.clone(), Value::Null))
     }
 
     fn cache_warmer(
@@ -188,6 +209,36 @@ impl Harness {
         }
     }
 
+    /// Holds the requests that follow to limits that block `provider_account`.
+    fn block(&mut self, provider_account: &str) {
+        self.limit(EXCEPT, provider_account);
+    }
+
+    /// Holds the requests that follow to limits that allow `ONLY`, or all
+    /// `EXCEPT`, `provider_account`.
+    fn limit(&mut self, allowed: &str, provider_account: &str) {
+        let limits = json!({"provider_accounts": {allowed: [
+            format!("{}:{provider_account}", self.state.slug)
+        ]}});
+        let limits = serde_json::from_value(limits).unwrap();
+        let space = SpaceContext::detached().with_limits(BLOCKING_TASK, limits);
+        self.opts.space = Some(space.unwrap());
+    }
+
+    /// Leaves one account in the pool and returns the name that limits block it
+    /// by. For a `lent` account that is the name its hub gives it.
+    fn leave_one(&self, lent: bool) -> &'static str {
+        let slug = &self.state.slug;
+        let (slots, name) = if lent {
+            (lent_on(slug, Some(lease())), LENT)
+        } else {
+            (vec![slot(subscription_on(slug, PRIMARY), false)], PRIMARY)
+        };
+        let pool = snapshot(slots, ProviderAccountSelection::Auto);
+        self.state.replace_snapshot(pool);
+        name
+    }
+
     /// Lets the conversation move along `targets` in order, with the other
     /// providers registered from `peers`.
     fn across(mut self, home: &str, targets: &[&str], peers: &[&Harness]) -> Self {
@@ -239,10 +290,11 @@ impl Harness {
     }
 
     fn failover(&self, key: &str, error: &AgentError) -> Failover {
-        smol::block_on(
-            self.router
-                .failover(error, Some(&CacheKey::task(None, key))),
-        )
+        smol::block_on(self.router.failover(
+            error,
+            self.opts.space.as_ref(),
+            Some(&CacheKey::task(None, key)),
+        ))
     }
 
     fn refused(&self, key: &str) -> Option<RefusedProviderAccount> {
@@ -401,6 +453,17 @@ fn rate_limits_switch_only_when_the_wait_is_long(wait: Duration, expected: Failo
         (failover, harness.last_served()),
         (expected, next.to_owned())
     );
+}
+
+#[test]
+fn a_refusal_without_a_conversation_blames_an_account_the_space_allows() {
+    let mut harness = Harness::new(&[PRIMARY, SECONDARY], ProviderAccountSelection::Auto);
+    harness.block(PRIMARY);
+    let error = refusal(STATUS_RATE_LIMITED, Some(LONG_WAIT));
+    let space = harness.opts.space.as_ref();
+    smol::block_on(harness.router.failover(&error, space, None));
+    let blamed = |name| harness.state.health.get(name).blocked_until.is_some();
+    assert_eq!((blamed(PRIMARY), blamed(SECONDARY)), (false, true));
 }
 
 #[test_case(ProviderAccountSelection::Auto, None ; "auto_without_retry_after")]
@@ -604,6 +667,60 @@ fn a_selection_moves_the_conversation_at_its_next_request() {
 }
 
 #[test]
+fn limits_that_block_the_pinned_account_leave_the_others_to_choose_from() {
+    let mut harness = Harness::new(&[PRIMARY, SECONDARY], pinned(PRIMARY));
+    harness.block(PRIMARY);
+    harness.send(SESSION).unwrap();
+    assert_eq!(harness.served(), vec![SECONDARY]);
+}
+
+/// The accounts of one provider may take different controls.
+#[test]
+fn a_request_is_checked_and_shown_as_an_account_the_space_allows_sends_it() {
+    let mut harness = Harness::new(&[PRIMARY, SECONDARY], ProviderAccountSelection::Auto);
+    harness.block(PRIMARY);
+    harness.opts.output = Some(Arc::default());
+    let (router, model, opts) = (&harness.router, &harness.model, &harness.opts);
+    assert_eq!(router.refuses(model, opts).as_deref(), Some(SECONDARY));
+    let shown = router.wire_request(model, &[], "", &Value::Null, opts, None);
+    assert_eq!(shown.unwrap().url, SECONDARY);
+}
+
+#[test]
+fn a_blocked_account_loses_its_conversation_at_the_next_request() {
+    let mut harness = Harness::new(&[PRIMARY, SECONDARY], ProviderAccountSelection::Auto);
+    harness.send(SESSION).unwrap();
+    harness.block(PRIMARY);
+    harness.send(SESSION).unwrap();
+    assert_eq!(harness.served(), vec![PRIMARY, SECONDARY]);
+}
+
+#[test_case(ProviderAccountSelection::Auto ; "auto")]
+#[test_case(pinned(PRIMARY) ; "pinned")]
+fn the_refusal_names_who_blocks_the_only_account(selection: ProviderAccountSelection) {
+    let mut harness = Harness::new(&[PRIMARY], selection);
+    harness.block(PRIMARY);
+    let error = harness.send(SESSION).unwrap_err().to_string();
+    assert!(error.contains(BLOCKING_TASK), "{error}");
+    assert!(error.contains(&format!("{SLUG}:{PRIMARY}")), "{error}");
+    assert!(harness.served().is_empty());
+}
+
+#[test]
+fn a_blocked_account_is_no_way_out_of_a_rate_limit() {
+    let mut harness = Harness::new(&[PRIMARY, SECONDARY], ProviderAccountSelection::Auto);
+    harness.block(SECONDARY);
+    harness.send(SESSION).unwrap();
+    let Failover::Stay {
+        exhausted: Some(exhaustion),
+    } = harness.failover(SESSION, &refusal(STATUS_RATE_LIMITED, Some(LONG_WAIT)))
+    else {
+        panic!("the only account left is out of quota");
+    };
+    assert!(exhaustion.alternatives.is_empty());
+}
+
+#[test]
 fn an_idle_conversation_turns_cold() {
     let harness = Harness::new(&[PRIMARY, SECONDARY], ProviderAccountSelection::Auto);
     harness.send(SESSION).unwrap();
@@ -685,6 +802,23 @@ fn a_pinned_provider_is_never_left() {
     home.send(SESSION).unwrap();
 
     assert_eq!(home.served(), vec![PRIMARY, PRIMARY]);
+}
+
+#[test_case(false ; "its_own")]
+#[test_case(true ; "one_a_hub_lends")]
+fn a_provider_whose_only_subscription_is_blocked_is_not_left_for_another(lent: bool) {
+    let away = Harness::on(AWAY_SLUG, &[PRIMARY], ProviderAccountSelection::Auto);
+    let mut home = Harness::on(HOME_SLUG, &[PRIMARY], ProviderAccountSelection::Auto).across(
+        HOME_MODEL,
+        &[HOME_MODEL, AWAY_MODEL],
+        &[&away],
+    );
+    let account = home.leave_one(lent);
+    home.block(account);
+
+    let error = home.send(SESSION).unwrap_err().to_string();
+
+    assert!(error.contains(BLOCKING_TASK), "{error}");
 }
 
 #[test]
@@ -835,6 +969,18 @@ fn a_provider_account_nearly_out_of_quota_is_not_warmed() {
     );
 }
 
+#[test_case(false ; "its_own")]
+#[test_case(true ; "one_a_hub_lends")]
+fn a_blocked_account_is_not_warmed(lent: bool) {
+    let mut harness = Harness::new(&[PRIMARY], ProviderAccountSelection::Auto);
+    let account = harness.leave_one(lent);
+    harness.send(SESSION).unwrap();
+    harness.block(account);
+    let warmer = harness.warmer(SESSION).unwrap();
+    assert!(smol::block_on(warmer.warm()).is_err());
+    assert!(harness.script.lock().unwrap().warmed.is_empty());
+}
+
 #[test]
 fn a_rename_elsewhere_keeps_the_conversation_on_its_provider_account() {
     let harness = Harness::new(&[PRIMARY, SECONDARY], ProviderAccountSelection::Auto);
@@ -875,28 +1021,36 @@ fn a_rename_elsewhere_keeps_the_conversation_on_its_provider_account() {
     assert!(
         harness
             .state
-            .unusable(&identified(RENAMED, PRIMARY), &harness.model.id)
+            .unusable(&identified(RENAMED, PRIMARY), &harness.model.id, None)
             .is_none(),
         "{RENAME_KEEPS_PROVIDER_ACCOUNT}"
     );
 }
 
-/// Every account is refused in turn, `ago` before now, and `away` is how much of the other
-/// provider's quota is used.
-#[test_case(ProviderAccountSelection::Auto, &[PRIMARY, SECONDARY], Duration::ZERO, None => true ; "every_account_is_refused")]
-#[test_case(ProviderAccountSelection::Auto, &[PRIMARY], Duration::ZERO, None => false ; "another_account_has_quota")]
-#[test_case(pinned(PRIMARY), &[PRIMARY], Duration::ZERO, None => true ; "the_pinned_account_is_refused")]
-#[test_case(pinned(SECONDARY), &[PRIMARY], Duration::ZERO, None => false ; "the_pinned_account_has_quota")]
-#[test_case(ProviderAccountSelection::Auto, &[PRIMARY, SECONDARY], QUOTA_STALE, None => false ; "an_old_refusal_is_tried_again")]
-#[test_case(ProviderAccountSelection::Auto, &[PRIMARY, SECONDARY], Duration::ZERO, Some(HEALTHY_PERCENT) => false ; "another_provider_takes_over")]
-#[test_case(ProviderAccountSelection::Auto, &[PRIMARY, SECONDARY], Duration::ZERO, Some(SPENT_PERCENT) => true ; "every_provider_is_spent")]
+/// Every account is refused in turn, `ago` before now, `away` is how much of the other
+/// provider's quota is used, and `limits` are those of [`Harness::limit`].
+#[test_case(ProviderAccountSelection::Auto, &[PRIMARY, SECONDARY], Duration::ZERO, None, None => true ; "every_account_is_refused")]
+#[test_case(ProviderAccountSelection::Auto, &[PRIMARY], Duration::ZERO, None, None => false ; "another_account_has_quota")]
+#[test_case(pinned(PRIMARY), &[PRIMARY], Duration::ZERO, None, None => true ; "the_pinned_account_is_refused")]
+#[test_case(pinned(SECONDARY), &[PRIMARY], Duration::ZERO, None, None => false ; "the_pinned_account_has_quota")]
+#[test_case(ProviderAccountSelection::Auto, &[PRIMARY, SECONDARY], QUOTA_STALE, None, None => false ; "an_old_refusal_is_tried_again")]
+#[test_case(ProviderAccountSelection::Auto, &[PRIMARY, SECONDARY], Duration::ZERO, Some(HEALTHY_PERCENT), None => false ; "another_provider_takes_over")]
+#[test_case(ProviderAccountSelection::Auto, &[PRIMARY, SECONDARY], Duration::ZERO, Some(SPENT_PERCENT), None => true ; "every_provider_is_spent")]
+#[test_case(pinned(PRIMARY), &[PRIMARY], Duration::ZERO, None, Some((EXCEPT, PRIMARY)) => false ; "the_refused_pin_is_blocked")]
+#[test_case(pinned(SECONDARY), &[PRIMARY], Duration::ZERO, None, Some((ONLY, PRIMARY)) => true ; "the_pin_with_quota_is_blocked")]
+#[test_case(ProviderAccountSelection::Auto, &[PRIMARY, SECONDARY], Duration::ZERO, Some(HEALTHY_PERCENT), Some((ONLY, PRIMARY)) => true ; "the_other_provider_is_blocked")]
+#[test_case(pinned(PRIMARY), &[PRIMARY, SECONDARY], Duration::ZERO, None, Some((ONLY, RENAMED)) => false ; "every_account_is_blocked")]
 fn a_model_is_spent_while_no_request_may_go_through(
     selection: ProviderAccountSelection,
     refused: &[&str],
     ago: Duration,
     away: Option<f32>,
+    limits: Option<(&str, &str)>,
 ) -> bool {
-    let harness = Harness::on(SPENT_SLUG, &[PRIMARY, SECONDARY], selection);
+    let mut harness = Harness::on(SPENT_SLUG, &[PRIMARY, SECONDARY], selection);
+    if let Some((allowed, account)) = limits {
+        harness.limit(allowed, account);
+    }
     register_pool(Arc::clone(&harness.state));
     let now_ms = now_millis();
     let until = now_ms + HOUR_MS;
@@ -918,8 +1072,10 @@ fn a_model_is_spent_while_no_request_may_go_through(
     });
     let mut model = harness.model.clone();
     model.provider = SPENT_SLUG.into();
+    let space = harness.opts.space.as_ref().map(SpaceContext::held);
+    let limits = space.as_deref().map(SpaceView::limits);
 
-    let spent = across::spent_until(&model, cross.as_ref());
+    let spent = across::spent_until(&model, cross.as_ref(), limits);
 
     assert!(spent.is_none_or(|spent| spent == until));
     spent.is_some()
@@ -974,7 +1130,7 @@ fn follow_rename_moves_lineage_failures_and_health() {
     let renamed = slot(subscription_on(RENAME_SLUG, RENAMED), false);
     assert_eq!(harness.lineage_provider_account(SESSION), RENAMED);
     assert!(matches!(
-        harness.state.unusable(&renamed, &harness.model.id),
+        harness.state.unusable(&renamed, &harness.model.id, None),
         Some(Unusable::AuthFailed)
     ));
     assert_eq!(
@@ -1000,18 +1156,33 @@ fn reload_auth_skips_provider_accounts_that_left_the_pool() {
     assert!(smol::block_on(harness.router.reload_auth_if_changed()).is_ok());
 }
 
-/// The pool as the node lists it: the hub's provider account first, signed in with
-/// `lease`, and the node's own provider account after it.
-fn lent_first(lease: Option<Lease>) -> PoolSnapshot {
+/// The hub's provider account in the pool of `slug`, signed in with `lease`.
+fn lent_on(slug: &str, lease: Option<Lease>) -> Vec<ProviderAccountSlot> {
     let assignment = HubAssignment {
         hub: HUB.to_owned(),
-        provider: SLUG.to_owned(),
+        provider: slug.to_owned(),
         provider_account: ProviderAccountName::new(LENT).unwrap(),
         kind: HubProviderAccountKind::Subscription,
     };
-    let mut slots = with_hub_slot(Vec::new(), &assignment, lease);
+    with_hub_slot(Vec::new(), &assignment, lease)
+}
+
+/// The pool as the node lists it: the hub's provider account first, signed in with
+/// `lease`, and the node's own provider account after it.
+fn lent_first(lease: Option<Lease>) -> PoolSnapshot {
+    let mut slots = lent_on(SLUG, lease);
     slots.push(slot(subscription(PRIMARY), false));
     snapshot(slots, ProviderAccountSelection::Auto)
+}
+
+fn lease() -> Lease {
+    Lease::Access(OAuthTokens {
+        access: LENT.to_owned(),
+        refresh: String::new(),
+        expires: u64::MAX,
+        refresh_expires: None,
+        account_id: None,
+    })
 }
 
 /// A hub that goes offline leaves its provider account with nothing lent, so the
@@ -1019,14 +1190,7 @@ fn lent_first(lease: Option<Lease>) -> PoolSnapshot {
 #[test]
 fn an_offline_hub_moves_its_conversations_to_the_nodes_own_provider_account() {
     let harness = Harness::new(&[PRIMARY], ProviderAccountSelection::Auto);
-    let lease = Lease::Access(OAuthTokens {
-        access: LENT.to_owned(),
-        refresh: String::new(),
-        expires: u64::MAX,
-        refresh_expires: None,
-        account_id: None,
-    });
-    harness.state.replace_snapshot(lent_first(Some(lease)));
+    harness.state.replace_snapshot(lent_first(Some(lease())));
     harness.send(SESSION).unwrap();
 
     harness.state.replace_snapshot(lent_first(None));
@@ -1034,6 +1198,34 @@ fn an_offline_hub_moves_its_conversations_to_the_nodes_own_provider_account() {
     harness.send(OTHER_SESSION).unwrap();
 
     assert_eq!(harness.served(), vec![LENT_SLOT, PRIMARY, PRIMARY]);
+}
+
+#[test_case(ONLY, LENT, LENT_SLOT ; "only_as_its_hub_names_it")]
+#[test_case(ONLY, LENT_SLOT, LENT_SLOT ; "only_as_the_pool_names_it")]
+#[test_case(EXCEPT, LENT, PRIMARY ; "except_as_its_hub_names_it")]
+#[test_case(EXCEPT, LENT_SLOT, PRIMARY ; "except_as_the_pool_names_it")]
+fn a_lent_account_answers_to_both_names(allowed: &str, name: &str, left: &str) {
+    for selection in [
+        ProviderAccountSelection::Auto,
+        pinned(LENT_SLOT),
+        pinned(PRIMARY),
+    ] {
+        let mut harness = Harness::new(&[PRIMARY], ProviderAccountSelection::Auto);
+        harness.state.replace_snapshot(PoolSnapshot {
+            selection,
+            ..lent_first(Some(lease()))
+        });
+        harness.limit(allowed, name);
+        harness.send(SESSION).unwrap();
+        assert_eq!(harness.served(), [left]);
+        let Failover::Stay {
+            exhausted: Some(exhaustion),
+        } = harness.failover(SESSION, &refusal(STATUS_RATE_LIMITED, Some(LONG_WAIT)))
+        else {
+            panic!("the only account left is out of quota");
+        };
+        assert!(exhaustion.alternatives.is_empty());
+    }
 }
 
 fn refused(name: &str, hub_name: Option<&str>, renewable: bool) -> RefusedProviderAccount {
@@ -1069,14 +1261,7 @@ fn a_refusal_names_the_conversations_provider_account(
 #[test]
 fn a_refusal_names_a_lent_provider_account_as_its_hub_does() {
     let harness = Harness::new(&[PRIMARY], ProviderAccountSelection::Auto);
-    let lease = Lease::Access(OAuthTokens {
-        access: LENT.to_owned(),
-        refresh: String::new(),
-        expires: u64::MAX,
-        refresh_expires: None,
-        account_id: None,
-    });
-    harness.state.replace_snapshot(lent_first(Some(lease)));
+    harness.state.replace_snapshot(lent_first(Some(lease())));
     harness.send(SESSION).unwrap();
     assert_eq!(
         harness.refused(SESSION),

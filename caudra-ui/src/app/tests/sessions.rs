@@ -4,6 +4,7 @@ use caudra_agent::session::scheduler::{
 };
 use caudra_storage::background::{BackgroundLookup, StoredTranscript, TaskRecord, TranscriptWrite};
 use caudra_storage::sessions::{RuntimeRetry, SessionDatabase};
+use caudra_storage::spaces::GENERAL;
 use caudra_storage::turn_totals::TurnTotals;
 use test_case::test_case;
 
@@ -93,6 +94,17 @@ fn reset_session_clears_exit_request_source() {
 
     assert_eq!(app.exit_request, ExitRequest::None);
     assert!(app.last_exit.is_none());
+}
+
+#[test_case(App::try_reset_session ; "new")]
+#[test_case(App::reset_session_for_plan ; "clear_and_implement")]
+fn a_session_that_replaces_another_works_in_its_space(
+    reset: fn(&mut App) -> Result<Vec<Action>, String>,
+) {
+    let mut app = test_app();
+    app.state.session_mut().set_space(Some(GENERAL));
+    reset(&mut app).unwrap();
+    assert_eq!(app.state.session.space(), Some(GENERAL));
 }
 
 #[test]

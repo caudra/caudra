@@ -10,7 +10,7 @@ import {
   ACTUAL_SIZE, CLIPBOARD_EMPTY, COPY_CLIPBOARD, CREATED_BY_AGENT, DESKTOP_LABEL, DESKTOP_YOURS, FIT, IDENTITY, MATCH_WINDOW_LABEL,
   PICTURE_CHOICES, resourcesText, screenText,
 } from "../client/src/computers/text"
-import { startSession } from "./actions"
+import { askBeforeCalls, startSession } from "./actions"
 import {
   COMPUTER_GREETING, COMPUTER_PROMPT, COMPUTER_SLOT, COMPUTER_TYPED, DESKTOP_CLICK_PROMPT, DESKTOP_CLICK_REPLY, DESKTOP_PROMPT,
   DESKTOP_REPLY, SLOTS_PATH,
@@ -24,9 +24,6 @@ const TYPED = "hello from the computer"
 const DEVICE_TOKEN = "caudra-device-token"
 const CREATE_ASK = "computer.create("
 const TERMINAL_ASK = "computer.terminal("
-const SESSION_SETTINGS = "Session settings"
-const PERMISSIONS_PICKER = "picker-permissions"
-const ASK_MODE = "Ask"
 const DESKTOP_TAB = "Desktop"
 /** The first entry of the Keys menu: `KEY_COMBOS` in `src/computers/desktop-keys.tsx`. */
 const TERMINAL_KEYS = "Terminal"
@@ -338,19 +335,6 @@ async function agentClicks(page: Page, count: number, status: "succeeded" | "fai
   await send(page, DESKTOP_CLICK_PROMPT)
   await expect(page.getByText(DESKTOP_CLICK_REPLY, { exact: true }).filter({ visible: true })).toHaveCount(count)
   await expect(page.getByTestId("tool-card").filter({ visible: true }).last()).toHaveAttribute("data-status", status)
-}
-
-/** Sets the session to ask before calls that need approval, since the e2e server runs with `--yolo`. A phone keeps
- * the pickers in the session settings dialog. */
-async function askBeforeCalls(page: Page) {
-  const settings = page.getByRole("button", { name: SESSION_SETTINGS, exact: true }).filter({ visible: true })
-  const phone = await settings.isVisible()
-  if (phone) await settings.click()
-  const picker = page.getByTestId(PERMISSIONS_PICKER).filter({ visible: true })
-  await picker.click()
-  await page.getByRole("option", { name: ASK_MODE, exact: true }).click()
-  await expect(picker).toHaveText(ASK_MODE)
-  if (phone) await page.keyboard.press("Escape")
 }
 
 /** Allows the one ask `card` shows, which must be the only one on the page. */

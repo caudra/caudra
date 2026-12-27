@@ -72,6 +72,7 @@ mod sessions;
 mod setup;
 #[cfg(test)]
 mod slow_link;
+mod spaces;
 pub mod stamp;
 mod take_over;
 mod terminal;
@@ -234,10 +235,11 @@ pub use link::{
     NOT_ON_HUB, NOT_THE_HUB, NodeControls, NodeError, NodeLabel, NodeParts, NodePolicy,
     PolicySnapshot, ProcessLinkStatus, SHELL_HISTORY_LINE, change_limits, change_mail_token,
     collection_lines, create_mail_subscription, create_mail_token, follow_provider_account_renames,
-    grant_node, hub_lines, hub_reach, hub_status, install_hub_choices, invite_node, limit_lines,
-    linked_labels, mail_command, mail_subscriptions, mail_tokens, manage_hub, node_lines,
-    own_node_id, pair_hub, pair_unless_paired, pause_mail, remove_hub, remove_mail_subscription,
-    remove_node, reset_key, reset_key_preview, revoke_mail_token, revoke_node, services_in_force,
+    grant_node, has_linked_machine, hub_lines, hub_reach, hub_status, install_hub_choices,
+    invite_node, limit_lines, linked_labels, mail_command, mail_subscriptions, mail_tokens,
+    manage_hub, node_lines, own_node_id, pair_hub, pair_unless_paired, pause_mail, remove_hub,
+    remove_mail_subscription, remove_node, reset_key, reset_key_preview, revoke_mail_token,
+    revoke_node, services_in_force,
 };
 #[cfg(caudra_computers)]
 pub use link::{
@@ -815,6 +817,11 @@ impl Server {
         let idle = false;
         #[cfg(test)]
         let idle = access.idle;
+        if let Some(config) = &config_path
+            && !idle
+        {
+            spaces::hand_over_leftovers(&state_dir, config);
+        }
         if let Ok(links) = &links
             && !idle
         {
@@ -1011,7 +1018,7 @@ impl Server {
             pages: Default::default(),
             merges: Arc::default(),
             provider_accounts,
-            config_path,
+            config_path: config_path.clone(),
             managers: None,
             limits: None,
             model_tests: Arc::default(),
@@ -1032,6 +1039,7 @@ impl Server {
             let sessions = HostedSessions::new(Arc::clone(&acp), status.clone(), state_dir.clone());
             links.host_natively(Arc::clone(&own_node), Arc::new(sessions));
             links.wake_agents(Arc::clone(&own_node), runtime.handle().clone());
+            runtime.spawn(Arc::clone(links).watch_spaces());
         }
         let mail = links.as_ref().ok().and_then(|links| {
             let router = links.mail_router()?;
@@ -1039,6 +1047,7 @@ impl Server {
                 state_dir.clone(),
                 router,
                 links.own_mail_node(),
+                Arc::clone(links.budgets()),
             )))
         });
         if let Some(mail) = &mail {
@@ -1098,6 +1107,7 @@ impl Server {
             apps,
             triggers,
             state_dir: state_dir.clone(),
+            config_path,
         });
         #[cfg(caudra_computers)]
         state.transfers.recover(&state, runtime.handle());

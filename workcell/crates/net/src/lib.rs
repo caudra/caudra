@@ -37,7 +37,8 @@ mod proxy_tests;
 pub use classification::{HostClassification, IpClassification, classify_hostname, classify_ip};
 pub use dns::{DnsError, DnsResolver, TokioDnsResolver};
 pub use http_client::{
-    BoundedResponse, FetchOptions, HttpClient, MAX_REQUEST_BODY_BYTES, RedirectScope, RequestSpec,
+    BoundedResponse, FetchOptions, HopCheck, HttpClient, MAX_REQUEST_BODY_BYTES, RedirectScope,
+    RequestSpec,
 };
 pub use http_error::NetError;
 pub use policy::{OperatorConfiguredPolicy, UrlPolicy, UrlPolicyError};

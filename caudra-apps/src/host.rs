@@ -177,6 +177,9 @@ pub struct ConnectionCall {
     pub operation: Operation,
     /// The tool's timeout, cut to what the call's wall time has left.
     pub timeout: Duration,
+    /// Whether the answer may come from where the service redirects to, which may be another
+    /// repository than the one the call names.
+    pub follows_redirects: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

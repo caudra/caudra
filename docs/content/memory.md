@@ -204,6 +204,8 @@ The `# Memory updated` [reminder](/docs/context/#what-caudra-writes-on-your-beha
 
 Shared collections hold notes that reach beyond one project, such as your own habits, and can sync between machines through a hub. See [Global memory](/docs/memory/global/).
 
+Once you use [spaces](/docs/spaces/), agents see only the notes and collections that their space holds or that you shared with it. [Collections and spaces](/docs/memory/global/#collections-and-spaces) lists the commands.
+
 ## Reminders to save notes
 
 While a project has few notes, these events can prompt a `# Save what you learned` reminder:

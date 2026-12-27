@@ -60,17 +60,10 @@ async fn run(
     action: TemplateAction,
 ) -> Result<Value, ComputerRefusal> {
     let result = if matches!(action, TemplateAction::List) {
-        match service.computers().await {
-            Ok(computers) if computers.supports_templates() => {
-                computers.template_action(action).await?
-            }
-            Ok(_) | Err(ComputerRefusal::RuntimeMissing) => {
-                return Ok(
-                    json!({"protocol": TEMPLATE_PROTOCOL, "supported": false, "templates": []}),
-                );
-            }
-            Err(error) => return Err(error),
-        }
+        let Some(computers) = service.with_templates().await? else {
+            return Ok(json!({"protocol": TEMPLATE_PROTOCOL, "supported": false, "templates": []}));
+        };
+        computers.template_action(action).await?
     } else {
         service
             .mutate(move |computers| async move { Ok(computers.template_action(action).await?) })

@@ -16,6 +16,7 @@ use caudra_storage::sessions::{
     SessionMeta, StoredImage, StoredMode, StoredPlanTarget, StoredSubagent, StoredSubagentTaskSpec,
     StreamFacts, split_fork_title,
 };
+use caudra_storage::spaces::SpaceError;
 use caudra_storage::turn_totals::TurnTotals;
 use caudra_storage::{StateDir, StorageError};
 use serde_json::Value;
@@ -29,6 +30,7 @@ use crate::tools::is_container_tool;
 use crate::tools::native::plan::PlanTarget;
 use crate::{
     History, StoredSession, active_task_history_versions_with_outputs, recover_session_activity,
+    spaces,
 };
 
 const TASK_METADATA_OPEN: &str = "<task_metadata>";
@@ -62,6 +64,8 @@ pub enum SessionForkError {
     Number(Box<SessionError>),
     #[error("read the task runs to fork: {0}")]
     Tasks(Box<SessionError>),
+    #[error("read the space to fork: {0}")]
+    Space(#[from] SpaceError),
 }
 
 impl From<HistoryProjectionError> for SessionForkError {
@@ -488,6 +492,7 @@ fn save_fork(
 ) -> Result<(), SessionForkError> {
     let mut fork = StoredSession::new(&source.model, target.cwd);
     fork.id = target.id.id();
+    fork.set_space(spaces::of_session(storage, source.id, source.space())?);
     let ForkStart {
         mode,
         system_prompt_profile,
@@ -1000,6 +1005,7 @@ mod tests {
 
     use super::*;
     use crate::permissions::{PermissionLifetime, PermissionRequest};
+    use crate::spaces::tests::space;
     use crate::stored_session::open_stored_session_selective_with_cursor;
     use crate::tools::{BATCH_TOOL_NAME, TASK_TOOL_NAME};
     use crate::{SubagentTaskSpec, TaskCard, TextOutput, ToolOutput};
@@ -1033,6 +1039,7 @@ mod tests {
     const NESTED_ARTIFACT: &str = "nested artifact";
     const OUTPUT_ID: &str = "calm-blue-wren";
     const PROFILE: &str = "review";
+    const SPACE: &str = "Caudra";
     const CHOSEN_HANDLE: &str = "peer_ci-watcher";
     const DERIVED_HANDLE: &str = "peer_nightly-triage";
 
@@ -1938,6 +1945,25 @@ mod tests {
 
         let fork = crate::open_stored_session(target_id.id(), &storage).unwrap();
         assert_eq!(fork.meta.peer_controls, None);
+    }
+
+    #[test]
+    fn a_fork_works_in_the_space_of_its_source() {
+        let temp = TempDir::new().unwrap();
+        let storage = storage(&temp);
+        let space = space(&storage, SPACE);
+        let mut source = StoredSession::new(MODEL_SPEC, CWD);
+        source.set_space(Some(space));
+        source
+            .replace_messages(History::new(vec![Message::user(FORK_HISTORY.into())]).into_items());
+        source.save(&storage).unwrap();
+        source.set_space(None);
+        let target_id = SessionRef::generate();
+
+        fork_stored_session(&storage, &source, target(&target_id)).unwrap();
+
+        let fork = crate::open_stored_session(target_id.id(), &storage).unwrap();
+        assert_eq!(fork.space(), Some(space));
     }
 
     #[test_case(None; "mode_left_to_the_front_end")]

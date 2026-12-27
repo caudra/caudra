@@ -15,6 +15,7 @@ use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use caudra_config::config_file::load_global_config;
 use caudra_config::images::ImageSpec;
+use caudra_config::limits::EffectiveLimits;
 use caudra_config::providers::ProvidersConfig;
 use caudra_providers::images::{
     ImageBackend, ImageChoice, SelectionSource, choices, discover, select,
@@ -46,8 +47,9 @@ const WRITE_FAILED_KIND: &str = "write_failed";
 struct ImagesReply {
     /// The model picked, `None` when the default applies.
     picked: Option<ImageSpec>,
-    /// The model the next image uses, `None` when no backend is signed in or
-    /// the model chosen names a backend the node no longer has.
+    /// The model the next image uses unless a space blocks it, `None` when no
+    /// backend is signed in or the model chosen names a backend the node no
+    /// longer has.
     in_use: Option<InUse>,
     choices: Vec<Choice>,
 }
@@ -188,12 +190,17 @@ fn reply(state: &NodeState, providers: &ProvidersConfig) -> ImagesReply {
     let configured = configured(state.config_path.as_deref());
     ImagesReply {
         picked: picked(dir),
-        in_use: select(dir, configured.as_ref(), providers)
-            .ok()
-            .map(|selection| InUse {
-                model: selection.spec,
-                source: selection.source.into(),
-            }),
+        in_use: select(
+            dir,
+            configured.as_ref(),
+            providers,
+            &EffectiveLimits::default(),
+        )
+        .ok()
+        .map(|selection| InUse {
+            model: selection.spec,
+            source: selection.source.into(),
+        }),
         choices: choices(dir, providers).iter().map(Choice::from).collect(),
     }
 }

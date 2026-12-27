@@ -5,7 +5,7 @@
 //! Every connection the context opens, from a document, a worker, a WebSocket or a preconnect,
 //! goes through a [`PolicyProxy`] that holds it to the web tools' network rules and dials only an
 //! address it checked. Request interception holds each request to them as well, as `webfetch`
-//! holds each hop, redirects included.
+//! holds each hop, redirects included, and to the policy of the agent it loads the page for.
 //!
 //! What neither holds: WebRTC sends UDP from the browser itself, past any proxy. So every document
 //! loses `RTCPeerConnection`, `SharedWorker` and service workers before its scripts run, and
@@ -31,7 +31,7 @@ use workcell_net::{
 use crate::BrowserError;
 use crate::agent::{MAX_HTML_BYTES, PageHtml};
 use crate::cdp::{Cdp, Event};
-use crate::policy::{BLOCKED_BY_CLIENT, DOCUMENT, REQUEST_STAGE};
+use crate::policy::{self, BLOCKED_BY_CLIENT, DOCUMENT, NO_SOCKETS, REQUEST_STAGE, RequestPolicy};
 use crate::render::Throwaway;
 use crate::tabs::Browser;
 
@@ -46,15 +46,6 @@ const DNS_DEADLINE: Duration = Duration::from_secs(5);
 const EVERY_REQUEST: &str = "*";
 const PAGE_TARGETS: &[&str] = &["page", "iframe"];
 const WORKER_TARGETS: &[&str] = &["worker", "shared_worker", "service_worker"];
-/// Takes from a document or worker the connections request interception never sees, and the
-/// workers a guard could miss.
-const NO_SOCKETS: &str = r"(() => {
-  const refused = function () { throw new DOMException('blocked by the page reader', 'SecurityError'); };
-  for (const name of ['WebSocket', 'WebTransport', 'RTCPeerConnection', 'webkitRTCPeerConnection', 'SharedWorker']) {
-    if (name in globalThis) Object.defineProperty(globalThis, name, { value: refused, writable: false, configurable: false });
-  }
-  if (globalThis.ServiceWorkerContainer) Object.defineProperty(ServiceWorkerContainer.prototype, 'register', { value: () => Promise.reject(new DOMException('blocked by the page reader', 'SecurityError')), writable: false, configurable: false });
-})();";
 
 /// The network rules of the web tools: what `policy`, widened by `allowlist`, lets through.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,11 +56,12 @@ pub struct NetworkRules {
 }
 
 /// Page `url`'s HTML once its scripts ran, as far as it got within `within`, at most
-/// [`MAX_PRERENDER`], loaded in a throwaway context under `rules`.
-pub async fn prerender(
+/// [`MAX_PRERENDER`], loaded in a throwaway context under `rules` and `policy`.
+pub(crate) async fn prerender(
     browser: &Browser,
     url: &str,
     rules: NetworkRules,
+    policy: Option<Arc<dyn RequestPolicy>>,
     within: Duration,
 ) -> Result<PageHtml, BrowserError> {
     let deadline = Instant::now() + within.min(MAX_PRERENDER);
@@ -95,6 +87,7 @@ pub async fn prerender(
     let _stop = stop.clone().drop_guard();
     let hops = Hops {
         rules,
+        policy,
         target: target.clone(),
         page_open: true,
         needed: HashMap::new(),
@@ -328,6 +321,7 @@ async fn guard(cdp: Arc<Cdp>, mut hops: Hops, watch: Watch) {
 /// The rules as they apply to each request of one page, as `webfetch` applies them to each hop.
 struct Hops {
     rules: NetworkRules,
+    policy: Option<Arc<dyn RequestPolicy>>,
     /// The page's target, whose id its main frame shares.
     target: String,
     /// Whether the allowlist may admit a request that is no redirect: open for the page asked
@@ -344,6 +338,10 @@ impl Hops {
     async fn decide(&mut self, params: &Value) -> Result<(), String> {
         let url = Url::parse(params["request"]["url"].as_str().unwrap_or_default())
             .map_err(|error| error.to_string())?;
+        let policy = self.policy.as_deref();
+        if let Some(reason) = policy.and_then(|policy| policy::refusal(policy, url.as_str())) {
+            return Err(reason);
+        }
         let open = match params["redirectedRequestId"].as_str() {
             Some(previous) => self.needed.get(previous).copied().unwrap_or(false),
             None => self.page_open,
@@ -401,6 +399,7 @@ mod tests {
                     Vec::new(),
                 ),
             },
+            policy: None,
             target: TARGET.to_owned(),
             page_open: true,
             needed: HashMap::new(),

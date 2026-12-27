@@ -15,6 +15,7 @@ use caudra_config::browser::BrowserDriver;
 use caudra_config::decisions::{
     DecisionEndpoint, DecisionFeatures, DecisionProtocol, DecisionsConfig, FeatureMode,
 };
+use caudra_config::spaces::SpaceContext;
 use caudra_decision::{
     Answer, Capabilities, ChoiceAnswer, DecisionEngine, DecisionError, DecisionRequest,
     DecisionResponse, NoulAnswer, QuestionType, Usage,
@@ -399,6 +400,7 @@ fn harness(form: Form, sees: bool, answers: Box<Answers>, written: Option<&str>)
         progress: Box::new(|_| {}),
         configured: BrowserDriver::Auto,
         session: Some(SESSION.to_owned()),
+        space: SpaceContext::detached(),
         clock: Arc::clone(&clock) as Arc<dyn Clock>,
     };
     Harness {

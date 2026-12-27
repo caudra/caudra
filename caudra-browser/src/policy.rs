@@ -1,6 +1,16 @@
 //! What a tab's page may load. While a tab has a policy, each HTTP(S) request it makes pauses at
 //! the request stage until the policy lets it go on or blocks it. The profile's filter lists are
-//! one policy; a browser context may carry one more of its own.
+//! one policy. A tab an agent uses may carry one more, which holds unless the user controls the tab.
+//! A page or frame that leaves takes the session that pauses its requests with it, and Chromium
+//! lets go what it still asks for, so the agent's policy decides on every request once more as it
+//! pauses for the browser. Chromium pauses no WebSocket, WebTransport or WebRTC connection, no
+//! request of a shared or service worker itself, none it makes for FedCM or a passkey, and not
+//! every `fetchLater` request, so the agent's policy also takes those from the tab's documents and
+//! dedicated workers ([`NO_SOCKETS`]). Nor does it pause what it loads ahead of a visit, so each
+//! start of the browser turns that off. The headless shell has no setting for it, so an agent with
+//! a policy may not use it. A connection opened before the policy stays open. A ctrl+clicked link's
+//! page closes before it loads, but a service worker the profile already has for its site still
+//! gets the request.
 
 use std::borrow::Cow;
 
@@ -14,6 +24,23 @@ pub(crate) const BLOCKED_BY_CLIENT: &str = "BlockedByClient";
 /// redirect of a navigation.
 pub(crate) const PATTERN: &str = "http*://*";
 pub(crate) const REQUEST_STAGE: &str = "Request";
+/// Takes from a document or worker the connections request interception never sees, the workers
+/// whose requests it misses, `fetchLater`, whose requests it misses in a page from before the
+/// policy and as a frame of another site leaves, and `navigator.credentials`, which makes the
+/// browser itself ask the site a page names for FedCM or a passkey. A page that looks for either
+/// finds none, so it can offer another way to sign in. A worker held at its start gets WebTransport
+/// only as its own script starts, but not over a property that is not configurable.
+pub(crate) const NO_SOCKETS: &str = r"(() => {
+  const refusal = () => new DOMException('Caudra blocks WebSocket, WebTransport and WebRTC connections, fetchLater, navigator.credentials, shared workers and service workers on this page', 'SecurityError');
+  const refused = function () { throw refusal(); };
+  for (const name of ['WebSocket', 'WebSocketStream', 'WebTransport', 'RTCPeerConnection', 'webkitRTCPeerConnection', 'SharedWorker', 'fetchLater']) {
+    if (name in globalThis || name === 'WebTransport') Reflect.defineProperty(globalThis, name, { value: refused, writable: true });
+  }
+  const rejects = async () => { throw refusal(); };
+  if (globalThis.ServiceWorkerContainer) ServiceWorkerContainer.prototype.register = rejects;
+  if (globalThis.CredentialsContainer) Object.assign(CredentialsContainer.prototype, { get: rejects, create: rejects });
+  for (const name of ['IdentityCredential', 'PublicKeyCredential']) delete globalThis[name];
+})();";
 
 /// One request a page made, as interception paused it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,6 +68,17 @@ impl<'a> Paused<'a> {
             navigation: resource == DOCUMENT && params["frameId"].as_str() == Some(tab),
         }
     }
+
+    /// The load of `url` as the document of a tab's main frame.
+    fn page(url: &'a str) -> Self {
+        Self {
+            url,
+            method: "GET",
+            resource: DOCUMENT,
+            page: url,
+            navigation: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,7 +88,7 @@ pub enum Verdict {
     Block(Cow<'static, str>),
 }
 
-/// Decides what a page may load. It runs once per request, so it answers from memory.
+/// Decides what a page may load. It runs once per request, which waits for the answer.
 pub trait RequestPolicy: Send + Sync {
     fn decide(&self, request: &Paused<'_>) -> Verdict;
 }
@@ -71,6 +109,18 @@ pub fn decide<'p>(
         .map(|policy| policy.decide(request))
         .find(|verdict| *verdict != Verdict::Allow)
         .unwrap_or(Verdict::Allow)
+}
+
+/// Why `policy` would not let a page at `url` load, `None` when it would or when it has no say
+/// because `url` is not on the web.
+pub(crate) fn refusal(policy: &dyn RequestPolicy, url: &str) -> Option<String> {
+    if !url.starts_with("http") {
+        return None;
+    }
+    match policy.decide(&Paused::page(url)) {
+        Verdict::Allow => None,
+        Verdict::Block(reason) => Some(reason.into_owned()),
+    }
 }
 
 #[cfg(test)]

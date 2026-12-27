@@ -47,7 +47,7 @@ If the project turns off globally required screening, Auto asks about all eligib
 | `Auto asked: scripts need a decision engine to screen them` | The line needs screening and `auto_screening` is `off` or no endpoint is active |
 | `Auto asked: the decision engine only advises, so it can't approve scripts` | The line needs screening and `auto_screening` is `shadow` |
 | `Auto asked: the decision engine flagged this` | Enforced screening flagged the call |
-| `Auto asked: the decision engine couldn't check this` | The engine failed or timed out |
+| `Auto asked: the decision engine couldn't check this` | The engine failed or timed out, or [limits](/docs/spaces/limits/#limit-models-and-effort) block its model |
 | `Auto asked: this project turned off decision engine screening` | Project configuration disabled globally required screening |
 | `Auto asked: sudo, su, and doas always need your approval` | The line runs with elevated privileges |
 | `Auto asked: eval and source always need your approval` | The line runs indirect code |
@@ -64,7 +64,8 @@ Caudra picks the permission mode at startup in this order:
 
 1. A mode on the command line.
 2. The explicit mode choice saved with the root conversation.
-3. Global `always_auto = true`. If global `always_yolo` is also on, YOLO wins.
+3. The mode of the [space](/docs/spaces/#permission-mode-of-a-space) the session works in.
+4. Global `always_auto = true`. If global `always_yolo` is also on, YOLO wins.
 
 Projects cannot set `always_auto` or `always_yolo`.
 
@@ -164,7 +165,7 @@ Each chunk of text costs one engine request. A chunk is flagged when both its in
 
 `enforce` also withholds the result and tightens the session if screening cannot finish:
 
-- the engine fails or times out
+- the engine fails or times out, or the limits of a subagent or a persistent agent block its model
 - the engine stays busy for 30 seconds
 - screening exceeds the 2-minute limit or is interrupted
 - the result is over 64 KiB or has more than 64 chunks

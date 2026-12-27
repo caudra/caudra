@@ -67,6 +67,8 @@ import {
   useShells,
   useSubagents,
 } from "#web/status/session-status"
+import { SpaceLine } from "#web/spaces/space-line"
+import { pickedHome, sessionPlace } from "@/spaces/place"
 import { machineReachable, projectsOf, useApp, type AppState } from "@/store"
 
 const SessionMenu = lazy(() => import("#web/sessions/session-actions"))
@@ -285,7 +287,7 @@ export const SessionRow = memo(function SessionRow({ session }: { session: Liste
   const stopping = useApp(
     (state) => Object.hasOwn(state.statuses, session.id) && state.statuses[session.id]!.stopping === true
   )
-  const place = useApp((state) => placeLabel(session.cwd, projectsOf(state, nodeOf(session)) ?? []))
+  const { space, place } = useApp(useShallow((state) => sessionPlace(state, session, pickedHome(state))))
   const scope = useApp((state) =>
     state.group !== null && nodeOf(state.group) === nodeOf(session)
       ? placeLabel(state.group.root, projectsOf(state, nodeOf(session)) ?? [])
@@ -390,11 +392,7 @@ export const SessionRow = memo(function SessionRow({ session }: { session: Liste
           )}
         </span>
         <span className="flex min-w-0 items-center gap-2 pl-6 text-xs font-normal text-muted-foreground empty:hidden [&_svg]:size-3!">
-          {place !== scope && (
-            <span className="truncate" data-testid="session-place">
-              {place}
-            </span>
-          )}
+          {(space !== null || place !== scope) && <SpaceLine space={space} rest={place} data-testid="session-place" />}
           <SessionHolder id={session.id} node={nodeOf(session)} quiet />
           <RowCount icon={BotIcon} count={subagents} words={subagentsLabel} testId="subagent-count" />
           <RowCount icon={SquareTerminalIcon} count={shells ?? 0} words={shellsLabel} testId="shell-count" />

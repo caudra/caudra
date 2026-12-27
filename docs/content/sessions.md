@@ -86,6 +86,7 @@ Caudra does not rerun shell commands or repeat questions. A shell command that w
 
 Edge cases:
 
+- A task that cannot restart, for example because its [space](/docs/spaces/limits/) now blocks the `task` tool, sends the main chat a report that says why.
 - A task that had finished, but whose result an earlier version lost to a busy database, is delivered once from its saved transcript.
 - Automatic wakes that the lost result stopped are turned back on. Wakes you stopped yourself stay stopped.
 
@@ -105,7 +106,7 @@ In the TUI, the main chat's reminder shows as one row that names what resumed, f
 
 ### `[agent] resume_interrupted`
 
-`[agent] resume_interrupted` in `caudra.toml` sets what reopening a session does with interrupted work.
+`[agent] resume_interrupted` in `caudra.toml` sets what reopening a session does with interrupted work. The same setting decides whether a turn that a [paused space](/docs/spaces/#pause-a-space) or a [spent budget](/docs/spaces/limits/#set-a-budget) stopped goes on by itself.
 
 | Value | Behavior |
 | --- | --- |
@@ -219,7 +220,7 @@ The `Project` and `All projects` tabs list each match with its session, project,
 
 Words can carry filters: `kind:user`, `kind:tool_result`, `tool:shell`, `since:7d`, `since:12h`, `until:2026-10-01`. A filter that does not parse stays a search word. A quoted phrase matches as a phrase.
 
-With a [decision endpoint](/docs/providers/#decision-endpoints) active and the `history_search` feature set to `enforce`, Caudra reranks a query once you stop typing for a moment, as [Decisions and reranking](/docs/code/#decisions-and-reranking) describes for the `code` tool. Keyword results show first, and the reranked list replaces them with the selection kept on the same match. Matches the engine judged unrelated are hidden and counted on the status line.
+With a [decision endpoint](/docs/providers/#decision-endpoints) active and the `history_search` feature set to `enforce`, Caudra reranks a query once you stop typing for a moment, as [Decisions and reranking](/docs/code/#decisions-and-reranking) describes for the `code` tool. Keyword results show first, and the reranked list replaces them with the selection kept on the same match. Matches the engine judged unrelated are hidden and counted on the status line. Once you have a second [space](/docs/spaces/), Caudra reranks a query only while every match is from the space of the open session.
 
 `Enter` goes to the match:
 
@@ -353,7 +354,6 @@ The move does this:
 - Detaches active source plans and approvals.
 - Interrupts the session's waiting [hook](/docs/hooks/#storage) firings. Its hooks stay armed.
 - Leaves files where they are. File changes made before the move can no longer be reverted.
-- If moving live tabs requires a project environment reload, Caudra exits after committing and asks you to run `caudra --continue` from the destination.
 
 These block a move:
 
@@ -395,7 +395,7 @@ See [Worktrees](/docs/worktrees/) for `/worktree` and the rules for moving back.
 
 Incognito starts a fresh, read-only chat without adding a session to your history. Run `caudra --incognito`, type `/incognito` to open a new terminal tab, or choose `Incognito` in `New session` on web or mobile.
 
-The model gets project instructions and existing memory. It can read files, look up past sessions and use read-only tools. It cannot change files, save memories or start background jobs. Each follow-up includes the earlier turns of this chat. On web, those turns include each tool call and its result, and follow-ups reuse the [prompt cache](/docs/configuration/#the-prompt-cache). The terminal sends the completed questions and answers only. No other tab supplies its conversation.
+The model gets project instructions and existing memory. It can read files, look up past sessions and use read-only tools. It cannot change files, save memories or start background jobs. It works in the [space](/docs/spaces/) that a new session in the same folder gets, and follows the limits and the budget of that space. With `/incognito`, that is the space of the tab you open it from. Each follow-up includes the earlier turns of this chat. On web, those turns include each tool call and its result, and follow-ups reuse the [prompt cache](/docs/configuration/#the-prompt-cache). The terminal sends the completed questions and answers only. No other tab supplies its conversation.
 
 On web and in the Android app, an incognito chat shows thinking, tool calls and the answer as they stream, the same way a saved session does. The terminal shows thinking above the answer, along with the names of the tools the model uses. If the provider reports how much of the prompt it has read, the chat shows a progress bar and the read rate until the response starts. On web, a violet tab, header and composer border mark it as incognito. Some providers send the whole answer text in one piece at the end, in incognito and saved sessions alike. The ChatGPT subscription backend for OpenAI models does this, so thinking is the only part that streams there.
 
@@ -492,7 +492,7 @@ Retention policies use the vocabulary of `restic forget`. A session is kept when
 - Caudra evaluates the policy per working directory by default, so one busy project cannot starve another project of its kept sessions.
 - Caudra always keeps pinned sessions, sessions open in any Caudra process, sessions with a pending revert, and sessions with activity in the future.
 
-Both policies start empty, so Caudra keeps every session until you set a policy:
+Both policies start empty, so Caudra keeps every session until you set a policy in the global `caudra.toml`:
 
 ```toml
 [storage.retention]

@@ -15,6 +15,8 @@ use tokio::time;
 
 use crate::BrowserError;
 use crate::cdp::{Cdp, CdpError, Event};
+use crate::policy::{self, BLOCKED_BY_CLIENT, DOCUMENT, NO_SOCKETS, REQUEST_STAGE, RequestPolicy};
+use crate::routes::CONTINUE_REQUEST;
 use crate::tabs::Browser;
 
 /// The policy a `render.html` page runs under, here and in the web UI's frame: scripts in an
@@ -41,7 +43,6 @@ const BLANK: &str = "about:blank";
 const HTML_TYPE: &str = "text/html; charset=utf-8";
 const SVG_TYPE: &str = "image/svg+xml";
 const HTTP_OK: u16 = 200;
-const BLOCKED: &str = "BlockedByClient";
 const THEME_MESSAGE: &str = "caudra:theme";
 const SOCKS_SCHEME: &str = "socks5://";
 /// Takes back the loopback bypass Chromium adds to every proxy.
@@ -274,12 +275,14 @@ fn dispose(cdp: &Cdp, context: &str) {
     );
 }
 
-/// A PNG of `page` drawn in `frame`, as `{ png, width, height }` with the PNG in base64.
+/// A PNG of `page` drawn in `frame`, as `{ png, width, height }` with the PNG in base64. It lacks
+/// what `policy`, the one of the agent it is drawn for, blocks.
 pub async fn screenshot(
     browser: &Browser,
     page: &str,
     frame: Frame,
     svg: bool,
+    policy: Option<Arc<dyn RequestPolicy>>,
 ) -> Result<Value, BrowserError> {
     let frame = frame.checked().map_err(BrowserError::Refused)?;
     let cdp = &browser.cdp;
@@ -287,11 +290,17 @@ pub async fn screenshot(
     let (throwaway, _) = Throwaway::open(browser, sender, None).await?;
     let session = throwaway.session().to_owned();
     let (loaded, load) = oneshot::channel();
+    let mut pattern = json!({ "urlPattern": "*", "requestStage": REQUEST_STAGE });
+    let held = policy.is_some();
+    if !held {
+        pattern["resourceType"] = json!(DOCUMENT);
+    }
     tokio::spawn(serve_page(
         Arc::clone(cdp),
         session.clone(),
         STANDARD.encode(page),
         svg,
+        policy,
         events,
         loaded,
     ));
@@ -299,10 +308,7 @@ pub async fn screenshot(
     let session = Some(session.as_str());
     for (method, params) in [
         ("Page.enable", json!({})),
-        (
-            "Fetch.enable",
-            json!({ "patterns": [{ "urlPattern": "*", "resourceType": "Document", "requestStage": "Request" }] }),
-        ),
+        ("Fetch.enable", json!({ "patterns": [pattern] })),
         (
             "Emulation.setDeviceMetricsOverride",
             json!({ "width": frame.width, "height": frame.height, "deviceScaleFactor": 1, "mobile": false }),
@@ -317,6 +323,14 @@ pub async fn screenshot(
         ),
     ] {
         cdp.call(method, params, session).await?;
+    }
+    if held {
+        cdp.call(
+            "Page.addScriptToEvaluateOnNewDocument",
+            json!({ "source": NO_SOCKETS }),
+            session,
+        )
+        .await?;
     }
     let navigated = cdp
         .call_within(
@@ -377,14 +391,15 @@ async fn full_height(cdp: &Cdp, session: Option<&str>) -> Result<u32, BrowserErr
     Ok((height as u32).clamp(1, MAX_FULL_PAGE_HEIGHT))
 }
 
-/// Answers the tab's document requests: [`PAGE_URL`] with `page` and the frame's policy, any other
-/// navigation with a refusal. Dismisses dialogs, which would hold the capture, and says when the
-/// page loaded. Ends when the tab's events stop.
+/// Answers the tab's paused requests: [`PAGE_URL`] with `page` and the frame's policy, any other
+/// navigation and what `policy` blocks with a refusal. Dismisses dialogs, which would hold the
+/// capture, and says when the page loaded. Ends when the tab's events stop.
 async fn serve_page(
     cdp: Arc<Cdp>,
     session: String,
     page: String,
     svg: bool,
+    policy: Option<Arc<dyn RequestPolicy>>,
     mut events: mpsc::UnboundedReceiver<Event>,
     loaded: oneshot::Sender<()>,
 ) {
@@ -403,6 +418,13 @@ async fn serve_page(
             { "name": "Content-Security-Policy", "value": FRAME_CSP },
         ])
     };
+    let allowed = |params: &Value| {
+        let url = params["request"]["url"].as_str().unwrap_or_default();
+        params["resourceType"] != DOCUMENT
+            && policy
+                .as_deref()
+                .is_some_and(|policy| policy::refusal(policy, url).is_none())
+    };
     while let Some(event) = events.recv().await {
         let params = &event["params"];
         match event["method"].as_str().unwrap_or_default() {
@@ -416,9 +438,14 @@ async fn serve_page(
                 }),
                 session,
             ),
+            "Fetch.requestPaused" if allowed(params) => cdp.notify(
+                CONTINUE_REQUEST,
+                json!({ "requestId": params["requestId"] }),
+                session,
+            ),
             "Fetch.requestPaused" => cdp.notify(
                 "Fetch.failRequest",
-                json!({ "requestId": params["requestId"], "errorReason": BLOCKED }),
+                json!({ "requestId": params["requestId"], "errorReason": BLOCKED_BY_CLIENT }),
                 session,
             ),
             "Page.javascriptDialogOpening" => cdp.notify(

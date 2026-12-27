@@ -7,6 +7,7 @@ use std::cell::Cell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use caudra_config::spaces::SpaceContext;
 use caudra_providers::provider::{BoxFuture, Provider};
 use caudra_providers::timing::timed_for_tests;
 use caudra_providers::{
@@ -19,9 +20,10 @@ use serde_json::Value;
 const SLUG: &str = "anthropic";
 const SPEC: &str = "anthropic/claude-sonnet-4-5";
 const DELTAS: usize = 1024;
-/// Relaying twice the deltas may grow the relay queue and the caller's
-/// queue by one doubling each, and nothing else.
-const QUEUE_DOUBLINGS: usize = 2;
+/// What a reply may allocate more than another, however many deltas it has.
+/// Two queues may double once, and asking and charging the space may start a
+/// thread or wait for one.
+const PER_REPLY: usize = 32;
 
 #[global_allocator]
 static COUNTING: Counting = Counting;
@@ -102,7 +104,10 @@ impl Relay {
             "",
             &Value::Null,
             &caller,
-            RequestOptions::default(),
+            RequestOptions {
+                space: Some(SpaceContext::detached()),
+                ..RequestOptions::default()
+            },
             None,
         ))
         .unwrap();
@@ -125,7 +130,7 @@ fn relaying_deltas_allocates_nothing_per_delta() {
     let more = relay.allocations(DELTAS * 2);
 
     assert!(
-        more.saturating_sub(fewer) <= QUEUE_DOUBLINGS,
+        more.saturating_sub(fewer) <= PER_REPLY,
         "{DELTAS} more deltas cost {} more allocations",
         more.saturating_sub(fewer)
     );

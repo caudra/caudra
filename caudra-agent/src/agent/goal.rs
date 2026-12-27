@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use caudra_config::ModelPolicy;
+use caudra_config::spaces::SpaceContext;
 use caudra_providers::model_registry::Binding;
 use caudra_providers::provider::{Provider, from_model_async};
 use caudra_providers::{
@@ -1235,6 +1236,7 @@ fn assume_progress() -> bool {
 pub(crate) struct Evaluator<'a> {
     pub provider: &'a dyn Provider,
     pub model: &'a Model,
+    pub space: &'a SpaceContext,
     pub history: &'a [Message],
     pub condition: &'a str,
     pub evaluation: u32,
@@ -1265,6 +1267,7 @@ impl Evaluator<'_> {
             let response = match evaluator_request(
                 self.provider,
                 model,
+                self.space,
                 &messages,
                 crate::prompt::GOAL_EVALUATOR,
                 self.event_tx,
@@ -1333,9 +1336,11 @@ impl Evaluator<'_> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn evaluator_request(
     provider: &dyn Provider,
     model: &Model,
+    space: &SpaceContext,
     messages: &[Message],
     system: &str,
     event_tx: &EventSender,
@@ -1352,7 +1357,7 @@ pub(crate) async fn evaluator_request(
         Some(event_tx),
         cancel,
         retry_now,
-        RequestOptions::for_purpose(LedgerPurpose::Goal.storage_name()),
+        RequestOptions::for_purpose(LedgerPurpose::Goal.storage_name(), space),
         None,
     )
     .await
@@ -1562,6 +1567,7 @@ mod tests {
     use crate::agent::goal_progress::{Judgement, MAX_STALLED_TURNS};
     use crate::agent::judging::{TOOL_ERROR_LINE, TOOL_RESULT_LINE, UNNAMED_TOOL};
     use crate::hooks::clock::FakeClock;
+    use caudra_config::ModelRefusal;
     use caudra_providers::provider::BoxFuture;
     use caudra_providers::{
         CacheKey, ImageMediaType, ImageSource, ModelInfo, ProviderEvent, Role, StreamResponse,
@@ -1831,6 +1837,7 @@ mod tests {
             evaluator_request(
                 &provider,
                 &model,
+                &SpaceContext::detached(),
                 &[],
                 "system",
                 &event_tx,
@@ -2472,12 +2479,13 @@ mod tests {
             let provider: Arc<dyn Provider> = Arc::new(NullProvider);
             let current = Model::from_spec("anthropic/claude-sonnet-4-20250514").unwrap();
             let policy = ModelPolicy::new(&[], &["anthropic/claude-opus*".into()]).unwrap();
+            let excluded = "anthropic/claude-opus-4-6".to_owned();
 
             let disallowed = resolve_evaluator(
                 GOAL_EVALUATOR_ROLE,
                 &provider,
                 &current,
-                Some(Binding::Exact("anthropic/claude-opus-4-6".into())),
+                Some(Binding::Exact(excluded.clone())),
                 Timeouts::default(),
                 &policy,
                 &CancelToken::none(),
@@ -2486,7 +2494,8 @@ mod tests {
             .await
             .err()
             .expect("disallowed exact model should fail");
-            assert!(disallowed.to_string().contains("not allowed"));
+            let refusal = ModelRefusal::Settings(excluded).to_string();
+            assert!(disallowed.to_string().contains(&refusal), "{disallowed}");
         });
     }
 

@@ -16,13 +16,15 @@ use caudra_agent::session::control::{
     WorkspaceRebindTarget,
 };
 use caudra_agent::session::shown_media::session_shows_file;
+use caudra_agent::spaces::check_folder;
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::tools::native::plan::{PlanTarget, local_plan_path};
 use caudra_agent::{AgentConfig, AgentInput, AgentMode, ImageSource, Message, SettingsChange};
+use caudra_config::spaces::SpaceContext;
 use caudra_config::{fail_closed_permissions, try_load_permissions};
 use caudra_providers::{ContentBlock, DocumentSource, ThinkingConfig};
 use caudra_storage::StateDir;
-use caudra_storage::id::SessionId;
+use caudra_storage::id::{SessionId, SpaceId};
 use caudra_storage::media::{MediaHash, MediaStore};
 use caudra_storage::sessions::{PermissionMode, private_sessions};
 use caudra_storage::thinking::StoredThinking;
@@ -64,12 +66,13 @@ pub trait HostLua: Send + Sync {
 }
 
 /// A plan a controller across a link hands from a session to a fresh one: the run it starts
-/// with, resolved as the link's prompt, the directory the session works in, and the cap of the
-/// link that asked, which the fresh session never runs above.
+/// with, resolved as the link's prompt, the directory and the space the session works in, and the
+/// cap of the link that asked, which the fresh session never runs above.
 pub struct HostPlanHandoff {
     pub input: AgentInput,
     pub plan: PlanImplementation,
     pub cwd: PathBuf,
+    pub space: SpaceId,
     pub max_permission_mode: Option<PermissionMode>,
 }
 
@@ -94,6 +97,7 @@ pub(crate) struct NodeSession {
     pub(crate) models: ModelChoice,
     pub(crate) mode: LiveMode,
     pub(crate) cwd: PathBuf,
+    pub(crate) space: SpaceContext,
     pub(crate) storage: StateDir,
     pub(crate) session: SessionId,
     pub(crate) config: AgentConfig,
@@ -188,8 +192,9 @@ impl NodeSession {
     }
 
     /// The move `transition` names: a profile from the node's catalog, bound to the tools the
-    /// session has, or a directory within the link's roots under the permissions the node
-    /// keeps there. The session refuses a move it cannot take, as it does its front end's.
+    /// session has, or a directory within the link's roots that the session's space may use,
+    /// under the permissions the node keeps there. The session refuses a move it cannot take, as
+    /// it does its front end's.
     fn transition_to(
         &self,
         transition: WireTransition,
@@ -217,6 +222,7 @@ impl NodeSession {
                         .admit_cwd(&cwd)
                         .map_err(|refused| refused.message)?;
                 }
+                check_folder(&self.space, &cwd).map_err(|error| error.to_string())?;
                 let permissions =
                     try_load_permissions(&cwd).unwrap_or_else(|_| fail_closed_permissions());
                 Transition::Rebind(Box::new(WorkspaceRebindTarget::Local { cwd, permissions }))
@@ -406,19 +412,21 @@ impl HostIntents for NodeIntents {
 
     /// The fresh session is one the link makes, so the link starts it as it starts any other:
     /// only under the link limits' `allow_new_sessions`, in one of its roots, and no higher than its cap.
-    /// It works where the session does.
+    /// It works where the session does, in the session's space.
     fn implement(&self, input: AgentInput, plan: PlanImplementation) -> Resolving<HostImplemented> {
         let Some(lua) = self.session.lua.clone() else {
             return without_lua(IMPLEMENT_INTENT);
         };
         let admitting = self.admit_new();
         let cwd = self.session.cwd.clone();
+        let space = self.session.space.shown().space();
         Box::pin(async move {
             let max_permission_mode = admitting.await?;
             lua.implement(HostPlanHandoff {
                 input,
                 plan,
                 cwd,
+                space,
                 max_permission_mode,
             })
             .await

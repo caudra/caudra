@@ -1,19 +1,38 @@
 //! What every front end writes into a session's record: the one merge of a
 //! producer's history into the stored graph, the meta the session's runtime
-//! keeps, and the spend and tool ledger rows its events add.
+//! keeps, the spend and tool ledger rows its events add, and what they used
+//! that a limit can name.
 
+use caudra_browser::tabs::normalize_url;
+use caudra_config::limits::{Blocked, LevelOwner, LimitPart, Refusal};
 use caudra_providers::{
     Billing, HistoryItem, HistoryProjectionError, TokenUsage, merge_history_items,
     validate_history_items,
 };
-use caudra_storage::sessions::{SessionMeta, StoredMode};
-use caudra_storage::tool_ledger::ToolCall;
+use caudra_storage::endpoint_usage::UsageClass;
+use caudra_storage::id::SpaceId;
+use caudra_storage::sessions::{ItemUse, SessionMeta, StoredMode};
+use caudra_storage::spaces::limits::BLOCKED;
+use caudra_storage::tool_ledger::{ToolCall, ToolOutcome};
 use caudra_storage::usage_ledger::{LedgerPurpose, TurnUsage};
+use serde_json::Value;
+use url::Url;
 
+use crate::code::names::BROWSER_MODULE;
+use crate::code::output::{CodeCall, CodeCallStatus};
 use crate::hooks::frontend::saved_controls;
 use crate::hooks::handle::HookHandle;
 use crate::prompt::profile::BUILTIN_PROFILE_NAME;
+use crate::tools::WEBFETCH_TOOL_NAME;
 use crate::{AgentEvent, GoalHandle, HistorySnapshot, StoredSession, ToolDoneEvent, ToolOutput};
+
+/// Where the card of a fetched page keeps the address asked for, and the one a
+/// redirect led to.
+const FETCHED_URLS: [&str; 2] = ["url", "finalUrl"];
+/// The calls of the browser that load an address of the agent's choice, and
+/// where each names it.
+const BROWSER_LOADS: [&str; 2] = ["open", "navigate"];
+const BROWSER_URL: &str = "url";
 
 /// A session's stored record as a front end brings it up to date before a
 /// save. Both front ends merge their producer's history and keep their
@@ -197,13 +216,19 @@ impl<'a> Spend<'a> {
     }
 
     /// Files the spend in `session`'s per-model and per-purpose breakdowns, which `/usage`
-    /// answers from.
+    /// answers from, and the provider account that served it. A named endpoint has none.
     pub fn file_in(&self, session: &mut StoredSession) {
         session.add_model_usage(
             &usage_key(self.provider, self.model),
             self.purpose,
             self.usage.billed(self.cost, self.billing),
         );
+        if let Some(name) = self.provider_account
+            && UsageClass::of(self.provider).is_none()
+        {
+            let account = format!("{}:{name}", self.provider);
+            file_use(session, LimitPart::ProviderAccount.path(), &account, None);
+        }
     }
 
     /// The spend ledger's row, or `None` for a purpose its maker records at
@@ -255,6 +280,94 @@ pub fn file_tool_call(session: &mut StoredSession, call: &ToolCall) {
     );
 }
 
+/// Files the websites and connections that one finished call and the calls it
+/// carried used, and what a space refused of them. The tools themselves are
+/// [`file_tool_call`]'s.
+pub fn file_uses(session: &mut StoredSession, done: &ToolDoneEvent) {
+    if let ToolOutput::Batch { entries, .. } = &done.output {
+        for entry in entries {
+            if let Some(output) = &entry.output {
+                file_output(session, &entry.tool, entry.accounting.outcome, output);
+            }
+        }
+    }
+    file_output(session, &done.tool, done.accounting.outcome, &done.output);
+}
+
+fn file_output(
+    session: &mut StoredSession,
+    tool: &str,
+    outcome: Option<ToolOutcome>,
+    output: &ToolOutput,
+) {
+    if let Some(refusal) = output.refusal() {
+        file_refusal(session, &refusal);
+    }
+    if tool == WEBFETCH_TOOL_NAME
+        && outcome == Some(ToolOutcome::Ok)
+        && let Some(page) = output.state()
+    {
+        for url in FETCHED_URLS
+            .iter()
+            .filter_map(|field| page.get(field)?.as_str())
+        {
+            file_website(session, url);
+        }
+    }
+    if let ToolOutput::Code(run) = output {
+        for call in &run.calls {
+            file_code_call(session, call);
+        }
+    }
+}
+
+fn file_code_call(session: &mut StoredSession, call: &CodeCall) {
+    if let Some(refusal) = &call.refusal {
+        file_refusal(session, refusal);
+    }
+    if call.status != CodeCallStatus::Success {
+        return;
+    }
+    if let Some(connection) = &call.connection {
+        file_use(session, LimitPart::Connection.path(), connection, None);
+    }
+    if call.server == BROWSER_MODULE
+        && BROWSER_LOADS.contains(&call.tool.as_str())
+        && let Some(url) = call.input.get(BROWSER_URL).and_then(Value::as_str)
+    {
+        file_website(session, &normalize_url(url));
+    }
+}
+
+fn file_website(session: &mut StoredSession, url: &str) {
+    if let Ok(url) = Url::parse(url)
+        && let Some(host) = url.host_str()
+    {
+        file_use(session, LimitPart::Website.path(), host, None);
+    }
+}
+
+/// Files an item or a call that a space blocks by name. A pause, a budget and
+/// the limits of a task or an agent are none of these.
+pub fn file_refusal(session: &mut StoredSession, refusal: &Refusal) {
+    let (kind, item, by) = match refusal {
+        Refusal::Blocked(Blocked { part, item, by }) => (part.path(), item, by),
+        Refusal::BlockedCall { call, by } => (BLOCKED, &call.to_string(), by),
+        _ => return,
+    };
+    if let LevelOwner::Space { id, .. } = by {
+        file_use(session, kind, item, Some(*id));
+    }
+}
+
+fn file_use(session: &mut StoredSession, kind: &str, item: &str, blocked_by: Option<SpaceId>) {
+    session.add_use(ItemUse {
+        kind: kind.to_owned(),
+        item: item.to_owned(),
+        blocked_by,
+    });
+}
+
 /// The spend ledger's row for `event`, or `None` when it spent nothing the
 /// ledger keeps here: no spend, or a purpose its maker records at the source.
 pub fn turn_usage(event: &AgentEvent, cwd: &str) -> Option<TurnUsage> {
@@ -265,11 +378,11 @@ pub fn turn_usage(event: &AgentEvent, cwd: &str) -> Option<TurnUsage> {
 /// call of its own and takes its share of the tokens the model read of the
 /// whole answer, the batch keeping the remainder, so the rows still add up to
 /// what the context window was charged. A code run's own calls follow it.
-/// A call with no accounting never reached the dispatch site that fills it
-/// in, such as a synthetic cancellation, so it has no rows: a zero would
-/// invent activity.
+/// A call with no source never reached the dispatch site that fills it in,
+/// such as a synthetic cancellation, so it has no rows: a zero would invent
+/// activity. One without an outcome went on in the background and counts as ok.
 pub fn tool_calls(done: &ToolDoneEvent, cwd: &str) -> Vec<ToolCall> {
-    let (Some(outcome), Some(source)) = (done.accounting.outcome, &done.accounting.source) else {
+    let Some(source) = &done.accounting.source else {
         return Vec::new();
     };
     let mut calls = Vec::new();
@@ -277,7 +390,7 @@ pub fn tool_calls(done: &ToolDoneEvent, cwd: &str) -> Vec<ToolCall> {
     if let ToolOutput::Batch { entries, .. } = &done.output {
         for entry in entries {
             let accounting = &entry.accounting;
-            let (Some(outcome), Some(source)) = (accounting.outcome, &accounting.source) else {
+            let Some(source) = &accounting.source else {
                 continue;
             };
             let child_tokens = accounting.model_tokens.min(tokens);
@@ -286,7 +399,7 @@ pub fn tool_calls(done: &ToolDoneEvent, cwd: &str) -> Vec<ToolCall> {
                 tool: entry.tool.clone(),
                 source: source.to_string(),
                 cwd: cwd.to_owned(),
-                outcome,
+                outcome: accounting.outcome.unwrap_or(ToolOutcome::Ok),
                 duration_ms: accounting.duration_ms,
                 tokens: child_tokens,
             });
@@ -299,7 +412,7 @@ pub fn tool_calls(done: &ToolDoneEvent, cwd: &str) -> Vec<ToolCall> {
         tool: done.tool.to_string(),
         source: source.to_string(),
         cwd: cwd.to_owned(),
-        outcome,
+        outcome: done.accounting.outcome.unwrap_or(ToolOutcome::Ok),
         duration_ms: done.accounting.duration_ms,
         tokens,
     });
@@ -326,15 +439,34 @@ fn code_calls(output: &ToolOutput, cwd: &str, calls: &mut Vec<ToolCall>) {
 
 #[cfg(test)]
 mod tests {
+    use caudra_config::limits::{Blocked, LevelOwner, LimitPart, Refusal};
     use caudra_providers::{Billing, Message, TokenUsage};
     use caudra_storage::goal_log::GoalEvaluationOutcome;
+    use caudra_storage::id::SpaceId;
+    use caudra_storage::spaces::GENERAL;
+    use caudra_storage::spaces::limits::{BLOCKED, BlockedCall};
+    use caudra_storage::tool_ledger::ToolOutcome;
     use caudra_storage::usage_ledger::LedgerPurpose;
+    use serde_json::json;
     use test_case::test_case;
 
-    use super::{Spend, usage_key};
-    use crate::types::TurnCompleteEvent;
-    use crate::{AgentEvent, GoalVerdict};
+    use super::{BROWSER_LOADS, Spend, file_uses, usage_key};
+    use crate::code::gateway::guard_name;
+    use crate::code::names::{BROWSER_MODULE, INTEGRATIONS_MODULE};
+    use crate::code::output::{CodeCall, CodeCallStatus, CodeOutput};
+    use crate::spaces::tool_names;
+    use crate::tools::{
+        BATCH_TOOL_NAME, CODE_TOOL_NAME, SHELL_TOOL_NAME, ToolEffect, WEBFETCH_TOOL_NAME,
+    };
+    use crate::types::{
+        BatchToolEntry, BatchToolStatus, TextOutput, ToolAccounting, TurnCompleteEvent,
+    };
+    use crate::{AgentEvent, GoalVerdict, StoredSession, ToolDoneEvent, ToolOutput};
 
+    const PAGE: &str = "docs.rs";
+    const REDIRECTED: &str = "serde.rs";
+    const CONNECTION: &str = "github:alice on github.com";
+    const PUSHES: &str = "git push *";
     const CWD: &str = "/home/dev/caudra";
     const SERVING_PROVIDER: &str = "openai";
     const MODEL: &str = "gpt-5";
@@ -503,5 +635,195 @@ mod tests {
         expected: &str,
     ) {
         assert_eq!(usage_key(provider, model), expected);
+    }
+
+    fn done(tool: &str, output: ToolOutput, outcome: ToolOutcome) -> ToolDoneEvent {
+        ToolDoneEvent {
+            output,
+            is_error: outcome != ToolOutcome::Ok,
+            accounting: ToolAccounting {
+                outcome: Some(outcome),
+                ..ToolAccounting::default()
+            },
+            ..ToolDoneEvent::success(String::new(), tool.into(), String::new())
+        }
+    }
+
+    fn fetched(outcome: ToolOutcome) -> ToolDoneEvent {
+        let page = json!({
+            "url": format!("https://{PAGE}/serde"),
+            "finalUrl": format!("https://{REDIRECTED}/"),
+        });
+        let output = ToolOutput::Markdown(TextOutput {
+            state: Some(page),
+            ..TextOutput::from(String::new())
+        });
+        done(WEBFETCH_TOOL_NAME, output, outcome)
+    }
+
+    fn ran(call: CodeCall) -> ToolDoneEvent {
+        let output = ToolOutput::Code(CodeOutput {
+            calls: vec![call],
+            ..CodeOutput::default()
+        });
+        done(CODE_TOOL_NAME, output, ToolOutcome::Ok)
+    }
+
+    fn loaded(tool: &str, status: CodeCallStatus) -> ToolDoneEvent {
+        ran(CodeCall {
+            server: BROWSER_MODULE.into(),
+            tool: tool.into(),
+            status,
+            input: json!({"url": format!("{PAGE}/serde")}),
+            ..CodeCall::default()
+        })
+    }
+
+    fn requested(status: CodeCallStatus) -> ToolDoneEvent {
+        ran(CodeCall {
+            server: INTEGRATIONS_MODULE.into(),
+            status,
+            connection: Some(CONNECTION.into()),
+            ..CodeCall::default()
+        })
+    }
+
+    fn batched(child: ToolDoneEvent) -> ToolDoneEvent {
+        let entry = BatchToolEntry {
+            tool: child.tool.to_string(),
+            effect: ToolEffect::Unknown,
+            summary: String::new(),
+            status: BatchToolStatus::Success,
+            input: None,
+            raw_input: None,
+            output: Some(child.output),
+            annotation: None,
+            model_suffix: None,
+            refused: false,
+            accounting: child.accounting,
+            provenance: None,
+            revised: false,
+        };
+        let output = ToolOutput::Batch {
+            entries: vec![entry],
+            text: String::new(),
+        };
+        done(BATCH_TOOL_NAME, output, ToolOutcome::Ok)
+    }
+
+    fn filed(session: &StoredSession) -> Vec<(&str, &str, Option<SpaceId>)> {
+        let uses = session.uses().iter();
+        uses.map(|used| (used.kind.as_str(), used.item.as_str(), used.blocked_by))
+            .collect()
+    }
+
+    #[test_case(fetched(ToolOutcome::Ok), LimitPart::Website, &[PAGE, REDIRECTED]; "a_page_and_where_it_led")]
+    #[test_case(loaded("open", CodeCallStatus::Success), LimitPart::Website, &[PAGE]; "a_page_opened_in_the_browser")]
+    #[test_case(loaded("navigate", CodeCallStatus::Success), LimitPart::Website, &[PAGE]; "a_page_the_browser_went_to")]
+    #[test_case(requested(CodeCallStatus::Success), LimitPart::Connection, &[CONNECTION]; "a_connection")]
+    #[test_case(batched(fetched(ToolOutcome::Ok)), LimitPart::Website, &[PAGE, REDIRECTED]; "a_child_of_a_batch")]
+    #[test_case(batched(requested(CodeCallStatus::Success)), LimitPart::Connection, &[CONNECTION]; "a_call_of_a_snippet_in_a_batch")]
+    #[test_case(fetched(ToolOutcome::Other), LimitPart::Website, &[]; "a_page_that_failed")]
+    #[test_case(batched(fetched(ToolOutcome::Other)), LimitPart::Website, &[]; "a_child_that_failed")]
+    #[test_case(loaded("open", CodeCallStatus::Error), LimitPart::Website, &[]; "a_page_the_browser_did_not_open")]
+    #[test_case(requested(CodeCallStatus::Error), LimitPart::Connection, &[]; "a_connection_that_failed")]
+    fn a_finished_call_files_what_it_used(done: ToolDoneEvent, part: LimitPart, items: &[&str]) {
+        let mut session = StoredSession::new(MODEL, CWD);
+        file_uses(&mut session, &done);
+        let used: Vec<_> = items
+            .iter()
+            .map(|item| (part.path(), *item, None))
+            .collect();
+        assert_eq!(filed(&session), used);
+    }
+
+    #[test]
+    fn the_browser_has_the_calls_that_load_a_page() {
+        let calls: Vec<_> = tool_names().collect();
+        for load in BROWSER_LOADS {
+            let load = guard_name(BROWSER_MODULE, BROWSER_MODULE, load);
+            assert!(calls.contains(&load), "{load}");
+        }
+    }
+
+    fn space() -> LevelOwner {
+        LevelOwner::Space {
+            id: GENERAL,
+            name: "General".into(),
+        }
+    }
+
+    fn blocked(by: LevelOwner) -> Refusal {
+        Refusal::Blocked(Blocked {
+            part: LimitPart::Website,
+            item: PAGE.into(),
+            by,
+        })
+    }
+
+    fn blocked_push(by: LevelOwner) -> Refusal {
+        Refusal::BlockedCall {
+            call: BlockedCall {
+                tool: SHELL_TOOL_NAME.into(),
+                scope: PUSHES.into(),
+            },
+            by,
+        }
+    }
+
+    #[test_case(blocked(space()), Some((LimitPart::Website.path(), PAGE)); "an_item_a_space_blocks")]
+    #[test_case(blocked_push(space()), Some((BLOCKED, "shell git push *")); "a_call_a_space_blocks")]
+    #[test_case(blocked(LevelOwner::Task("scout".into())), None; "an_item_a_task_may_not_use")]
+    #[test_case(blocked_push(LevelOwner::Agent("scout".into())), None; "a_call_an_agent_may_not_make")]
+    #[test_case(Refusal::Paused { by: space() }, None; "a_paused_space")]
+    fn a_refusal_is_filed_only_for_a_space(refusal: Refusal, item: Option<(&str, &str)>) {
+        let refused = || {
+            let output = TextOutput::refused(refusal.to_string(), &refusal);
+            done(
+                SHELL_TOOL_NAME,
+                ToolOutput::Plain(output),
+                ToolOutcome::Denied,
+            )
+        };
+        let nested = ran(CodeCall {
+            status: CodeCallStatus::Refused,
+            refusal: Some(Box::new(refusal.clone())),
+            ..CodeCall::default()
+        });
+        let expected: Vec<_> = item
+            .map(|(kind, item)| (kind, item, Some(GENERAL)))
+            .into_iter()
+            .collect();
+        for done in [refused(), batched(refused()), nested] {
+            let mut session = StoredSession::new(MODEL, CWD);
+            file_uses(&mut session, &done);
+            assert_eq!(filed(&session), expected);
+        }
+    }
+
+    #[test_case(SERVING_PROVIDER, Some(ACCOUNT), Some("openai:work-api"); "a_provider")]
+    #[test_case(SERVING_PROVIDER, None, None; "a_provider_without_accounts")]
+    #[test_case("images:chatgpt", Some(ACCOUNT), None; "a_named_endpoint")]
+    fn a_spend_files_the_account_a_limit_can_name(
+        provider: &str,
+        provider_account: Option<&str>,
+        account: Option<&str>,
+    ) {
+        let mut session = StoredSession::new(MODEL, CWD);
+        let spend = Spend {
+            provider,
+            provider_account,
+            model: MODEL,
+            purpose: LedgerPurpose::Chat,
+            usage: SPENT,
+            cost: Some(COST),
+            billing: Billing::Api,
+        };
+        spend.file_in(&mut session);
+        let used: Vec<_> = account
+            .map(|account| (LimitPart::ProviderAccount.path(), account, None))
+            .into_iter()
+            .collect();
+        assert_eq!(filed(&session), used);
     }
 }

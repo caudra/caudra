@@ -117,6 +117,7 @@ impl From<CallError> for ScriptError {
         let kind = match &error {
             CallError::Type(_) => ScriptErrorKind::Type,
             CallError::Value(_) => ScriptErrorKind::Value,
+            CallError::Refused(_) => ScriptErrorKind::Permission,
             CallError::Setup(_) | CallError::Failed(_) | CallError::Cancelled => {
                 ScriptErrorKind::Runtime
             }
@@ -154,12 +155,12 @@ impl HostModule for EmbeddingsModule {
 
     /// A call shown as a row like any other. It asks no permission: setting an endpoint up is the
     /// user's consent to send it text, and an answer is numbers that grant nothing.
-    fn prepare(&self, _ctx: &ToolContext, call: ScriptCall) -> Prepared {
+    fn prepare(&self, ctx: &ToolContext, call: ScriptCall) -> Prepared {
         let Some(state) = self.state.clone() else {
             return Prepared::Plan(Err(CallError::from(EmbeddingsError::NotConfigured).into()));
         };
-        let providers = Arc::clone(&self.providers);
-        let open = move || Embedder::active(&state, || providers());
+        let (providers, space) = (Arc::clone(&self.providers), ctx.space.clone());
+        let open = move || Embedder::active(&state, || providers(), &space);
         Prepared::Plan(
             pending(&call).map(|(pending, arguments)| Box::new(pending.plan(arguments, open))),
         )
@@ -271,6 +272,7 @@ impl Pending {
 fn failed(error: &CallError) -> CallFailure {
     let failure = match error {
         CallError::Cancelled => ToolFailure::Cancelled,
+        CallError::Refused(_) => ToolFailure::Denied,
         CallError::Failed(EmbeddingError::Timeout(_)) => ToolFailure::Timeout,
         _ => ToolFailure::Other,
     };
@@ -320,19 +322,26 @@ fn ranked(answer: &Value, texts: &[String]) -> String {
 mod tests {
     use std::path::PathBuf;
 
+    use caudra_config::limits::{LimitPart, ModelUse};
+    use caudra_config::spaces::SpaceContext;
+    use caudra_storage::spaces::GENERAL;
     use serde_json::json;
     use test_case::test_case;
 
     use super::*;
     use crate::AgentMode;
-    use crate::code::gateway::MAX_RESULT_BYTES;
-    use crate::embeddings::testing::{ENDPOINT, MODEL, Server, active_state};
+    use crate::code::gateway::{Gateway, MAX_RESULT_BYTES};
+    use crate::code::runner::{ErrorCode, ScriptHost};
+    use crate::embeddings::testing::{ENDPOINT, MODEL, SPEC, Server, active_state};
+    use crate::hold::tests::limit;
     use crate::tools::test_support::stub_ctx;
 
     const WIDEST: usize = 3_072;
     const MOST_TEXTS: usize = 256;
     const PLAN_FILE: &str = "/tmp/caudra-plan.md";
     const PLAN_REFUSED: &str = "the call must be planned";
+    /// How the limits of a space name `embeddings.rank()`.
+    const RANK_TOOL: &str = "embeddings:rank";
 
     fn uneven(_text: &str) -> Vec<f32> {
         (0..WIDEST).map(|index| -1.0 - index as f32 / 7.0).collect()
@@ -353,6 +362,13 @@ mod tests {
         }
     }
 
+    fn module(state: StateDir, server: Server) -> EmbeddingsModule {
+        EmbeddingsModule {
+            state: Some(state),
+            providers: Arc::new(move || server.providers()),
+        }
+    }
+
     /// The row and what the call answered, with the spend it booked.
     fn run(
         server: Server,
@@ -360,10 +376,7 @@ mod tests {
         call: ScriptCall,
     ) -> (CodeCall, McpOutput, Value, Vec<ToolSpend>) {
         let (_dir, state) = active_state();
-        let module = EmbeddingsModule {
-            state: Some(state),
-            providers: Arc::new(move || server.providers()),
-        };
+        let module = module(state, server);
         assert_eq!(module.unavailable(), None);
         let ctx = stub_ctx(mode);
         let Prepared::Plan(Ok(plan)) = module.prepare(&ctx, call) else {
@@ -423,6 +436,33 @@ mod tests {
                 text: format!("{MOST_TEXTS} × {WIDEST} dimensions, {MODEL}")
             }]
         );
+    }
+
+    /// The row then offers the user to allow what the space blocks.
+    #[test_case(json!({"tools": {"except": [RANK_TOOL]}}), LimitPart::Tool, RANK_TOOL ; "the_call")]
+    #[test_case(json!({"models": {"embeddings": {"except": [SPEC]}}}), LimitPart::Model(ModelUse::Embedding), SPEC ; "the_model")]
+    fn a_call_the_space_blocks_sends_nothing_and_keeps_its_refusal(
+        limits: Value,
+        part: LimitPart,
+        item: &str,
+    ) {
+        let server = Server::start(by_length);
+        let requests = Arc::clone(&server.requests);
+        let (_dir, state) = active_state();
+        let space = SpaceContext::enter(&state, None, GENERAL).unwrap();
+        limit(&state, GENERAL, limits);
+        let mut ctx = stub_ctx(&AgentMode::Build);
+        ctx.space = space.clone();
+        let gateway = Gateway::new(ctx, vec![Arc::new(module(state, server))]);
+
+        let ranked = gateway.call(call(RANK_HELPER, json!({"query": "a", "texts": ["b"]})));
+        let error = smol::block_on(ranked.reply()).unwrap_err();
+
+        let refusal = space.check(part, item).unwrap_err();
+        assert_eq!(error.message, refusal.to_string());
+        assert_eq!(error.code, Some(ErrorCode::Denied));
+        assert_eq!(gateway.finish()[0].refusal.as_deref(), Some(&refusal));
+        assert!(requests.lock().unwrap().is_empty());
     }
 
     #[test]

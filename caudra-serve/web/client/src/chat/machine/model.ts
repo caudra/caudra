@@ -1,6 +1,7 @@
 import type { AvailableCommand, ContentBlock } from "@agentclientprotocol/sdk"
 
 import type { QueuedDelivery } from "@/acp/controls"
+import type { ProjectQuestion } from "@/acp/project-question"
 import type { StartMode } from "@/acp/wire"
 import type { ChatPlacement } from "@/center/model"
 import type { Failure } from "@/chat/machine/messages"
@@ -15,6 +16,7 @@ import type { NodeId } from "@/lib/node"
 import type { SocketTarget } from "@/nodes/routing"
 import type { TranscriptSaved } from "@/orchestration/model"
 import type { HeldBy, SessionStatus } from "@/events/stream"
+import type { SpaceId } from "@/spaces/api"
 import type { SessionControls } from "@/store/controls"
 import type { NodeListing } from "@/store/nodes"
 import type { Connection } from "@/store/shell"
@@ -55,6 +57,8 @@ export interface ChatView {
   askDrafts: Record<string, Record<string, AskDraft>>
   /** Prompts kept until their server takes them, oldest first. */
   outbox: readonly OutboxEntry[]
+  /** The new sessions the page is asking for, by request, oldest first. */
+  starts: Record<string, Start>
 }
 
 /** A prompt as this page sent it, which a Plan choice sends again. */
@@ -136,12 +140,15 @@ export interface Start {
   cwd: string
   model?: string
   mode?: StartMode
+  space?: SpaceId
   /** Where its chat shows once it starts. */
   placement: ChatPlacement
   attempt: number
   /** The channel it was sent on, while it waits for the answer. */
   sentOn: number | null
   waiting: boolean
+  /** What the server asked about its folder. The start waits until the person answers. */
+  question?: ProjectQuestion
 }
 
 export type Stage = "locating" | "asking" | "queued" | "loading" | "backoff" | "holder"
@@ -187,7 +194,6 @@ export interface PendingAsk {
 export interface ChatModel extends ChatView {
   links: Record<string, LinkModel>
   leases: Record<string, Lease>
-  starts: Record<string, Start>
   restorations: Record<number, Restoration>
   /** Each session's latest restoration and the channel it ran on. */
   latest: Record<string, { id: number; channel: number; inUse?: true }>
@@ -229,6 +235,7 @@ export function initialView(): ChatView {
     planChoices: {},
     askDrafts: {},
     outbox: [],
+    starts: {},
   }
 }
 
@@ -237,7 +244,6 @@ export function initialModel(view: ChatView = initialView()): ChatModel {
     ...view,
     links: {},
     leases: {},
-    starts: {},
     restorations: {},
     latest: {},
     batches: {},
@@ -271,6 +277,7 @@ export function viewOf(state: ChatView): ChatView {
     planChoices: state.planChoices,
     askDrafts: state.askDrafts,
     outbox: state.outbox,
+    starts: state.starts,
   }
 }
 
@@ -291,6 +298,7 @@ export function changedView(previous: ChatView, next: ChatView): Partial<ChatVie
   note("planChoices")
   note("askDrafts")
   note("outbox")
+  note("starts")
   return changed
 }
 

@@ -1,6 +1,7 @@
 package ai.caudra.android
 
 import ai.caudra.android.network.Server
+import ai.caudra.android.spaces.SPACES
 import android.content.Context
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -26,6 +27,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Hub
+import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Settings
@@ -128,7 +130,7 @@ private fun HubAction(icon: ImageVector, label: String, click: () -> Unit, prima
 @Composable
 internal fun HubSwitcher(
     state: HubState, current: Server, profiles: HubProfiles, lastOrigin: (Server) -> String?, dismiss: () -> Unit,
-    select: (Server) -> Unit, reconnect: () -> Unit, settings: () -> Unit, add: () -> Unit, lock: (() -> Unit)?,
+    select: (Server) -> Unit, reconnect: () -> Unit, spaces: (() -> Unit)?, settings: () -> Unit, add: () -> Unit, lock: (() -> Unit)?,
 ) {
     val others = state.servers.filterNot { it.id == current.id }
     val names = state.servers.map(profiles::display)
@@ -149,6 +151,7 @@ internal fun HubSwitcher(
     }
     @Composable fun Actions() {
         HorizontalDivider(Modifier.padding(horizontal = 24.dp, vertical = 6.dp))
+        if (spaces != null) HubAction(Icons.Rounded.Layers, SPACES, spaces)
         HubAction(Icons.Rounded.Settings, "Settings", settings)
         if (lock != null) HubAction(Icons.Rounded.Lock, "Lock now", lock)
         HubAction(Icons.Rounded.Add, "Connect another hub", add, primary = true)

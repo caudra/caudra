@@ -14,6 +14,7 @@ use caudra_computer::registry::{
     USER_CREATOR,
 };
 use caudra_storage::id::ComputerId;
+use caudra_storage::spaces::GENERAL;
 use http::StatusCode;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -251,7 +252,9 @@ pub(super) async fn request(
         Action::Start(request) => {
             service
                 .mutate(move |computers| async move {
-                    let computer = computers.new_disposable(request, USER_CREATOR).await?;
+                    let computer = computers
+                        .new_disposable(request, USER_CREATOR, GENERAL)
+                        .await?;
                     Ok(json!({"computer":ComputerView::from(&computer)}))
                 })
                 .await

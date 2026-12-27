@@ -1,6 +1,7 @@
 //! `samples-v1.json` records what a hub, a machine that forwards to its computers and Caudra in a
 //! computer send each other. Once a release ships a protocol version, a changed message raises
-//! [`COMPUTER_PROTOCOL_VERSION`] and is recorded in the next version's file.
+//! [`COMPUTER_PROTOCOL_VERSION`] and is recorded in the next version's file. An addition stays in
+//! this version if everything recorded before is still sent as it was.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -24,7 +25,7 @@ pub(super) fn assert_recorded<T: Serialize + DeserializeOwned>(name: &str) {
     let samples = recorded[name]
         .as_array()
         .unwrap_or_else(|| panic!("{name} has no samples"));
-    let mut variants = BTreeMap::new();
+    let mut names = BTreeMap::new();
     for sample in samples {
         let read: T = serde_json::from_str(&sample.to_string())
             .unwrap_or_else(|error| panic!("{CHANGED}: {name} reads {sample}: {error}"));
@@ -33,20 +34,19 @@ pub(super) fn assert_recorded<T: Serialize + DeserializeOwned>(name: &str) {
             sample,
             "{CHANGED}: {name}"
         );
-        probe::<T>(name, sample, "", &mut variants);
+        probe::<T>(sample, "", &mut names);
     }
-    for (known, seen) in variants {
-        assert_eq!(seen, known, "{CHANGED}: {name}'s variants");
+    for (known, seen) in names {
+        assert_eq!(seen, known, "{CHANGED}: {name}");
     }
 }
 
-/// Puts an unknown name at each place under `pointer`, and compares the names the refusal lists
-/// with the recorded ones.
+/// Puts an unknown name at each place under `pointer`, and notes in `names` which of the names the
+/// refusal lists are recorded.
 fn probe<T: DeserializeOwned>(
-    name: &str,
     sample: &Value,
     pointer: &str,
-    variants: &mut BTreeMap<BTreeSet<String>, BTreeSet<String>>,
+    names: &mut BTreeMap<BTreeSet<String>, BTreeSet<String>>,
 ) {
     let refusal = |value: Value, unknown: &str| {
         let mut changed = sample.clone();
@@ -66,37 +66,31 @@ fn probe<T: DeserializeOwned>(
     };
     match sample.pointer(pointer).unwrap() {
         Value::Object(fields) => {
-            let names: BTreeSet<_> = fields.keys().cloned().collect();
             let mut extended = fields.clone();
             extended.insert(PROBE.into(), Value::Null);
             if let Some(known) = refusal(Value::Object(extended), UNKNOWN_FIELD) {
-                let missing: Vec<_> = known.difference(&names).collect();
-                assert!(
-                    missing.is_empty(),
-                    "{CHANGED}: {name} lacks {missing:?} at {pointer}"
-                );
+                let recorded = fields.keys().filter(|name| known.contains(*name));
+                let recorded: Vec<_> = recorded.cloned().collect();
+                names.entry(known).or_default().extend(recorded);
             }
             if let [(variant, content)] = Vec::from_iter(fields).as_slice() {
                 let renamed = Value::from_iter([(PROBE, (*content).clone())]);
                 if let Some(known) = refusal(renamed, UNKNOWN_VARIANT) {
-                    variants
-                        .entry(known)
-                        .or_default()
-                        .insert((*variant).clone());
+                    names.entry(known).or_default().insert((*variant).clone());
                 }
             }
             for field in fields.keys() {
-                probe::<T>(name, sample, &format!("{pointer}/{field}"), variants);
+                probe::<T>(sample, &format!("{pointer}/{field}"), names);
             }
         }
         Value::Array(items) => {
             for index in 0..items.len() {
-                probe::<T>(name, sample, &format!("{pointer}/{index}"), variants);
+                probe::<T>(sample, &format!("{pointer}/{index}"), names);
             }
         }
         Value::String(text) => {
             if let Some(known) = refusal(PROBE.into(), UNKNOWN_VARIANT) {
-                variants.entry(known).or_default().insert(text.clone());
+                names.entry(known).or_default().insert(text.clone());
             }
         }
         Value::Null | Value::Bool(_) | Value::Number(_) => (),

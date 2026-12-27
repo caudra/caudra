@@ -1,6 +1,7 @@
 //! Managed topic settings outlive all messages and subscriptions.
 
 use super::{MessageLog, MessageLogError, row_u64, sql_ms};
+use crate::spaces::{self, split_scoped};
 use crate::topics::parse_topic;
 use rusqlite::{Connection, Row, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -73,8 +74,9 @@ impl MessageLog {
         archived(self.database.connection(), name)
     }
 
-    /// Revision zero creates or adopts an exact topic. A later write must
-    /// name the version it replaces, including on archive and restore.
+    /// Revision zero creates or adopts an exact topic, except one whose name
+    /// means a topic shared with its space. A later write must name the version
+    /// it replaces, including on archive and restore.
     pub fn save_topic(
         &mut self,
         name: &str,
@@ -83,7 +85,8 @@ impl MessageLog {
         revision: u64,
         now_ms: u64,
     ) -> Result<TopicEntry, MessageLogError> {
-        parse_topic(name).map_err(|_| MessageLogError::Invalid("topic"))?;
+        let (space, plain) = split_scoped(name);
+        parse_topic(plain).map_err(|_| MessageLogError::Invalid("topic"))?;
         if description.len() > MAX_TOPIC_DESCRIPTION_BYTES || description.contains('\0') {
             return Err(MessageLogError::Invalid("description"));
         }
@@ -93,6 +96,9 @@ impl MessageLog {
             .connection_mut()
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let changed = if revision == 0 {
+            if spaces::tree(&transaction)?.topic(space, plain) != name {
+                return Err(MessageLogError::TopicConflict);
+            }
             transaction.execute(
                 "INSERT INTO message_topics (name, description, archived, revision, created_ms, updated_ms)
                  VALUES (?1, ?2, ?3, 1, ?4, ?4) ON CONFLICT(name) DO NOTHING",

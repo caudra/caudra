@@ -86,28 +86,33 @@ export type SessionPlacement = z.infer<typeof sessionPlacementSchema>
 export const groupedSessionSchema = z.strictObject({
   id: z.string(), cwd: z.string(), title: z.string(), name: z.string(), updatedAt: z.string().optional(),
   model: z.string().optional(), firstPrompt: z.string().nullable(), lastPrompt: z.string().nullable(),
-  lastReply: z.string().optional(), ...arrangement,
+  lastReply: z.string().optional(), space: z.string().nullish(), ...arrangement,
 })
 export const sessionPageSchema = z.strictObject({
   sessions: z.array(groupedSessionSchema), nextCursor: z.string().nullable(),
 })
 
 /** `params` of `session/list`: `_meta.caudra.archived: true` lists the
- * archived sessions alone; without it they stay hidden. */
+ * archived sessions alone; without it they stay hidden. `space` lists only
+ * the sessions of that space and of the spaces inside it. */
 export const sessionListRequestSchema = z.strictObject({
   cwd: z.string().optional(),
   cursor: z.string().optional(),
-  _meta: z.strictObject({ caudra: z.strictObject({ archived: z.boolean().optional() }) }).optional(),
+  _meta: z.strictObject({
+    caudra: z.strictObject({ archived: z.boolean().optional(), space: z.string().optional() }),
+  }).optional(),
 })
 
 /** One `session/list` entry: pinned sessions first by `pinOrder`, then the
- * rest newest first. `archivedAt` is RFC 3339 here, unlike the REST rows. */
+ * rest newest first. `archivedAt` is RFC 3339 here, unlike the REST rows.
+ * `space` is as in a session's status. */
 export const listedSessionSchema = z.strictObject({
   sessionId: z.string(), cwd: z.string(), title: z.string().nullish(), updatedAt: z.string().nullish(),
   _meta: z.strictObject({
     caudra: z.strictObject({
       model: z.string(), firstPrompt: z.string().nullable(), lastPrompt: z.string().nullable(),
       lastReply: z.string().nullish(), pinned: z.boolean(), pinOrder: z.number().int().nullable(), archivedAt: z.string().nullable(),
+      space: z.string().nullish(),
     }),
   }),
 })
@@ -118,7 +123,7 @@ export const sessionListSchema = z.strictObject({
 const sessionMatchSchema = z.strictObject({
   id: z.string(), title: z.string(), cwd: z.string(),
   snippet: z.array(z.strictObject({ text: z.string(), matched: z.boolean() })),
-  time: z.string(), ...arrangement,
+  time: z.string(), space: z.string().nullish(), ...arrangement,
 })
 export const sessionSearchSchema = z.strictObject({
   matches: z.array(sessionMatchSchema), indexing: z.boolean(),

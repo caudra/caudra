@@ -106,6 +106,7 @@ mod stream;
 mod tasks;
 mod unproject;
 
+pub(crate) use buffer::carried;
 pub use buffer::{
     BUFFER_CLICK_ACTION, BufferFeed, BufferHost, BufferTap, LinkBuffers, RemoteClick, SentBuffers,
     WireBuffer, WireBufferChange, WireBufferUpdate,

@@ -7,6 +7,7 @@ import { EmptyState } from "#web/components/surfaces/empty-state"
 import { Badge } from "#web/components/ui/badge"
 import { Button } from "#web/components/ui/button"
 import { MachineMark } from "#web/nodes/machine-mark"
+import { SpaceLine } from "#web/spaces/space-line"
 import type { NodeId } from "@/lib/node"
 import { PLACE_SEPARATOR } from "@/projects/api"
 import { machineLabel, useApp } from "@/store"
@@ -29,9 +30,9 @@ export function MachineBadge({ node }: { node: NodeId }) {
   )
 }
 
-/** A row that opens what it names, with what it says below its name. While `unavailable`
+/** A row that opens what it names, with the space it is in and what it says below its name. While `unavailable`
  * names a reason, the row says it instead of opening. */
-export function Row({ title, details, icon, badge, mark, onOpen, actions, testId, indent = "", unavailable = null, ...data }: { title: string; details: (string | null)[]; icon?: ReactNode; badge?: ReactNode; mark?: ReactNode; onOpen: () => void; actions?: ReactNode; testId: string; indent?: string; unavailable?: string | null } & Record<`data-${string}`, string>) {
+export function Row({ title, space = null, details, icon, badge, mark, onOpen, actions, testId, indent = "", unavailable = null, ...data }: { title: string; space?: string | null; details: (string | null)[]; icon?: ReactNode; badge?: ReactNode; mark?: ReactNode; onOpen: () => void; actions?: ReactNode; testId: string; indent?: string; unavailable?: string | null } & Record<`data-${string}`, string>) {
   return (
     <li className={cn("flex min-w-0 items-center gap-1 pr-1", indent)} data-testid={testId} {...data}>
       <Control type="button" unavailable={unavailable} className="grid min-w-0 flex-1 gap-0.5 rounded-md px-3 py-2 text-left hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring aria-disabled:opacity-50 aria-disabled:hover:bg-transparent" onClick={onOpen}>
@@ -42,7 +43,7 @@ export function Row({ title, details, icon, badge, mark, onOpen, actions, testId
         </span>
         <span className="flex min-w-0 items-center gap-2 text-xs text-muted-foreground">
           {badge}
-          <span className="truncate">{details.filter((detail) => detail !== null && detail !== "").join(PLACE_SEPARATOR)}</span>
+          <SpaceLine space={space} rest={details.filter((detail) => detail !== null && detail !== "").join(PLACE_SEPARATOR)} />
         </span>
       </Control>
       {actions}

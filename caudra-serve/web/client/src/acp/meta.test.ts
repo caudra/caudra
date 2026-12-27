@@ -1,5 +1,9 @@
+import { RequestError } from "@agentclientprotocol/sdk"
 import { expect, test } from "bun:test"
 import { readFileSync } from "node:fs"
+
+import refusals from "@/spaces/fixtures/refusals.json"
+import { failure } from "@/store/chat-runtime"
 
 import { signInRefusal, subagentReport, turnNotice, type SignInRefusal } from "./meta"
 
@@ -31,4 +35,17 @@ test.each<[string, { code: number; data?: unknown }, SignInRefusal | undefined]>
 ])("a refused sign-in that names %s reads the same from an answer and a notice", (_name, error, refusal) => {
   expect(signInRefusal(error)).toEqual(refusal)
   expect(turnNotice({ sessionId: "s1", error: { ...error, message: "refused" } })?.signInRefused).toEqual(refusal)
+})
+
+const [BLOCKED] = refusals
+const LIMIT_REFUSED = { details: "refused", kind: "limitRefused", refusal: BLOCKED }
+
+test.each<[string, unknown, unknown]>([
+  ["what a limit refused", LIMIT_REFUSED, BLOCKED],
+  ["a refusal this page does not know", { ...LIMIT_REFUSED, refusal: { refusal: "future_reason" } }, undefined],
+  ["another kind of error", { ...LIMIT_REFUSED, kind: "providerFailed" }, undefined],
+  ["nothing", undefined, undefined],
+])("the error of a turn that names %s reads the same from an answer and a notice", (_name, data, refusal) => {
+  expect(failure(new RequestError(INTERNAL_ERROR, "refused", data)).limitRefused as unknown).toEqual(refusal)
+  expect(turnNotice({ sessionId: "s1", error: { code: INTERNAL_ERROR, message: "refused", data } })?.limitRefused as unknown).toEqual(refusal)
 })

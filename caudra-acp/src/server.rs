@@ -8,7 +8,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agent_client_protocol_schema::v1::{
-    AgentResponse, Error as AcpError, ForkSessionRequest, NewSessionRequest, RequestId, SessionId,
+    AgentResponse, Error as AcpError, ForkSessionRequest, Meta, NewSessionRequest, RequestId,
+    SessionId,
 };
 use caudra_agent::config_watch::ConfigSource;
 use caudra_agent::headless::TabRuntime;
@@ -34,7 +35,7 @@ use caudra_providers::model::Model;
 use caudra_providers::provider::fetch_all_models;
 use caudra_providers::provider_accounts::hub::follow_hub_providers;
 use caudra_storage::StateDir;
-use caudra_storage::id::{AgentId, MessageId, SessionId as CaudraSessionId, SessionRef};
+use caudra_storage::id::{AgentId, MessageId, SessionId as CaudraSessionId, SessionRef, SpaceId};
 use caudra_storage::prefs::SelectionPrefs;
 use caudra_storage::sessions::{OpenSession, SessionLease};
 use color_eyre::eyre::{Context, eyre};
@@ -61,7 +62,7 @@ use crate::errors::{
 use crate::fork::WriteFork;
 use crate::holder::HolderStatus;
 use crate::lifecycle::{
-    CloseOf, CloseOutcome, Closed, FailedRuntime, Incarnation, LeaseRelease, LiveFork,
+    CloseOf, CloseOutcome, Closed, FailedRuntime, Incarnation, LeaseRelease, LiveFork, META_SPACE,
     PrepareDelete, STOP_WITHIN, StartContext, StartOutcome, StartRequest, Started, close_session,
     close_unrun, spawn_quiet_close, spawn_start, spawn_tab_close, stop_on,
 };
@@ -72,6 +73,7 @@ use crate::ownership::SessionOwnership;
 use crate::policy::{ConnectionPolicy, PolicySource, RemotePolicy};
 use crate::session::SessionState;
 use crate::tabs::{Privacy, Publication, PublishError, Publisher, TabChannel, TabOpened};
+use crate::translate::META_NAMESPACE;
 use crate::transport::{
     Inbound, MAX_LINE_BYTES, UNLIMITED_LINE_BYTES, read_messages, write_frames,
 };
@@ -442,8 +444,8 @@ pub(crate) struct Server {
 
 /// What a native client opens a session from.
 pub enum Open {
-    /// A new session working in `cwd`.
-    New { cwd: PathBuf },
+    /// A new session working in `cwd`, in `space`.
+    New { cwd: PathBuf, space: SpaceId },
     /// The stored `session`, working in `cwd`.
     Load {
         session: CaudraSessionId,
@@ -662,14 +664,15 @@ impl ForkRunner {
         })
     }
 
-    /// Starts `handoff` in a fresh session of the host's own, working where its source does,
-    /// as a client's new session would, and answers the session it started. The run plans in
-    /// the source's plan file, so the whole plan comes over.
+    /// Starts `handoff` in a fresh session of the host's own, as a client's new session would, and
+    /// answers the session it started. It works where its source does, in the same space, and plans
+    /// in the source's plan file, so the whole plan comes over.
     pub fn implement(&self, handoff: HostPlanHandoff) -> Resolving<HostImplemented> {
         let opening = open_native_on(
             self.0.upgrade().as_ref(),
             Open::New {
                 cwd: handoff.cwd.clone(),
+                space: handoff.space,
             },
             TabParams::default(),
         );
@@ -1538,10 +1541,14 @@ impl Server {
         let attaches = matches!(open, Open::Attach { .. });
         let opened = match open {
             Open::Running { session } => return self.join_native(session, reply),
-            Open::New { cwd } => Ok((
-                SessionRef::generate(),
-                StartRequest::New(NewSessionRequest::new(cwd)),
-            )),
+            Open::New { cwd, space } => {
+                let meta =
+                    Meta::from_iter([(META_NAMESPACE.to_owned(), json!({META_SPACE: space}))]);
+                Ok((
+                    SessionRef::generate(),
+                    StartRequest::New(NewSessionRequest::new(cwd).meta(meta)),
+                ))
+            }
             Open::Load { session, cwd } => Ok((
                 SessionRef::from_id(session),
                 StartRequest::Resume {
@@ -1691,9 +1698,10 @@ impl Server {
     pub(crate) fn node_intents(&self, state: &SessionState) -> NodeIntents {
         NodeIntents::from(NodeSession {
             privacy: Privacy::of(state, self.events.clone()),
-            models: ModelChoice::new(Arc::clone(&self.params.model_policy), self.params.timeouts),
+            models: ModelChoice::new(Arc::clone(&state.model_policy), self.params.timeouts),
             mode: state.current_mode.clone(),
             cwd: state.cwd.clone(),
+            space: state.space.clone(),
             storage: state.owner.storage().clone(),
             session: state.owner.session().id(),
             config: state.runtime.config.clone(),

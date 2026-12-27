@@ -46,7 +46,7 @@ impl fmt::Debug for DecisionSignIn {
 pub fn decision_sign_in(base_url: &Url) -> Result<DecisionSignIn, AgentError> {
     let host = copilot_host(base_url).ok_or_else(|| config_error(NOT_A_COPILOT_HOST.into()))?;
     let identity = identity_of(host);
-    let provider_account = api_key_provider_account(identity.slug()).ok_or_else(|| {
+    let provider_account = api_key_provider_account(identity.slug(), None).ok_or_else(|| {
         config_error(format!(
             "{}: {}",
             identity.display_name(),
@@ -56,11 +56,18 @@ pub fn decision_sign_in(base_url: &Url) -> Result<DecisionSignIn, AgentError> {
     sign_in(host, &provider_account, |name| env::var(name).ok())
 }
 
+/// The account that pays for the requests to a Copilot decision endpoint at
+/// `base_url`.
+pub fn decision_account(base_url: &Url) -> Option<ResolvedProviderAccount> {
+    let identity = identity_of(copilot_host(base_url)?);
+    api_key_provider_account(identity.slug(), None)
+}
+
 /// The base URL of the signed-in Copilot Enterprise account's API, for the
 /// `copilot-enterprise` preset.
 pub fn enterprise_decision_base_url() -> Option<String> {
     let identity = CopilotIdentity::Enterprise;
-    let provider_account = api_key_provider_account(identity.slug())?;
+    let provider_account = api_key_provider_account(identity.slug(), None)?;
     auth::provider_accounts_with_env(identity, &provider_account)
         .ok()?
         .host

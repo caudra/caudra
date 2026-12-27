@@ -495,6 +495,7 @@ impl PrivateTab {
                 chat: None,
                 effort: None,
                 yolo: false,
+                space: None,
             }),
         };
         if let Action::Send(request) = &action

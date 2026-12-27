@@ -19,6 +19,7 @@ import {
 import type { Source } from "@/sessions/source"
 import { useCandidates } from "@/sessions/use-candidates"
 import { readVisits } from "@/sessions/visits"
+import { openingSpace } from "@/spaces/place"
 import { StoreContext, useApp, type TargetRef } from "@/store"
 import { usePhoneLayout } from "#web/hooks/use-mobile"
 import { useOpenSession, usePanel } from "#web/router"
@@ -136,10 +137,11 @@ export function useSendTo(source: Source, linked: readonly Linked[] = NOT_LINKED
     sendPrepared,
     choose: (to) => rememberTarget(source, to),
     newSession: async (at, prepare) => {
+      const space = openingSpace(store.getState(), at.node, at.root)
       const id = await startSession(at.root, undefined, at.node, stays ? "background" : "tab")
-      if (id === null) return false
+      if (!id) return false
       if (place === null) rememberProject({ node: at.node, root: at.root })
-      const started: Candidate = { id, title: NEW_SESSION, node: at.node, cwd: at.root, group: "suggested", reasons: [] }
+      const started: Candidate = { id, title: NEW_SESSION, node: at.node, cwd: at.root, space, group: "suggested", reasons: [] }
       if (prepare) return sendPrepared(prepare, { to: started })
       rememberTarget(source, started)
       if (stays) toast.success(startedText(at.name), { action: { label: OPEN_CHAT, onClick: (event) => { event.currentTarget.blur(); show(started) } } })

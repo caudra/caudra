@@ -11,6 +11,7 @@ All worktrees of a git repository share one board on the machine that holds them
 
 - Caudra finds a repository's board by the repository's location on disk, as it does for [projects](/docs/worktrees/#one-project-per-repository). Moving the repository leaves the board at the old path.
 - A directory outside git has its own board.
+- A board belongs to the [space](/docs/spaces/) of the repository's project. Agents of other spaces cannot open it unless you share the project. The browser shows you every board.
 - Boards stay in your local [state directory](/docs/configuration/#directory-layout), outside the repository. Each [linked node](/docs/serve/nodes/) keeps its own boards. The browser shows the board on the worktree's node.
 
 ## Open the board

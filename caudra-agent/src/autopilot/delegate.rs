@@ -6,6 +6,7 @@
 use std::mem;
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use caudra_config::spaces::SpaceContext;
 use caudra_config::{AutopilotConfig, ModelPolicy};
 use caudra_providers::model_registry::{self, Binding};
 use caudra_providers::provider::Provider;
@@ -284,6 +285,7 @@ pub struct Delegate<'a> {
     pub chat_model: &'a Model,
     pub timeouts: Timeouts,
     pub model_policy: &'a ModelPolicy,
+    pub space: &'a SpaceContext,
     pub limits: &'a AutopilotConfig,
     pub event_tx: &'a EventSender,
     pub cancel: &'a CancelToken,
@@ -293,8 +295,8 @@ impl Delegate<'_> {
     /// Asks the delegate to decide `request` under the purpose's binding as it
     /// stands now. `None` when the session's cancel token fired first.
     pub async fn decide(&self, request: &DecisionRequest<'_>) -> Option<DelegateOutcome> {
-        self.decide_bound(model_registry::binding(ModelPurpose::Autopilot), request)
-            .await
+        let binding = model_registry::usable_binding(ModelPurpose::Autopilot, self.model_policy);
+        self.decide_bound(binding, request).await
     }
 
     async fn decide_bound(
@@ -402,6 +404,7 @@ impl Delegate<'_> {
             let response = match evaluator_request(
                 &*judge.provider,
                 model,
+                self.space,
                 &[Message::synthetic(prompt)],
                 AUTOPILOT_PROMPT,
                 self.event_tx,
@@ -474,6 +477,7 @@ impl AutopilotHandle {
             chat_model: &chat.model,
             timeouts: chat.timeouts,
             model_policy: &chat.model_policy,
+            space: &chat.space,
             limits: &limits,
             event_tx,
             cancel,
@@ -678,6 +682,7 @@ pub(crate) mod tests {
         chat_provider: Arc<dyn Provider>,
         chat_model: Model,
         model_policy: ModelPolicy,
+        space: SpaceContext,
         limits: AutopilotConfig,
         event_tx: EventSender,
         events: flume::Receiver<Envelope>,
@@ -700,6 +705,7 @@ pub(crate) mod tests {
                 model: Arc::new(Model::from_spec(CHAT_SPEC).unwrap()),
                 timeouts: Timeouts::default(),
                 model_policy: Arc::default(),
+                space: SpaceContext::detached(),
             },
         ));
         handle
@@ -715,6 +721,7 @@ pub(crate) mod tests {
                 chat_provider,
                 chat_model,
                 model_policy: ModelPolicy::default(),
+                space: SpaceContext::detached(),
                 limits: AutopilotConfig::default(),
                 event_tx: EventSender::new(raw_tx, 0),
                 events,
@@ -729,6 +736,7 @@ pub(crate) mod tests {
                 chat_model: &self.chat_model,
                 timeouts: Timeouts::default(),
                 model_policy: &self.model_policy,
+                space: &self.space,
                 limits: &self.limits,
                 event_tx: &self.event_tx,
                 cancel: &self.cancel,

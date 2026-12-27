@@ -8,6 +8,7 @@ use caudra_storage::chains::{Chain, Chains, Charge, LinkRecipient, MailLink, Spe
 use caudra_storage::id::{MailTokenId, SessionId};
 use caudra_storage::mail::{Admission, InboxPage, InboxQuery, MailOutcome, Settlement};
 use caudra_storage::mail_ingress::IngressTokens;
+use caudra_storage::spaces::Spaces;
 use caudra_storage::{StateDir, id::AgentId, mail};
 
 use super::hub::{AgentPin, MailCounts, MailStore, NewMail, QueuedMail, Subscriber};
@@ -56,6 +57,9 @@ impl SqliteMailStore {
 }
 
 impl MailStore for SqliteMailStore {
+    fn spaces(&self) -> Option<Spaces<'_>> {
+        Some(self.agents.spaces())
+    }
     fn inbox_changed(&self) {
         self.tell();
     }
@@ -102,7 +106,14 @@ impl MailStore for SqliteMailStore {
         self.told(dead)
     }
     fn note_problem(&mut self, id: i64, reason: &str) -> Result<bool, String> {
-        self.told(self.queue.note_problem(id, reason))
+        let news = self
+            .queue
+            .note_problem(id, reason)
+            .map_err(|error| error.to_string())?;
+        if news {
+            self.tell();
+        }
+        Ok(news)
     }
     fn outcome(&mut self, id: i64) -> Result<Option<MailOutcome>, String> {
         self.queue.outcome(id).map_err(|error| error.to_string())
@@ -133,6 +144,12 @@ impl MailStore for SqliteMailStore {
     fn hold(&mut self, agent: &AgentId, session: SessionId) -> Result<(), String> {
         self.queue
             .hold(agent, session)
+            .map_err(|error| error.to_string())
+    }
+
+    fn held_by(&mut self, session: SessionId) -> Result<Vec<AgentPin>, String> {
+        self.queue
+            .held_by(session)
             .map_err(|error| error.to_string())
     }
 
@@ -173,6 +190,10 @@ impl MailStore for SqliteMailStore {
 
     fn attempted(&mut self, id: i64) -> Result<(), String> {
         self.queue.attempted(id).map_err(|error| error.to_string())
+    }
+
+    fn unattempted(&mut self, id: i64) -> Result<(), String> {
+        (self.queue.unattempted(id)).map_err(|error| error.to_string())
     }
 
     #[cfg(debug_assertions)]
@@ -311,6 +332,9 @@ impl MailStore for SqliteMailStore {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use crate::peers::mail::SettlementToken;
     use caudra_storage::StateDir;
     use caudra_storage::id::{AgentId, SessionId};
@@ -342,6 +366,7 @@ mod tests {
     const SETTLEMENT_TOKEN: &str = "settlement-token";
     const WRONG_TOKEN: &str = "wrong-token";
     const PROBLEM: &str = "Recipient offline";
+    const OTHER_PROBLEM: &str = "Recipient paused";
 
     fn store(sqlite: bool) -> (TempDir, Box<dyn MailStore>) {
         let temp = tempdir().unwrap();
@@ -470,6 +495,21 @@ mod tests {
         first.seen_ms = EXPIRES;
         assert_eq!(store.pin(ALIAS).unwrap(), Some(first));
         store.touch(&second.agent, EXPIRES).unwrap();
+    }
+
+    #[test_case(false; "memory")]
+    #[test_case(true; "sqlite")]
+    fn an_attempt_can_be_taken_back(sqlite: bool) {
+        let (_temp, mut store) = store(sqlite);
+        let pin = pin(ALIAS);
+        store.insert_pin(&pin).unwrap();
+        let id = store.enqueue(&mail(&pin)).unwrap();
+        store.attempted(id).unwrap();
+
+        for _ in 0..2 {
+            store.unattempted(id).unwrap();
+            assert_eq!(store.queued_row(id).unwrap().unwrap().attempts, 0);
+        }
     }
 
     #[test_case(false; "memory")]
@@ -645,6 +685,28 @@ mod tests {
         store.hold(&pin.agent, first).unwrap();
         store.hold(&pin.agent, last).unwrap();
         assert_eq!(store.holder(&pin.agent).unwrap(), Some(last));
+    }
+
+    #[test_case(PROBLEM, 1; "the_same_reason")]
+    #[test_case(OTHER_PROBLEM, 2; "another_reason")]
+    fn a_problem_changes_the_inbox_only_with_its_reason(next: &str, changes: usize) {
+        let temp = tempdir().unwrap();
+        let told = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&told);
+        let mut store = SqliteMailStore::open(&StateDir::from_path(temp.path().to_owned()))
+            .unwrap()
+            .telling(Arc::new(move || {
+                counter.fetch_add(1, Ordering::Relaxed);
+            }));
+        let pin = pin(ALIAS);
+        store.insert_pin(&pin).unwrap();
+        let row = store.enqueue(&mail(&pin)).unwrap();
+        told.store(0, Ordering::Relaxed);
+
+        store.note_problem(row, PROBLEM).unwrap();
+        store.note_problem(row, next).unwrap();
+
+        assert_eq!(told.load(Ordering::Relaxed), changes);
     }
 
     #[test_case(AdmissionStatus::Queued; "queued")]

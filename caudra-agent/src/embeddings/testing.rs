@@ -14,6 +14,8 @@ use tempfile::TempDir;
 
 pub(crate) const ENDPOINT: &str = "local";
 pub(crate) const MODEL: &str = "embed-small";
+/// How the limits of a space name the model.
+pub(crate) const SPEC: &str = "local/embed-small";
 /// A request holding this text is refused.
 pub(crate) const REFUSED_TEXT: &str = "refuse this";
 pub(crate) const REFUSED_STATUS: u16 = 429;

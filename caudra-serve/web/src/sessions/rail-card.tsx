@@ -1,6 +1,7 @@
 import { cn } from "cn"
 import { ClockIcon, CpuIcon, FolderIcon, LoaderCircleIcon, SquareTerminalIcon } from "lucide-react"
 import type { ReactNode } from "react"
+import { useShallow } from "zustand/react/shallow"
 
 import { modelsOf } from "@/chat/machine/selectors"
 import { newestShell, type ChatTarget } from "@/chat/reveal"
@@ -8,7 +9,6 @@ import { formatTokens } from "@/chat/turn/facts"
 import { StatusPill, type PillTone } from "#web/components/surfaces/status-pill"
 import { useNow } from "#web/hooks/use-now"
 import { nodeOf } from "@/lib/node"
-import { placeLabel } from "@/projects/api"
 import type { ListedSession } from "@/sessions/api"
 import { useRevealInChat } from "#web/sessions/reveal"
 import { age, attentionLabel, JUST_NOW, planLine, sessionMode, type Attention } from "@/sessions/organization"
@@ -18,7 +18,9 @@ import { Glyph, modelShortName, useSessionLabel } from "#web/sessions/session-ro
 import { moreSubagents, SessionHolder, shellsLabel, STOPPING, useSessionStatus } from "#web/status/session-status"
 import { Gauge } from "#web/status/strip"
 import { sessionOn } from "@/nodes/routing"
-import { projectsOf, useApp } from "@/store"
+import { SpaceLine } from "#web/spaces/space-line"
+import { sessionPlace } from "@/spaces/place"
+import { useApp } from "@/store"
 
 /** The most subagents a card names before it counts the rest. */
 export const CARD_SUBAGENTS = 3
@@ -71,7 +73,7 @@ export function RailCard({ session, pill, onReveal }: { session: ListedSession; 
   }
   const plan = useApp((state) => planLine(state, session.id))
   const usage = useApp((state) => state.sessions[session.id]?.usage ?? null)
-  const place = useApp((state) => placeLabel(session.cwd, projectsOf(state, nodeOf(session)) ?? []))
+  const { space, place } = useApp(useShallow((state) => sessionPlace(state, session)))
   const listed = status?.subagents.slice(0, CARD_SUBAGENTS) ?? []
   const more = status === undefined ? 0 : status.subagents.length - listed.length + status.more
   const shells = status?.shells ?? 0
@@ -105,7 +107,7 @@ export function RailCard({ session, pill, onReveal }: { session: ListedSession; 
       <div className="flex flex-col gap-1">
         <p className={DETAIL}>
           <FolderIcon aria-hidden />
-          <span className="truncate">{place}</span>
+          <SpaceLine space={space} rest={place} />
         </p>
         <SessionHolder id={session.id} node={nodeOf(session)} />
         {model && (

@@ -822,6 +822,9 @@ mod tests {
 
     #[cfg(unix)]
     use caudra_config::ToolKey;
+    #[cfg(unix)]
+    use caudra_config::limits::LimitPart;
+    use caudra_config::spaces::SpaceContext;
     use caudra_config::{
         DEFAULT_HOOK_MAX_PER_HOUR, DEFAULT_HOOK_TURNS_PER_HOUR, Effect, PermissionRule,
         PermissionsConfig,
@@ -832,6 +835,8 @@ mod tests {
     use caudra_hooks::meta::MAX_SOURCE_BYTES;
     use caudra_hooks::snapshot::{ArmOrigin, FiringStatus, HookState};
     use caudra_storage::sessions::SessionDatabase;
+    #[cfg(unix)]
+    use caudra_storage::spaces::GENERAL;
     use futures_lite::future;
     use serde_json::{Map, Value, json};
     use test_case::test_case;
@@ -851,6 +856,8 @@ mod tests {
     use crate::code::gateway::{BLOCKED_IN_PLAN, Gateway};
     use crate::code::names::HOOK_MODULE;
     use crate::code::runner::{ErrorCode, ScriptCall, ScriptErrorKind, ScriptHost, ScriptReply};
+    #[cfg(unix)]
+    use crate::hold::tests::limit;
     use crate::hooks::authorization::{ArmAuthorization, arm_tool};
     use crate::hooks::manager::{RATE_ABOVE_CONFIG, TURN_LIMIT_ABOVE_CONFIG};
     use crate::hooks::testing::{HookFixture, until};
@@ -959,6 +966,17 @@ mod tests {
             mode: PermissionMode,
             rules: Vec<PermissionRule>,
         ) -> Self {
+            Self::within(fixture, agent, mode, rules, SpaceContext::detached())
+        }
+
+        /// [`Self::with_rules`] for a session that works in `space`.
+        fn within(
+            fixture: &HookFixture,
+            agent: AgentMode,
+            mode: PermissionMode,
+            rules: Vec<PermissionRule>,
+            space: SpaceContext,
+        ) -> Self {
             let config = PermissionsConfig {
                 rules,
                 ..PermissionsConfig::default()
@@ -975,6 +993,7 @@ mod tests {
             ctx.event_tx = EventSender::new(tx, 0);
             ctx.answers = Some(Arc::default());
             ctx.tool_use_id = Some(CALL_ID.into());
+            ctx.space = space;
             let gateway = Gateway::new(ctx.clone(), vec![module(&ctx)]);
             Self {
                 gateway,
@@ -1003,24 +1022,37 @@ mod tests {
             spec: Value,
             answer: Option<PermissionAnswer>,
         ) -> (ScriptReply, Option<PermissionRequest>) {
+            self.arm_after(spec, answer, || {}).await
+        }
+
+        /// [`Self::arm`], which runs `meanwhile` before it answers the prompt.
+        async fn arm_after(
+            &self,
+            spec: Value,
+            answer: Option<PermissionAnswer>,
+            meanwhile: impl FnOnce(),
+        ) -> (ScriptReply, Option<PermissionRequest>) {
             let mut call = std::pin::pin!(self.call(ARM, vec![spec]));
             let Some(answer) = answer else {
-                let reply = call.await;
+                let asked = async { panic!("{NO_PROMPT_EXPECTED}: {:?}", self.prompt().await) };
+                let reply = future::race(call, asked).await;
                 assert!(!self.prompted(), "{NO_PROMPT_EXPECTED}");
                 return (reply, None);
             };
-            let request = loop {
-                let event = future::race(
-                    async { self.events.recv_async().await.unwrap().event },
-                    async { panic!("{PROMPT_EXPECTED}: {:?}", (&mut call).await) },
-                )
-                .await;
-                if let AgentEvent::PermissionRequest(request) = event {
-                    break request;
-                }
-            };
+            let unasked = async { panic!("{PROMPT_EXPECTED}: {:?}", (&mut call).await) };
+            let request = future::race(self.prompt(), unasked).await;
+            meanwhile();
             assert!(self.permissions.answer(&request.id, answer));
-            (call.await, Some(*request))
+            (call.await, Some(request))
+        }
+
+        async fn prompt(&self) -> PermissionRequest {
+            loop {
+                let event = self.events.recv_async().await.unwrap().event;
+                if let AgentEvent::PermissionRequest(request) = event {
+                    return *request;
+                }
+            }
         }
 
         fn prompted(&self) -> bool {
@@ -1516,6 +1548,51 @@ mod tests {
         });
     }
 
+    /// A rule about reading the handlers.
+    #[cfg(unix)]
+    fn reads(effect: Effect) -> PermissionRule {
+        PermissionRule {
+            tool: ToolKey::native(FILE_READ_TOOL),
+            scope: Some(HOOKS_FOLDER.into()),
+            effect,
+        }
+    }
+
+    /// A space that blocks `file_read` keeps the handler unread, also when it came to block it
+    /// while the user was asked about the read.
+    #[test_case(None ; "before_a_question")]
+    #[test_case(Some(PermissionAnswer::AllowOnce) ; "while_the_user_is_asked")]
+    #[cfg(unix)]
+    fn a_space_that_blocks_reads_keeps_a_handler_file_unread(answer: Option<PermissionAnswer>) {
+        smol::block_on(async {
+            let fixture = HookFixture::default();
+            handler_files(&fixture);
+            let state = fixture.state_dir();
+            let space = SpaceContext::enter(state, None, GENERAL).unwrap();
+            let block = || {
+                let limits = json!({"tools": {"except": [FILE_READ_TOOL]}});
+                limit(state, GENERAL, limits);
+            };
+            if answer.is_none() {
+                block();
+            }
+            let runtime = fixture.spawn(&[]).await;
+            let (agent, mode) = (AgentMode::Build, PermissionMode::Ask);
+            let rules = vec![reads(Effect::Ask)];
+            let armer = Armer::within(&fixture, agent, mode, rules, space.clone());
+
+            let (reply, _) = armer
+                .arm_after(file_spec(HANDLER_FILE), answer, block)
+                .await;
+
+            let error = reply.unwrap_err();
+            let refusal = space.check(LimitPart::Tool, FILE_READ_TOOL).unwrap_err();
+            assert_eq!(error.message, format!("{FILE_READ_REFUSED}: {refusal}"));
+            assert!(!armer.prompted(), "{NO_PROMPT_EXPECTED}");
+            runtime.shutdown().await;
+        });
+    }
+
     /// A rule that denies reading the handler refuses the arming, even in YOLO.
     #[test]
     #[cfg(unix)]
@@ -1524,16 +1601,11 @@ mod tests {
             let fixture = HookFixture::default();
             handler_files(&fixture);
             let runtime = fixture.spawn(&[]).await;
-            let deny_reads = PermissionRule {
-                tool: ToolKey::native(FILE_READ_TOOL),
-                scope: Some(HOOKS_FOLDER.into()),
-                effect: Effect::Deny,
-            };
             let armer = Armer::with_rules(
                 &fixture,
                 AgentMode::Build,
                 PermissionMode::Yolo,
-                vec![deny_reads],
+                vec![reads(Effect::Deny)],
             );
 
             let (reply, _) = armer.arm(file_spec(HANDLER_FILE), None).await;

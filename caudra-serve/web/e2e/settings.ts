@@ -23,7 +23,7 @@ export async function openManage(page: Page) {
 
 /** Opens a server page from the settings menu, then `next` from the server pages' navigation, and
  * answers the page's main landmark. */
-export async function openServerPage(page: Page, item: "apps" | "devices" | "nodes" | "integrations" | "connect" | "push" | "server-settings", next?: "connect" | "devices") {
+export async function openServerPage(page: Page, item: "apps" | "devices" | "nodes" | "integrations" | "connect" | "push" | "server-settings" | "spaces", next?: "connect" | "devices") {
   if (item === "apps" || item === "push") {
     await openSettings(page)
     if (item === "push") await page.getByTestId("open-preferences").click()

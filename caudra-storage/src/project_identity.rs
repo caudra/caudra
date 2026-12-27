@@ -9,7 +9,7 @@ use std::str::FromStr;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
 
-use crate::id::{Id, IdKind};
+use crate::id::{Id, IdKind, SpaceId};
 
 const SEPARATOR: char = '/';
 const PARENT: &str = "..";
@@ -143,7 +143,9 @@ impl Target {
 /// Answers which project a folder belongs to. Callers resolve on every use
 /// and never keep raw ids, since ids can merge into others.
 pub trait ProjectResolver: Send + Sync {
-    fn project_for(&self, cwd: &Path) -> Option<ProjectMatch>;
+    /// The project of `cwd`'s folder. One that is created for the folder
+    /// belongs to `space`, whose session asks.
+    fn project_for(&self, cwd: &Path, space: SpaceId) -> Option<ProjectMatch>;
 
     /// Whether `a` and `b` name one project, following merged ids.
     fn same_project(&self, a: &ProjectId, b: &ProjectId) -> bool;
@@ -155,7 +157,7 @@ pub trait ProjectResolver: Send + Sync {
 pub struct NoProject;
 
 impl ProjectResolver for NoProject {
-    fn project_for(&self, _cwd: &Path) -> Option<ProjectMatch> {
+    fn project_for(&self, _cwd: &Path, _space: SpaceId) -> Option<ProjectMatch> {
         None
     }
 
@@ -173,7 +175,7 @@ mod tests {
     struct Fixed(ProjectMatch);
 
     impl ProjectResolver for Fixed {
-        fn project_for(&self, _cwd: &Path) -> Option<ProjectMatch> {
+        fn project_for(&self, _cwd: &Path, _space: SpaceId) -> Option<ProjectMatch> {
             Some(self.0.clone())
         }
 

@@ -63,11 +63,12 @@ pub struct ApiRequest {
 }
 
 /// The connection an app's call goes through, the user the app's binding expects it to sign in
-/// as, and the cutoff past which it sends nothing.
+/// as, the cutoff past which it sends nothing, and whether it follows redirects.
 pub struct AppTarget {
     pub connection: String,
     pub identity: String,
     pub cutoff: Arc<Cutoff>,
+    pub follows_redirects: bool,
 }
 
 /// What a call through a connection came to, with every credential value it
@@ -211,13 +212,14 @@ pub(crate) fn hidden(service: &dyn Integration, connection: &Connection) -> Vec<
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::time::{Duration, Instant};
 
     use serde_json::json;
     use test_case::test_case;
     use url::Url;
 
     use super::*;
-    use crate::connection::{Credential, Host, RequestPolicy};
+    use crate::connection::{Credential, Host, NOT_FOLLOWED, RequestPolicy};
     use crate::testing::{Fake, TOKEN, connection, http};
     use crate::transport::{AUTHORIZATION_HEADER, ApiBase, MAX_JSON_BYTES};
 
@@ -228,6 +230,7 @@ mod tests {
     const CONNECTION: &str = "conn";
     const USER_URL: &str = "https://code.example/api/v1/user";
     const SUDO_QUERY: &str = "SUDO";
+    const FAR: Duration = Duration::from_secs(60);
     const METHOD_QUERY: &str = "_method";
 
     fn access() -> ApiAccess {
@@ -345,6 +348,24 @@ mod tests {
             "{:?}",
             fake.sent()
         );
+    }
+
+    #[test]
+    fn a_redirect_is_not_followed_where_it_may_leave_the_repository() {
+        let fake = Arc::new(Fake::default());
+        let moved = format!("{ROOT}/repositories/1");
+        fake.reply(USER_URL, 301, &[("location", &moved)], Vec::new());
+        fake.json(&moved, &json!({}));
+        let answer = |follows_redirects| {
+            let cutoff = Arc::new(Cutoff::new(Instant::now() + FAR));
+            let connection = connection(&fake, HOST).for_app(cutoff, follows_redirects);
+            send(&connection, access(), request(Method::Get, "user"))
+        };
+
+        let refused = Err(IntegrationError::Failed(NOT_FOLLOWED.to_owned()));
+        assert_eq!(answer(false), refused);
+        assert_eq!(fake.sent().len(), 1);
+        assert_eq!(answer(true).unwrap().status, 200);
     }
 
     #[test]

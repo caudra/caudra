@@ -14,6 +14,7 @@ use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use caudra_config::api_key::{ApiKeySetting, env_key};
+use caudra_config::limits::{Blocked, EffectiveLimits, LimitPart, Refusal};
 use caudra_config::providers::{
     ProviderAccountDef, ProviderDef, ProvidersConfig, QuotaWindowName, SwitchStrategy,
     SwitchingDef, global_providers_path,
@@ -132,6 +133,14 @@ impl ProviderAccountSlot {
             .as_ref()
             .map_or(Billing::Api, ResolvedProviderAccount::billing)
     }
+
+    pub(crate) fn check(&self, limits: &EffectiveLimits, provider: &str) -> Result<(), Blocked> {
+        check_account(limits, provider, &self.name, self.lent_as())
+    }
+
+    fn lent_as(&self) -> Option<&ProviderAccountName> {
+        self.hub.as_ref().map(|lent| &lent.provider_account)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -148,6 +157,21 @@ pub(crate) struct PoolSnapshot {
 }
 
 impl PoolSnapshot {
+    /// Refuses `provider` when `limits` block each of its accounts here.
+    fn check(&self, limits: &EffectiveLimits, provider: &str) -> Result<(), Blocked> {
+        let mut answer = Ok(());
+        for slot in &self.provider_accounts {
+            if slot.local_provider_account().is_some() {
+                let checked = slot.check(limits, provider);
+                if checked.is_ok() {
+                    return checked;
+                }
+                answer = answer.and(checked);
+            }
+        }
+        answer
+    }
+
     pub(crate) fn mode(&self) -> SelectionMode {
         match self.selection {
             ProviderAccountSelection::Auto => SelectionMode::Auto,
@@ -417,9 +441,37 @@ impl SlugState {
         self.instances.lock().unwrap().values().cloned().collect()
     }
 
-    pub(crate) fn unusable(&self, slot: &ProviderAccountSlot, model_id: &str) -> Option<Unusable> {
+    /// The account the user pinned, unless `limits` block it: the choice among
+    /// the others is then automatic.
+    pub(crate) fn pinned<'s>(
+        &self,
+        snapshot: &'s PoolSnapshot,
+        limits: Option<&EffectiveLimits>,
+    ) -> Option<&'s ProviderAccountName> {
+        match &snapshot.selection {
+            ProviderAccountSelection::Auto => None,
+            ProviderAccountSelection::Pinned(name) => {
+                let slot = snapshot.position(name.as_str());
+                let lent = slot.and_then(|index| snapshot.provider_accounts[index].lent_as());
+                limits
+                    .is_none_or(|limits| check_account(limits, &self.slug, name, lent).is_ok())
+                    .then_some(name)
+            }
+        }
+    }
+
+    /// Why `slot` cannot take a request for `model_id` held to `limits`.
+    pub(crate) fn unusable(
+        &self,
+        slot: &ProviderAccountSlot,
+        model_id: &str,
+        limits: Option<&EffectiveLimits>,
+    ) -> Option<Unusable> {
         if slot.lend_only {
             return Some(Unusable::LendOnly);
+        }
+        if limits.is_some_and(|limits| slot.check(limits, &self.slug).is_err()) {
+            return Some(Unusable::Blocked);
         }
         if slot.provider_account.is_none() {
             return Some(Unusable::SignedOut);
@@ -1457,25 +1509,84 @@ pub fn invalidate(provider: Option<&str>) {
     }
 }
 
+/// Refuses `provider`'s account `name` when `limits` block it. Limits name it
+/// the way `--account` does, such as `anthropic:work`, or by the name `lent`
+/// it has on the hub that lends it.
+pub(crate) fn check_account(
+    limits: &EffectiveLimits,
+    provider: &str,
+    name: impl fmt::Display,
+    lent: Option<&ProviderAccountName>,
+) -> Result<(), Blocked> {
+    let part = LimitPart::ProviderAccount;
+    let name = format!("{provider}:{name}");
+    match lent {
+        None => limits.check(part, &name),
+        Some(lent) => limits.check_either(part, &format!("{provider}:{lent}"), Some(&name)),
+    }
+}
+
 /// The provider account a subscription-only feature signs with: the pinned one when it
 /// is a subscription, else the first signed-in subscription provider account.
-pub fn oauth_provider_account(provider: &str) -> Option<ResolvedProviderAccount> {
-    provider_account_where(provider, ResolvedProviderAccount::is_oauth)
+pub fn oauth_provider_account(
+    provider: &str,
+    limits: Option<&EffectiveLimits>,
+) -> Option<ResolvedProviderAccount> {
+    provider_account_where(provider, limits, ResolvedProviderAccount::is_oauth)
 }
 
 /// The provider account a key-only feature, such as an image API, signs with: the
 /// pinned one when it holds an API key, else the first that does.
-pub fn api_key_provider_account(provider: &str) -> Option<ResolvedProviderAccount> {
-    provider_account_where(provider, |provider_account| {
+pub fn api_key_provider_account(
+    provider: &str,
+    limits: Option<&EffectiveLimits>,
+) -> Option<ResolvedProviderAccount> {
+    provider_account_where(provider, limits, |provider_account| {
         provider_account.optional_api_key().is_some()
     })
 }
 
 fn provider_account_where(
     provider: &str,
+    limits: Option<&EffectiveLimits>,
     accepts: impl Fn(&ResolvedProviderAccount) -> bool,
 ) -> Option<ResolvedProviderAccount> {
-    provider_account_in(&slug_state(provider).ok()?.snapshot(), accepts)
+    provider_account_in(&slug_state(provider).ok()?.snapshot(), |account| {
+        accepts(account) && limits.is_none_or(|limits| account.check(limits).is_ok())
+    })
+}
+
+/// Why no account signs a request held to `limits`: they block `unlimited`,
+/// which would without them, or else `missing`.
+pub(crate) fn no_account(
+    limits: &EffectiveLimits,
+    unlimited: Option<ResolvedProviderAccount>,
+    missing: AgentError,
+) -> AgentError {
+    unlimited
+        .and_then(|account| account.check(limits).err())
+        .map_or(missing, |blocked| Refusal::from(blocked).into())
+}
+
+/// Refuses `provider` when `limits` block every account of it that this
+/// machine's sessions may sign with.
+pub fn check_provider(provider: &str, limits: &EffectiveLimits) -> Result<(), Blocked> {
+    if !limits.limits_part(LimitPart::ProviderAccount) {
+        return Ok(());
+    }
+    slug_state(provider).map_or(Ok(()), |state| state.snapshot().check(limits, provider))
+}
+
+/// The refusal of the first account of `snapshot` that `limits` block.
+pub(crate) fn blocked_account(
+    snapshot: &PoolSnapshot,
+    provider: &str,
+    limits: &EffectiveLimits,
+) -> Option<Blocked> {
+    snapshot
+        .provider_accounts
+        .iter()
+        .find_map(|slot| slot.check(limits, provider).err())
 }
 
 /// The pinned provider account of `snapshot` when `accepts` takes its credential, else
@@ -1678,6 +1789,15 @@ pub struct PoolStatus {
 
 /// Where every provider account of the slug stands, as of the latest readings.
 pub fn pool_status(provider: &str, model_id: Option<&str>) -> Result<PoolStatus, AgentError> {
+    pool_status_within(provider, model_id, None)
+}
+
+/// [`pool_status`], whose [`PoolStatus::next`] is a provider account `limits` allow.
+pub(crate) fn pool_status_within(
+    provider: &str,
+    model_id: Option<&str>,
+    limits: Option<&EffectiveLimits>,
+) -> Result<PoolStatus, AgentError> {
     let state = slug_state(provider)?;
     if let Some(storage) = state.storage.as_ref() {
         state.health.reload_if_due(storage);
@@ -1700,7 +1820,7 @@ pub fn pool_status(provider: &str, model_id: Option<&str>) -> Result<PoolStatus,
             fallback: slot.fallback,
             unusable: match login_ends_at(slot) {
                 Some(end) if end <= now_ms => Some(Unusable::SignedOut),
-                _ => state.unusable(slot, model_id),
+                _ => state.unusable(slot, model_id, limits),
             },
             windows: &health.windows,
             blocked_until: health.blocked_until,
@@ -1953,6 +2073,8 @@ pub(crate) mod test_support {
 mod tests {
     use std::env;
 
+    use caudra_config::limits::{Level, LevelOwner};
+    use serde_json::{from_value, json};
     use tempfile::TempDir;
     use test_case::test_case;
 
@@ -1961,6 +2083,7 @@ mod tests {
     const SLUG: &str = "test-provider";
     const KEYLESS_SLUG: &str = "ollama";
     const PIN_SLUG: &str = "test-pin-follows-rename";
+    const UNREAD_SLUG: &str = "tensorx";
     const PERSONAL: &str = "personal";
     const WORK: &str = "work";
     const TEAM: &str = "team";
@@ -2097,6 +2220,38 @@ mod tests {
         assert_eq!(names(&slots), vec![(WORK.into(), true)]);
         let refused = check_local_provider_account(SLUG, &pool(slots)).unwrap_err();
         assert!(refused.to_string().contains(EVERY_LEND_ONLY), "{refused}");
+    }
+
+    #[test_case(&[WORK], true; "one_is_left")]
+    #[test_case(&[WORK, PERSONAL], false; "none_is_left")]
+    fn a_provider_is_refused_once_limits_block_each_account(blocked: &[&str], allowed: bool) {
+        let slots = union(
+            SLUG,
+            &spec(&[], false, None),
+            &[ProviderAccountDef {
+                lend_only: true,
+                ..definition(TEAM, None)
+            }],
+            vec![
+                stored(TEAM, KEY, 1),
+                stored(WORK, KEY, 2),
+                stored(PERSONAL, OTHER_KEY, 3),
+            ],
+        );
+        let blocked: Vec<String> = blocked
+            .iter()
+            .map(|name| format!("{SLUG}:{name}"))
+            .collect();
+        let limits = from_value(json!({"provider_accounts": {"except": blocked}})).unwrap();
+        let level = Level::new(LevelOwner::Task(SLUG.to_owned()), limits).unwrap();
+        let limits = EffectiveLimits::new(vec![Arc::new(level)]);
+        assert_eq!(pool(slots).check(&limits, SLUG).is_ok(), allowed);
+    }
+
+    #[test]
+    fn accounts_are_left_unread_where_nothing_limits_them() {
+        check_provider(UNREAD_SLUG, &EffectiveLimits::default()).unwrap();
+        assert!(!POOLS.lock().unwrap().contains_key(UNREAD_SLUG));
     }
 
     #[test]

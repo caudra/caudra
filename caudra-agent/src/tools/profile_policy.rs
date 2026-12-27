@@ -1,4 +1,6 @@
-use caudra_config::{ProfileToolExposure, ProfileToolPolicy, ProfileToolSource};
+use caudra_config::limits::LimitPart;
+use caudra_config::spaces::SpaceView;
+use caudra_config::{CODE_HOSTED_TOOLS, ProfileToolExposure, ProfileToolPolicy, ProfileToolSource};
 use serde_json::Value;
 
 use super::{
@@ -14,6 +16,7 @@ pub const PROFILE_LOADING: &str = "selected profile loading policy";
 pub const LEGACY_LOADING: &str = "legacy loading policy";
 pub const PLAN_TOOL_NAME: &str = "plan";
 pub const PLAN_REQUIRED: &str = "requires a session plan";
+pub const SPACE_BLOCKED: &str = "blocked by the limits of its space";
 /// Native tools no filter or profile withholds: the pager for oversized results, and `code`,
 /// which hosts the modules that replaced tools of their own.
 const REQUIRED_TOOLS: &[&str] = &[TOOL_OUTPUT_TOOL_NAME, CODE_TOOL_NAME];
@@ -65,10 +68,18 @@ pub fn registered_decision(
             reason: REQUIRED_INFRASTRUCTURE,
         };
     }
+    // Limits name the module calls a hosted tool answers, never the tool.
+    if !CODE_HOSTED_TOOLS.contains(&entry.name()) && !space_allows(ctx.space, entry.name()) {
+        return disabled(SPACE_BLOCKED);
+    }
     if !ctx.filter.matches(entry.name()) {
         return disabled(CEILING_DISABLED);
     }
     exposure_decision(profile, entry.name(), source)
+}
+
+fn space_allows(space: Option<&SpaceView>, name: &str) -> bool {
+    space.is_none_or(|space| space.limits().allows(LimitPart::Tool, name))
 }
 
 pub fn local_decision(
@@ -76,6 +87,7 @@ pub fn local_decision(
     entry: &LocalToolEntry,
     filter: &ToolFilter,
     profile: &ProfileToolPolicy,
+    space: Option<&SpaceView>,
 ) -> ToolExposureDecision {
     if filter.is_read_only() && !entry.effect.is_safe_in_read_only() {
         return disabled(MODE_DISABLED);
@@ -85,6 +97,9 @@ pub fn local_decision(
             exposure: ProfileToolExposure::Eager,
             reason: REQUIRED_INFRASTRUCTURE,
         };
+    }
+    if !space_allows(space, name) {
+        return disabled(SPACE_BLOCKED);
     }
     if !filter.matches(name) {
         return disabled(CEILING_DISABLED);
@@ -123,6 +138,7 @@ pub fn append_local_definitions(
     bindings: &LocalTools,
     filter: &ToolFilter,
     profile: &ProfileToolPolicy,
+    space: Option<&SpaceView>,
 ) {
     for definition in locals {
         let Some(name) = definition["name"].as_str() else {
@@ -131,7 +147,7 @@ pub fn append_local_definitions(
         let Some(entry) = bindings.get(name) else {
             continue;
         };
-        if local_decision(name, entry, filter, profile).available()
+        if local_decision(name, entry, filter, profile, space).available()
             && let Some(declared) = definitions.declared.as_array_mut()
         {
             declared.push(definition);
@@ -152,13 +168,14 @@ pub fn configure_definitions(definitions: &mut ToolDefinitions, ctx: &ToolContex
         .cloned()
         .unwrap_or_default();
     let session_plan = ctx.has_session_plan();
+    let space = ctx.space.shown();
     let mut eager = Vec::new();
     for definition in declared {
         let Some(name) = definition["name"].as_str() else {
             continue;
         };
         let decision = if let Some(local) = ctx.local_tools.get(name) {
-            local_decision(name, local, &filter, &ctx.profile_tool_policy)
+            local_decision(name, local, &filter, &ctx.profile_tool_policy, Some(&space))
         } else if let Some(entry) = ctx.registry.get(name) {
             if !ctx.tool_available(name) {
                 continue;
@@ -169,6 +186,7 @@ pub fn configure_definitions(definitions: &mut ToolDefinitions, ctx: &ToolContex
                     filter: &filter,
                     audience: ctx.audience,
                     permissions: Some(&ctx.permissions),
+                    space: Some(&space),
                 },
                 &ctx.profile_tool_policy,
                 session_plan,
@@ -202,8 +220,10 @@ pub fn tool_available(registry: &ToolRegistry, ctx: &ToolContext, name: &str) ->
         .clone()
         .intersect(&ctx.tool_ceiling)
         .for_mode(&ctx.mode);
+    let space = ctx.space.held();
     if let Some(local) = ctx.local_tools.get(name) {
-        return local_decision(name, local, &filter, &ctx.profile_tool_policy).available();
+        return local_decision(name, local, &filter, &ctx.profile_tool_policy, Some(&space))
+            .available();
     }
     if let Some(entry) = registry.get(name) {
         return registered_decision(
@@ -212,6 +232,7 @@ pub fn tool_available(registry: &ToolRegistry, ctx: &ToolContext, name: &str) ->
                 filter: &filter,
                 audience: ctx.audience,
                 permissions: Some(&ctx.permissions),
+                space: Some(&space),
             },
             &ctx.profile_tool_policy,
             ctx.has_session_plan(),
@@ -236,6 +257,8 @@ mod tests {
         template::Vars,
     };
     use caudra_config::ProfileToolPolicy;
+    use caudra_config::limits::LimitPart;
+    use caudra_config::spaces::SpaceContext;
     use caudra_storage::tool_ledger::ToolOutcome;
     use serde_json::{Value, json};
     use std::{
@@ -255,6 +278,7 @@ mod tests {
     const CALL: &str = "profile-call";
     const OK: &str = "completed";
     const PLAN_PATH: &str = "plan.md";
+    const LEVEL: &str = "scout";
 
     struct CountedTool(Arc<AtomicUsize>);
 
@@ -309,6 +333,7 @@ mod tests {
                 filter: &filter,
                 audience: ToolAudience::MAIN,
                 permissions: None,
+                space: None,
             },
             false,
             &profile(policy),
@@ -316,6 +341,76 @@ mod tests {
         );
         assert!(split.available_filter().matches(CODE));
         assert!(!split.available_filter().matches(READ));
+    }
+
+    fn held_to(limits: Value) -> SpaceContext {
+        SpaceContext::detached()
+            .with_limits(LEVEL, serde_json::from_value(limits).unwrap())
+            .unwrap()
+    }
+
+    /// The pager and `code` stay: every call they carry is held to the space itself.
+    #[test_case(json!({"tools":{"except":[CUSTOM]}}), &[READ, WRITE, PAGER, CODE]; "one_tool_blocked")]
+    #[test_case(json!({"tools":{"only":[READ]}}), &[READ, PAGER, CODE]; "one_tool_allowed")]
+    fn a_space_decides_which_tools_are_offered(limits: Value, offered: &[&str]) {
+        let split = registry().definitions_split_with_policy(
+            &Vars::new(),
+            &DescriptionContext {
+                filter: &ToolFilter::All,
+                audience: ToolAudience::MAIN,
+                permissions: None,
+                space: Some(&held_to(limits).shown()),
+            },
+            false,
+            &profile(json!({})),
+            false,
+        );
+        let available = split.available_filter();
+        let shown: Vec<&str> = [CUSTOM, READ, WRITE, PAGER, CODE]
+            .into_iter()
+            .filter(|name| available.matches(name))
+            .collect();
+        assert_eq!(shown, offered);
+    }
+
+    #[test_case(false; "registered")]
+    #[test_case(true; "local")]
+    fn a_tool_its_space_blocks_never_runs(local: bool) {
+        smol::block_on(async {
+            let mut ctx = stub_ctx(&AgentMode::Build);
+            let calls = Arc::new(AtomicUsize::new(0));
+            if local {
+                let called = Arc::clone(&calls);
+                let entry = audited_local_tool(ToolEffect::ReadOnly, move |_, _| {
+                    called.fetch_add(1, Ordering::SeqCst);
+                    Box::pin(async { Ok(OK.into()) })
+                });
+                ctx.local_tools = Arc::new([(CUSTOM.into(), entry)].into());
+            } else {
+                ctx.registry
+                    .register_audited(
+                        Arc::new(CountedTool(Arc::clone(&calls))),
+                        NamedMock::source(),
+                        ToolEffect::ReadOnly,
+                    )
+                    .unwrap();
+            }
+            ctx.space = held_to(json!({"tools":{"except":[CUSTOM]}}));
+            let done = tool_dispatch::run(
+                &ctx.registry,
+                None,
+                CALL.into(),
+                CUSTOM,
+                &json!({}),
+                &ctx,
+                Emit::Silent,
+            )
+            .await;
+            let refusal = ctx.space.check(LimitPart::Tool, CUSTOM).unwrap_err();
+            assert_eq!(done.accounting.outcome, Some(ToolOutcome::Denied));
+            assert_eq!(done.output.as_text(), refusal.to_string());
+            assert_eq!(calls.load(Ordering::SeqCst), 0);
+        });
     }
 
     /// `bound` is the session binding a main agent carries or a task inherits.
@@ -518,6 +613,7 @@ mod tests {
                     filter: &ctx.tool_filter,
                     audience: ToolAudience::RESEARCH_SUB,
                     permissions: None,
+                    space: None,
                 },
                 false,
                 &ctx.profile_tool_policy,

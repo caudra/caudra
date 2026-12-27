@@ -354,7 +354,7 @@ The `code` tool's `render` module publishes SVG illustrations, charts, tables, a
 - Publishing again under the same `title` adds a version, which `Version` in [Artifacts](#artifacts) lists.
 - In the TUI, the card shows the title, the byte count, and a link to a local sandboxed preview.
 
-Pages from `render.html` run scripts in a sandbox without access to Caudra's origin or storage. HTTPS scripts, styles, and images can load from CDNs. Fetch, WebSocket, and form submissions are blocked. Charts and tables load nothing from the network.
+Pages from `render.html` run scripts in a sandbox without access to Caudra's origin or storage. HTTPS scripts, styles, and images can load from CDNs, except in a [space that limits websites](/docs/spaces/limits/#limit-websites). Fetch, WebSocket, and form submissions are blocked. Charts and tables load nothing from the network.
 
 ### Choose a visual
 

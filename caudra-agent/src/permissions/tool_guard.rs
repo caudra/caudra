@@ -56,11 +56,20 @@ pub trait ToolGuard: Send + Sync {
     /// Whether any guard is registered, so a call skips the round trip when none is.
     fn is_active(&self) -> bool;
 
+    /// How long a call waits for [`Self::check`] before it is denied.
+    fn timeout(&self) -> Duration {
+        TOOL_GUARD_TIMEOUT
+    }
+
     /// Passes `call`, or says why not. A guard that fails must deny.
     fn check(&self, call: GuardCall) -> BoxFuture<'static, Result<(), GuardDenial>>;
 }
 
 impl PermissionManager {
+    pub(crate) fn set_tool_guard(&self, guard: Arc<dyn ToolGuard>) {
+        self.plugin_rules.set_guard(guard);
+    }
+
     pub(crate) fn tool_guard(&self) -> Option<Arc<dyn ToolGuard>> {
         self.plugin_rules.guard().filter(|guard| guard.is_active())
     }
@@ -73,7 +82,7 @@ impl PermissionManager {
 }
 
 /// Holds a call to the plugins' tool guards, denying it when they do not answer within
-/// [`TOOL_GUARD_TIMEOUT`]. `tool` is only named when a guard is registered.
+/// [`ToolGuard::timeout`]. `tool` is only named when a guard is registered.
 pub(crate) async fn guard_tool_call(
     ctx: &ToolContext,
     tool: impl FnOnce() -> String,
@@ -101,8 +110,9 @@ pub(crate) async fn guard_tool_call(
         called_as: ctx.hosted.as_ref().map(|hosted| hosted.called_as.clone()),
     };
     let tool = call.tool.clone();
+    let timeout = guard.timeout();
     let verdict = future::or(guard.check(call), async {
-        smol::Timer::after(TOOL_GUARD_TIMEOUT).await;
+        smol::Timer::after(timeout).await;
         Err(GuardDenial {
             plugin: None,
             reason: GUARDS_TIMED_OUT.to_owned(),

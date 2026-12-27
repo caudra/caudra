@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::env::consts::ARCH;
 use std::fs;
 use std::io::{ErrorKind, Write};
@@ -9,7 +9,8 @@ use caudra_storage::computers::{
     BootPurpose, ComputerKind, ComputerRecord, Firewall, FirewallProfile, FirewallProfileId,
     Intent, Lifecycle, Mirror, Origin, ProfileSource, Template,
 };
-use caudra_storage::id::{ComputerId, HubFirewallProfileId};
+use caudra_storage::id::{ComputerId, HubFirewallProfileId, SpaceId};
+use caudra_storage::spaces::{GENERAL, ItemKind};
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
@@ -256,6 +257,9 @@ pub struct Review {
     /// This machine's copies of hub firewall profiles.
     #[serde(default)]
     pub hub_profiles: Vec<HubCopy>,
+    /// The computers this machine keeps in a space other than General.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub outside_general: BTreeSet<ComputerId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -398,7 +402,14 @@ impl Computers {
 
     pub async fn transfer_review(&self) -> Result<Review, RegistryError> {
         let mut computers = Vec::new();
-        for computer in self.list().await? {
+        let mut outside_general = BTreeSet::new();
+        let listed = self.list().await?;
+        let spaces = self.with_store(|store| store.spaces()).await?;
+        for computer in listed {
+            let id = computer.record.id;
+            if spaces.home(ItemKind::Computer, &id.to_string()) != GENERAL {
+                outside_general.insert(id);
+            }
             computers.push(self.candidate(computer).await?);
         }
         let templates = self.templates().await?;
@@ -427,6 +438,7 @@ impl Computers {
             versions,
             mirrors,
             hub_profiles,
+            outside_general,
         })
     }
 
@@ -580,6 +592,8 @@ impl Computers {
             return Err(invalid(INVALID));
         }
         settings.admin.check(&settings.capabilities)?;
+        let space: Option<SpaceId> =
+            serde_json::from_value(manifest.record["space"].clone()).map_err(invalid)?;
         let mut record = self.clone_record(&source, kind, name, None)?;
         record.id = id;
         let _lifecycle = self.lifecycle.lock().await;
@@ -601,7 +615,7 @@ impl Computers {
                 },
                 None => Origin::Independent { from: None },
             };
-            store.insert_as(&record, &origin, &claim)
+            store.insert_as(&record, &origin, space.unwrap_or(GENERAL), &claim)
         })
         .await?;
         Ok(())

@@ -11,6 +11,18 @@ extern crate dev_dylib;
 mod computer_sessions;
 #[path = "serve/session_holders.rs"]
 mod session_holders;
+#[cfg(caudra_computers)]
+#[path = "serve/space_hub.rs"]
+mod space_hub;
+#[cfg(caudra_computers)]
+#[path = "serve/space_limits.rs"]
+mod space_limits;
+#[cfg(caudra_computers)]
+#[path = "serve/space_machine.rs"]
+mod space_machine;
+#[cfg(caudra_computers)]
+#[path = "serve/spaces.rs"]
+mod spaces;
 
 use std::env;
 use std::fs;
@@ -669,12 +681,15 @@ impl Browser {
     }
 
     fn send(&self, method: Method, path: &str, body: Option<Value>) -> (StatusCode, String) {
-        let request = Request::builder()
+        let mut request = Request::builder()
             .method(method)
             .uri(format!("{}{path}", self.origin))
             .header(AUTHORIZATION, format!("{BEARER}{}", self.token))
-            .header(ORIGIN, &self.origin)
-            .header(CONTENT_TYPE, JSON_TYPE)
+            .header(ORIGIN, &self.origin);
+        if body.is_some() {
+            request = request.header(CONTENT_TYPE, JSON_TYPE);
+        }
+        let request = request
             .body(body.map(|body| body.to_string()).unwrap_or_default())
             .expect("request");
         let mut reply = self.http.send_blocking(request).expect("reply");

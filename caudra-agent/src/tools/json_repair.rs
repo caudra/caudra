@@ -252,9 +252,11 @@ impl RepairState {
                             .unwrap_or(MAX_OUTPUT_TOKENS)
                             .min(MAX_OUTPUT_TOKENS),
                     );
-                    let options =
-                        RequestOptions::for_purpose(LedgerPurpose::ToolJsonRepair.storage_name())
-                            .clamped(&model);
+                    let options = RequestOptions::for_purpose(
+                        LedgerPurpose::ToolJsonRepair.storage_name(),
+                        &ctx.space,
+                    )
+                    .clamped(&model);
                     let fast = options.fast;
                     let messages = [Message::user(payload)];
                     let tools = json!([]);

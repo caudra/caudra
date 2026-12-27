@@ -34,7 +34,7 @@ pub use structured::{
     PermissionRuleRecord, PermissionSubject, PolicyRule, PromptReason, READ_ONLY_MCP_TOOL_OPTION,
     ResourceCoverage, ResourceStanding, RuleOrigin, SESSION_HISTORY_READS_OPTION,
     SESSION_HISTORY_RESOURCE, SOURCE_NODE_ATTRIBUTE, ScriptLanguage, SelectedInputError,
-    SelectedPermissionArgument, ShellOpacity, StructuredPermissionDecision,
+    SelectedPermissionArgument, ShellOpacity, SpaceBlock, StructuredPermissionDecision,
     StructuredPermissionEffect, StructuredPermissionRule, TARGET_NODE_ATTRIBUTE,
     UnknownShellOpacity, all_in_computer, argument_constraint_matches, canonical_json,
     canonical_json_sha256, escape_json_pointer_segment, evaluate_structured_permission_rules,
@@ -51,6 +51,7 @@ mod manager;
 pub(crate) use manager::PassiveDecisionRevision;
 pub use manager::{PermissionManager, PermissionProjectFilter, RevokedRuleScope};
 mod policy;
+pub(crate) use policy::check_limits;
 pub use policy::{
     ActivePolicyRule, COMPUTER_OWN_TERMINAL_ATTRIBUTE, COMPUTER_OWN_TERMINAL_VALUE,
     CONFINED_READ_ATTRIBUTE, CONFINED_READ_VALUE, CURRENT_PROJECT_ATTRIBUTE, CURRENT_PROJECT_VALUE,
@@ -104,11 +105,13 @@ pub use tool_guard::{
 mod read_roots;
 pub use read_roots::ReadRoots;
 pub mod rebind;
+mod walls;
 pub use paths::{
     BOUNDARY_UNVERIFIABLE_PREFIX, normalize_scope_path, physical_boundary_check, scope_matches,
     shell_permission_scope,
 };
 use paths::{SUBTREE_SCOPE_SUFFIX, bash_scope_parts, normalize_configured_selector};
+pub(crate) use walls::{changeable, check_new_folder, readable};
 
 #[cfg(test)]
 mod tests;

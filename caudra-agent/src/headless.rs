@@ -13,6 +13,7 @@ use arc_swap::{ArcSwap, ArcSwapOption};
 use async_lock::Mutex;
 use caudra_config::decisions::DecisionsConfig;
 use caudra_config::providers::ProvidersConfig;
+use caudra_config::spaces::SpaceContext;
 use caudra_config::{
     AutopilotConfig, CODE_TOOL_NAME, HooksConfig, ModelPolicy, ResumeInterrupted, SnapshotsConfig,
 };
@@ -33,7 +34,7 @@ use caudra_providers::{
 use caudra_providers::{ModelInfo, ProviderEvent, StreamResponse};
 use caudra_storage::autopilot::{AutopilotEnd, StoredAutopilotDecision, StoredAutopilotEngagement};
 use caudra_storage::goal_log::GoalLogWrite;
-use caudra_storage::id::{ItemId, MessageId, OperationId, SessionId, SessionRef};
+use caudra_storage::id::{ItemId, MessageId, OperationId, SessionId, SessionRef, SpaceId};
 use caudra_storage::permission_state::PermissionRuleRecord;
 use caudra_storage::permission_state::mutation::{
     PermissionCommitReceipt, PermissionOwner, PermissionSnapshot, PreparedPermissionMutation,
@@ -77,13 +78,15 @@ use crate::hooks::manager::RuntimeDeps as HookDeps;
 use crate::learning::LearnerHandle;
 use crate::mcp::elicitor::ElicitorFactory;
 use crate::mcp::transport::BoxFuture;
+use crate::native::carried;
 use crate::notice::provider_accounts::provider_account_switch_record;
 use crate::peers::{PeerAgent, PeerDescriptor, PeerHost, PeerSession, bound_label};
 use crate::permissions::editor::{PermissionEditError, PermissionPublication};
 use crate::permissions::{PermissionManager, PluginRuleStore};
 use crate::prompt::profile::{BUILTIN_PROFILE_NAME, PromptProfileCatalog, SystemPromptProfile};
 use crate::restart::{
-    HeldResume, InterruptedJob, InterruptedNotice, Interruption, MainState, Resumer,
+    HeldResume, InterruptedJob, InterruptedNotice, Interruption, MainState, RestoredInterruption,
+    Resumer,
 };
 use crate::secrets::SecretVaults;
 use crate::session::anchor::{AnchorError, HistoryAnchor};
@@ -103,7 +106,7 @@ use crate::session::live_media::LiveMedia;
 use crate::session::peer_steward::PeerSlot;
 use crate::session::persist::{
     AutopilotWrite, Barrier, SaveAcknowledgment, SessionRecord, SessionWriter, Spend, WarmingWrite,
-    answered, file_tool_call, session_has_content, tool_calls, turn_usage,
+    answered, file_refusal, file_tool_call, file_uses, session_has_content, tool_calls, turn_usage,
 };
 #[cfg(debug_assertions)]
 use crate::session::queue::{QueueReceiver, queue};
@@ -326,6 +329,8 @@ struct SessionStore {
     revert_pending: Option<Arc<RevertPending>>,
     /// What the session's running calls showed its clients before a save names it.
     live_media: LiveMedia,
+    /// What the session's runs are held to, which knows the refusal an error quotes.
+    space: Option<SpaceContext>,
 }
 
 /// The session's permission mode, the mode it is in and runs in, and its peer's controls, as
@@ -428,9 +433,15 @@ impl SessionStore {
         model_spec: &str,
     ) -> Result<Self, caudra_storage::sessions::SessionError> {
         let lease = Arc::new(SessionLease::acquire(&dir, session_id)?);
-        Self::open_in_with_lease(dir, session_id, cwd, model_spec, lease)
+        let mut store = Self::open_in_with_lease(dir, session_id, cwd, model_spec, lease)?;
+        if store.created {
+            store.save()?;
+        }
+        Ok(store)
     }
 
+    /// Opens the stored session, or makes a new one that nothing stores before
+    /// it has [entered](Self::enter) its space.
     fn open_in_with_lease(
         dir: StateDir,
         session_id: SessionId,
@@ -453,9 +464,7 @@ impl SessionStore {
             )) => {
                 let mut session = StoredSession::new(model_spec, cwd);
                 session.id = session_id;
-                let mut store = Self::from_session(dir, session, true, lease);
-                store.save()?;
-                Ok(store)
+                Ok(Self::from_session(dir, session, true, lease))
             }
             Err(error) => Err(error),
         }
@@ -625,6 +634,7 @@ impl SessionStore {
             cancels: None,
             turn: OpenTurn::default(),
             revert_pending: None,
+            space: None,
         }
     }
 
@@ -977,6 +987,7 @@ impl SessionStore {
     /// What `event` adds to the spend, tool and cache ledgers, as the TUI
     /// records it for the sessions it runs.
     fn record_ledgers(&self, event: &AgentEvent) {
+        let event = ledgered(event);
         let cwd = &self.session.cwd;
         if let Some(turn) = turn_usage(event, cwd) {
             self.writer.record_usage(turn);
@@ -1009,10 +1020,10 @@ impl SessionStore {
     }
 
     /// Folds what `envelope` spent, the context its main chat now takes and the calls it
-    /// finished into the session's own totals, as the TUI folds them for `/usage` and `/tools`.
-    /// `true` when any of them moved.
+    /// finished into the session's own totals, as the TUI folds them for `/usage` and `/tools`,
+    /// with what they used and were refused. `true` when any of them moved.
     fn fold_usage(&mut self, envelope: &Envelope) -> bool {
-        let event = &envelope.event;
+        let event = ledgered(&envelope.event);
         match event {
             AgentEvent::ToolDone(done) if self.counted(done) => false,
             AgentEvent::ToolDone(done) => {
@@ -1020,7 +1031,20 @@ impl SessionStore {
                 for call in &calls {
                     file_tool_call(&mut self.session, call);
                 }
+                file_uses(&mut self.session, done);
                 !calls.is_empty()
+            }
+            AgentEvent::Error { message } => {
+                let refusal = self
+                    .space
+                    .as_ref()
+                    .and_then(|space| space.refusal_in(message));
+                let Some(refusal) = refusal else {
+                    return false;
+                };
+                let before = self.session.revision();
+                file_refusal(&mut self.session, &refusal);
+                self.session.revision() != before
             }
             AgentEvent::TurnComplete(_)
             | AgentEvent::ModelUsage { .. }
@@ -1039,6 +1063,13 @@ impl SessionStore {
             }
             _ => false,
         }
+    }
+
+    /// Stores the session under the space it works in, unless it is stored
+    /// under one already.
+    fn enter(&mut self, space: &SpaceContext) {
+        self.session.set_space(Some(space.held().space()));
+        self.space = Some(space.clone());
     }
 
     fn set_system_prompt_profile(&mut self, name: Option<&str>) {
@@ -1752,6 +1783,15 @@ impl SessionStore {
     }
 }
 
+/// What the ledgers read of `event`: a call that a side question finished is one of the
+/// session's.
+fn ledgered(event: &AgentEvent) -> &AgentEvent {
+    match carried(event) {
+        done @ AgentEvent::ToolDone(_) => done,
+        _ => event,
+    }
+}
+
 /// What the record must have read in before `event` changes it: the record of the call it
 /// tells of, or the stored history of the task whose new version it stores.
 fn event_rows(event: &AgentEvent) -> SessionRows {
@@ -1964,6 +2004,7 @@ fn session_vars(working_dir: &Path) -> template::Vars {
 }
 
 pub fn spawn(mut params: HeadlessParams) -> Result<HeadlessHandle, InteractiveStartError> {
+    params.model_policy = Arc::new(params.model_policy.within(&params.space));
     let registry = ToolRegistry::global_arc();
     let profile_tool_policy = Arc::new(
         params
@@ -1999,6 +2040,7 @@ pub fn spawn(mut params: HeadlessParams) -> Result<HeadlessHandle, InteractiveSt
             &params.thinking,
             &params.model_policy,
             params.timeouts,
+            params.space.shown().limits(),
         );
         let surface = ToolSurface {
             registry,
@@ -2007,6 +2049,7 @@ pub fn spawn(mut params: HeadlessParams) -> Result<HeadlessHandle, InteractiveSt
             profile: &profile_tool_policy,
             background_available: false,
             permissions: None,
+            space: &params.space,
         };
         tool_names(
             &surface
@@ -2015,7 +2058,7 @@ pub fn spawn(mut params: HeadlessParams) -> Result<HeadlessHandle, InteractiveSt
         )
     };
     let mcp = params.mcp_handle.clone().map(|h| {
-        McpSession::new(h)
+        McpSession::new(h, &params.space)
             .with_config_tools(&params.config)
             .with_actor_policy(Arc::clone(&profile_tool_policy))
     });
@@ -2024,12 +2067,12 @@ pub fn spawn(mut params: HeadlessParams) -> Result<HeadlessHandle, InteractiveSt
     let (run_tx, run_rx) = flume::unbounded::<Envelope>();
     let (answer_tx, answer) = flume::bounded(1);
 
-    let session_id = SessionId::generate();
+    let session_id = params.session_id;
     let hooks = params.session_hooks.take().map(|hooks| {
         let dir = params.initial_wd.clone();
         HookRelay::new(hooks, session_id, move || Some(dir.clone()))
     });
-    let mut store = open_print_store(&params, state_dir, session_id, &working_dir)?;
+    let mut store = open_print_store(&params, state_dir, &working_dir)?;
     let secrets = SecretVaults::for_session(&store.dir, session_id);
     let session_ref = SessionRef::from(session_id);
     let session_ref_clone = session_ref.clone();
@@ -2067,6 +2110,7 @@ pub fn spawn(mut params: HeadlessParams) -> Result<HeadlessHandle, InteractiveSt
                 working_dir_path,
                 params.plugin_rules,
             ));
+            permissions.enter(&params.space);
             if let Some(mode) = params.seed_permission_mode {
                 permissions.set_seed_mode(mode);
             }
@@ -2089,7 +2133,7 @@ pub fn spawn(mut params: HeadlessParams) -> Result<HeadlessHandle, InteractiveSt
                 SessionChanges::open(&mut store.session, &params.change_stores, &params.snapshots)
                     .recorder;
             let peer_session = peer_host.as_ref().and_then(|host| {
-                match host.register_with_controls(
+                match host.register_in(
                     PeerDescriptor {
                         session_id,
                         name: peer_name(&store.session.title),
@@ -2102,6 +2146,9 @@ pub fn spawn(mut params: HeadlessParams) -> Result<HeadlessHandle, InteractiveSt
                     },
                     &params.config.messaging,
                     None,
+                    None,
+                    None,
+                    params.space.clone(),
                 ) {
                     Ok(session) => {
                         if let Err(error) = session.claim_handle() {
@@ -2160,6 +2207,7 @@ pub fn spawn(mut params: HeadlessParams) -> Result<HeadlessHandle, InteractiveSt
                 tool_ceiling,
                 profile_tool_policy,
                 model_policy: Arc::clone(&params.model_policy),
+                space: params.space,
                 background: None,
                 jobs: None,
                 task_id: None,
@@ -2355,9 +2403,9 @@ fn forward_print_failure(store: &mut SessionStore, message: String, events: &Eve
 fn open_print_store(
     params: &HeadlessParams,
     state_dir: StateDir,
-    session_id: SessionId,
     working_dir: &str,
 ) -> Result<SessionStore, InteractiveStartError> {
+    let session_id = params.session_id;
     let unavailable =
         |error: String| InteractiveStartError(format!("{PERSIST_UNAVAILABLE}: {error}"));
     let lease = SessionLease::acquire(&state_dir, session_id)
@@ -2370,6 +2418,7 @@ fn open_print_store(
         Arc::new(lease),
     )
     .map_err(|error| unavailable(error.to_string()))?;
+    store.enter(&params.space);
     store.set_system_prompt_profile(
         params
             .system_prompt_profile
@@ -2378,10 +2427,15 @@ fn open_print_store(
     );
     store.goal = params.goal.clone();
     store.autopilot = params.autopilot.clone();
+    store
+        .save()
+        .map_err(|error| unavailable(error.to_string()))?;
     Ok(store)
 }
 
 pub struct InteractiveParams {
+    /// The space the session works in.
+    pub space: SpaceContext,
     pub model: Model,
     pub config: AgentConfig,
     pub permissions_config: PermissionsConfig,
@@ -2455,6 +2509,16 @@ pub enum HandedSession {
     /// The session as the front end read it from storage for this start, under the lease the
     /// params hold. The start reads it again only where the record was written since.
     Read(Box<OpenedSession>),
+}
+
+impl HandedSession {
+    /// The space the session was opened in, as its front end holds it.
+    pub fn space(&self) -> Option<SpaceId> {
+        match self {
+            Self::Prepared { session, .. } => session.space(),
+            Self::Read(opened) => opened.session.space(),
+        }
+    }
 }
 
 /// A session read from storage as a start reads it.
@@ -4275,6 +4339,7 @@ impl Resumer for TaskRestarter {
                 }
                 Err(error) => {
                     warn!(task_id = %job.task_id, %error, "interrupted task did not resume");
+                    background.report_unresumed(&job, error).await;
                 }
             }
         })
@@ -4378,6 +4443,7 @@ fn start_interrupted(
         nudge: Message::synthetic(nudge),
         starts: (restarter.is_some() && working) || handed,
         resume: resuming && working,
+        limited: false,
     });
     (held, InterruptedNotice::new(interruption, resuming))
 }
@@ -4392,8 +4458,23 @@ fn resume_choice(
         config.resume_interrupted,
         config.resume_max_age_hours,
         now_epoch(),
-        wakes_suppressed,
+        wakes_suppressed || config.leaves_interrupted,
     )
+}
+
+/// Drops the turn the session would take up again by itself, for a person who stopped the
+/// session or moved its conversation on. A later opening does not take it up either.
+async fn drop_held_turn(held: &RestoredInterruption, store: &Mutex<Option<SessionStore>>) {
+    if !held.resume_owed() {
+        return;
+    }
+    held.hold(None);
+    if let Some(store) = &mut *store.lock().await {
+        store.session.meta.open_run = None;
+        if let Err(error) = store.record_kept().await {
+            warn!(%error, "a dropped turn is still stored as open");
+        }
+    }
 }
 
 /// `mode`, unless a control has set the session's mode since.
@@ -5253,6 +5334,7 @@ fn session_permissions(
     autopilot: Option<&AutopilotHandle>,
 ) -> Result<(Arc<PermissionManager>, Option<DecisionsFollow>), InteractiveStartError> {
     if let Some(permissions) = &params.tab.permissions {
+        permissions.enter(&params.space);
         return Ok((Arc::clone(permissions), None));
     }
     let (decisions, follows) = match params.tab.decisions.clone() {
@@ -5268,6 +5350,7 @@ fn session_permissions(
         Arc::clone(&params.plugin_rules),
         store.dir.clone(),
     ));
+    permissions.enter(&params.space);
     if let Some(mode) = params.seed_permission_mode.take() {
         permissions.set_seed_mode(mode);
     }
@@ -5337,6 +5420,7 @@ fn messaging_eligible(params: &InteractiveParams) -> bool {
 pub async fn prepare_interactive(
     mut params: InteractiveParams,
 ) -> Result<PreparedInteractive, InteractiveStartError> {
+    params.model_policy = Arc::new(params.model_policy.within(&params.space));
     params
         .prompt_profiles
         .resolve(params.system_prompt_profile_name.as_deref())
@@ -5390,6 +5474,7 @@ pub async fn prepare_interactive(
         .map_err(|error| {
             InteractiveStartError(format!("Session changed before startup: {error}"))
         })?;
+    store.enter(&params.space);
     store.set_system_prompt_profile(params.system_prompt_profile_name.as_deref());
     let changes =
         SessionChanges::open(&mut store.session, &params.change_stores, &params.snapshots);
@@ -5811,6 +5896,7 @@ mod tests {
 
     use caudra_config::ToolKey;
     use caudra_config::decisions::{AutoRestriction, FeatureMode};
+    use caudra_config::limits::{Blocked, LevelOwner, LimitPart, ModelUse, Refusal};
     use caudra_hooks::event::{ArmedReason, EventDetail, GoalVerdict as FinishedVerdict};
     use caudra_hooks::request::GoalClaim;
     use caudra_hooks::snapshot::FiringStatus;
@@ -5825,6 +5911,8 @@ mod tests {
         PermissionMutation, PermissionRecordIdentity, prepare_mutation,
     };
     use caudra_storage::sessions::{RecordCoverage, generate_title};
+    use caudra_storage::spaces::GENERAL;
+    use caudra_storage::tool_ledger::ToolOutcome;
     use caudra_storage::tool_outputs::ToolOutputStore;
     use caudra_storage::usage_ledger::UsageLedger;
     use caudra_workspace::WorkspaceChangeService;
@@ -5832,8 +5920,10 @@ mod tests {
     use tempfile::TempDir;
     use test_case::test_case;
 
+    use crate::agent::aside::{AsideStep, AsideStepKind};
     use crate::agent::change_recording::ChangeRecorder;
     use crate::agent::change_recording::fixture::FakeChanges;
+    use crate::agent::tool_dispatch::SOURCE_NATIVE;
     use crate::autopilot::{ActionName, AutopilotDecision, DecisionKind, StoodDown};
     use crate::decisions::{DecisionFeature, NoteAnchor, NoteOutcome};
     use crate::headless::test_support::{
@@ -5874,7 +5964,9 @@ mod tests {
 
     use crate::types::{RenderDisplay, TodoPriority, TodoStatus};
     use crate::worktree::git::fixture::{Repository, git};
-    use crate::{GoalResult, GoalVerdict, PromptAdmission, SubagentHistoryError};
+    use crate::{
+        GoalResult, GoalVerdict, PromptAdmission, SubagentHistoryError, SubagentInfo, TextOutput,
+    };
 
     const PERMISSION_OPTION: &str = "allow_exact";
 
@@ -5938,6 +6030,8 @@ mod tests {
         let state_dir = StateDir::from_path(temp.path().to_path_buf());
         let session = session_id();
         let params = HeadlessParams {
+            session_id: session,
+            space: SpaceContext::detached(),
             model: Model::from_spec(MODEL_SPEC).unwrap(),
             config: AgentConfig::default(),
             permissions_config: PermissionsConfig::default(),
@@ -5967,9 +6061,11 @@ mod tests {
             peer_host: None,
         };
 
-        let _store = open_print_store(&params, state_dir.clone(), session, CWD).unwrap();
+        let _store = open_print_store(&params, state_dir.clone(), CWD).unwrap();
 
-        assert_eq!(StoredSession::load(session, &state_dir).unwrap().cwd, CWD);
+        let stored = StoredSession::load(session, &state_dir).unwrap();
+        assert_eq!((stored.cwd.as_str(), stored.space()), (CWD, Some(GENERAL)));
+        assert_eq!(write_version(&temp), 0);
         let outputs = ToolOutputStore::new(state_dir);
         let output = outputs.put(session, CHANGE_PROMPT).unwrap();
         assert_eq!(
@@ -6138,6 +6234,24 @@ mod tests {
 
         drop(first);
         assert_eq!(store_in(&tmp).session.id, session_id());
+    }
+
+    #[test]
+    fn a_new_session_is_first_stored_with_its_space() {
+        let tmp = TempDir::new().unwrap();
+        let dir = StateDir::from_path(tmp.path().to_path_buf());
+        let lease = Arc::new(SessionLease::acquire(&dir, session_id()).unwrap());
+        let mut store =
+            SessionStore::open_in_with_lease(dir.clone(), session_id(), CWD, MODEL_SPEC, lease)
+                .unwrap();
+        assert!(!store.session.is_persisted());
+
+        store.enter(&SpaceContext::enter(&dir, None, GENERAL).unwrap());
+        store.save().unwrap();
+
+        let database = SessionDatabase::open_state(&dir).unwrap();
+        let stored = database.spaces().session_space(session_id()).unwrap();
+        assert_eq!(stored, Some(GENERAL));
     }
 
     fn write_version(tmp: &TempDir) -> i64 {
@@ -7477,8 +7591,12 @@ mod tests {
             resume_interrupted: ResumeInterrupted::Auto,
             ..AgentConfig::default()
         };
-        let owed = [false, true].map(|handed| {
-            let (held, _) = start_interrupted(&interruption, &config, None, false, handed);
+        let left = AgentConfig {
+            leaves_interrupted: true,
+            ..config.clone()
+        };
+        let owed = [(false, &config), (true, &config), (true, &left)].map(|(handed, config)| {
+            let (held, _) = start_interrupted(&interruption, config, None, false, handed);
             let restored = RestoredInterruption::default();
             restored.hold(held);
             let owed = restored.resume_owed();
@@ -7487,7 +7605,11 @@ mod tests {
 
         assert_eq!(
             owed,
-            [(false, Some(false)), (true, Some(false))],
+            [
+                (false, Some(false)),
+                (true, Some(false)),
+                (false, Some(false))
+            ],
             "{WAKES_ONLY_HANDED}"
         );
     }
@@ -7637,6 +7759,106 @@ mod tests {
         assert_eq!(activity.main_model_turns, 2);
         assert_eq!(activity.subagent_model_turns, 1);
         assert!(activity.complete);
+    }
+
+    const ACCOUNT: &str = "work-api";
+    const ACCOUNT_PROVIDER: &str = "openai";
+
+    #[test_case(None; "in_the_main_chat")]
+    #[test_case(Some(child()); "in_a_subagent")]
+    fn a_finished_turn_files_its_account_and_blocks(subagent: Option<SubagentInfo>) {
+        let tmp = TempDir::new().unwrap();
+        let mut store = store_in(&tmp);
+        let space = SpaceContext::detached();
+        store.enter(&space);
+        let blocked = |part, item: &str| {
+            space.refuse(Refusal::Blocked(Blocked {
+                part,
+                item: item.to_owned(),
+                by: LevelOwner::Space {
+                    id: GENERAL,
+                    name: String::new(),
+                },
+            }))
+        };
+        let mut turn = answered(TURN_COST);
+        if let AgentEvent::TurnComplete(turn) = &mut turn {
+            turn.provider = ACCOUNT_PROVIDER.into();
+            turn.provider_account = Some(ACCOUNT.into());
+        }
+        let tool = blocked(LimitPart::Tool, PERMISSION_TOOL);
+        let mut refused = ToolDoneEvent::error(PERMISSION_REQUEST_ID.into(), String::new());
+        refused.output = ToolOutput::Plain(TextOutput::refused(tool.to_string(), &tool));
+        let message = blocked(LimitPart::Model(ModelUse::Chat), MODEL_SPEC).to_string();
+        for event in [
+            turn,
+            AgentEvent::ToolDone(Box::new(refused)),
+            AgentEvent::Error { message },
+        ] {
+            store
+                .record_event(&Envelope {
+                    subagent: subagent.clone(),
+                    ..main_run(event)
+                })
+                .unwrap();
+        }
+        let saves = store.writer.barrier(mem::take(&mut store.unacked), None);
+        smol::block_on(saves.acked()).unwrap();
+
+        let loaded = load(&tmp);
+        let uses = loaded.uses().iter();
+        assert_eq!(
+            uses.map(|used| (used.kind.as_str(), used.item.as_str(), used.blocked_by))
+                .collect::<Vec<_>>(),
+            [
+                ("models.chat", MODEL_SPEC, Some(GENERAL)),
+                ("provider_accounts", "openai:work-api", None),
+                ("tools", PERMISSION_TOOL, Some(GENERAL)),
+            ]
+        );
+    }
+
+    fn from_a_child(event: AgentEvent) -> Envelope {
+        Envelope {
+            subagent: Some(child()),
+            ..main_run(event)
+        }
+    }
+
+    fn from_a_side_question(event: AgentEvent) -> Envelope {
+        main_run(AgentEvent::AsideStep(AsideStep {
+            aside_id: 1,
+            thread_id: 1,
+            task_id: None,
+            clarifying: false,
+            step: AsideStepKind::Event(Box::new(event)),
+        }))
+    }
+
+    #[test_case(main_run; "in_the_main_chat")]
+    #[test_case(from_a_child; "in_a_subagent")]
+    #[test_case(from_a_side_question; "in_a_side_question")]
+    fn a_session_files_the_calls_it_made(made: fn(AgentEvent) -> Envelope) {
+        let tmp = TempDir::new().unwrap();
+        let mut store = store_in(&tmp);
+        let call = PERMISSION_REQUEST_ID.into();
+        let mut done = ToolDoneEvent::success(call, PERMISSION_TOOL.into(), String::new());
+        done.accounting.source = Some(SOURCE_NATIVE.into());
+        done.accounting.outcome = Some(ToolOutcome::Ok);
+
+        let done = AgentEvent::ToolDone(Box::new(done));
+        store.record_event(&made(done)).unwrap();
+        let saves = store.writer.barrier(mem::take(&mut store.unacked), None);
+        smol::block_on(saves.acked()).unwrap();
+
+        let loaded = load(&tmp);
+        let filed = loaded.tool_usage().iter();
+        assert_eq!(
+            filed
+                .map(|row| (row.tool.as_str(), row.source.as_str(), row.calls))
+                .collect::<Vec<_>>(),
+            [(PERMISSION_TOOL, SOURCE_NATIVE, 1)]
+        );
     }
 
     #[test]

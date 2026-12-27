@@ -32,6 +32,7 @@ use super::names::INTEGRATIONS_MODULE;
 use super::output::CodeCall;
 use super::runner::{ScriptCall, ScriptError, ScriptErrorKind};
 use super::types::{Fallback, NamedType, Param, Side, Type};
+use crate::apps::held::{SpaceConnections, limit_name};
 use crate::apps::host::{AgentAppHost, SecretSources};
 use crate::apps::{self, Connections};
 use crate::mcp::output::{McpBlock, McpOutput};
@@ -321,47 +322,49 @@ impl HostModule for IntegrationsModule {
         &DOC
     }
 
-    fn prepare(&self, _ctx: &ToolContext, call: ScriptCall) -> Prepared {
+    fn prepare(&self, ctx: &ToolContext, call: ScriptCall) -> Prepared {
         let (call_kind, arguments) = match Call::parse(&call) {
             Ok(parsed) => parsed,
             Err(error) => return Prepared::Plan(Err(error)),
         };
         let open = Arc::clone(&self.open);
-        Prepared::Later(Box::pin(async move {
-            let (connections, available) = smol::unblock(move || {
-                let connections = open();
-                let available = connections.available();
-                (connections, available)
-            })
-            .await;
-            let available =
-                available.map_err(|error| runtime(format!("{UNREADABLE_CONNECTIONS}: {error}")))?;
-            let row = CodeCall {
-                server: INTEGRATIONS_MODULE.to_owned(),
-                tool: call.name.clone(),
-                called_as: format!("{INTEGRATIONS_MODULE}.{}", call.name),
-                input: Value::Object(arguments),
-                ..CodeCall::default()
-            };
-            let (checked, connection) = match call_kind {
+        let space = ctx.space.clone();
+        let row = CodeCall {
+            server: INTEGRATIONS_MODULE.to_owned(),
+            tool: call.name.clone(),
+            called_as: format!("{INTEGRATIONS_MODULE}.{}", call.name),
+            input: Value::Object(arguments),
+            ..CodeCall::default()
+        };
+        Prepared::Later(Box::pin(smol::unblock(move || {
+            let saved = open();
+            let connections = SpaceConnections::new(Arc::clone(&saved), space);
+            let available = connections.available().map_err(unreadable)?;
+            let (given, checked) = match call_kind {
                 Call::List => return Ok(Box::new(list_plan(row, &available))),
                 Call::Through {
                     connection,
                     checked,
-                } => (
-                    checked,
-                    resolve(&available, &connection).map_err(value_error)?,
-                ),
+                } => (connection, checked),
             };
+            let connection = match resolve(&available, &given) {
+                Ok(connection) => connection,
+                Err(error) => resolve(&saved.available().map_err(unreadable)?, &given)
+                    .map_err(|_| value_error(error))?,
+            };
+            connections.check(&connection, &checked.operation)?;
             Ok(Box::new(HostCallPlan {
-                row,
+                row: CodeCall {
+                    connection: Some(limit_name(&connection)),
+                    ..row
+                },
                 permission: permission(&connection, &checked),
                 read_only: checked.method.is_safe(),
                 run: Box::new(move |ctx| {
-                    Box::pin(async move { send(ctx, connections, connection, checked).await })
+                    Box::pin(async move { send(ctx, saved, connection, checked).await })
                 }),
             }))
-        }))
+        })))
     }
 }
 
@@ -460,7 +463,7 @@ fn choices<'a>(connections: impl Iterator<Item = &'a Available>) -> String {
 
 /// `integration:github:alice on github.com`: what a rule names a connection's calls by.
 fn scope(connection: &Available) -> String {
-    [SCOPE_PREFIX, &connection.service, &connection.label].join(SCOPE_SEPARATOR)
+    [SCOPE_PREFIX, &limit_name(connection)].join(SCOPE_SEPARATOR)
 }
 
 fn risk(method: Method) -> PermissionRisk {
@@ -592,11 +595,11 @@ fn permission(connection: &Available, checked: &CheckedCall) -> Permission {
     .with_context(action(connection, checked))
 }
 
-/// Sends the call through the session's app host, which stops it with the call and tells a
-/// write that may have gone out from one that did not.
+/// Sends the call through the session's app host, which holds it to the space, stops it with the
+/// call and tells a write that may have gone out from one that did not.
 async fn send(
     ctx: ToolContext,
-    connections: Arc<dyn Connections>,
+    saved: Arc<dyn Connections>,
     connection: Available,
     checked: CheckedCall,
 ) -> Result<(McpOutput, Value), CallFailure> {
@@ -606,9 +609,11 @@ async fn send(
         identity: connection.identity,
         operation: checked.operation,
         timeout: checked.timeout,
+        follows_redirects: true,
     };
     let answer = smol::unblock(move || {
-        AgentAppHost::new(SecretSources::default(), Some(connections), ctx.cancel).connection(call)
+        AgentAppHost::new(ctx.space, SecretSources::default(), Some(saved), ctx.cancel)
+            .connection(call)
     })
     .await;
     hidden_answer(answer, &hidden_as)
@@ -645,8 +650,11 @@ fn failed(failure: HostFailure) -> CallFailure {
     CallFailure::new(tool_failure, message)
 }
 
-fn runtime(message: impl ToString) -> ScriptError {
-    ScriptError::new(ScriptErrorKind::Runtime, message.to_string())
+fn unreadable(error: String) -> ScriptError {
+    ScriptError::new(
+        ScriptErrorKind::Runtime,
+        format!("{UNREADABLE_CONNECTIONS}: {error}"),
+    )
 }
 
 fn value_error(message: impl ToString) -> ScriptError {
@@ -659,6 +667,8 @@ mod tests {
     use std::sync::Mutex;
 
     use caudra_apps::host::{ConnectionAnswer, ConnectionReply, HttpAnswer, Secret};
+    use caudra_config::limits::{Blocked, LevelOwner, LimitPart, Refusal};
+    use caudra_config::spaces::SpaceContext;
     use caudra_config::{Effect, PermissionRule, PermissionsConfig};
     use caudra_integrations::api::UNSETTABLE_HEADER;
     use caudra_integrations::cutoff::Cutoff;
@@ -677,6 +687,7 @@ mod tests {
     use crate::code::gateway::Gateway;
     use crate::code::runner::{ScriptHost, ScriptReply};
     use crate::permissions::{PERMISSION_DENIED_PREFIX, PermissionManager, PermissionMode};
+    use crate::tools::ToolContext;
     use crate::tools::test_support::stub_ctx_with_permissions;
 
     const GITHUB_ID: &str = "conn_github";
@@ -755,6 +766,17 @@ mod tests {
         rules: Vec<PermissionRule>,
         available: Vec<Available>,
     ) -> Fixture {
+        let space = SpaceContext::detached();
+        fixture_in(space, mode, permission_mode, rules, available)
+    }
+
+    fn fixture_in(
+        space: SpaceContext,
+        mode: AgentMode,
+        permission_mode: PermissionMode,
+        rules: Vec<PermissionRule>,
+        available: Vec<Available>,
+    ) -> Fixture {
         let project = TempDir::new().unwrap();
         let permissions = Arc::new(PermissionManager::new_nonpersistent(
             PermissionsConfig {
@@ -765,7 +787,10 @@ mod tests {
             Arc::default(),
         ));
         permissions.set_session_mode(Some(permission_mode));
-        let ctx = stub_ctx_with_permissions(&mode, permissions);
+        let ctx = ToolContext {
+            space,
+            ..stub_ctx_with_permissions(&mode, permissions)
+        };
         let fake = Arc::new(Fake {
             available,
             ..Fake::default()
@@ -1032,6 +1057,73 @@ mod tests {
 
         assert_eq!(listed[0]["id"], GITHUB_ID);
         assert_eq!(listed[1]["label"], JIRA_LABEL);
+    }
+
+    #[test]
+    fn a_blocked_connection_is_not_listed_and_refused_by_name() {
+        let limits = json!({ "connections": { "except": ["jira:*"] } });
+        let limits = serde_json::from_value(limits).unwrap();
+        let fixture = fixture_in(
+            SpaceContext::detached().with_limits(ALICE, limits).unwrap(),
+            AgentMode::Build,
+            PermissionMode::Yolo,
+            Vec::new(),
+            connections(),
+        );
+
+        let listed = fixture.invoke(LIST, Vec::new()).unwrap();
+        let error = fixture
+            .invoke(ISSUE, vec![json!(JIRA_LABEL), json!("PROJ-1")])
+            .unwrap_err();
+
+        assert_eq!(listed.as_array().unwrap().len(), 1);
+        assert_eq!(error.kind, ScriptErrorKind::Permission);
+        assert!(error.message.contains("blocks the connection"), "{error:?}");
+        assert_eq!(fixture.sent(), 0);
+    }
+
+    #[test_case(json!({ "repositories": { "except": ["o/r"] } }), LimitPart::Repository, "o/r", r#"The task "alice" blocks the repository o/r"# ; "a_repository")]
+    #[test_case(json!({ "connections": { "except": ["github:*"] } }), LimitPart::Connection, "github:alice on github.com", r#"The task "alice" blocks the connection github:alice on github.com"# ; "a_connection")]
+    fn a_refused_call_keeps_its_refusal(limits: Value, part: LimitPart, item: &str, text: &str) {
+        let limits = serde_json::from_value(limits).unwrap();
+        let fixture = fixture_in(
+            SpaceContext::detached().with_limits(ALICE, limits).unwrap(),
+            AgentMode::Build,
+            PermissionMode::Yolo,
+            Vec::new(),
+            connections(),
+        );
+
+        let error = fixture.invoke(REQUEST, request("GET")).unwrap_err();
+
+        assert_eq!(error.message, text);
+        let refusal = Refusal::Blocked(Blocked {
+            part,
+            item: item.to_owned(),
+            by: LevelOwner::Task(ALICE.to_owned()),
+        });
+        let rows = fixture.gateway.finish();
+        assert_eq!(rows[0].refusal.as_deref(), Some(&refusal));
+    }
+
+    #[test_case(REQUEST, request("GET"), Some("github:alice on github.com") ; "one_it_goes_through")]
+    #[test_case(LIST, Vec::new(), None ; "none_it_only_lists")]
+    fn a_call_names_its_connection_as_the_limits_do(
+        method: &str,
+        args: Vec<Value>,
+        connection: Option<&str>,
+    ) {
+        let fixture = fixture(
+            AgentMode::Build,
+            PermissionMode::Yolo,
+            Vec::new(),
+            connections(),
+        );
+
+        fixture.invoke(method, args).unwrap();
+
+        let rows = fixture.gateway.finish();
+        assert_eq!(rows[0].connection.as_deref(), connection);
     }
 
     #[test]

@@ -1,4 +1,7 @@
 use super::*;
+use caudra_config::spaces::SpaceContext;
+use caudra_storage::id::{SessionId, SpaceId};
+use caudra_storage::spaces::{GENERAL, Spaces};
 use test_case::test_case;
 
 const COMMIT_LOADING_CAPTURES: &str = "a popup with no rows must not capture keys or clicks";
@@ -380,6 +383,58 @@ fn opening_a_figure_clears_footer_hover(target: StatusBarHitTarget) {
     click_status(&mut app, target);
 
     assert_eq!(app.status_hover, None);
+}
+
+const SPACE_ACTOR: &str = "test";
+
+const SPACE: &str = "Release";
+
+const RENAMED_SPACE: &str = "Canary";
+
+const SPACE_READ_EARLY: &str = "the space is read once in an interval";
+
+/// An app whose session works in a space of its own.
+fn app_in_a_space() -> (TempDir, StateDir, App, SpaceId) {
+    let (tmp, storage, _, mut app) = tempdir_app();
+    let database = SessionDatabase::open_state(&storage).unwrap();
+    let space = database.spaces().made(SPACE);
+    let session = app.state.session.id;
+    app.state.session_mut().set_space(Some(space));
+    app.state.session_mut().save(&storage).unwrap();
+    let context = SpaceContext::enter(&storage, Some(session), space).unwrap();
+    app.permissions.enter(&context);
+    assert_eq!(app.poll_space(), Dirty::YES);
+    (tmp, storage, app, space)
+}
+
+#[test]
+fn clicking_the_space_lists_the_spaces() {
+    let (_tmp, _, mut app, _) = app_in_a_space();
+
+    assert!(click_status(&mut app, StatusBarHitTarget::Space).is_empty());
+
+    assert!(app.spaces_modal.is_open());
+}
+
+/// The CLI, the web and other sessions change spaces behind the tab's back.
+#[test_case(|spaces, _, space| spaces.changed(space, |space| space.paused = true), "[Release: paused]" ; "pause")]
+#[test_case(|spaces, _, space| spaces.changed(space, |space| space.name = RENAMED_SPACE.into()), "[Canary]" ; "rename")]
+#[test_case(|spaces, session, _| { spaces.move_sessions(&[session], GENERAL, SPACE_ACTOR).unwrap(); }, "[General]" ; "moved_session")]
+fn a_space_change_reaches_the_chip(change: fn(&Spaces<'_>, SessionId, SpaceId), shown: &str) {
+    let (_tmp, storage, mut app, space) = app_in_a_space();
+    let database = SessionDatabase::open_state(&storage).unwrap();
+    let entered = status_glyphs(&mut app, StatusBarHitTarget::Space);
+    assert_eq!(entered, format!("[{SPACE}]"));
+    assert_eq!(app.poll_space(), Dirty::NO);
+
+    change(&database.spaces(), app.state.session.id, space);
+
+    // The change may have taken longer than the interval.
+    app.last_space_read = app.last_space_read.map(|_| Instant::now());
+    assert_eq!(app.poll_space(), Dirty::NO, "{SPACE_READ_EARLY}");
+    app.last_space_read = None;
+    assert_eq!(app.poll_space(), Dirty::YES);
+    assert_eq!(status_glyphs(&mut app, StatusBarHitTarget::Space), shown);
 }
 
 #[test]

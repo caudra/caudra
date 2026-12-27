@@ -48,6 +48,11 @@ export const rootCount = (count: number) => (count === 1 ? "1 first commit" : `$
 export const suggestedFor = (names: string[]) => (names.length === 0 ? "No project matches it yet." : `Looks like ${names.join(" or ")}.`)
 export const looksAlike = (from: string, into: string) => `${from} and ${into} look like the same code.`
 
+export const belongsTo = (folder: string, project: string, home: string) => `Does "${folder}" belong to the project "${project}" in "${home}"?`
+export const CHOICE_REMEMBERED = "Caudra will remember your choice for this folder."
+export const yesUse = (home: string) => `Yes, use ${home}`
+export const noUse = (space: string) => `No, use ${space}`
+
 /** What a folder's badge says: how it is bound, or why it is not. */
 export function folderStateLabel(state: BindingState, decidedBy?: DecidedBy): string {
   if (state !== "bound") return STATE_LABELS[state]

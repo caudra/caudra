@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use arc_swap::{ArcSwap, ArcSwapOption};
+use caudra_config::spaces::SpaceContext;
 use caudra_config::{AgentConfig, ModelPolicy, ProfileToolPolicy};
 use caudra_providers::model_registry::{self, Binding};
 use caudra_providers::provider::Provider;
@@ -31,6 +32,7 @@ use crate::context::{
     ContextSnapshot, ContextStore, MainPrefix, RequestPrefix,
 };
 use crate::efficiency::judge::{Judge, JudgeDeps};
+use crate::learning::pump::owns_project;
 use crate::learning::runner::SpendFiler;
 use crate::learning::{Learner, LearnerDeps, LearnerHandle};
 use crate::mcp::{McpSession, McpSnapshot};
@@ -326,8 +328,9 @@ impl SessionSidecars {
         self.restart_judge(assembler);
     }
 
-    /// One pump per memory, the project's and each visible collection's: a
-    /// memory that stayed keeps its pump, and one that changed replaces it.
+    /// One pump per memory of the session's space, the project's and each
+    /// visible collection's: a memory that stayed keeps its pump, and one
+    /// that changed replaces it. Another space summarizes what it shares.
     pub fn on_memory_changed(&mut self, assembler: &TurnAssembler) {
         let base = assembler.base();
         if !base.config.summarize_memory {
@@ -335,8 +338,8 @@ impl SessionSidecars {
             return;
         }
         let mut kept = mem::take(&mut self.memory_pumps);
-        self.memory_pumps = assembler
-            .memory_collections()
+        let own = assembler.memory_collections().clone().own();
+        self.memory_pumps = own
             .stores()
             .map(|store| {
                 match kept
@@ -348,6 +351,7 @@ impl SessionSidecars {
                         Arc::clone(store),
                         Arc::clone(&self.chat),
                         Arc::clone(&base.model_policy),
+                        base.space.clone(),
                         base.timeouts,
                         EventSender::new(self.events.clone(), MEMORY_EVENT_RUN_ID),
                         ledger(assembler),
@@ -458,6 +462,18 @@ impl SessionSidecars {
         if !base.config.continual_learning || base.session_id.is_none() {
             return;
         }
+        let at_home = {
+            let (state, cwd, memory, space) = (
+                state.clone(),
+                PathBuf::from(assembler.cwd()),
+                assembler.memory_store().cloned(),
+                base.space.clone(),
+            );
+            smol::unblock(move || owns_project(&state, &cwd, memory.as_deref(), &space)).await
+        };
+        if !at_home {
+            return;
+        }
         let host = task_host(assembler, None, Arc::clone(&self.tasks)).await;
         let learner = Learner::start(LearnerDeps {
             state: state.clone(),
@@ -537,7 +553,7 @@ pub async fn task_host(
         ToolFilter::ceiling_from_config(&base.config, assembler.excluded_tools()),
     );
     let loaded_instructions =
-        agent::load_instructions(&params.task_environment.apply(CWD_VAR)).loaded;
+        agent::load_instructions(&params.task_environment.apply(CWD_VAR), &params.space).loaded;
     TaskHostContext::from_agent_params(
         &params,
         HostExtras {
@@ -565,6 +581,7 @@ pub struct ToolsPreviewSource {
     profiles: Arc<PromptProfileCatalog>,
     model_policy: Arc<ModelPolicy>,
     background_available: bool,
+    space: SpaceContext,
     pub mcp: Option<McpSession>,
     /// The preview it answered last, which it answers again until what it read moves.
     previewed: Mutex<Option<Previewed>>,
@@ -582,10 +599,15 @@ struct PreviewKey {
     thinking: ThinkingConfig,
     cwd: String,
     registry_revision: u64,
+    space_revision: u64,
 }
 
 impl PreviewKey {
-    fn of(selection: &ToolsPreviewSelection, registry: &ToolRegistry) -> Self {
+    fn of(
+        selection: &ToolsPreviewSelection,
+        registry: &ToolRegistry,
+        space: &SpaceContext,
+    ) -> Self {
         Self {
             mode: selection.mode.clone(),
             session_plan: selection.session_plan,
@@ -596,6 +618,7 @@ impl PreviewKey {
             thinking: selection.thinking.clone(),
             cwd: selection.cwd.clone(),
             registry_revision: registry.authority_snapshot().revision(),
+            space_revision: space.shown().tree().revision(),
         }
     }
 }
@@ -617,6 +640,7 @@ impl ToolsPreviewSource {
             profiles: Arc::clone(&base.prompt_profiles),
             model_policy: Arc::clone(&base.model_policy),
             background_available: base.background.is_some(),
+            space: base.space.clone(),
             mcp: assembler.mcp().cloned(),
             previewed: Mutex::default(),
         }
@@ -636,6 +660,7 @@ impl ToolsPreviewSource {
             profiles: Arc::default(),
             model_policy: Arc::default(),
             background_available: false,
+            space: SpaceContext::detached(),
             mcp: None,
             previewed: Mutex::default(),
         }
@@ -646,8 +671,8 @@ impl ToolsPreviewSource {
     }
 
     /// What the next user message would carry under `selection`, read again only once the
-    /// selection, the registry, the model bindings or MCP moved. Nothing under a profile this
-    /// source is not bound to.
+    /// selection, the registry, the model bindings, the space or MCP moved. Nothing under a
+    /// profile this source is not bound to.
     pub fn preview(
         &self,
         selection: &ToolsPreviewSelection,
@@ -658,7 +683,7 @@ impl ToolsPreviewSource {
                 value: None,
             };
         }
-        let key = PreviewKey::of(selection, &self.registry);
+        let key = PreviewKey::of(selection, &self.registry, &self.space);
         let mcp = self.mcp.as_ref().map(|mcp| mcp.reader().load_full());
         let mut previewed = self
             .previewed
@@ -708,6 +733,7 @@ impl ToolsPreviewSource {
             profile: &self.profile,
             background_available: self.background_available,
             permissions: None,
+            space: &self.space,
         }
         .definitions(model, vars, mode, session_plan, bindings)
     }
@@ -722,12 +748,10 @@ impl ToolsPreviewSource {
         session_plan: bool,
         cwd: &str,
     ) -> ContextSnapshot {
-        let bindings = self.profiles.bind_for_tasks_for_inspection(
-            model,
-            chat_model,
-            thinking,
-            &self.model_policy,
-        );
+        let bindings = self
+            .profiles
+            .bind_for_tasks_for_inspection(model, chat_model, thinking, &self.model_policy)
+            .within(self.space.shown().limits());
         let definitions = self.definitions(
             model,
             &template::env_vars_at(Path::new(cwd)),
@@ -749,6 +773,8 @@ impl ToolsPreviewSource {
                 model,
                 session_plan,
                 audience: ToolAudience::MAIN,
+                space: &self.space,
+                cwd: Path::new(cwd),
             }
             .inventory(&self.profile),
             mcp: mcp
@@ -776,8 +802,14 @@ impl ToolsPreviewSource {
 #[cfg(test)]
 mod tests {
     use caudra_storage::id::{SessionId, SessionRef};
+    use caudra_storage::memory_collections::DEFAULT_COLLECTION;
+    use caudra_storage::project_registry::DecidedBy;
+    use caudra_storage::spaces::{Access, GENERAL, ItemKind};
 
     use super::*;
+    use crate::Envelope;
+    use crate::session::turn::tests::assembler;
+    use crate::spaces::tests::Fixture;
     use crate::tools::NullProvider;
 
     const MODEL_SPEC: &str = "anthropic/claude-test";
@@ -790,6 +822,61 @@ mod tests {
             provider: Arc::new(NullProvider),
             home: None,
         }
+    }
+
+    fn sidecars(assembler: &TurnAssembler) -> SessionSidecars {
+        let model = slot_resolver(assembler.model_slot());
+        let deps = SidecarDeps {
+            events: flume::unbounded::<Envelope>().0.into(),
+            chat: Arc::clone(&model),
+            tasks: model,
+            prefix: PrefixPublisher::new(&slot(), None),
+            context: ContextStore::default(),
+        };
+        SessionSidecars::new(deps, assembler)
+    }
+
+    #[test]
+    fn borrowed_project_starts_no_learner() {
+        let fixture = Fixture::new(DecidedBy::Operator);
+        fixture.share(
+            ItemKind::Project,
+            &fixture.project.to_string(),
+            Some(Access::Use),
+        );
+        let learns = |space| {
+            let assembler = assembler(&fixture, space, |base| {
+                base.config.continual_learning = true;
+            });
+            let mut sidecars = sidecars(&assembler);
+            smol::block_on(sidecars.on_relocated(&assembler));
+            sidecars.learner_handle().load().is_some()
+        };
+
+        assert_eq!([fixture.home, fixture.other].map(learns), [true, false]);
+    }
+
+    #[test]
+    fn borrowed_memory_is_summarized_by_its_own_space() {
+        let fixture = Fixture::new(DecidedBy::Operator);
+        for (kind, item) in [
+            (ItemKind::Project, fixture.project.to_string()),
+            (ItemKind::Memory, DEFAULT_COLLECTION.to_owned()),
+        ] {
+            fixture.share(kind, &item, Some(Access::Use));
+        }
+        let pumps = |space| {
+            let mut assembler = assembler(&fixture, space, |base| {
+                base.config.summarize_memory = true;
+            });
+            smol::block_on(assembler.initialize(&mut History::default())).unwrap();
+            let mut sidecars = sidecars(&assembler);
+            sidecars.on_memory_changed(&assembler);
+            sidecars.memory_pumps.len()
+        };
+
+        let spaces = [GENERAL, fixture.home, fixture.other];
+        assert_eq!(spaces.map(pumps), [1, 1, 0]);
     }
 
     #[test]

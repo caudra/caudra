@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use std::future;
 
 use caudra_config::ToolKey;
+use caudra_config::limits::LimitPart;
 use serde_json::{Map, Value, json};
 
 use super::catalog::unavailable;
@@ -291,6 +292,7 @@ impl McpModule {
         let requested = required_text(&arguments, READ_RESOURCE_CALL, SERVER_PARAM)?;
         let uri = required_text(&arguments, READ_RESOURCE_CALL, URI_PARAM)?;
         let server = self.server_named(&requested)?;
+        ctx.space.check(LimitPart::McpServer, &server)?;
         let input = json!({ URI_PARAM: uri });
         let row = CodeCall {
             server: server.clone(),
@@ -341,8 +343,9 @@ impl McpModule {
                         };
                         Ok((output, value))
                     }
-                    Err(error) => Err(CallFailure::new(error.failure(), error.to_string())
-                        .with_interactions(scope.take_interactions())),
+                    Err(error) => {
+                        Err(CallFailure::from(error).with_interactions(scope.take_interactions()))
+                    }
                 }
             })
         });
@@ -400,7 +403,7 @@ impl McpModule {
         let identity = Some((binding.subject().clone(), PermissionExecutorKind::Mcp));
         let read_only = binding.read_only();
         let row = CodeCall {
-            server,
+            server: server.clone(),
             tool: tool.name.clone(),
             called_as: format!("{namespace}{SEPARATOR}{method}"),
             title: tool.title.clone(),
@@ -415,18 +418,21 @@ impl McpModule {
                     child.live_sink.clone(),
                     child.cancel.clone(),
                 );
-                match binding.call(&input, &scope).await {
+                let called = async {
+                    session.check_open(&server)?;
+                    binding.call(&input, &scope).await
+                };
+                match called.await {
                     Ok(output) if output.is_error => {
-                        let error = binding.reported_error(&output);
-                        Err(CallFailure::new(error.failure(), error.to_string())
-                            .with_output(output))
+                        Err(CallFailure::from(binding.reported_error(&output)).with_output(output))
                     }
                     Ok(output) => {
                         let value = output_value(&output);
                         Ok((output, value))
                     }
-                    Err(error) => Err(CallFailure::new(error.failure(), error.to_string())
-                        .with_interactions(scope.take_interactions())),
+                    Err(error) => {
+                        Err(CallFailure::from(error).with_interactions(scope.take_interactions()))
+                    }
                 }
             })
         });

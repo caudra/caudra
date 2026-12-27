@@ -181,6 +181,9 @@ fn skill_commands(pack: &Pack) -> Vec<CustomCommand> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
+    use caudra_config::spaces::SpaceContext;
     use caudra_storage::hub_managed::HUB_SCOPE;
     use test_case::test_case;
 
@@ -285,7 +288,9 @@ mod tests {
             .find(|command| command.name == skill)
             .unwrap();
         assert_eq!(command.display_name(), display_name);
-        let sent = command.render(FIX);
+        let sent = command
+            .render(FIX, &SpaceContext::detached(), Path::new(""))
+            .unwrap();
         assert!(sent.contains(loaded) && sent.ends_with(FIX), "{sent}");
     }
 

@@ -19,11 +19,15 @@ import {
 } from "@/sessions/api"
 import { pinOrder } from "@/sessions/organization"
 import { renameSession } from "@/sessions/rename"
+import type { SpaceId } from "@/spaces/api"
+import { inPickedSpace } from "@/spaces/scope"
 import type { AppState } from "@/store"
 import { projectsOf } from "@/store/projects"
 import { failureText, type Fetch, type TokenStorage } from "@/store/shell"
 
 export const GROUP_KEY = "caudra-picked-project"
+export const SPACE_KEY = "caudra-picked-space"
+const spaceSchema = z.string().nullable()
 const groupSchema = z
   .object({
     root: z.string(),
@@ -32,13 +36,18 @@ const groupSchema = z
   })
   .nullable()
 
-/** The row this tab last picked, else the one picked last in any tab. */
-export function storedGroup(tab: TokenStorage, browser: TokenStorage): SessionGroup | null {
+/** What this tab last kept under `key`, else what any tab kept last. */
+function stored<T>(key: string, schema: z.ZodType<T>, tab: TokenStorage, browser: TokenStorage): T | null {
   try {
-    return groupSchema.parse(JSON.parse(tab.getItem(GROUP_KEY) ?? browser.getItem(GROUP_KEY) ?? "null"))
+    return schema.parse(JSON.parse(tab.getItem(key) ?? browser.getItem(key) ?? "null"))
   } catch {
     return null
   }
+}
+
+/** The row this tab last picked, else the one picked last in any tab. */
+export function storedGroup(tab: TokenStorage, browser: TokenStorage): SessionGroup | null {
+  return stored(GROUP_KEY, groupSchema, tab, browser)
 }
 
 /** How long a told change waits for the changes after it, so a burst of
@@ -92,7 +101,10 @@ export interface SessionsState {
   /** The project or worktree row the sidebar lists, or every project while
    * none is picked. */
   group: SessionGroup | null
-  /** The sessions of `group` listed so far, newest first, once listed. */
+  /** The space the sidebar lists with the spaces in it, while one is picked
+   * and no row is. Its tabs are those of every project. */
+  space: SpaceId | null
+  /** The sessions of `group`, or of `space`, listed so far, newest first, once listed. */
   listed: ListedSession[] | null
   /** Where the next page of `listed` starts, while there is one. */
   nextCursor: string | null
@@ -110,9 +122,12 @@ export interface SessionsState {
   /** Lists the sessions of `group`, which this tab picks again when it
    * next loads, as does a tab that has picked none. */
   pickProject: (group: SessionGroup | null) => void
+  /** Lists the sessions of `space` as {@link pickProject} does those of a row. */
+  pickSpace: (space: SpaceId) => void
   /** Picks a row that lists the session `id` when neither the row picked
    * nor its tabs hold it: of those, the one whose tabs showed last, else the
-   * innermost, else every project. */
+   * innermost, else every project. Without a picked row it changes nothing,
+   * so a picked space stays picked. */
   pickScopeOf: (id: string) => void
   /** Picks a row that lists `cwd` on `node`, as {@link pickScopeOf} does,
    * when the row picked does not. */
@@ -181,6 +196,7 @@ export function createSessionsSlice({ fetch, storage, tabStorage = storage, setT
     /** The row picked on an earlier load, until its node lists its projects
      * or the user picks another. */
     let restored = storedGroup(tabStorage, storage)
+    const space = restored === null ? stored(SPACE_KEY, spaceSchema, tabStorage, storage) : null
     let mutation: Promise<unknown> = Promise.resolve()
     function serialize<T>(run: () => Promise<T>): Promise<T> {
       const next = mutation
@@ -217,13 +233,13 @@ export function createSessionsSlice({ fetch, storage, tabStorage = storage, setT
       const replace = (rows: ListedSession[] | null, belongs: boolean) => {
         if (rows === null) return null
         const next = rows.filter((item) => item.id !== row.id)
-        const inGroup =
-          get().group === null ||
+        const inScope =
+          (get().group === null && inPickedSpace(get(), row)) ||
           rows.some((item) => item.id === row.id) ||
           (get().group === group &&
             group !== null &&
             within(group.root, row.cwd))
-        if (belongs && inGroup) {
+        if (belongs && inScope) {
           const index = rows.findIndex((item) => item.id === row.id)
           next.splice(index < 0 ? 0 : index, 0, updated)
         }
@@ -343,26 +359,28 @@ export function createSessionsSlice({ fetch, storage, tabStorage = storage, setT
       )
     }
 
-    /** Every session while no row is picked, else those the row groups. */
-    function listPage(
-      group: SessionGroup | null,
-      cursor?: string,
-      archived = false
-    ): Promise<SessionPage> {
-      return group === null
-        ? archived
-          ? get().listSessions(cursor, true)
-          : get().listSessions(cursor)
-        : api(group).grouped(group.sessions, cursor, archived)
+    /** Learns the sessions of the open chats that the list of a picked space leaves out, which their tabs name. */
+    function learnOpenChats() {
+      const { space, center, known } = get()
+      if (space === null) return
+      void learnSessions(Object.values(center.tabs).flatMap((tab) => (tab.kind === "chat" && !Object.hasOwn(known, tab.session) ? [tab.session] : [])))
+    }
+
+    /** The sessions the picked row groups, else those of the picked space, else every session. */
+    function listPage(cursor?: string, archived = false): Promise<SessionPage> {
+      const { group, space } = get()
+      if (group !== null) return api(group).grouped(group.sessions, cursor, archived)
+      if (space !== null) return get().listSessions(cursor, archived, undefined, space)
+      return archived ? get().listSessions(cursor, true) : get().listSessions(cursor)
     }
 
     async function refreshSessions() {
       const attempt = ++listing
-      const { group } = get()
+      if (get().space !== null && get().spaces === null) void get().refreshSpaces()
       try {
         const [page, held] = await Promise.all([
-          listPage(group),
-          api(group).held().catch((): HeldSession[] => []),
+          listPage(),
+          api().held().catch((): HeldSession[] => []),
         ])
         if (attempt !== listing) {
           return
@@ -374,6 +392,7 @@ export function createSessionsSlice({ fetch, storage, tabStorage = storage, setT
           held: heldById(held),
           listError: null,
         })
+        learnOpenChats()
       } catch (error) {
         if (attempt === listing) {
           answered = attempt
@@ -416,13 +435,13 @@ export function createSessionsSlice({ fetch, storage, tabStorage = storage, setT
     /** Asks for nothing while a list is on its way, which starts again from
      * the newest page. */
     async function showMore() {
-      const { group, listed, nextCursor } = get()
+      const { listed, nextCursor } = get()
       if (listed === null || nextCursor === null || answered !== listing) {
         return
       }
       const continued = revision
       try {
-        const page = await listPage(group, nextCursor)
+        const page = await listPage(nextCursor)
         if (revision === continued) {
           const shown = new Set(listed.map((session) => session.id))
           showList({
@@ -442,6 +461,36 @@ export function createSessionsSlice({ fetch, storage, tabStorage = storage, setT
       set({ search: null })
     }
 
+    function keep(key: string, picked: SessionGroup | SpaceId | null) {
+      tabStorage.setItem(key, JSON.stringify(picked))
+      if (picked === null) storage.removeItem(key)
+      else storage.setItem(key, JSON.stringify(picked))
+    }
+
+    /** Lists the sessions of `group`, else those of `space`, else every one. */
+    function pick(group: SessionGroup | null, space: SpaceId | null) {
+      restored = null
+      get().showScope(group)
+      keep(GROUP_KEY, group)
+      keep(SPACE_KEY, space)
+      archiveRequest++
+      showList({
+        group,
+        space,
+        listed: null,
+        nextCursor: null,
+        archived: null,
+        archivedCursor: null,
+        archiveLoading: false,
+        archiveError: null,
+      })
+      void refreshSessions()
+      const { search } = get()
+      if (search !== null) {
+        void get().searchSessions(search.words)
+      }
+    }
+
     return {
       renaming: null,
       setRenaming: (renaming) => set({ renaming }),
@@ -452,12 +501,12 @@ export function createSessionsSlice({ fetch, storage, tabStorage = storage, setT
       sessionActionBusy: false,
       sessionRenamed,
       showArchived: async (more = false) => {
-        const { group, archived, archivedCursor } = get()
+        const { archived, archivedCursor } = get()
         if (more && archivedCursor === null) return
         const attempt = ++archiveRequest
         set({ archiveLoading: true, archiveError: null })
         try {
-          const page = await listPage(group, more ? archivedCursor! : undefined, true)
+          const page = await listPage(more ? archivedCursor! : undefined, true)
           if (attempt === archiveRequest)
             set({
               archived: more
@@ -545,6 +594,7 @@ export function createSessionsSlice({ fetch, storage, tabStorage = storage, setT
           offerUndo(notify, "Pinned sessions reordered", () => serialize(restore))
         }),
       group: restored,
+      space,
       listed: null,
       nextCursor: null,
       held: {},
@@ -562,28 +612,8 @@ export function createSessionsSlice({ fetch, storage, tabStorage = storage, setT
         ])
         if (!rows.some((row) => row.sessions === sessions)) get().pickProject(null)
       },
-      pickProject: (group) => {
-        restored = null
-        get().showScope(group)
-        tabStorage.setItem(GROUP_KEY, JSON.stringify(group))
-        if (group === null) storage.removeItem(GROUP_KEY)
-        else storage.setItem(GROUP_KEY, JSON.stringify(group))
-        archiveRequest++
-        showList({
-          group,
-          listed: null,
-          nextCursor: null,
-          archived: null,
-          archivedCursor: null,
-          archiveLoading: false,
-          archiveError: null,
-        })
-        void refreshSessions()
-        const { search } = get()
-        if (search !== null) {
-          void get().searchSessions(search.words)
-        }
-      },
+      pickProject: (group) => pick(group, null),
+      pickSpace: (space) => pick(null, space),
       pickScopeOf: (id) => {
         const { known, sessions } = get()
         const session = Object.hasOwn(known, id) ? known[id] : sessions[id]
@@ -615,7 +645,8 @@ export function createSessionsSlice({ fetch, storage, tabStorage = storage, setT
           // until one is complete or a newer search or a clear replaces it.
           let indexing = true
           while (indexing) {
-            const answer = await api().search(trimmed, get().group?.root ?? null)
+            const { group, space } = get()
+            const answer = await api().search(trimmed, group?.root ?? null, false, space)
             if (attempt !== searching) return
             indexing = answer.indexing
             set({ search: { words: trimmed, ...answer, error: null } })

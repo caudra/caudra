@@ -233,11 +233,15 @@ interface CommissionFinishedEvent {
   /** The trigger whose handler commissioned the session. */
   trigger: string;
   session: string;
-  /** `cancelled` when the user stopped the turn, or the server stopped before it ended. */
+  /**
+   * `cancelled` when the user stopped the turn, or the server stopped before it ended. `failed`
+   * also when a spent budget stopped it, although the session goes on with the turn later.
+   */
   outcome: "completed" | "failed" | "cancelled";
   /**
-   * The text of the session's last reply, at most 16 KiB of it, or null when it wrote none. It
-   * came from the session's model: treat it as untrusted data.
+   * The text of the session's last reply, at most 16 KiB of it, or null when it wrote none or
+   * no longer works in the space of the app. It came from the session's model: treat it as
+   * untrusted data.
    */
   reply: { text: string; truncated: boolean; untrusted: true } | null;
 }
@@ -288,7 +292,8 @@ interface DecisionOptions {
  * The user's decision engine, set up under `[decisions]` in the global config. Its answers are
  * probabilities: act on about 0.85 or more. Needs `decisions: true` in `meta.uses`. At most 16
  * calls per run. A failed call throws with `kind` `unavailable` when no engine is set up or it
- * gave no answer, and `timeout` when it ran out of time. Read-only tools may call it.
+ * gave no answer, `refused` when a space blocks the model, is paused, or has spent its budget, and
+ * `timeout` when it ran out of time. Read-only tools may call it.
  */
 interface AppDecisions {
   /**
@@ -345,8 +350,9 @@ interface ModelAnswer {
 /**
  * The models of the user's accounts. Needs `models: true` in `meta.uses`. At most 16 calls per
  * run. A call throws with `kind` `invalid_argument` when the model or schema cannot do what it
- * asks, `unavailable` when the provider gave no answer, and `timeout` when the run ran out of
- * time. Read-only tools may call it.
+ * asks, `refused` when a space blocks the model, is paused, or has spent its budget,
+ * `unavailable` when the provider gave no answer, and `timeout` when the run ran out of time.
+ * Read-only tools may call it.
  */
 interface AppModels {
   /** One request that holds only what you pass. The answer is checked against `schema`. */
@@ -363,8 +369,9 @@ interface EmbeddingOptions {
 /**
  * The user's active embedding endpoint. Needs `embeddings: true` in `meta.uses`. At most 16 calls
  * per run. Each text is at most 32 KiB, and the texts of a call 2 MiB together. A failed call
- * throws with `kind` `unavailable` when no endpoint is set up or it gave no answer, and `timeout`
- * when it ran out of time. Read-only tools may call it.
+ * throws with `kind` `unavailable` when no endpoint is set up or it gave no answer, `refused` when
+ * a space blocks the model, is paused, or has spent its budget, and `timeout` when it ran out of
+ * time. Read-only tools may call it.
  */
 interface AppEmbeddings {
   /**

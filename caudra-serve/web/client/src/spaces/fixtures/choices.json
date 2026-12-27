@@ -1,0 +1,43 @@
+{
+  "tools": [
+    {
+      "group": "",
+      "names": [
+        "shell"
+      ]
+    },
+    {
+      "group": "browser",
+      "names": [
+        "browser",
+        "browser:open"
+      ]
+    }
+  ],
+  "efforts": [
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max"
+  ],
+  "computers_only": {
+    "tools": {
+      "except": [
+        "browser:save",
+        "code_intel",
+        "computer:download",
+        "file_apply_patch",
+        "file_edit",
+        "file_write",
+        "pstack",
+        "shell"
+      ]
+    },
+    "mcp_servers": {
+      "only": []
+    }
+  }
+}

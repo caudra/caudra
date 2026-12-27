@@ -118,6 +118,7 @@ fn secret_request_app() -> (App, PendingAnswer) {
                 name: SECRET_VARIABLE.into(),
                 placeholder: None,
                 replaces: false,
+                space: None,
             },
             ..AskedQuestion::default()
         }],

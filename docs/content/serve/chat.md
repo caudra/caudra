@@ -9,7 +9,7 @@ description: "Start sessions, follow a conversation, and read tool output in the
 2. Check the mode, model, and folder around the prompt. To work on a separate Git branch, turn on `New worktree`.
 3. Choose `Start and send` to send the prompt or `Start session` to start without one. On desktop, `Enter` starts the session and `Shift+Enter` adds a line. On a phone, `Return` adds a line.
 
-Caudra offers the tab's own folder first, then the selected sidebar row, the focused chat's directory, or the checkout you used last.
+Caudra offers the tab's own folder first, then the selected sidebar row, the focused chat's directory, or the checkout you used last. While a [space](/docs/spaces/#in-the-web-ui) is picked in the sidebar, it offers the checkout you used last in that space, or lets you choose a folder.
 
 | To | Do this |
 |---|---|
@@ -37,7 +37,7 @@ flowchart TD
   Row[Session] --> Archived{Archived?}
   Archived -->|yes| A[Archived]
   Archived -->|no| Needs{Waits for you or failed?}
-  Needs -->|yes| N[Needs you]
+  Needs -->|yes| N[Action required]
   Needs -->|no| Pin{Pinned?}
   Pin -->|yes| P[Pinned]
   Pin -->|no| Work{Working?}
@@ -49,14 +49,14 @@ flowchart TD
 
 | Section | Holds | Order |
 |---|---|---|
-| `Needs you` | Sessions that wait for an approval, a secret, an answer, or a decision on a finished plan, sessions whose [model provider does not answer](#model-provider-problems), and sessions whose last turn failed, from every project and linked process, whichever row you picked | Most pressing first |
+| `Action required` | Sessions that wait for an approval, a secret, an answer, or a decision on a finished plan, sessions whose [model provider does not answer](#model-provider-problems), and sessions whose last turn failed, from every project and linked process, whichever row you picked | Most pressing first |
 | `Pinned` | Pinned sessions, which stay there while they work | The order you gave them |
 | `Working` | Sessions with a [Working](/docs/serve/events/#session-status) status that need nothing from you, from every project and linked process | The session that started working last first. Each keeps its place while it works |
 | `Done` | Unpinned sessions with a [Done](/docs/serve/events/#session-status) status. `Mark all as read` at the heading clears that status from all of them, which moves them to `Recent` | |
 | `Recent` | The rest of the picked row's sessions, under `Today`, `Yesterday`, `This week`, and `Older` when they span more than one | Newest first |
 | `Archived` | Archived sessions. The section loads when you open it | |
 
-- Click a section's heading to fold or open it, and this browser remembers that. `Recent` and `Archived` start folded. `Needs you` and `Done` never fold.
+- Click a section's heading to fold or open it, and this browser remembers that. `Recent` and `Archived` start folded. `Action required` and `Done` never fold.
 - Switching to a chat tab scrolls its session's row into view and opens the section that holds the row. `Recent` stays folded and shows the open session's row under its heading instead.
 - A section's heading stays at the top of the list while you scroll through its sessions.
 - Lists load 100 sessions at a time, with `Show more` for the next page.
@@ -67,8 +67,8 @@ Each session row in the sidebar shows up to three lines.
 
 | Line | Shows |
 |---|---|
-| First | The status icon and the title. At its end, a session in `Needs you` names its [status](/docs/serve/events/#session-status), and a session that is not working shows how long ago it changed |
-| Second | The project and branch, unless you picked that project or worktree. The count of subagents and shell commands the session runs, an icon while a terminal has the session open, and the machine's name when another machine holds the session |
+| First | The status icon and the title. At its end, a session in `Action required` names its [status](/docs/serve/events/#session-status), and a session that is not working shows how long ago it changed |
+| Second | The project and branch, unless you picked that project or worktree. Before them, the name of the [space](/docs/spaces/) if it is not `General`. While a project is picked, only sessions outside the space of that project show one. The count of subagents and shell commands the session runs, an icon while a terminal has the session open, and the machine's name when another machine holds the session |
 | Third | For a session that works or waits for you and has a plan, one dot per step around the current step, as many as the sidebar's width holds, and how many steps are done, such as `3/7` |
 
 The plan dots use these marks:
@@ -86,7 +86,7 @@ Right-click a session in the sidebar or use the button beside its title to open 
 | Action | Effect |
 |---|---|
 | `Open in new chat tab`, `Open to the side`, and `Open in new browser tab` | Open the session in another tab, pane, or browser tab |
-| `Pin` or `Unpin` | Changes the pin. [`Needs you`](#sessions-in-the-sidebar) takes precedence |
+| `Pin` or `Unpin` | Changes the pin. [`Action required`](#sessions-in-the-sidebar) takes precedence |
 | `Move pin up` and `Move pin down` | Reorder a pinned row, as dragging it or pressing `Alt+Shift+ArrowUp` or `Alt+Shift+ArrowDown` does |
 | `Rename` | Opens a field for the title. `Rename session` in a chat tab's right-click menu, or in the `Session menu` at the end of the status line, opens the same field in a dialog |
 | `Archive` or `Unarchive` | Archives the session at once or restores it to the active list |
@@ -112,19 +112,21 @@ Select `All projects` or the current name beside `Graph` in the sidebar. Pick a 
 |---|---|
 | A worktree | Sessions in it and its subdirectories, including sessions opened through a symlink |
 | A project | Every session in it, in each of its worktrees too |
-| `All projects` | Every session |
+| A [space](/docs/spaces/#in-the-web-ui), once you have a second one | Every session on this server in it and in the spaces inside it |
+| `All projects` | Every session on this server |
 
-- Each tab remembers the row you pick, so a reload lists the same sessions. A new tab opens on the row picked last in any tab of this browser. When that project or worktree is gone, the list goes back to `All projects`.
-- Each row keeps its own [center tabs](/docs/serve/web-ui/#center-tabs). Picking a row leaves the open session and shows that row's tabs, with the session of their focused chat open when they have one.
+- To see all sessions of a [linked machine](/docs/serve/nodes/), pick its projects. `Action required` and `Working` show its sessions whatever you pick.
+- Each tab remembers the row you pick, so a reload lists the same sessions. A new tab opens on the row picked last in any tab of this browser. When that project, worktree or space is gone, the list goes back to `All projects`.
+- Each row keeps its own [center tabs](/docs/serve/web-ui/#center-tabs). Picking a row leaves the open session and shows that row's tabs, with the session of their focused chat open when they have one. A space shows the tabs of `All projects`.
 - Picking the row that is already picked changes nothing and keeps the open chat. `Overview` shows the row's [Home](/docs/serve/web-ui/#home).
 - Every session keeps running, and the browser's Back button returns to the session you left.
 - The [event stream](/docs/serve/events/) keeps the list and the projects current. The list loads again when the page opens a session it does not hold.
 
-The sidebar search stays within the selected project. Each match shows the passage that matched, with the searched words marked. While the server is still indexing messages, the search says so and asks again until indexing finishes.
+The sidebar search stays within the selected project or space. Each match shows the passage that matched, with the searched words marked. While the server is still indexing messages, the search says so and asks again until indexing finishes.
 
 ### Browser tab title
 
-The browser tab's title starts with the number of sessions in `Needs you`, then names the focused tab and where it lives, and ends with Caudra, such as `(2) Fix the login form · orca · Caudra`.
+The browser tab's title starts with the number of sessions in `Action required`, then names the focused tab and where it lives, and ends with Caudra, such as `(2) Fix the login form · orca · Caudra`.
 
 | Focused | Title |
 |---|---|
@@ -173,6 +175,7 @@ Tool calls show as cards with structured results, live shell output, annotations
 - Consecutive routine calls fold into work summaries, with failures marked.
 - Consecutive notices about the environment, mode, or memory fold into a count. Select the count to see the titles, then a title to read its details. Errors and notices that need action stay visible.
 - Click anywhere on a card's or a summary's line to open or fold it.
+- When a [space](/docs/spaces/) blocks a call, a card below it names the space and offers to [allow it](/docs/spaces/limits/#allow-something-from-a-chat).
 - File changes show the same diffs as the [workbench](/docs/serve/files/), with a `Split` toggle. Read and search cards link to the file and line, which open in a center tab.
 
 Cards fold by these rules:
@@ -227,7 +230,7 @@ The button below the message box depends on where you opened the side question. 
 
 ### Approvals and questions
 
-In Ask mode, a tool that needs approval shows a card with what it would do: the command, the diff of a file edit or the whole content of a file write, the permission scopes each choice covers, any decision engine caution, and the tool's exact input. Below it is one button per choice, named as Caudra names it, such as allowing it once or rejecting it.
+In Ask mode, a tool that needs approval shows a card with what it would do: the command, the diff of a file edit or the whole content of a file write, the permission scopes each choice covers, any decision engine caution, and the tool's exact input. Below it is one button per choice, named as Caudra names it, such as allowing it once or rejecting it. Once you use [spaces](/docs/spaces/), another button [blocks the tool in the whole space](/docs/spaces/limits/#block-a-tool-from-a-permission-prompt).
 
 Questions from the `question` tool and forms that an MCP server asks for show as a form with a field per answer: text, a number, a checkbox, or a choice of one or several. The form checks required fields and numbers before it sends.
 
@@ -264,7 +267,7 @@ When the agent finishes a plan in Plan mode, `Plan complete` appears above the m
 | `Refine plan` | Hides the card in this page and moves the focus to the message box |
 | `Ask about the plan` | Opens a [side question](#side-questions) about the plan and leaves it waiting |
 
-- The session stays in `Needs you` until you send a prompt, switch it out of Plan, implement the plan, revert it, or move it to another directory or prompt profile.
+- The session stays in `Action required` until you send a prompt, switch it out of Plan, implement the plan, revert it, or move it to another directory or prompt profile.
 - When the server cannot start the new session, the session stays in Plan with its plan waiting.
 - A server restart loses a waiting plan in a session running inside the server.
 
@@ -355,7 +358,7 @@ The pickers below the message box switch the model, thinking effort, Build or Pl
 - The mode picker stands out while it holds `Plan`. The permissions picker turns the warning colour and shows a shield while it holds anything other than `Ask`.
 - In a narrow chat, the pickers take a row of their own, and the [status line](#status-line) goes below them.
 
-The server's permission flags apply to every session a browser opens or reloads. `caudra serve --yolo` starts each one in Full access, and `--auto` in Auto, over the mode a session saved. Global `always_yolo` and `always_auto` set the default, as [Permissions](/docs/permissions/) describes. Anyone signed in to the server gets that mode.
+The server's permission flags apply to every session a browser opens or reloads. `caudra serve --yolo` starts each one in Full access, and `--auto` in Auto, over the mode a session saved. Without them, a new session starts in the mode of its [space](/docs/spaces/#permission-mode-of-a-space), or else in the one that global `always_yolo` and `always_auto` set, as [Permissions](/docs/permissions/) describes. Anyone signed in to the server gets that mode.
 
 ## Reading the timeline
 
@@ -459,12 +462,12 @@ When a request is slow or waits to be retried, these buttons appear above the me
 
 ### Model provider problems
 
-A session moves to `Needs you` when its model provider, or the provider of one of its subagents, stops answering:
+A session moves to `Action required` and shows in `Needs you` when its model provider, or the provider of one of its subagents, stops answering:
 
 - No quota is left. The session moves at once.
 - Requests have failed for two minutes, or the next retry is due only after that. This covers outages, rate limits, and connection errors.
 
-`Needs you` names the subagent, the provider, and the time the quota resets, such as `Review auth · OpenAI has no quota left · resets Mon, 9:00 AM`. Open the row to go to the conversation that waits, then choose `Switch model` or `Retry now`. The session leaves `Needs you` once the provider answers.
+`Needs you` names the subagent, the provider, and the time the quota resets, such as `Review auth · OpenAI has no quota left · resets Mon, 9:00 AM`. Open the row to go to the conversation that waits, then choose `Switch model` or `Retry now`. The session leaves both once the provider answers.
 
 For what the main agent does about a waiting subagent, see [Tasks waiting for a model provider](/docs/sessions/background-tasks/#tasks-waiting-for-a-model-provider).
 

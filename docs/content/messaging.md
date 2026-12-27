@@ -101,6 +101,29 @@ Only one live session can hold a name. A session saves its chosen name even befo
 | Startup with `--name` | Startup fails. The error identifies the holder if discovery finds it. |
 | Resume in the holder's process | The session warns and uses a derived name. `This session` in the peer manager lists both names. |
 | Resume in another process | The process logs a warning. The hub lists the session without a name under its word-based target. |
+| Move to another [space](/docs/spaces/) | The session gets the name with a number, as in `@peer_ci-watcher-2`, and keeps its waiting mail. |
+
+## Messaging and spaces
+
+Once you have a second [space](/docs/spaces/), sessions and agents reach only what belongs to their own space or is [shared with it](/docs/spaces/#share-something-with-another-space). A broadcast reaches the sessions of the space it was sent from. A sender gets the same answer for a hidden name as for a name nobody holds.
+
+| Thing | What applies |
+| --- | --- |
+| Names | A name is unique within its space. Two spaces can each have an agent `@release` and a topic `builds`. |
+| Persistent agents | An agent belongs to the space of the project it works in. Once it has had a conversation, it [moves along](#agents-of-a-moved-project) with that project. |
+| Topics | A shared topic keeps its name. When `Acme` shares `builds` with `Client`, agents in `Client` that publish to `builds` reach the topic of `Acme`. |
+| Ingress tokens | A [webhook](/docs/messaging/programs/#webhooks-and-machine-senders) reaches only the space of its token. That is `General` unless you create the token with `--space`. |
+
+You see the messages of every space. To name an agent, a topic or a consumer group outside `General`, put its space first, as in `Acme/release`. For an agent, the name alone is enough while no other space uses it.
+
+Once you have a second space, `caudra message` in an agent's shell sends only to what the space of that agent reaches. The commands that read or manage messaging are refused there, because they show every space.
+
+### Agents of a moved project
+
+When you move a project to another [space](/docs/spaces/), its [persistent agents](#persistent-agents) move along, except in these cases:
+
+- An agent that never had a conversation stays in the old space and cannot wake. Its mail waits until you run `caudra space move agent <ID> <SPACE>`.
+- If the new space already has an agent of that name, the project cannot move until you retire one of the two. An agent on a linked machine moves anyway and gets a number, as in `@release-2`.
 
 ## Persistent agents
 
@@ -135,7 +158,7 @@ caudra agents create --alias release --cwd /home/me/src/app
 The hub assigns a permanent ID, such as `agt_01m7c3q9v0e5k8s2t4w6y8z0ab`. Another agent, fork, or replacement session cannot inherit it.
 
 - The first wake creates the conversation in `--cwd`. Later wakes reopen it with its saved model. It stays open until you stop it.
-- Each wake applies the current definition's inbound policy and permission ceiling. Mail goes through normal review, never as a prompt. Held messages survive process restarts.
+- Each wake applies the current definition's inbound policy, permission ceiling, and [limits](/docs/spaces/limits/#limit-one-persistent-agent). The limits also hold when you open the conversation yourself. Mail goes through normal review, never as a prompt. Held messages survive process restarts.
 - `caudra agents retire` permanently retires the agent. Mail fails with `This messaging name was retired`.
 - To reuse the name, run `caudra agents reclaim` with both IDs. Senders must include the new ID as `@name#agt_…`. The hub still refuses plain `@name`.
 
@@ -150,6 +173,9 @@ Only the server or `caudra node` on the pinned machine can open the conversation
 - The process is paused or `--cwd` falls outside its roots.
 - The process refuses new sessions on the first wake.
 - The agent is paused or disabled.
+- The [space](/docs/spaces/) of the agent is paused, or has spent the budget that pays for the model in the agent's definition. The mail goes out once the space can work again.
+
+Mail that waits for 7 days [expires](#retention-and-backups), whatever holds it. If the agent should still get it, send it again.
 
 ### Chains and budgets
 
@@ -459,6 +485,7 @@ Run `caudra message check` on the affected machine. Check the [inbox](/docs/mess
 | `Messaging needs a running hub` | Start `caudra serve` locally or pair with a hub using `caudra link`. |
 | `This machine links to several hubs` | Set `[link] mail_hub` to the hub that holds this machine's mail. |
 | Persistent agent mail stays `queued` | Check `/peers` for [wake restrictions](#when-a-persistent-agent-stays-asleep) and the inbox for [spent budgets](#chains-and-budgets). |
+| `The recipient's machine takes no mail now` | Do what the rest of the message says. The machine does not apply the [spaces of its hub](/docs/spaces/#spaces-on-linked-machines) yet. |
 | `The hub's owner paused mail` | Run `caudra message resume` on the hub's machine. |
 | `This messaging name was retired` | Pick another agent or run `caudra agents reclaim`. |
 | `This messaging name was reclaimed` | Address the current holder as `@name#agt_…`. |

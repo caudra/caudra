@@ -40,6 +40,8 @@ const SCHEMAS: Record<string, ZodType> = {
   "acp/queue-send.json": queueSendSchema,
   "acp/session-fork.json": forkBeforeSchema,
   "acp/session-list-request.json": sessionListRequestSchema,
+  "acp/session-list-space-request.json": sessionListRequestSchema,
+  "acp/session-list-space.json": sessionListSchema,
   "acp/session-list.json": sessionListSchema,
   "acp/session-load-tail.json": sessionLoadTailSchema,
   "acp/session-rewind-result.json": rewindResultSchema,

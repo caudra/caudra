@@ -19,6 +19,7 @@ use caudra_agent::peers::{parse_group, parse_handle, parse_handle_address};
 use caudra_config::browser::FilterList;
 use caudra_config::connect::{LOCATION_CHOICES, LocationChoice};
 use caudra_config::files::{self, ConfigFile};
+use caudra_config::limits::LimitPart;
 use caudra_config::{ComputersConfig, Feature, LinkService, is_disableable_tool, valid_tool_names};
 use caudra_providers::provider_accounts::parse_provider_account_override;
 use caudra_serve::{BUILD_PORT, LOCALHOST, NodeLabel};
@@ -34,6 +35,8 @@ use caudra_storage::messages::{
 use caudra_storage::provider_accounts::{ProviderAccountName, ProviderAccountSelection};
 use caudra_storage::retention::{Duration as RetentionDuration, GroupBy, KeepPolicy};
 use caudra_storage::sessions::PermissionMode;
+use caudra_storage::spaces::limits::{BLOCKED, Budget, BudgetPeriod};
+use caudra_storage::spaces::{ItemKind, PATH_SEPARATOR};
 use caudra_storage::usage_merge::{UsageCutoff, UsageSubject};
 use caudra_storage::version::UpdateChannel;
 use caudra_ui::SessionAddress;
@@ -46,8 +49,8 @@ const DEFAULT_MESSAGE_LIMIT: u32 = 20;
 const MAX_MESSAGE_LIMIT: i64 = 1000;
 const PERMISSION_MODE_CONFLICT: &str = "--auto cannot be used with --yolo";
 const INCOGNITO_CONFLICT: &str =
-    "--incognito opens an interactive tab. Use it alone or with --model and --account.";
-const INCOGNITO_FLAGS: &[&str] = &["incognito", "model", "provider_accounts"];
+    "--incognito opens an interactive tab. Use it alone or with --model, --account and --space.";
+const INCOGNITO_FLAGS: &[&str] = &["incognito", "model", "provider_accounts", "space"];
 const BARE_FLAGS: &[&str] = &[
     "bare",
     "print",
@@ -55,6 +58,7 @@ const BARE_FLAGS: &[&str] = &[
     "images",
     "model",
     "provider_accounts",
+    "space",
     "system_prompt",
     "append_system_prompt",
     "effort",
@@ -66,9 +70,10 @@ const BARE_FLAGS: &[&str] = &[
     "dry_run",
     "ephemeral",
 ];
-const BARE_CONFLICT: &str = "--bare sends one request without tools or a session. Use it with --print, --prompt, --image, --model, --account, --system-prompt, --append-system-prompt, --effort, --thinking, --json-schema, --output-format, --include-reasoning and --dry-run only.";
+const BARE_CONFLICT: &str = "--bare sends one request without tools or a session. Use it with --print, --prompt, --image, --model, --account, --space, --system-prompt, --append-system-prompt, --effort, --thinking, --json-schema, --output-format, --include-reasoning and --dry-run only.";
 const BARE_STREAM_CONFLICT: &str = "--bare prints one result. Use --output-format text or json.";
 const NO_REFERENCE: &str = "this file has no reference";
+const NO_LIMIT_PART: &str = "limits have no such part";
 const ACP_CONFLICT: &str = "cannot be used with acp";
 const AUTOPILOT_FLAG: &str = "--autopilot";
 const NAME_NOT_ADDRESS: &str = "--bind takes an IP address, not a name; pass 127.0.0.1 or ::1 for localhost, or 0.0.0.0 for every address";
@@ -97,6 +102,10 @@ const INVALID_FIREWALL_PROFILE: &str = "Use a profile ID from `computer firewall
 const MACHINE_PROFILE_FORMAT: &str = "Use NODE:NAME: a machine's label, node id, or self, then the name `computer firewall list` shows.";
 /// The one character besides lowercase letters and digits that a computer name holds.
 const COMPUTER_NAME_SEPARATOR: char = '-';
+/// What clears a value of a space.
+const NONE: &str = "none";
+const INVALID_BUDGET: &str = "write a budget as 20/day in dollars, \"5000000 tokens/week\", or none; the period is day, week, or month";
+const TOKENS_SUFFIX: &str = "tokens";
 const DEFAULT_HOME_GIB: u32 = 8;
 const DEFAULT_DISPOSABLE_MINUTES: u32 = 60;
 const MAX_COMMISSION_LIMIT: i64 = MAX_COMMISSION_PAGE as i64;
@@ -198,6 +207,10 @@ pub struct Cli {
     /// Include full turn-by-turn messages in --print output
     #[arg(long)]
     pub verbose: bool,
+
+    /// Work in this space, given by its name, its path such as Acme/Release, or its id. Without it, the project of the folder decides. A resumed session keeps its space
+    #[arg(long, value_name = "SPACE")]
+    pub space: Option<String>,
 
     /// Resume the most recent session in this directory
     #[arg(short = 'c', long = "continue")]
@@ -873,6 +886,14 @@ pub enum Command {
         json: bool,
         #[command(subcommand)]
         action: Option<ProjectAction>,
+    },
+    /// Group projects into spaces, and limit what the agents in each may use and spend
+    Space {
+        /// Print the result as JSON
+        #[arg(long, global = true)]
+        json: bool,
+        #[command(subcommand)]
+        action: Option<SpaceAction>,
     },
     /// Manage the built-in browser of caudra serve
     Browser {
@@ -1730,24 +1751,24 @@ impl Command {
 pub enum MessageAction {
     /// Publish to every live session subscribed to a topic
     Publish {
-        /// The exact topic, such as ci.failures
-        #[arg(long, value_name = "TOPIC", value_parser = parse_topic)]
+        /// The exact topic, such as ci.failures, or Acme/ci.failures in the space Acme
+        #[arg(long, value_name = "TOPIC", value_parser = in_space(parse_topic))]
         topic: String,
         #[command(flatten)]
         message: MessageArgs,
     },
-    /// Send to every live session that receives broadcasts
+    /// Send to every live session that receives broadcasts. With more than one space, it reaches only those in General, or in the space of the session that runs the command
     Broadcast {
         #[command(flatten)]
         message: MessageArgs,
     },
     /// Send to the live session holding a unique messaging name, or to one session by its id
     Send {
-        /// The messaging name, with or without its @
+        /// The messaging name, with or without its @, such as builder, or Acme/builder in the space Acme
         #[arg(
             long,
             value_name = "NAME",
-            value_parser = parse_handle_address,
+            value_parser = address_in_space(parse_handle_address),
             required_unless_present = "to_session",
             conflicts_with = "to_session"
         )]
@@ -1761,14 +1782,14 @@ pub enum MessageAction {
     },
     /// Print recorded messages, oldest first
     Log {
-        /// Only topics this pattern matches, such as ci.*
-        #[arg(long, value_name = "PATTERN", value_parser = parse_pattern, conflicts_with_all = ["broadcast", "with"])]
+        /// Only topics this pattern matches, such as ci.*, or Acme/ci.* in the space Acme
+        #[arg(long, value_name = "PATTERN", value_parser = in_space(parse_pattern), conflicts_with_all = ["broadcast", "with"])]
         topic: Option<String>,
         /// Only broadcasts
         #[arg(long, conflicts_with = "with")]
         broadcast: bool,
-        /// Only direct messages to or from whoever held this messaging name
-        #[arg(long, value_name = "NAME", value_parser = parse_handle_address)]
+        /// Only direct messages to or from whoever held this messaging name, such as builder, or Acme/builder in the space Acme
+        #[arg(long, value_name = "NAME", value_parser = address_in_space(parse_handle_address))]
         with: Option<String>,
         /// How many of the newest messages to print
         #[arg(
@@ -1846,7 +1867,7 @@ pub enum AgentAction {
         ArgGroup::new("agent_changes")
             .required(true)
             .multiple(true)
-            .args(["agent_cwd", "model", "default_model", "agent_profile", "default_profile", "inbound", "ceiling", "max_concurrent", "per_hour", "enable", "disable"])
+            .args(["agent_cwd", "model", "default_model", "agent_profile", "default_profile", "inbound", "ceiling", "max_concurrent", "per_hour", "limits", "no_limits", "enable", "disable"])
     ))]
     Edit {
         #[command(flatten)]
@@ -1865,6 +1886,9 @@ pub enum AgentAction {
         /// Open new conversations with the default system prompt profile
         #[arg(long, conflicts_with = "agent_profile")]
         default_profile: bool,
+        /// Hold the agent only to the limits of its space
+        #[arg(long, conflicts_with = "limits")]
+        no_limits: bool,
         /// Let the agent wake again
         #[arg(long, conflicts_with = "disable")]
         enable: bool,
@@ -1897,8 +1921,8 @@ pub enum AgentAction {
 
 #[derive(Args)]
 pub struct AgentTarget {
-    /// The agent's id, or the messaging name it answers to
-    #[arg(value_name = "AGENT", value_parser = parse_agent_name)]
+    /// The agent's id, or the messaging name it answers to, such as builder, or Acme/builder in the space Acme
+    #[arg(value_name = "AGENT", value_parser = address_in_space(parse_agent_name))]
     pub agent: String,
     /// Print the agent as JSON
     #[arg(long)]
@@ -1925,6 +1949,9 @@ pub struct AgentDefinitionArgs {
     /// How many wakes of the agent may start in an hour
     #[arg(long, value_name = "N")]
     pub per_hour: Option<NonZeroU32>,
+    /// Hold the agent to the limits in this TOML file, or in standard input for -, as well as to those of its space. An empty file is refused; `edit --no-limits` removes the limits
+    #[arg(long, value_name = "FILE")]
+    pub limits: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -1952,8 +1979,8 @@ pub enum CommissionAction {
         /// Only requests that wait for your approval
         #[arg(long)]
         awaiting_approval: bool,
-        /// Only commissions this agent requested or is assigned, by id or messaging name
-        #[arg(long, value_name = "AGENT", value_parser = parse_agent_name)]
+        /// Only commissions this agent requested or is assigned, by id or messaging name, such as Acme/builder in the space Acme
+        #[arg(long, value_name = "AGENT", value_parser = address_in_space(parse_agent_name))]
         agent: Option<String>,
         /// How many commissions to print
         #[arg(
@@ -2049,6 +2076,25 @@ fn parse_agent_name(value: &str) -> Result<String, String> {
     }
 }
 
+/// Takes what `parse` does, alone or after its space, as in
+/// `Acme/ci.failures`.
+fn in_space(
+    parse: fn(&str) -> Result<String, String>,
+) -> impl Fn(&str) -> Result<String, String> + Clone + Send + Sync {
+    move |value: &str| match value.rsplit_once(PATH_SEPARATOR) {
+        Some((space, name)) => Ok(format!("{space}{PATH_SEPARATOR}{}", parse(name)?)),
+        None => parse(value),
+    }
+}
+
+/// [`in_space`] for a messaging name, whose `@` stands before the space.
+fn address_in_space(
+    parse: fn(&str) -> Result<String, String>,
+) -> impl Fn(&str) -> Result<String, String> + Clone + Send + Sync {
+    let parse = in_space(parse);
+    move |value: &str| parse(value.strip_prefix('@').unwrap_or(value))
+}
+
 #[derive(Subcommand)]
 pub enum TokenAction {
     /// List the hub's ingress tokens, without their secrets
@@ -2062,6 +2108,9 @@ pub enum TokenAction {
         /// The sender name recipients see for the token's messages
         #[arg(long, value_name = "LABEL", value_parser = parse_label, allow_hyphen_values = true)]
         label: String,
+        /// The space the token reaches, by name, path, or id; General by default. --to and --topic name what is in it
+        #[arg(long, value_name = "SPACE")]
+        space: Option<String>,
         #[command(flatten)]
         scopes: TokenScopeArgs,
         #[command(flatten)]
@@ -2260,8 +2309,8 @@ pub enum GroupAction {
 
 #[derive(Args)]
 pub struct GroupName {
-    /// The consumer group's name
-    #[arg(value_name = "NAME", value_parser = parse_group)]
+    /// The consumer group's name, such as build-fixes, or Acme/build-fixes in the space Acme
+    #[arg(value_name = "NAME", value_parser = in_space(parse_group))]
     pub name: String,
 }
 
@@ -2283,7 +2332,7 @@ pub enum WorkAction {
     /// List work items, newest first
     List {
         /// Only this consumer group's work
-        #[arg(long, value_name = "NAME", value_parser = parse_group)]
+        #[arg(long, value_name = "NAME", value_parser = in_space(parse_group))]
         group: Option<String>,
         /// Only work in this state; repeat for more
         #[arg(long = "state", value_name = "STATE", value_enum)]
@@ -2658,6 +2707,177 @@ pub enum ProjectAction {
         #[arg(long)]
         yes: bool,
     },
+}
+
+#[derive(Subcommand, Debug, PartialEq)]
+pub enum SpaceAction {
+    /// List the spaces, each below the one it is in
+    List,
+    /// Show a space: every limit on it and where the limit comes from, what the space holds, and what it spent
+    Show {
+        /// The space's name, its path such as Acme/Release, or its id
+        space: String,
+    },
+    /// Create a space. Its agents start in YOLO unless --mode says otherwise
+    New {
+        name: String,
+        /// Put it inside this space, so the limits there hold in it too
+        #[arg(long = "in", value_name = "SPACE")]
+        parent: Option<String>,
+        #[command(flatten)]
+        edit: SpaceEdit,
+    },
+    /// Rename a space, put it inside another one, or change its limits
+    Set {
+        space: String,
+        #[arg(long)]
+        name: Option<String>,
+        /// Put it inside this space. "All spaces" takes it back out
+        #[arg(long = "in", value_name = "SPACE")]
+        parent: Option<String>,
+        #[command(flatten)]
+        edit: SpaceEdit,
+    },
+    /// Move a project, or something else a space holds, to another space. A project takes along its sessions and the memory collections that show only in it
+    Move {
+        #[command(flatten)]
+        item: SpaceItemArgs,
+        space: String,
+    },
+    /// Allow something a space blocks, such as a tool or a website
+    Allow {
+        /// The space that blocks it
+        space: String,
+        /// The part of its limits that blocks it
+        #[arg(value_parser = limit_part_parser())]
+        part: String,
+        /// What to allow. Under blocked it is the whole entry in one argument, such as "shell git push *"
+        item: String,
+    },
+    /// Block something in a space, such as a tool or a website
+    Block {
+        space: String,
+        /// The part of its limits to change
+        #[arg(value_parser = blocked_part_parser())]
+        part: LimitPart,
+        /// What to block, such as shell or example.com
+        item: String,
+    },
+    /// Let another space use something without moving it there
+    Share {
+        #[command(flatten)]
+        item: SpaceItemArgs,
+        space: String,
+        /// Let it read only, which is the default for memory
+        #[arg(long)]
+        read: bool,
+        /// Let it change the notes of a memory collection as well
+        #[arg(long = "use", conflicts_with_all = ["read", "stop"])]
+        write: bool,
+        /// Stop sharing it with that space
+        #[arg(long, conflicts_with = "read")]
+        stop: bool,
+    },
+    /// Stop what runs in a space and in the spaces inside it, until you resume it
+    Pause { space: String },
+    /// Let agents work in a paused space again
+    Resume { space: String },
+    /// Delete a space and move what it holds to another one
+    Delete {
+        space: String,
+        /// The space that takes its projects, sessions, and inner spaces
+        #[arg(long, value_name = "SPACE")]
+        into: String,
+        /// Confirm the deletion without prompting
+        #[arg(long)]
+        yes: bool,
+    },
+    /// List the changes to one space, or to all of them, newest first
+    History { space: Option<String> },
+    /// Print every space with its mode and limits as TOML
+    Export,
+    /// Create and update spaces from a file `caudra space export` printed. Spaces it leaves out stay as they are
+    Import {
+        /// The file, or - for standard input
+        file: PathBuf,
+    },
+}
+
+#[derive(Args, Debug, PartialEq)]
+pub struct SpaceItemArgs {
+    /// What to move or share: project, memory, computer, browser_profile, agent, topic, app, or secret
+    #[arg(value_name = "KIND")]
+    pub kind: ItemKind,
+    /// Its name or id. A secret saved in a space other than General is SPACE/NAME, such as Acme/Release/GH_TOKEN
+    #[arg(value_name = "ITEM")]
+    pub item: String,
+}
+
+#[derive(Args, Debug, PartialEq)]
+pub struct SpaceEdit {
+    /// The mode new sessions start in: ask, auto, or yolo; none for the mode this machine uses
+    #[arg(long, value_name = "MODE", value_parser = parse_space_mode)]
+    pub mode: Option<OrNone<PermissionMode>>,
+    /// Replace the limits with the ones in this TOML file, or in standard input for -; none for no limits. An empty file is refused
+    #[arg(long, value_name = "FILE", value_parser = parse_limits_file)]
+    pub limits: Option<OrNone<PathBuf>>,
+    /// The most its agents may spend, such as 20/day in dollars at list price or "5000000 tokens/week"; none for no budget
+    #[arg(long, value_name = "BUDGET", value_parser = parse_budget)]
+    pub budget: Option<OrNone<Budget>>,
+}
+
+/// A value the word `none` clears.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OrNone<T>(pub Option<T>);
+
+impl<T> OrNone<T> {
+    fn parse(value: &str, parse: impl FnOnce(&str) -> Result<T, String>) -> Result<Self, String> {
+        let set = (value != NONE).then(|| parse(value)).transpose()?;
+        Ok(Self(set))
+    }
+}
+
+/// The names of the parts `caudra space allow` can change.
+fn limit_part_parser() -> PossibleValuesParser {
+    let parts = LimitPart::ALL.map(LimitPart::path).into_iter();
+    PossibleValuesParser::new(parts.chain([BLOCKED]))
+}
+
+fn blocked_part_parser() -> impl TypedValueParser<Value = LimitPart> {
+    PossibleValuesParser::new(LimitPart::ALL.map(LimitPart::path))
+        .try_map(|part| LimitPart::from_path(&part).ok_or(NO_LIMIT_PART))
+}
+
+fn parse_space_mode(value: &str) -> Result<OrNone<PermissionMode>, String> {
+    OrNone::parse(value, parse_permission_mode)
+}
+
+fn parse_limits_file(value: &str) -> Result<OrNone<PathBuf>, String> {
+    OrNone::parse(value, |file| Ok(file.into()))
+}
+
+fn parse_budget(value: &str) -> Result<OrNone<Budget>, String> {
+    OrNone::parse(value, |value| {
+        budget(value).ok_or_else(|| INVALID_BUDGET.to_owned())
+    })
+}
+
+fn budget(value: &str) -> Option<Budget> {
+    let (amount, per) = value.split_once('/')?;
+    let per: BudgetPeriod = serde_json::from_value(Value::String(per.trim().to_owned())).ok()?;
+    let amount = amount.trim();
+    Some(match amount.strip_suffix(TOKENS_SUFFIX) {
+        Some(tokens) => Budget {
+            usd: None,
+            tokens: Some(tokens.trim().parse().ok()?),
+            per,
+        },
+        None => Budget {
+            usd: Some(amount.trim_start_matches('$').parse().ok()?),
+            tokens: None,
+            per,
+        },
+    })
 }
 
 #[derive(Subcommand, Debug, PartialEq, Eq)]
@@ -3472,6 +3692,7 @@ mod tests {
     const PERMISSION_DATABASE: &str = "/explicit-copy/caudra.db";
     const MESSAGE_NOT_PARSED: &str = "expected a message subcommand";
     const MESSAGING_NAME: &str = "peer_ci-watcher";
+    const NAME_IN_A_SPACE: &str = "Release/peer_ci-watcher";
     const MESSAGE_TEXT: &str = "Nightly build failed";
     const SENDER_LABEL: &str = "nightly-ci";
     const GROUP_NAME: &str = "reviewers";
@@ -3494,6 +3715,7 @@ mod tests {
 
     #[test_case(&["--print", "--model", MODEL_SPEC, "--effort", "high"], true ; "request_flags")]
     #[test_case(&["--print", "--json-schema", "{}", "--output-format", "json", "--dry-run"], true ; "dry_run")]
+    #[test_case(&["--print", "--space", "Acme"], true ; "space")]
     #[test_case(&[], false ; "not_printing")]
     #[test_case(&["--print", "--allowed-tools", "bash"], false ; "tools")]
     #[test_case(&["--print", "--continue"], false ; "session")]
@@ -3517,6 +3739,7 @@ mod tests {
 
     #[test_case(&[], true; "private_tab_only")]
     #[test_case(&["--model", "custom/model", "--account", "anthropic:auto"], true; "model_and_account")]
+    #[test_case(&["--space", "Acme"], true; "space")]
     #[test_case(&["--continue"], false; "no_resume")]
     #[test_case(&["--session", ATTACHED_SESSION], false; "no_saved_session")]
     #[test_case(&["--ephemeral"], false; "no_temp_database")]
@@ -3715,6 +3938,16 @@ mod tests {
             refused.err().map(|error| error.kind()),
             Some(ErrorKind::ArgumentConflict)
         );
+    }
+
+    #[test_case("20/day" => Some((Some(20.0), None, BudgetPeriod::Day)) ; "dollars")]
+    #[test_case("$2.50 / week" => Some((Some(2.5), None, BudgetPeriod::Week)) ; "dollars_with_a_sign")]
+    #[test_case("5000000 tokens/month" => Some((None, Some(5_000_000), BudgetPeriod::Month)) ; "tokens")]
+    #[test_case("20" => None ; "no_period")]
+    #[test_case("20/year" => None ; "unknown_period")]
+    #[test_case("much/day" => None ; "no_number")]
+    fn a_budget_parses(value: &str) -> Option<(Option<f64>, Option<u64>, BudgetPeriod)> {
+        budget(value).map(|budget| (budget.usd, budget.tokens, budget.per))
     }
 
     #[test]
@@ -4488,6 +4721,7 @@ mod tests {
     #[test_case(GROUP_NAME, true; "lowercase_words")]
     #[test_case("Reviewers", false; "uppercase")]
     #[test_case("ci_reviewers", false; "underscore")]
+    #[test_case("Release/Reviewers", false; "uppercase_in_a_space")]
     fn group_names_are_validated_while_parsing(name: &str, valid: bool) {
         let flag = format!("--group={name}");
         for args in [
@@ -4580,7 +4814,9 @@ mod tests {
     }
 
     #[test_case(&["--topic", "ci.failures"], true; "concrete_topic")]
+    #[test_case(&["--topic", "Release/ci.failures"], true; "topic_of_a_space")]
     #[test_case(&["--topic", "ci.*"], false; "wildcard")]
+    #[test_case(&["--topic", "Release/ci.*"], false; "wildcard_in_a_space")]
     #[test_case(&[], false; "no_topic")]
     fn message_publish_needs_one_concrete_topic(flags: &[&str], valid: bool) {
         let args = ["caudra", "message", "publish"]
@@ -4609,10 +4845,12 @@ mod tests {
         }
     }
 
-    #[test_case("ci-watcher"; "bare_name")]
-    #[test_case(MESSAGING_NAME; "prefixed_name")]
-    #[test_case("@ci-watcher"; "address")]
-    fn message_send_takes_a_name_with_or_without_its_prefix(to: &str) {
+    #[test_case("ci-watcher", MESSAGING_NAME; "bare_name")]
+    #[test_case(MESSAGING_NAME, MESSAGING_NAME; "prefixed_name")]
+    #[test_case("@ci-watcher", MESSAGING_NAME; "address")]
+    #[test_case("Release/ci-watcher", NAME_IN_A_SPACE; "name_in_a_space")]
+    #[test_case("@Release/ci-watcher", NAME_IN_A_SPACE; "address_in_a_space")]
+    fn message_send_takes_a_name_with_or_without_its_prefix(to: &str, parsed: &str) {
         let args = ["caudra", "message", "send", "--to", to, MESSAGE_TEXT];
         let Some(Command::Message {
             action: MessageAction::Send { to, message, .. },
@@ -4620,7 +4858,7 @@ mod tests {
         else {
             panic!("{MESSAGE_NOT_PARSED}");
         };
-        assert_eq!(to.as_deref(), Some(MESSAGING_NAME));
+        assert_eq!(to.as_deref(), Some(parsed));
         assert_eq!(message.from, DEFAULT_LABEL);
         assert_eq!(message.text.as_deref(), Some(MESSAGE_TEXT));
     }

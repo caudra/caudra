@@ -2,14 +2,16 @@ import { useEffect, useRef, useState, type ReactNode } from "react"
 import { ArrowLeftIcon, BotIcon, MailIcon, MessagesSquareIcon, NetworkIcon, PlusIcon, XIcon } from "lucide-react"
 
 import { SELF_NODE } from "@/lib/node"
+import { spaceBefore } from "@/spaces/text"
 import { useApp } from "@/store"
 import type { ActivityPage, Snapshot } from "@/store/messaging"
 import { Button } from "#web/components/ui/button"
 import { Input } from "#web/components/ui/input"
 import { useOpenSession } from "#web/router"
+import { SpaceLine } from "#web/spaces/space-line"
 import { AgentEditor, type AgentAction } from "./agent-editor"
-import { MembershipEditor, NO_CONTROL, recipients, SELECT, type Memberships, type Recipient, type Selection } from "./memberships"
-import { useMailRequest, type MessagingProps } from "./model"
+import { MembershipEditor, NO_CONTROL, placeOf, recipients, SELECT, type Memberships, type Recipient, type Selection } from "./memberships"
+import { useMailRequest, useReadNames, type MessagingProps } from "./model"
 
 const MAX_RECENT = 5
 export const ROW = "flex w-full min-w-0 items-center gap-2 p-3 text-left hover:bg-muted/60 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring aria-current:bg-accent"
@@ -27,7 +29,7 @@ export function Directory({ children, selected, back, detail }: {
   }, [selected])
   return <div className={selected ? "grid items-start gap-4 text-sm lg:grid-cols-[minmax(0,4fr)_minmax(0,5fr)]" : "text-sm"}>
     <div ref={list} className={selected ? "min-w-0 space-y-3 max-lg:hidden" : "space-y-3"}>{children}</div>
-    {selected && <aside key={selected} tabIndex={-1} ref={panel} className="space-y-4 rounded-xl border p-4 wrap-anywhere outline-none lg:sticky lg:top-3 lg:max-h-[calc(100dvh-5rem)] lg:overflow-auto">
+    {selected && <aside key={selected} tabIndex={-1} ref={panel} className="min-w-0 space-y-4 rounded-xl border p-4 wrap-anywhere outline-none lg:sticky lg:top-3 lg:max-h-[calc(100dvh-5rem)] lg:overflow-auto">
       <Button size="sm" variant="ghost" onClick={back}><ArrowLeftIcon /> Back</Button>
       {detail}
     </aside>}
@@ -36,6 +38,7 @@ export function Directory({ children, selected, back, detail }: {
 
 export function Recent({ go, topic, session, activity }: Pick<MessagingProps, "go"> & { topic?: string; session?: string; activity: ActivityPage }) {
   const request = useMailRequest()
+  const read = useReadNames()
   const [page, setPage] = useState<ActivityPage>()
   const [error, setError] = useState("")
   const filter = topic ? `topic=${encodeURIComponent(topic)}` : `session=${encodeURIComponent(session ?? "")}`
@@ -53,7 +56,7 @@ export function Recent({ go, topic, session, activity }: Pick<MessagingProps, "g
     </div>
     {error ? <p role="alert">{error}</p> : !page ? <p role="status">Loading…</p> : page.items.length === 0 ? <p className="text-muted-foreground">No retained messages.</p> :
       page.items.slice(0, MAX_RECENT).map(item => <button key={item.seq} className="block w-full rounded-md p-1 text-left hover:bg-muted" onClick={() => go({ view: "activity", topic, session, seq: item.seq })}>
-        <span className="font-medium">{item.sender}</span> · {item.parent_seq ? "Reply" : item.topic ?? item.kind}
+        <span className="font-medium">{item.sender}</span> · {item.parent_seq ? "Reply" : read(item.topic ?? item.kind)}
         {!!item.replies && ` · ${item.replies} replies`}
         <span className="block text-xs text-muted-foreground">{new Date(item.created_ms).toLocaleString()} · {item.statuses.join(", ") || "No recorded receipts"}{item.skipped > 0 && ` · ${item.skipped} skipped`}</span>
       </button>)}
@@ -81,6 +84,7 @@ type Edit = (selection: Selection) => void
 function MembershipList({ settings, title, target, edit, go }: Pick<MessagingProps, "go"> & {
   settings: Memberships; title: string; target: Recipient; edit: Edit
 }) {
+  const read = useReadNames()
   const { topics = [], groups = [], broadcasts = false } = settings
   const editable = settings === target.live ? target.live.control : !!target.agent?.revision
   return <section className="space-y-2 border-t pt-3">
@@ -88,15 +92,15 @@ function MembershipList({ settings, title, target, edit, go }: Pick<MessagingPro
     <div className="flex flex-wrap items-center gap-2">
       <span className="text-xs text-muted-foreground">Topics · {topics.length}/16</span>
       {topics.map(pattern => <span className="inline-flex max-w-full items-center rounded-md bg-muted pl-2 text-xs" key={pattern}>
-        {pattern.includes("*") ? <code className="pr-2">{pattern}</code> : <button className="py-1 pr-2 hover:underline" onClick={() => go({ view: "topics", topic: pattern })}>{pattern}</button>}
-        {editable && <Button size="icon-xs" variant="ghost" aria-label={`Unsubscribe from ${pattern}`} onClick={() => edit({ targets: [target], action: "unsubscribe", value: pattern })}><XIcon /></Button>}
+        {pattern.includes("*") ? <code className="pr-2">{read(pattern)}</code> : <button className="py-1 pr-2 hover:underline" onClick={() => go({ view: "topics", topic: pattern })}>{read(pattern)}</button>}
+        {editable && <Button size="icon-xs" variant="ghost" aria-label={`Unsubscribe from ${read(pattern)}`} onClick={() => edit({ targets: [target], action: "unsubscribe", value: pattern })}><XIcon /></Button>}
       </span>)}
     </div>
     <div className="flex flex-wrap items-center gap-2">
       <span className="text-xs text-muted-foreground">Groups · {groups.length}</span>
       {groups.map(group => <span key={group} className="inline-flex max-w-full items-center rounded-md bg-muted pl-2 text-xs">
-        <button className="py-1 pr-2 hover:underline" onClick={() => go({ view: "work", group })}>{group}</button>
-        {editable && <Button variant="ghost" size="icon-xs" aria-label={`Leave ${group}`} onClick={() => edit({ targets: [target], action: "leave", value: group })}><XIcon /></Button>}
+        <button className="py-1 pr-2 hover:underline" onClick={() => go({ view: "work", group })}>{read(group)}</button>
+        {editable && <Button variant="ghost" size="icon-xs" aria-label={`Leave ${read(group)}`} onClick={() => edit({ targets: [target], action: "leave", value: group })}><XIcon /></Button>}
       </span>)}
     </div>
     <div className="flex flex-wrap items-center gap-2">
@@ -109,7 +113,8 @@ function MembershipList({ settings, title, target, edit, go }: Pick<MessagingPro
 function ParticipantDetail({ data, go, compose, target, edit, command }: MessagingProps & {
   target: Recipient; edit: Edit; command: (action: AgentAction) => void
 }) {
-  const { live, agent, id, name, machine, node } = target
+  const read = useReadNames()
+  const { live, agent, id, name, node } = target
   const session = live?.session ?? agent?.conversation?.session
   const definition = agent?.revision?.definition
   const budget = definition?.budget
@@ -119,7 +124,7 @@ function ParticipantDetail({ data, go, compose, target, edit, command }: Messagi
   return <>
     <header className="space-y-1">
       <h2 className="text-base font-semibold">{name}</h2>
-      <p>{machine} · {state} {agent ? "agent" : "session"}{agent && live && " · Live conversation"}</p>
+      <p>{read(placeOf(target))} · {state} {agent ? "agent" : "session"}{agent && live && " · Live conversation"}</p>
       {handle && name !== `@${handle}` && <p>@{handle}</p>}
       {agent && <code className="block text-xs">{agent.alias?.requires_agent_id ? `@${handle}#` : ""}{id}</code>}
       {session && <p className="text-xs text-muted-foreground">{session}</p>}
@@ -157,6 +162,8 @@ function ParticipantDetail({ data, go, compose, target, edit, command }: Messagi
 
 export function Participants(props: MessagingProps) {
   const { data, search, go } = props
+  const spaces = useApp(state => state.spaces)
+  const read = useReadNames()
   const [query, setQuery] = useState("")
   const [checked, setChecked] = useState<string[]>([])
   const [selection, edit] = useState<Selection>()
@@ -167,7 +174,7 @@ export function Participants(props: MessagingProps) {
     const state = stateOf(t, data).toLowerCase()
     const session = t.live?.session ?? t.agent?.conversation?.session
     if (search.session && session !== search.session || search.status && search.status !== state) return false
-    const fields = [t.name, t.machine, t.node, t.id, t.live?.handle, session, t.agent?.alias?.alias, t.agent?.wake?.reason, state, t.agent ? "agent" : "session"]
+    const fields = [t.name, read(placeOf(t)), t.node, t.id, t.live?.handle, session, t.agent?.alias?.alias, t.agent?.wake?.reason, state, t.agent ? "agent" : "session"]
     return fields.join(" ").toLowerCase().includes(query.trim().replace(/^@/, "").toLowerCase())
   })
   const editable = rows.filter(t => t.live?.control || t.agent?.revision)
@@ -195,11 +202,11 @@ export function Participants(props: MessagingProps) {
           const state = stateOf(t, data)
           const handle = t.agent?.alias?.alias ?? t.live?.handle
           return <div key={t.id} className="flex items-center pl-3">
-            <input type="checkbox" aria-label={`Select ${t.name} on ${t.machine}`} disabled={!t.live?.control && !t.agent?.revision} checked={checked.includes(t.id)} onChange={e => setChecked(e.target.checked ? [...checked, t.id] : checked.filter(id => id !== t.id))} />
+            <input type="checkbox" aria-label={`Select ${t.name} on ${read(placeOf(t))}`} disabled={!t.live?.control && !t.agent?.revision} checked={checked.includes(t.id)} onChange={e => setChecked(e.target.checked ? [...checked, t.id] : checked.filter(id => id !== t.id))} />
             <button className={ROW} aria-current={t === selected} onClick={() => go({ participant: t.id })}>
               <Icon className="size-4 shrink-0 text-muted-foreground" />
-              <span className="min-w-0 flex-1"><span className="block truncate font-medium">{t.name}</span>
-                <span className="block truncate text-xs text-muted-foreground">{t.machine} · {t.agent ? "Agent" : "Session"}{handle && t.name !== `@${handle}` ? ` · @${handle}` : t.live ? ` · ${t.live.session}` : ""}</span>
+              <span className="grid min-w-0 flex-1"><span className="truncate font-medium">{t.name}</span>
+                <SpaceLine space={spaceBefore(spaces, t.space)} rest={`${t.machine} · ${t.agent ? "Agent" : "Session"}${handle && t.name !== `@${handle}` ? ` · @${handle}` : t.live ? ` · ${t.live.session}` : ""}`} className="text-xs text-muted-foreground" />
               </span>
               <span className="text-xs">{state}</span>
             </button>

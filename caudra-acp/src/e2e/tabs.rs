@@ -17,19 +17,20 @@ use caudra_storage::id::SessionId;
 use caudra_storage::sessions::{
     PermissionMode, SessionDatabase, SessionLease, StoredMode, hold_lease_catalog,
 };
+use caudra_storage::spaces::GENERAL;
 use flume::{Receiver, Sender};
 use serde_json::{Value, json};
 use smol::{Timer, future};
 use tempfile::TempDir;
 use test_case::test_case;
 
-use super::native::{PROJECT, PROMPT, REPLY, queue, texts_until_reply};
+use super::native::{PROJECT, PROMPT, REPLY, in_general, queue, texts_until_reply};
 use super::{Client, Host, Reply, is_response, methods, update_kind, updates};
 use crate::activity::{ActivityChange, ActivitySink};
 use crate::claims::SESSION_CLOSED_METHOD;
 use crate::errors::{NOT_SERVED, NOT_SERVED_KIND};
 use crate::fork::NO_HANDOFF;
-use crate::lifecycle::{STOP_WITHIN, StartStep};
+use crate::lifecycle::{META_SPACE, STOP_WITHIN, StartStep};
 use crate::listing::{META_FIRST_PROMPT, UNTITLED};
 use crate::methods::{MODE_BUILD, MODE_PLAN};
 use crate::outbound::{TURN_ENDED_METHOD, TURN_STARTED_METHOD};
@@ -39,7 +40,7 @@ use crate::policy::{ConnectionPolicy, NEW_SESSIONS_OFF, OUTSIDE_ROOTS};
 use crate::prompt_queue::QUEUE_CHANGED;
 use crate::server::{ALREADY_OPEN, Open, TabParams};
 use crate::tabs::{Publication, TAB_SESSION, TabChannel, TabOpen};
-use crate::test_support::{FRAME_TIMEOUT, HeldStarts, OFFLINE_SPEC, SELECTED_SPEC};
+use crate::test_support::{FRAME_TIMEOUT, HeldStarts, OFFLINE_SPEC, SELECTED_SPEC, client_space};
 use crate::translate::META_NAMESPACE;
 use crate::turn::{DELIVERY_STEER, META_DELIVERY};
 
@@ -283,6 +284,34 @@ fn a_published_tab_session_lists_its_title_and_first_prompt(
         assert_eq!(row["title"], listed);
         assert_eq!(row["_meta"][META_NAMESPACE][META_FIRST_PROMPT], PROMPT);
         assert_eq!(row["updatedAt"].is_string(), dated);
+    });
+}
+
+/// A host serving tabs names the space a published session works in, and a list of another space
+/// leaves the session out.
+#[test]
+fn a_published_tab_session_lists_in_its_space() {
+    super::isolated(|| {
+        let host = Host::for_tabs(None, None);
+        let mut client = host.connect();
+        let (cwd, _script) = client.project(PROJECT);
+        let space = client_space(&StateDir::resolve().unwrap(), &cwd);
+        let (mut session, lease) = held(&cwd);
+        session.set_space(Some(space));
+        let attachment = attach(&host, &session, &lease, &cwd).unwrap();
+        let publication = publish(&host, session.id);
+
+        let [own, other] = [space, GENERAL].map(|asked| {
+            let asked = json!({"_meta": {META_NAMESPACE: {META_SPACE: asked}}});
+            let list = client.request(methods::SESSION_LIST, asked);
+            client.response(list)["result"]["sessions"].take()
+        });
+        drop(publication);
+        smol::block_on(attachment.session.unwrap().close());
+        host.shutdown();
+
+        assert_eq!(own[0]["_meta"][META_NAMESPACE][META_SPACE], json!(space));
+        assert_eq!(other, json!([]));
     });
 }
 
@@ -907,7 +936,7 @@ fn a_natively_opened_session_shows_its_clients_no_prompt_its_native_client_sends
         let (cwd, script) = client.project(PROJECT);
         let attachment = smol::block_on(
             host.host
-                .open_native(Open::New { cwd: cwd.clone() }, TabParams::default()),
+                .open_native(in_general(&cwd), TabParams::default()),
         )
         .unwrap();
         let sid = json!(attachment.events.snapshot.session_id.unwrap().to_string());

@@ -96,7 +96,12 @@ impl Browser {
         (!bytes.is_empty()).then_some((bytes, loaded.mime))
     }
 
+    /// `url` through the tab's network stack, where no request pauses, so the tab's policy is
+    /// asked first.
     async fn load_as_tab(&self, tab: &str, url: &str, max: usize) -> Result<Fetched, FetchError> {
+        if let Some(reason) = self.refusal(tab, url) {
+            return Err(FetchError::Failed(reason));
+        }
         let frame = self
             .target_of(tab)
             .map_err(|error| FetchError::Failed(error.to_string()))?;

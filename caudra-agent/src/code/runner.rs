@@ -15,6 +15,7 @@ use std::{
 };
 
 use async_lock::{Mutex as AsyncMutex, MutexGuardArc};
+use caudra_config::limits::Refusal;
 use caudra_storage::StateDir;
 use caudra_storage::id::SessionId;
 use serde_json::{Map, Value};
@@ -22,6 +23,7 @@ use serde_json::{Map, Value};
 use super::output::Unobserved;
 use crate::cancel::CancelToken;
 use crate::tools::ToolFailure;
+use crate::tools::registry::ToolError;
 
 const NO_RESUME: &str = "this code runner keeps no journal to resume a run from";
 const NO_REATTACH: &str = "this host cannot wait again on work an earlier attempt started";
@@ -176,6 +178,22 @@ pub struct ScriptError {
     pub code: Option<ErrorCode>,
     /// Names the snippet may have meant.
     pub suggestions: Vec<String>,
+}
+
+impl From<Refusal> for ScriptError {
+    fn from(refusal: Refusal) -> Self {
+        Self::new(ScriptErrorKind::Permission, refusal.to_string())
+    }
+}
+
+impl From<ToolError> for ScriptError {
+    fn from(error: ToolError) -> Self {
+        let kind = match error.failure {
+            ToolFailure::Denied => ScriptErrorKind::Permission,
+            _ => ScriptErrorKind::Runtime,
+        };
+        Self::new(kind, error.message).with_code(error.failure)
+    }
 }
 
 impl ScriptError {

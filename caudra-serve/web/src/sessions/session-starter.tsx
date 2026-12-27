@@ -15,16 +15,22 @@ import { HubLoginDialog } from "#web/hub-provider-accounts/login-dialog"
 import { DISCLOSURE, INCOGNITO, UNAVAILABLE, useIncognitoAvailable } from "@/incognito"
 import { MachineMark } from "#web/nodes/machine-mark"
 import { WorktreeSettings } from "#web/sessions/worktree-settings"
+import { SpaceLine } from "#web/spaces/space-line"
 import { SELF_NODE } from "@/lib/node"
 import { checkoutAt, placeLabel } from "@/projects/api"
 import { defaultPlace, type SessionPlace } from "@/sessions/place"
 import { placeRefusal, preparePlace, START_FAILED, startModels, startSession, UncertainCreation, useStartMode, type FreshWorktree } from "@/sessions/start"
+import { GENERAL } from "@/spaces/api"
+import { homeAt, openingSpace } from "@/spaces/place"
+import { askedSpace } from "@/spaces/scope"
+import { spaceBefore } from "@/spaces/text"
 import { machineLabel, projectsOf, StoreContext, useApp, type CardLaunch } from "@/store"
 
 const PlacePicker = lazy(() => import("#web/sessions/place-picker"))
 export const CHOOSE_PLACE = "Choose a place"
 export const START_INCOGNITO = "Start incognito chat"
 export const WORKTREE_NAME = "Worktree name"
+export const PROJECT_MOVED = "Worktree created, but its project is in another space now. Start again to open the chat there."
 
 export default function SessionStarter({
   place, placement = "tab", initialText = "", card, sends = true, autoFocus = false, offersIncognito = false, promptRef, complete, onBusyChange,
@@ -43,7 +49,7 @@ export default function SessionStarter({
   const store = useContext(StoreContext)!
   const coarse = useCoarsePointer()
   const [chosen, setChosen] = useState<SessionPlace | null>(null)
-  const scope = useApp(state => scopeKey(state.group))
+  const scope = useApp(state => state.space ?? scopeKey(state.group))
   const [previousScope, setPreviousScope] = useState(scope)
   const target = useApp(useShallow(state => chosen ?? defaultPlace(state, place)))
   const node = target?.node ?? place?.node ?? SELF_NODE
@@ -77,6 +83,7 @@ export default function SessionStarter({
   const busy = phase !== null
   const at = target && checkoutAt(target.cwd, projects ?? [])
   const tree = at?.worktree
+  const space = useApp(state => target && spaceBefore(state.spaces, openingSpace(state, node, target.cwd)))
   const pinned = card && projects?.find(project => project.worktrees?.some(item => item.id === card.origin.worktree.worktree))
   const wrongProject = card && (!pinned || pinned.id !== at?.project.id || node !== card.origin.worktree.node || !tree)
   const source = at && tree && !tree.folder ? { source: tree.id, project: at.project.id, expected_branch: tree.branch } : undefined
@@ -143,9 +150,10 @@ export default function SessionStarter({
   }
   async function submit() {
     if (!ready || !target || starting.current) return
+    const asked = askedSpace(store.getState(), node, target.cwd)
     if (incognito) {
       const state = store.getState()
-      const id = state.incognito.start({ node, cwd: target.cwd, model, effort: effort?.value, text, sends })
+      const id = state.incognito.start({ node, cwd: target.cwd, space: asked ?? undefined, model, effort: effort?.value, text, sends })
       const tab: CenterTab = { kind: "incognito", id }
       setText("")
       setIncognito(false)
@@ -176,11 +184,14 @@ export default function SessionStarter({
     try {
       let destination = target
       if (fresh) {
+        const home = () => homeAt(store.getState(), node, target.cwd) ?? GENERAL
+        const before = home()
         setPhase("Creating worktree…")
         destination = await preparePlace(store, target, fresh)
         setChosen(destination)
         setFresh(null)
         if (!proceed()) throw new Error("Worktree created. Start again to open the chat here.")
+        if (asked === null && home() !== before) throw new Error(PROJECT_MOVED)
         if (node === SELF_NODE && store.getState().modelSetup?.ready === false) return
         const latest = startModels(store.getState(), node)
         const current = latest?.models.find(item => item.id === (model ?? latest.defaultModel))
@@ -188,7 +199,8 @@ export default function SessionStarter({
         if (effort && (effort.model !== current?.id || !current.efforts.includes(effort.value))) throw new Error("The model changed. Check the effort before starting.")
       }
       setPhase("Starting…")
-      const session = await startSession(store, destination, { placement, model, mode, effort: effort?.value, text, sends, proceed })
+      const session = await startSession(store, destination, { placement, model, mode, space: asked, effort: effort?.value, text, sends, proceed })
+      if (session === null) return
       setText("")
       setEffort(undefined)
       complete?.(session)
@@ -235,7 +247,7 @@ export default function SessionStarter({
         <Button type="button" variant="ghost" size="sm" className="min-w-0 max-w-full gap-1.5 text-muted-foreground pointer-coarse:min-h-11"
           aria-expanded={picking} aria-busy={target === null && !listed} data-testid="place-chip" ref={placeChip}
           title={target?.cwd} disabled={busy || (!!card && !pinned)} onClick={() => setChoosing(picking ? "closed" : "explicit")}>
-          <FolderIcon aria-hidden /><span className="truncate">{target ? placeLabel(target.cwd, projects ?? []) : CHOOSE_PLACE}</span>
+          <FolderIcon aria-hidden /><SpaceLine space={space} rest={target ? placeLabel(target.cwd, projects ?? []) : CHOOSE_PLACE} />
           {target && machine && <><MachineMark node={node} /><span className="truncate">{machine}</span></>}
           <ChevronDownIcon aria-hidden />
         </Button>

@@ -332,6 +332,7 @@ Tasks wait for a final result by default.
 | `profile` | string | no | System prompt profile. Defaults to the parent profile for a new task; use "builtin" explicitly for Caudra's built-in prompt. Omitted continuations retain their stored profile. |
 | `model` | string | no | Model for a new task: `provider/model`, or a short name such as `opus`, `sonnet 5.5`, or `gpt-6.1-sol`, resolved to the user's favorite model that matches it, else the newest matching model this session can use. Omit it to use the session's subagent model. Omitted continuations keep the stored model. |
 | `thinking` | string | no | Reasoning level for a new task, snapped to the nearest level its model supports. Omit it to inherit. Omitted continuations keep the stored level. |
+| `limits` | any (JSON) | no | Limits for a new task and its subagents, added to the ones you work under, such as `{"tools":{"except":["shell"]},"websites":{"only":["docs.rs"]},"budget":{"usd":2,"per":"day"}}`. Omitted continuations keep the stored limits. |
 | `output_schema` | any (JSON) | no | JSON Schema (object) for the successful final payload. The successful result is returned as validated JSON. |
 | `background` | boolean | no | Return after admission instead of waiting for completion. Requires session background capability. Reports and final outcomes automatically resume this chat, even after your turn ends. Default false. |
 

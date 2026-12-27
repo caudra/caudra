@@ -9,7 +9,7 @@ export const SEND_TARGETS_KEY = "caudra-send-targets"
 export const MAX_SEND_TARGETS = 200
 
 const projectChoiceSchema = z.object({ node: nodeIdSchema, root: z.string() })
-const targetRefSchema = z.object({ id: z.string(), title: z.string(), node: nodeIdSchema, cwd: z.string() })
+const targetRefSchema = z.object({ id: z.string(), title: z.string(), node: nodeIdSchema, cwd: z.string(), space: z.string().nullish() })
 const storedSchema = z.object({
   targets: z.record(z.string(), z.string()),
   sessions: z.record(z.string(), targetRefSchema).default({}),
@@ -40,8 +40,8 @@ export function parseSendTargets(stored: string | null): Stored {
   }
 }
 
-function refOf({ id, title, node, cwd }: TargetRef): TargetRef {
-  return { id, title, node, cwd }
+function refOf({ id, title, node, cwd, space }: TargetRef): TargetRef {
+  return { id, title, node, cwd, space }
 }
 
 export interface SendTargetsState {

@@ -3,7 +3,8 @@ import type { StoreApi } from "zustand/vanilla"
 
 import { connectAcp, type AcpChannel, type AcpEvents, type AskAnswer } from "@/acp/connection"
 import { OPTION_UNAVAILABLE, STALE_GOAL_REVISION, type OptionOutcome } from "@/acp/controls"
-import { peerCommission, signInRefusal } from "@/acp/meta"
+import { limitRefusal, peerCommission, signInRefusal } from "@/acp/meta"
+import { projectQuestion } from "@/acp/project-question"
 import type { OpenSocket } from "@/acp/socket"
 import { TICKET_PATH } from "@/acp/wire"
 import { chatTab, shownSessions } from "@/center/model"
@@ -108,7 +109,9 @@ export function failure(error: unknown): Failure {
   const kind = kindOf(error.data)
   const details = reason(error.data)
   const signInRefused = signInRefusal(error)
-  return { message: message(error), code: error.code, ...(signInRefused && { signInRefused }), ...(kind === null ? {} : { kind }), ...(details === null ? {} : { details }) }
+  const limitRefused = limitRefusal(error)
+  const confirmProject = projectQuestion(error.data)
+  return { message: message(error), code: error.code, ...(signInRefused && { signInRefused }), ...(limitRefused && { limitRefused }), ...(confirmProject && { confirmProject }), ...(kind === null ? {} : { kind }), ...(details === null ? {} : { details }) }
 }
 
 /** A one-time ticket that opens one ACP socket. */
@@ -132,8 +135,9 @@ export interface ChatRuntime {
   request: (build: (request: string) => Msg) => Promise<void>
   /** Like `request`, for a `ChangedOption`: what the session answered. */
   changeOption: (build: (request: string) => Msg) => Promise<OptionOutcome>
-  /** Like `request`, for a `StartedNewSession`: the session it started, or null when it started none. */
-  startSession: (build: (request: string) => Msg) => Promise<string | null>
+  /** Like `request`, for a `StartedNewSession`: the session it started, null when it started none, or undefined when
+   * the person gave it up. */
+  startSession: (build: (request: string) => Msg) => Promise<string | null | undefined>
   /** The open channel to `key`, or null while there is none. */
   channel: (key: string) => AcpChannel | null
   /** The open channel `sessionId` goes over. */
@@ -577,7 +581,7 @@ export function createChatRuntime(
       case "NewSession":
         over(
           effect.channel,
-          (through) => through.newSession(effect.cwd, effect.model, effect.mode),
+          (through) => through.newSession(effect.cwd, effect.model, effect.mode, effect.space),
           (opened) => ({ type: "NewSessionAnswered", request: effect.request, sessionId: opened.sessionId, configOptions: opened.configOptions ?? [], meta: opened._meta }),
           (error) => ({ type: "NewSessionFailed", request: effect.request, channel: effect.channel, error })
         )
@@ -720,7 +724,7 @@ export function createChatRuntime(
     dispatch,
     request: (build) => awaited(build, () => undefined),
     changeOption: (build) => awaited(build, ({ option }) => option ?? OPTION_UNAVAILABLE),
-    startSession: (build) => awaited(build, ({ session }) => session ?? null),
+    startSession: (build) => awaited(build, ({ session, cancelled }) => (cancelled ? undefined : (session ?? null))),
     channel,
     channelFor: (sessionId) => channel(sessionKey(get(), sessionId)),
     live,

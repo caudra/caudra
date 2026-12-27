@@ -12,6 +12,7 @@ import type { ChatEvent, ChatSession } from "@/chat/types"
 import { signedIn } from "@/lib/api"
 import { nodePrefix, type NodeId } from "@/lib/node"
 import { randomId } from "@/lib/random-id"
+import type { SpaceId } from "@/spaces/api"
 import { SignedOut, type Fetch, type TokenStorage } from "@/store/shell"
 import { openSocket, type Socket } from "@/transport/socket"
 
@@ -67,6 +68,8 @@ interface Target {
   model?: string
   /** The effort to answer at, as the model's effort option names it, else the one a new session opens on. */
   effort?: string
+  /** The space to work in, which the folder decides where this is left out. */
+  space?: SpaceId
 }
 
 interface Exchange {
@@ -253,7 +256,7 @@ export function createIncognito(deps: Dependencies) {
     const earlier = memory.version === STEPS
       ? { items: memory.items, chat: memory.chat, effort: chat.effort, ...(yolo ? { yolo } : {}) }
       : { history: memory.exchanges }
-    const body = JSON.stringify({ version: memory.version, cwd: chat.cwd, model: chat.model, question, ...earlier })
+    const body = JSON.stringify({ version: memory.version, cwd: chat.cwd, space: chat.space, model: chat.model, question, ...earlier })
     if ((memory.version === TEXT_ONLY && memory.exchanges.length > MAX_EXCHANGES) || encoder.encode(question).length > MAX_QUESTION_BYTES || encoder.encode(body).length > MAX_BYTES) {
       patch(id, { error: TOO_LARGE })
       return

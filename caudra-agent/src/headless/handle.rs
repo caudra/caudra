@@ -11,12 +11,13 @@ use std::sync::{Arc, Weak};
 use arc_swap::ArcSwap;
 use arc_swap::ArcSwapOption;
 use async_lock::Mutex;
+use caudra_config::limits::LimitPart;
 use caudra_hooks::request::{HookError, HookRequest, SessionSignal};
 use caudra_hooks::snapshot::PauseSource;
+use caudra_providers::ModelPurpose;
 #[cfg(debug_assertions)]
 use caudra_providers::RequestOptions;
 use caudra_providers::model::Model;
-use caudra_providers::{ModelPurpose, model_registry};
 use caudra_storage::StateDir;
 use caudra_storage::autopilot::{AutopilotEnd, AutopilotStopper};
 use caudra_storage::id::{ControllerId, MessageId, SessionRef};
@@ -38,9 +39,9 @@ use super::{
     PERSIST_UNAVAILABLE, RevertAction, RewindError, RunStarts, SavedRun, Selected, SelectionNews,
     SessionChoices, SessionRun, SessionShares, SessionStore, SharedSession, SubmissionRefusal,
     Submitting, TASK_NOT_RUNNING, TaskConversations, TaskSwitch, TitleError, TransitionRequest,
-    WorkStop, WorkTest, announce_goal, announce_host, cancel_session_run, fork_session,
-    goal_kickoff_input, hold_siblings, kept, lock_selected, picking_mode, read_in_everything,
-    restored, running_prompt, stored_plan, user_title,
+    WorkStop, WorkTest, announce_goal, announce_host, cancel_session_run, drop_held_turn,
+    fork_session, goal_kickoff_input, hold_siblings, kept, lock_selected, picking_mode,
+    read_in_everything, restored, running_prompt, stored_plan, user_title,
 };
 #[cfg(debug_assertions)]
 use super::{Broadcast, HeldRewinds, SessionSwaps, TEST_SUPPORT_MODEL, Unbound, detached_queue};
@@ -286,6 +287,9 @@ impl InteractiveHandle {
         name: String,
         profile: Option<Arc<SystemPromptProfile>>,
     ) -> Result<TransitionReceipt, ControlError> {
+        self.permissions
+            .check_space(LimitPart::Profile, &name)
+            .map_err(|refusal| ControlError::Failed(refusal.to_string()))?;
         self.queue.move_past_running();
         let boundary = self.cancels.open_boundary();
         self.transition_tx
@@ -1516,7 +1520,7 @@ impl InteractiveHandle {
     /// Plan job binding decides what a plan run uses, nor one the session is on already or
     /// its policy refuses.
     fn remembered_model(&self, mode: StoredMode) -> Option<Model> {
-        if model_registry::binding(ModelPurpose::Plan).is_some() {
+        if self.choices.models.binds(ModelPurpose::Plan) {
             return None;
         }
         let current = self.choices.selected().model.spec();
@@ -1655,6 +1659,9 @@ impl InteractiveHandle {
         }
         self.cancels.cancel_running();
         let _turn = self.mode_route.turn.lock().await;
+        if let Some(store) = self.store.upgrade() {
+            drop_held_turn(&self.restored, &store).await;
+        }
         let background = self.live_background();
         let stopped = self.work_stop.stop_live(background.as_ref()).await;
         self.mode_route.changed.notify(usize::MAX);
@@ -2455,6 +2462,7 @@ mod tests {
 
     #[cfg(unix)]
     use caudra_config::MessagingConfig;
+    use caudra_config::spaces::SpaceContext;
     use caudra_config::{
         CODE_TOOL_NAME, CacheWarmingMode, Effect, HooksConfig, PermissionRule, ToolKey,
     };
@@ -3587,7 +3595,9 @@ mod tests {
         smol::block_on(async {
             let session = TestSession {
                 mcp_start: Some(Arc::new(|cwd: PathBuf| {
-                    Box::pin(async move { start_with_config(server_config(&cwd)) })
+                    Box::pin(async move {
+                        start_with_config(server_config(&cwd), &SpaceContext::detached())
+                    })
                 })),
                 ..TestSession::new(false)
             };

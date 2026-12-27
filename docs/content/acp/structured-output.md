@@ -78,11 +78,25 @@ Hide controls absent from the feature list for the current session.
 | `session/compact` | `/compact` in this session |
 | `session/cancel` | Cancel by run ID with `_caudra/session/cancel` |
 
+## Refused calls
+
+A call that the [limits of a space](/docs/spaces/limits/) refuse carries a `refusal`, which says what was refused and by whom. Read it instead of the error text, for example to offer a button that allows the tool. [Errors](/docs/acp/#errors) describes its fields.
+
+| Refused call | Where its `refusal` is |
+| --- | --- |
+| Tool call, or an entry of a `batch` | `output.Plain.state.refusal`. Ignore it when `output.Plain` has a `lua_provenance`, because a plugin wrote that `state`. |
+| Call inside `code` | `refusal` of the call in `output.Code.calls` |
+| Call in a [deferred output](#bounded-output-pages) | `refusals` beside its `handle` |
+
 ## Bounded output pages
 
 Structured clients use `_caudra/tool/output` to reconstruct a deferred JSON value one page at a time.
 
-Above 256 KiB, an output or preview becomes `{"deferred":true,"bytes":524288,"handle":"opaque-snapshot-id"}`. `bytes` measures UTF-8 JSON before framing. Request one snapshot by handle:
+Above 256 KiB, an output or preview becomes `{"deferred":true,"bytes":524288,"handle":"opaque-snapshot-id"}`. `bytes` measures UTF-8 JSON before framing.
+
+A deferred output of `batch` or `code` can also carry the lists `renders` and `refusals`, so that a client can show both without reading the pages. An entry of `renders` is `{path, output}`, where `output` is a page or a picture from the [render module](/docs/serve/previews/#the-render-module). An entry of `refusals` is `{path, refusal}`. `path` lists the positions that lead to the call, counted from 0 and outermost first, such as `[2, 0]` for the first call of the `code` run that is the third entry of a `batch`.
+
+Request one snapshot by handle:
 
 ```json
 {

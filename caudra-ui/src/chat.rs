@@ -1777,9 +1777,7 @@ pub(crate) fn interleave(
                     .map(|output| output.as_text())
                     .or_else(|| result_text.map(str::to_owned))
                     .unwrap_or_default();
-                let state = reconstructed
-                    .as_ref()
-                    .and_then(|output| output.state().cloned());
+                let state = reconstructed.as_deref().and_then(plugin_state);
                 let rust_rendered = reconstructed.as_ref().is_some_and(|output| {
                     output.structured_display_text(None).is_some()
                         || (static_name == BATCH_TOOL_NAME
@@ -2023,6 +2021,15 @@ fn build_user_text_map(items: &[HistoryItem]) -> HashMap<MessageId, UserGroupTex
     groups
 }
 
+/// The state a plugin's tool stored with its result. A call refused before it ran holds the
+/// refusal there instead, which the plugin never wrote.
+fn plugin_state(output: &ToolOutput) -> Option<serde_json::Value> {
+    if output.refusal().is_some() {
+        return None;
+    }
+    output.state().cloned()
+}
+
 /// Rebuilds a Lua restore request from the data retained by a tool row.
 pub(crate) fn restore_item_for(
     msg: &DisplayMessage,
@@ -2038,7 +2045,7 @@ pub(crate) fn restore_item_for(
         return None;
     }
     let output = stored.as_text();
-    let state = stored.state().cloned();
+    let state = plugin_state(stored);
     Some(caudra_lua::RestoreItem {
         tool: role.name.clone(),
         tool_use_id: role.id.clone(),
@@ -2217,6 +2224,7 @@ pub(crate) mod tests {
         TextOutput, ToolDoneEvent, ToolOutput, ToolStartEvent, TurnCompleteEvent,
     };
     use caudra_config::decisions::FeatureMode;
+    use caudra_config::limits::Refusal;
     use caudra_config::{InboundPolicy, UiConfig};
     use caudra_providers::transcript_pages::TRANSCRIPT_PAGE_MESSAGES;
     use caudra_providers::{
@@ -4415,6 +4423,8 @@ pub(crate) mod tests {
     }
 
     const RESTORE_OUTPUT: &str = "rendered output";
+    const PLUGIN_TOOL: &str = "plugin_tool";
+    const PLUGIN_STATE: &str = "expanded";
 
     fn tool_msg_with_input(tool: &str) -> DisplayMessage {
         let mut msg = DisplayMessage::new(DisplayRole::User, String::new());
@@ -4442,6 +4452,27 @@ pub(crate) mod tests {
         assert_eq!(item.output, RESTORE_OUTPUT);
         assert_eq!(item.theme_gen, Some(RESTORE_THEME_GEN));
         assert_eq!(item.input, serde_json::json!({ "q": "shell" }));
+    }
+
+    #[test_case(
+        TextOutput { state: Some(PLUGIN_STATE.into()), ..RESTORE_OUTPUT.into() },
+        Some(PLUGIN_STATE.into());
+        "what_it_stored"
+    )]
+    #[test_case(TextOutput::refused(RESTORE_OUTPUT, &Refusal::Gone), None ; "not_what_refused_its_call")]
+    fn a_plugin_restores_its_own_state(output: TextOutput, state: Option<serde_json::Value>) {
+        let output = Arc::new(ToolOutput::Plain(output));
+        let mut msg = tool_msg_with_input(PLUGIN_TOOL);
+        msg.tool_output = Some(Arc::clone(&output));
+        let redrawn = restore_item_for(&msg, ToolOutputLines::default(), RESTORE_THEME_GEN);
+
+        let messages = tool_use_pair(PLUGIN_TOOL, serde_json::json!({}), RESTORE_OUTPUT, true);
+        let outputs = HashMap::from([("t1".into(), output)]);
+        let reopened = display_messages(&messages, &outputs).1.pop();
+
+        for item in [redrawn, reopened] {
+            assert_eq!(item.unwrap().state, state);
+        }
     }
 
     #[test]

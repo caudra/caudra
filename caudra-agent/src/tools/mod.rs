@@ -39,6 +39,7 @@ use crate::AnswerBroker;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::slice;
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -55,14 +56,21 @@ use crate::code::hosted::HostedCall;
 use crate::context::ContextPublisher;
 use crate::decisions::{DecisionFeature, Decisions, NoteAnchor, NoteDraft, NoteSink, PendingNote};
 use crate::mcp::{McpSession, SEPARATOR as MCP_SEPARATOR};
-use crate::permissions::{PermissionManager, PermissionResourceKind};
+use crate::permissions::{
+    PermissionManager, PermissionPolicyError, PermissionResource, PermissionResourceAccess,
+    PermissionResourceKind, SpaceBlock, filesystem_permission_resource,
+};
 use crate::secrets::SessionSecrets;
+use crate::secrets::scope::SpaceShellEnv;
+use crate::spaces::space_block;
 use crate::template::Vars;
 use crate::tools::native::plan::PlanTarget;
 use crate::{
     AgentConfig, AgentMode, EventSender, SharedBuf, SubagentHistoryStore, SubagentProgress,
 };
+use caudra_config::limits::Refusal;
 use caudra_config::providers::ProvidersConfig;
+use caudra_config::spaces::{SpaceContext, SpaceView};
 use caudra_config::{CODE_INTEL_TOOL_NAME, ModelPolicy, ProfileToolPolicy, ToolOutputLines};
 use caudra_providers::RequestOptions;
 use caudra_providers::calibration;
@@ -72,6 +80,7 @@ use caudra_providers::{Model, TokenScale};
 use caudra_storage::StateDir;
 use caudra_storage::history_search::{HistoryRef, HistoryStream};
 use caudra_storage::id::SessionRef;
+use caudra_storage::spaces::limits::Limits;
 use caudra_storage::tool_outputs::ToolOutputStore;
 use caudra_storage::usage_ledger::LedgerPurpose;
 
@@ -79,8 +88,12 @@ pub struct DescriptionContext<'a> {
     pub filter: &'a ToolFilter,
     pub audience: ToolAudience,
     /// Whose approved `read_only` vouches admit a plugin tool to a read-only
-    /// agent, or `None` to admit none.
+    /// agent and whose space leaves out the skills of closed folders, or `None`
+    /// to admit no such tool and leave out no skill.
     pub permissions: Option<&'a PermissionManager>,
+    /// What the agent's space allows, or `None` when the tools are described
+    /// to no agent in particular.
+    pub space: Option<&'a SpaceView>,
 }
 
 impl DescriptionContext<'_> {
@@ -575,6 +588,9 @@ pub struct ToolContext {
     /// so a tool can always tell which conversation it is serving. `None`
     /// when there is no session at all, like the `caudra index` one-shot.
     pub session_id: Option<SessionRef>,
+    /// The space this run works in. A subagent inherits its parent's, with
+    /// the limits given to it alone added.
+    pub space: SpaceContext,
     /// The session tree's secrets, which its local shell commands receive. Shared with
     /// subagents. `None` without a session.
     pub secrets: Option<SessionSecrets>,
@@ -687,6 +703,88 @@ impl ToolContext {
                 ) && !roots.admits(Path::new(&resource.value))
             })
             .then_some(refusal)
+    }
+
+    /// `intent` as the prompt of a `tool` call shows it, a module call the way its snippet wrote
+    /// it.
+    pub(crate) fn in_prompt(&self, tool: &str, mut intent: PermissionIntent) -> PermissionIntent {
+        if let Some(hosted) = &self.hosted {
+            intent.action = Some(hosted.called_as.clone());
+        }
+        intent.space_block = self.space_block(tool);
+        intent
+    }
+
+    /// The name limits know a `tool` call by, a module call by its module's.
+    pub(crate) fn limited_as<'a>(&'a self, tool: &'a str) -> &'a str {
+        let hosted = self.hosted.as_ref().filter(|hosted| hosted.is_for(tool));
+        hosted.map_or(tool, HostedCall::guarded)
+    }
+
+    /// What the prompt of a `tool` call offers to block in the space.
+    pub(crate) fn space_block(&self, tool: &str) -> Option<SpaceBlock> {
+        space_block(&self.space, self.limited_as(tool))
+    }
+
+    /// The `[agent.shell_env]` this agent's local shell commands receive.
+    pub fn shell_env(&self) -> SpaceShellEnv {
+        SpaceShellEnv::of(&self.config.shell_env, &self.space)
+    }
+
+    /// This context for a subagent called `name` that is also held to
+    /// `limits`.
+    pub(crate) fn held_to(&self, name: &str, limits: Limits) -> Result<Self, Refusal> {
+        let space = self.space.with_limits(name, limits)?;
+        Ok(Self {
+            model_policy: Arc::new(self.model_policy.within(&space)),
+            permissions: Arc::new(self.permissions.held_to(&space)),
+            mcp: self.mcp.clone().map(|mcp| mcp.within(&space)),
+            space,
+            ..self.clone()
+        })
+    }
+
+    /// Refuses the file a call names as `named` when the agent's space does
+    /// not open it, for calls that look at a file before they ask for it.
+    pub async fn check_open(&self, named: &str) -> Result<(), ToolError> {
+        self.check_file(
+            named,
+            PermissionResourceKind::File,
+            PermissionResourceAccess::Read,
+            |permissions, file| permissions.check_walls(slice::from_ref(&file)),
+        )
+        .await
+    }
+
+    /// Refuses `access` to the file, or to the directory with all that is in
+    /// it, that a call names as `named` where the file tools would be refused
+    /// it, for calls that never ask for it.
+    pub(crate) async fn check_unasked(
+        &self,
+        named: &str,
+        kind: PermissionResourceKind,
+        access: PermissionResourceAccess,
+    ) -> Result<(), ToolError> {
+        self.check_file(named, kind, access, PermissionManager::check_file)
+            .await
+    }
+
+    async fn check_file(
+        &self,
+        named: &str,
+        kind: PermissionResourceKind,
+        access: PermissionResourceAccess,
+        check: fn(&PermissionManager, PermissionResource) -> Result<(), PermissionPolicyError>,
+    ) -> Result<(), ToolError> {
+        let cwd = self.permissions.project_cwd();
+        let Ok(path) = resolve_path(named, &cwd) else {
+            return Ok(());
+        };
+        let file = filesystem_permission_resource(kind, Path::new(&path), access, &cwd);
+        let permissions = Arc::clone(&self.permissions);
+        smol::unblock(move || check(&permissions, file))
+            .await
+            .map_err(|error| ToolError::new(ToolFailure::Denied, error.to_string()))
     }
 
     pub fn job_scope(&self) -> Option<JobScope> {
@@ -947,6 +1045,7 @@ pub fn standalone_tool_ctx(
         mode: mode.clone(),
         plan: None,
         session_id: None,
+        space: SpaceContext::detached(),
         secrets: None,
         task_environment: crate::template::env_vars(),
         context_publisher: None,

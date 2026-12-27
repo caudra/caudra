@@ -1,17 +1,26 @@
 //! The hub's budgets: what an agent may spend a day, what one chain of
 //! agent turns may cost, what the chains an ingress token starts may spend,
-//! and how often an agent wakes. [`Budgets`] is the [`WakeAdmission`] a
-//! hub installs, asked before a send, a wake, and a drain to a live holder.
+//! and how often an agent wakes. Mail also waits while the space an agent
+//! belongs to is held. [`Budgets`] is the [`WakeAdmission`] a hub installs,
+//! asked before a send, a wake, and a drain to a live holder.
 
+#[cfg(test)]
+use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use caudra_storage::agents::{AgentBudget, WakeLimits};
+use caudra_config::limits::Refusal;
+use caudra_config::spaces::{SpaceContext, SpaceView};
+use caudra_providers::Model;
+use caudra_providers::spending::refusal;
+use caudra_storage::StateDir;
+use caudra_storage::agents::{AgentBudget, AgentDefinition, WakeLimits};
 use caudra_storage::chains::{
     Chain, MICROS_PER_USD, Spend, SpendReport, TURN_KEY_NODE_SEPARATOR, day_of,
 };
 use caudra_storage::id::AgentId;
+use caudra_storage::spaces::ItemKind;
 
 use super::wake::{AdmissionRefusal, AdmissionRequest, Stage, WakeAdmission};
 use super::{CHAIN_STOPPED, MailStore, RouterState, SPENT_ELSEWHERE, lock};
@@ -26,15 +35,24 @@ pub const WAKES_PER_HOUR: &str = "The agent woke as often this hour as its wake 
 pub const WAKES_CONCURRENT: &str = "The agent runs as many wakes at once as its wake limit allows";
 const HOUR: Duration = Duration::from_secs(60 * 60);
 
+#[cfg(test)]
+thread_local! {
+    /// How many models this thread looked up for a budget.
+    pub(super) static MODELS_LOOKED_UP: Cell<usize> = const { Cell::new(0) };
+}
+
 /// A store failure, which the node answers by reporting the spend again.
 fn unrecorded(error: String) -> String {
     tracing::warn!(%error, "the hub could not record a spend report");
     CHARGE_UNRECORDED.into()
 }
 
-/// Agent wake limits and spend budgets, read from the hub's store.
-#[derive(Default)]
+/// Agent wake limits and spend budgets, read from the hub's store, and the
+/// spaces the agents belong to.
+#[cfg_attr(test, derive(Default))]
 pub struct Budgets {
+    /// Where the spaces are stored, `None` for agents that belong to none.
+    spaces: Option<StateDir>,
     wakes: Mutex<HashMap<AgentId, WakeLog>>,
 }
 
@@ -64,24 +82,56 @@ impl WakeAdmission for Budgets {
         let Some(recipient) = request.recipient else {
             return Ok(());
         };
-        let Some((budget, wake)) = limits(store, recipient)? else {
+        let Some(definition) = definition(store, recipient)? else {
             return Ok(());
         };
-        if let Some(budget) = budget {
-            check_chain(&budget, chain.as_ref())?;
+        if let Some(budget) = &definition.budget {
+            check_chain(budget, chain.as_ref())?;
             if request.stage != Stage::Send {
-                check_daily(store, recipient, &budget, day)?;
+                check_daily(store, recipient, budget, day)?;
             }
         }
         if request.stage == Stage::Wake {
-            self.start_wake(recipient, wake, request.now_ms)?;
+            self.start_wake(recipient, definition.wake, request.now_ms)?;
         }
         Ok(())
     }
 
-    fn finished(&self, agent: &AgentId) {
+    /// Refuses while the space of `agent` is paused or has spent the budget
+    /// that pays for its model, or while that cannot be read.
+    fn check_home(
+        &self,
+        store: &mut dyn MailStore,
+        agent: &AgentId,
+    ) -> Result<(), AdmissionRefusal> {
+        let Some(state) = &self.spaces else {
+            return Ok(());
+        };
+        let Some(definition) = definition(store, agent)? else {
+            return Ok(());
+        };
+        let home = SpaceContext::enter_home(state, ItemKind::Agent, &agent.to_string())
+            .map_err(|error| AdmissionRefusal::Store(error.to_string()))?;
+        let view = home.held();
+        let refused = view.check_running().err().or_else(|| {
+            let model = budgeted_model(&view, definition.model.as_deref())?;
+            refusal(&home, &model)
+        });
+        match refused {
+            Some(unread @ Refusal::Unreadable { .. }) => {
+                Err(AdmissionRefusal::Store(unread.to_string()))
+            }
+            Some(held) if held.is_temporary() => Err(AdmissionRefusal::Limit(held.to_string())),
+            _ => Ok(()),
+        }
+    }
+
+    fn finished(&self, agent: &AgentId, put_off: bool) {
         if let Some(log) = lock(&self.wakes).get_mut(agent) {
             log.running = log.running.saturating_sub(1);
+            if put_off {
+                log.started_ms.pop_back();
+            }
         }
     }
 }
@@ -126,6 +176,16 @@ impl<S: MailStore> RouterState<S> {
 }
 
 impl Budgets {
+    /// The budgets of a hub whose agents belong to the spaces in `state`.
+    /// The hub keeps a [`SpaceContext`] of them, so that no check has to open
+    /// them again.
+    pub fn new(state: StateDir) -> Self {
+        Self {
+            spaces: Some(state),
+            wakes: Mutex::default(),
+        }
+    }
+
     /// Counts a wake of `agent` unless its limits are reached.
     fn start_wake(
         &self,
@@ -158,11 +218,20 @@ impl Budgets {
     }
 }
 
-/// A persistent agent's budget and wake limits; `None` for any other recipient.
-fn limits(
+/// The `model` of an agent of `home` when a budget there may have to pay for
+/// it. Most spaces have none, and looking up a model reads the config.
+fn budgeted_model(home: &SpaceView, model: Option<&str>) -> Option<Model> {
+    home.limits().budgets().next()?;
+    #[cfg(test)]
+    MODELS_LOOKED_UP.set(MODELS_LOOKED_UP.get() + 1);
+    Model::from_spec(model?).ok()
+}
+
+/// A persistent agent's definition; `None` for any other recipient.
+fn definition(
     store: &mut dyn MailStore,
     agent: &AgentId,
-) -> Result<Option<(Option<AgentBudget>, WakeLimits)>, AdmissionRefusal> {
+) -> Result<Option<AgentDefinition>, AdmissionRefusal> {
     if !store
         .agent(agent)
         .map_err(AdmissionRefusal::Store)?
@@ -173,7 +242,7 @@ fn limits(
     Ok(store
         .revision(agent)
         .map_err(AdmissionRefusal::Store)?
-        .map(|revision| (revision.definition.budget, revision.definition.wake)))
+        .map(|revision| revision.definition))
 }
 
 fn check_chain_token(

@@ -98,6 +98,7 @@ const SELECT_SESSION_CARDS: &str = concat!(
     " FROM board_card_sessions AS link JOIN board_cards AS card ON card.id = link.card_id \
      WHERE link.session_id = ?1 AND card.repository = ?2 ORDER BY link.linked_at, card.id"
 );
+const HAS_CARDS: &str = "SELECT EXISTS (SELECT 1 FROM board_cards WHERE repository = ?1)";
 const HAS_CARD: &str =
     "SELECT EXISTS (SELECT 1 FROM board_cards WHERE repository = ?1 AND id = ?2)";
 const INSERT_CARD: &str = "INSERT INTO board_cards (id, repository, lane_id, position, title, \
@@ -448,6 +449,14 @@ impl SessionDatabase {
                 clock: clock(connection, &repository)?,
             })
         })
+    }
+
+    /// Whether the repository's board holds a card.
+    pub fn has_cards(&self, repository: &Path) -> Result<bool, SessionError> {
+        let repository = repository.to_string_lossy();
+        Ok(self
+            .connection()
+            .query_row(HAS_CARDS, [repository], |row| row.get(0))?)
     }
 
     /// How many writes the repository's board has seen; 0 for none.

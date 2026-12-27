@@ -1054,7 +1054,7 @@ async fn parse_sse(
     })
 }
 
-fn parse_usage(u: &Value) -> TokenUsage {
+pub(crate) fn parse_usage(u: &Value) -> TokenUsage {
     let input_tokens = u["input_tokens"].as_u64().unwrap_or(0);
     let output_tokens = u["output_tokens"].as_u64().unwrap_or(0);
 

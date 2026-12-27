@@ -16,11 +16,13 @@ use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehav
 use serde::{Deserialize, Serialize};
 
 use crate::StateDir;
-use crate::agents::{ConversationBinding, conversation_row};
+use crate::agents::{ConversationBinding, conversation_row, revisions};
 use crate::chains::REPORT_RETENTION_MS;
 use crate::columns::{UnknownVariant, text_enum};
-use crate::id::{AgentId, IdParseError, SessionId};
+use crate::id::{AgentId, IdParseError, SessionId, SpaceId};
 use crate::sessions::{SessionDatabase, SessionError, from_i64, to_i64};
+use crate::spaces::limits::Limits;
+use crate::spaces::{HUB_ACTOR, limit_agent};
 
 /// Schema 58.
 pub(crate) const TABLE: &str = r#"
@@ -125,6 +127,17 @@ pub struct OwedSettlement {
     pub nonce: String,
     /// The answer, opaque here.
     pub outcome: String,
+}
+
+/// A persistent agent as its hub wakes it.
+#[derive(Debug)]
+pub struct WokenAgent<'a> {
+    pub id: &'a AgentId,
+    pub generation: u64,
+    /// What a refusal calls the agent.
+    pub name: &'a str,
+    pub space: SpaceId,
+    pub limits: &'a Limits,
 }
 
 /// A turn's spend the hub has not answered, kept so a restarted node reports
@@ -505,19 +518,21 @@ impl MailJournal {
         rows.map(|row| row?).collect()
     }
 
-    /// Binds `agent` to `session` under `generation` on this node, unless a
-    /// newer generation, or another session under the same one, holds it.
-    /// Binding the same session under the same generation again changes
+    /// Binds `agent` to `session` under its generation on this node, unless a
+    /// newer generation, or another session under the same one, holds it, and
+    /// holds that conversation to its limits from now on. If this node has the
+    /// agent's definition, those are the limits it sets now, as the wake can be
+    /// older. Binding the same session under the same generation again changes
     /// nothing, so a retried open answers as the first did.
     pub fn bind_session(
         &mut self,
-        agent: &AgentId,
+        agent: &WokenAgent<'_>,
         session: &SessionId,
-        generation: u64,
         now_ms: u64,
     ) -> Result<SessionBind, SessionError> {
+        let generation = agent.generation;
         let transaction = self.immediate()?;
-        match agent_session_on(&transaction, agent)? {
+        match agent_session_on(&transaction, agent.id)? {
             Some(current) if current.generation == generation && current.session == *session => {
                 return Ok(SessionBind::Bound(current));
             }
@@ -527,20 +542,27 @@ impl MailJournal {
             _ => {}
         }
         transaction.execute(
-            "INSERT INTO agent_sessions (agent_id, session_id, generation, bound_ms)
-             VALUES (?1, ?2, ?3, ?4)
+            "INSERT INTO agent_sessions (agent_id, session_id, generation, bound_ms, name)
+             VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT (agent_id) DO UPDATE SET session_id = excluded.session_id,
-                 generation = excluded.generation, bound_ms = excluded.bound_ms",
+                 generation = excluded.generation, bound_ms = excluded.bound_ms,
+                 name = excluded.name",
             params![
-                agent.to_string(),
+                agent.id.to_string(),
                 session.to_string(),
                 to_i64(generation, GENERATION_FIELD)?,
                 to_i64(now_ms, TIME_FIELD)?,
+                agent.name,
             ],
         )?;
+        let newest = revisions(&transaction, agent.id, 1)?.pop();
+        let limits = newest
+            .as_ref()
+            .map_or(agent.limits, |newest| &newest.definition.limits);
+        limit_agent(&transaction, agent.id, limits, agent.space, HUB_ACTOR)?;
         transaction.commit()?;
         Ok(SessionBind::Bound(ConversationBinding {
-            agent: *agent,
+            agent: *agent.id,
             session: *session,
             generation,
             bound_ms: now_ms,
@@ -585,11 +607,13 @@ mod tests {
     use super::{
         DIGEST_BYTES, HeldEnvelope, JOURNAL_RETENTION_MS, JournalEntry, JournalStatus,
         JournalWrite, MAX_JOURNAL_PER_IDENTITY, MAX_OWED_SPENDS, MailJournal, OwedSettlement,
-        OwedSpend, REPORT_RETENTION_MS, SessionBind, lookup, record,
+        OwedSpend, REPORT_RETENTION_MS, SessionBind, WokenAgent, lookup, record,
     };
     use crate::StateDir;
     use crate::id::{AgentId, SessionId};
     use crate::sessions::SessionDatabase;
+    use crate::spaces::limits::Limits;
+    use crate::spaces::{GENERAL, rewrite_limits};
 
     const ROUTE: &str = "sender-route";
     const MESSAGE: &str = "message";
@@ -607,11 +631,23 @@ mod tests {
     const TURN_KEY: &str = "session/turn";
     const UNLINKED_TURN_KEY: &str = "session/unlinked-turn";
     const OTHER_TURN_KEY: &str = "session/other-turn";
+    const NAME: &str = "release";
+    const ACTOR: &str = "test";
 
     fn fixture() -> (TempDir, StateDir) {
         let temp = tempdir().unwrap();
         let state = StateDir::from_path(temp.path().to_owned());
         (temp, state)
+    }
+
+    fn woken<'a>(id: &'a AgentId, generation: u64, limits: &'a Limits) -> WokenAgent<'a> {
+        WokenAgent {
+            id,
+            generation,
+            name: NAME,
+            space: GENERAL,
+            limits,
+        }
     }
 
     fn entry(
@@ -895,24 +931,19 @@ mod tests {
         let mut journal = MailJournal::open(&state).unwrap();
         let agent = AgentId::generate();
         let (first, second) = (SessionId::generate(), SessionId::generate());
-        let SessionBind::Bound(bound) = journal.bind_session(&agent, &first, 2, NOW).unwrap()
-        else {
+        let none = Limits::default();
+        let mut bind = |session, generation, now_ms| {
+            let woken = woken(&agent, generation, &none);
+            journal.bind_session(&woken, session, now_ms).unwrap()
+        };
+        let SessionBind::Bound(bound) = bind(&first, 2, NOW) else {
             panic!("first bind fenced");
         };
-        assert_eq!(
-            journal.bind_session(&agent, &first, 2, NOW + 1).unwrap(),
-            SessionBind::Bound(bound.clone())
-        );
-        assert_eq!(
-            journal.bind_session(&agent, &second, 2, NOW).unwrap(),
-            SessionBind::Fenced(bound.clone())
-        );
-        assert_eq!(
-            journal.bind_session(&agent, &first, 1, NOW).unwrap(),
-            SessionBind::Fenced(bound)
-        );
+        assert_eq!(bind(&first, 2, NOW + 1), SessionBind::Bound(bound.clone()));
+        assert_eq!(bind(&second, 2, NOW), SessionBind::Fenced(bound.clone()));
+        assert_eq!(bind(&first, 1, NOW), SessionBind::Fenced(bound));
         assert!(matches!(
-            journal.bind_session(&agent, &second, 3, NOW).unwrap(),
+            bind(&second, 3, NOW),
             SessionBind::Bound(binding) if binding.session == second && binding.generation == 3
         ));
         assert_eq!(
@@ -922,6 +953,47 @@ mod tests {
                 .map(|binding| binding.session),
             Some(second)
         );
+    }
+
+    #[test]
+    fn a_conversation_is_held_to_the_limits_its_agent_last_woke_with() {
+        let (_temp, state) = fixture();
+        let mut journal = MailJournal::open(&state).unwrap();
+        let (agent, session) = (AgentId::generate(), SessionId::generate());
+        let limits = |effort: &str| Limits {
+            effort: Some(effort.to_owned()),
+            ..Limits::default()
+        };
+        let held = |journal: &MailJournal| {
+            let spaces = journal.database.spaces();
+            let limits = spaces.agent_limits(session).unwrap();
+            (limits, spaces.revision().unwrap())
+        };
+        let low = Some((NAME.to_owned(), limits("low")));
+        let mut wake = |generation, limits| {
+            let woken = woken(&agent, generation, &limits);
+            journal.bind_session(&woken, &session, NOW).unwrap();
+            held(&journal)
+        };
+        assert_eq!(wake(1, Limits::default()), (None, 0));
+        assert_eq!(wake(2, limits("high")).1, 1);
+        assert_eq!(wake(3, limits("low")), (low.clone(), 2));
+        assert_eq!(wake(4, limits("low")), (low, 2));
+
+        let lift = |given: &mut Limits| {
+            *given = limits("medium");
+            true
+        };
+        let rewritten = rewrite_limits(journal.database.connection(), ACTOR, lift).unwrap();
+        assert_eq!(rewritten, 3);
+        let medium = Some((NAME.to_owned(), limits("medium")));
+        assert_eq!(held(&journal), (medium, 5));
+
+        let none = Limits::default();
+        journal
+            .bind_session(&woken(&agent, 5, &none), &session, NOW)
+            .unwrap();
+        assert_eq!(held(&journal), (None, 6));
     }
 
     #[test]

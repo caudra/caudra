@@ -328,10 +328,10 @@ Before each query, Caudra indexes what changed in the query's scope for up to 1.
 
 `history.search()` returns keyword matches unless an active [decision endpoint](/docs/providers/#decision-endpoints) reranks them.
 
-| `ranking` | Order and `score` |
-| --- | --- |
-| `"keyword"` | All words first, then partial matches. Scores favour user messages and summaries, then assistant text, reasoning, tool calls, and results |
-| `"reranked"` | Probability of relevance, highest first. `sort: "newest"` keeps time order |
+| `ranking` | Order | `score` |
+| --- | --- | --- |
+| `"keyword"` | All words first, then partial matches. Your messages and summaries come first, then assistant text, reasoning, tool calls, and results | `null` |
+| `"reranked"` | Most relevant first. `sort: "newest"` keeps time order | Probability of relevance |
 
 Set `history_search` to `"enforce"` for reranking:
 
@@ -444,7 +444,7 @@ return answer.structured_output?.label ?? answer.error;
 The answer has an `outcome` of `ok`, `schema_failure`, or `refusal`. It also has `structured_output`, `reasoning`, and the other fields of an [output row](/docs/headless/structured/#output-rows). For `schema_failure` and `refusal`, `structured_output` is `null` and `error` says why.
 
 - The model gets no tools, no conversation, and no instructions beyond `system`.
-- Calls need no approval and work in plan mode. Only models that [`allowed_models`](/docs/configuration/#provider) permits work.
+- Calls need no approval and work in plan mode. Only models that both [`allowed_models`](/docs/configuration/#provider) and the [space](/docs/spaces/limits/#limit-models-and-effort) of the session permit work.
 - Up to 8 calls run at once in one Caudra process, across all snippets and apps. Further calls wait for a free place.
 - A snippet stops at its `timeoutSec`, 120 by default. Raise it for a high effort level or many calls.
 - The spend counts toward the session and appears in [`/usage`](/docs/token-economy/#lifetime-spend) under `structured`.
@@ -482,7 +482,7 @@ return kept.map((hit) => titles[top[hit.index].index]);
 
 An empty list returns an empty result without a request. A blank or oversized text throws a `RangeError` naming its index. One failed request fails the entire call.
 
-Both calls work in plan mode without approval, and send the texts to the endpoint's server. [`/usage`](/docs/token-economy/#lifetime-spend) lists their spend under `embedding`. The card shows the ten best texts with their scores for `rank()`, and the count, width, and model for `embed()`.
+Both calls work in plan mode without approval, and send the texts to the endpoint's server. The [space](/docs/spaces/limits/#limit-models-and-effort) of the session has to allow the model. [`/usage`](/docs/token-economy/#lifetime-spend) lists their spend under `embedding`. The card shows the ten best texts with their scores for `rank()`, and the count, width, and model for `embed()`.
 
 ## Tools reached from `code`
 

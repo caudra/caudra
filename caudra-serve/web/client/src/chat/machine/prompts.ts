@@ -53,7 +53,7 @@ export function sendStart(ctx: Ctx, request: string) {
   const start = ctx.m.starts[request]!
   const channel = openChannel(ctx.m, start.key)!
   ctx.m.starts = { ...ctx.m.starts, [request]: { ...start, sentOn: channel } }
-  emit(ctx, { type: "NewSession", key: start.key, channel, request, cwd: start.cwd, ...(start.model === undefined ? {} : { model: start.model }), ...(start.mode === undefined ? {} : { mode: start.mode }) })
+  emit(ctx, { type: "NewSession", key: start.key, channel, request, cwd: start.cwd, ...defined({ model: start.model, mode: start.mode, space: start.space }) })
 }
 
 export function failStart(ctx: Ctx, request: string, failure: string | null) {
@@ -69,7 +69,7 @@ function startedNewSession(ctx: Ctx, msg: Extract<Msg, { type: "StartedNewSessio
   const key = keyOf(target)
   ctx.m.starts = {
     ...ctx.m.starts,
-    [msg.request]: { key, target, node: msg.node, cwd: msg.cwd, placement: msg.placement, attempt: 1, sentOn: null, waiting: false, ...(msg.model === undefined ? {} : { model: msg.model }), ...(msg.mode === undefined ? {} : { mode: msg.mode }) },
+    [msg.request]: { key, target, node: msg.node, cwd: msg.cwd, placement: msg.placement, attempt: 1, sentOn: null, waiting: false, ...defined({ model: msg.model, mode: msg.mode, space: msg.space }) },
   }
   if (openChannel(ctx.m, key) !== null) sendStart(ctx, msg.request)
   else kick(ctx, key, target)
@@ -99,6 +99,10 @@ function newSessionAnswered(ctx: Ctx, msg: Extract<Msg, { type: "NewSessionAnswe
 function newSessionFailed(ctx: Ctx, msg: Extract<Msg, { type: "NewSessionFailed" }>) {
   const start = ctx.m.starts[msg.request]
   if (start === undefined || start.sentOn !== msg.channel) return
+  if (msg.error.confirmProject !== undefined) {
+    ctx.m.starts = { ...ctx.m.starts, [msg.request]: { ...start, sentOn: null, waiting: true, question: msg.error.confirmProject } }
+    return
+  }
   if (msg.error.code !== TRY_AGAIN || start.attempt >= TRY_AGAIN_ATTEMPTS) {
     failStart(ctx, msg.request, shown(ctx, msg.error))
     return
@@ -112,10 +116,11 @@ function newSessionFailed(ctx: Ctx, msg: Extract<Msg, { type: "NewSessionFailed"
   })
 }
 
-function newSessionRetry(ctx: Ctx, request: string) {
+/** Sends again a start that waited, for the space it asked for unless the person chose one. */
+function newSessionRetry(ctx: Ctx, { request, space }: Extract<Msg, { type: "NewSessionRetry" }>) {
   const start = ctx.m.starts[request]
   if (start === undefined || !start.waiting) return
-  ctx.m.starts = { ...ctx.m.starts, [request]: { ...start, waiting: false, attempt: start.attempt + 1 } }
+  ctx.m.starts = { ...ctx.m.starts, [request]: { ...start, space: space ?? start.space, question: undefined, waiting: false, attempt: start.attempt + 1 } }
   if (openChannel(ctx.m, start.key) !== null) sendStart(ctx, request)
   else kick(ctx, start.key, start.target)
 }
@@ -344,7 +349,7 @@ export function handlePrompt(ctx: Ctx, msg: Msg): boolean {
         return true
       }
       if (msg.queued) ctx.m.chatError = shown(ctx, msg.error)
-      else enqueue(ctx, msg.sessionId, { type: "turn-ended", promptId: msg.promptId, stopReason: null, error: msg.error.message, signInRefused: msg.error.signInRefused })
+      else enqueue(ctx, msg.sessionId, { type: "turn-ended", promptId: msg.promptId, stopReason: null, error: msg.error.message, signInRefused: msg.error.signInRefused, limitRefused: msg.error.limitRefused })
       return true
     }
     case "ClickedStop":
@@ -387,7 +392,12 @@ export function handlePrompt(ctx: Ctx, msg: Msg): boolean {
       newSessionFailed(ctx, msg)
       return true
     case "NewSessionRetry":
-      newSessionRetry(ctx, msg.request)
+      newSessionRetry(ctx, msg)
+      return true
+    case "CancelledStart":
+      if (ctx.m.starts[msg.request]?.question === undefined) return true
+      ctx.m.starts = without(ctx.m.starts, msg.request)
+      emit(ctx, { type: "Done", request: msg.request, cancelled: true })
       return true
     default:
       return false

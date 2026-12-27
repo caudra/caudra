@@ -28,9 +28,9 @@ use super::{
     open_docs_modal, open_goal_panel, open_help_modal, open_logs_modal, open_model_picker,
     open_permission_test_editor, open_permission_test_leader, open_projection_modal, open_question,
     open_queue_menu, open_relocation_picker, open_repeat_test_session_picker, open_search,
-    open_server_address, open_server_form, open_skills_modal, open_storage_modal,
-    open_system_prompt_modal, open_tools_modal, open_usage_modal, press_chord, queued_msg,
-    test_app,
+    open_server_address, open_server_form, open_skills_modal, open_spaces_modal,
+    open_storage_modal, open_system_prompt_modal, open_tools_modal, open_usage_modal, press_chord,
+    queued_msg, test_app,
 };
 use crate::components::docs_link::BADGE;
 use crate::components::learn_inspector::LearnAction;
@@ -485,6 +485,11 @@ const SURFACES: &[Surface] = &[
         name: "computers_modal",
         open: |app, _| open_computers_modal(app),
         shown: |app| app.computers_modal.is_open(),
+    },
+    Surface {
+        name: "spaces_modal",
+        open: |app, _| open_spaces_modal(app),
+        shown: |app| app.spaces_modal.is_open(),
     },
     Surface {
         name: "peer_manager",

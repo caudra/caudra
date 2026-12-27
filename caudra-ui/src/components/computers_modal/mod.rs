@@ -26,23 +26,21 @@ use crate::components::document_view::{
     WIDTH_PERCENT,
 };
 use crate::components::keybindings::key;
-use crate::components::list_picker::{ListPicker, NO_MATCHES, PickerAction, PickerItem};
+use crate::components::list_picker::PickerAction;
 use crate::components::modal::Modal;
+use crate::components::read_list::{READING, Read, ReadList, TRY_AGAIN, finished};
 use crate::components::tooltip::Tip;
 use crate::components::{Hint, HintBar, Overlay, ascii_key, plain_char};
 use crate::repaint::{Cadence, Dirty};
 use crate::theme;
 
 const TITLE: &str = " Computers ";
-const MAX_VISIBLE: u16 = 15;
 const H_PAD: u16 = 2;
 const FOOTER_ROWS: u16 = 1;
 /// The blank row between the header and the transcript.
 const HEADER_GAP: u16 = 1;
-const READING: &str = "Reading…";
 const NO_COMPUTERS: &str = "This machine has no computers.";
 const NO_SESSIONS: &str = "This machine keeps no session of the computer.";
-const TRY_AGAIN: &str = "Press Ctrl+R to try again.";
 const WEB_UI: &str = "To turn Caudra on in a computer or start a session there, open the computer's Sessions tab in the web UI.";
 const COPIED_TRANSCRIPT: &str = "Copied the transcript";
 pub(crate) const NEXT_LABEL: &str = "n";
@@ -62,7 +60,6 @@ const PREVIOUS: &str = "previous";
 const COPY: &str = "copy";
 const SCROLL_HINT: Hint = Hint::inert("↑↓", "scroll");
 
-type Read<T> = Task<Result<T, String>>;
 /// What a paint depends on: the width, the theme and the read it shows.
 type PaintKey = (u16, u64, u64);
 
@@ -76,8 +73,8 @@ pub enum ComputersAction {
 #[derive(Default)]
 pub struct ComputersModal {
     reader: Option<Reader>,
-    computers: Option<Level<ComputerRow>>,
-    sessions: Option<(ComputerRow, Level<SessionRow>)>,
+    computers: Option<ReadList<ComputerRow>>,
+    sessions: Option<(ComputerRow, ReadList<SessionRow>)>,
     page: Option<Page>,
 }
 
@@ -88,16 +85,6 @@ impl ComputersAction {
             label: COPIED_SELECTION,
         }
     }
-}
-
-/// A list and the read that fills it. The rows stay while they are read again.
-struct Level<T> {
-    picker: ListPicker<T>,
-    title: String,
-    rows: Vec<T>,
-    empty: &'static str,
-    same: fn(&T, &T) -> bool,
-    reading: Option<Read<Vec<T>>>,
 }
 
 /// One transcript, in place of the lists until it closes.
@@ -113,93 +100,6 @@ struct Page {
     document: DocumentView<PaintKey>,
     hints: HintBar,
     popup: Rect,
-}
-
-impl<T: PickerItem + Clone> Level<T> {
-    fn new(
-        title: String,
-        empty: &'static str,
-        footer: fn() -> Vec<Hint>,
-        same: fn(&T, &T) -> bool,
-        reading: Read<Vec<T>>,
-    ) -> Self {
-        let mut picker = ListPicker::new()
-            .with_width_percent(WIDTH_PERCENT)
-            .with_max_visible(MAX_VISIBLE)
-            .with_footer_builder(footer);
-        picker.open(Vec::new(), title.as_str());
-        let mut level = Self {
-            picker,
-            title,
-            rows: Vec::new(),
-            empty,
-            same,
-            reading: None,
-        };
-        level.read(reading);
-        level
-    }
-
-    fn read(&mut self, reading: Read<Vec<T>>) {
-        self.picker.set_error_text(None);
-        if self.rows.is_empty() {
-            self.picker.set_empty_text(READING);
-        }
-        self.reading = Some(reading);
-    }
-
-    fn poll(&mut self) -> Dirty {
-        let Some(read) = finished(&mut self.reading) else {
-            return Dirty::NO;
-        };
-        match read {
-            Ok(rows) => {
-                let selected = self.picker.selected_item().cloned();
-                self.picker.set_empty_text(if rows.is_empty() {
-                    self.empty
-                } else {
-                    NO_MATCHES
-                });
-                self.picker.replace_items(rows.clone());
-                self.rows = rows;
-                if let Some(selected) = selected {
-                    self.select(&selected);
-                }
-            }
-            Err(error) => {
-                self.picker.set_error_text(Some(error));
-                if self.rows.is_empty() {
-                    self.picker.set_empty_text(TRY_AGAIN);
-                }
-            }
-        }
-        Dirty::YES
-    }
-
-    fn select(&mut self, row: &T) {
-        let same = self.same;
-        self.picker.select_item_by(|item| same(item, row));
-    }
-
-    /// Hands `answer` to the picker. A row that is chosen closes the picker,
-    /// and this one stays behind the level the row opens.
-    fn answer(
-        &mut self,
-        answer: impl FnOnce(&mut ListPicker<T>) -> PickerAction<T>,
-    ) -> PickerAction<T> {
-        let search = self.picker.search_text();
-        let action = answer(&mut self.picker);
-        if let PickerAction::Select(row) = &action {
-            self.picker.open(self.rows.clone(), self.title.as_str());
-            self.picker.set_search_text(&search);
-            self.select(row);
-        }
-        action
-    }
-
-    fn cadence(&self) -> Cadence {
-        Cadence::when(self.reading.is_some(), Cadence::PENDING)
-    }
 }
 
 impl Page {
@@ -324,7 +224,7 @@ impl ComputersModal {
     pub fn open(&mut self, state: &StateDir, machines: MachinesReader) {
         self.close();
         let reader = Reader::new(state, machines);
-        let mut computers = Level::new(
+        let mut computers = ReadList::new(
             TITLE.to_owned(),
             NO_COMPUTERS,
             computers_footer,
@@ -382,7 +282,7 @@ impl ComputersModal {
     /// ends, so an unpolled modal sits on reading.
     pub fn poll(&mut self) -> Dirty {
         Dirty::any([
-            self.computers.as_mut().map_or(Dirty::NO, Level::poll),
+            self.computers.as_mut().map_or(Dirty::NO, ReadList::poll),
             self.sessions
                 .as_mut()
                 .map_or(Dirty::NO, |(_, sessions)| sessions.poll()),
@@ -481,7 +381,7 @@ impl ComputersModal {
         match action {
             PickerAction::Select(computer) => {
                 if let Some(reader) = &self.reader {
-                    let sessions = Level::new(
+                    let sessions = ReadList::new(
                         format!(" Sessions in {} ", computer.name),
                         NO_SESSIONS,
                         sessions_footer,
@@ -565,7 +465,7 @@ impl Overlay for ComputersModal {
         Cadence::any([
             self.computers
                 .as_ref()
-                .map_or(Cadence::IDLE, Level::cadence),
+                .map_or(Cadence::IDLE, ReadList::cadence),
             self.sessions
                 .as_ref()
                 .map_or(Cadence::IDLE, |(_, sessions)| sessions.cadence()),
@@ -581,13 +481,6 @@ impl Overlay for ComputersModal {
             (None, None, None) => None,
         }
     }
-}
-
-/// Takes what `reading` found, once it ended.
-fn finished<T>(reading: &mut Option<Read<T>>) -> Option<Result<T, String>> {
-    reading
-        .take_if(|task| task.is_finished())
-        .map(smol::block_on)
 }
 
 fn read_computers(reader: &Reader) -> Read<Vec<ComputerRow>> {

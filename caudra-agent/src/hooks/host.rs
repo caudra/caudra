@@ -289,7 +289,7 @@ impl HookHost for FiringHost {
     }
 
     fn git_compare(&self, base: &str) -> Result<Option<GitCompare>, Failure> {
-        git::compare(self.cwd.clone(), base)
+        git::compare(self.cwd.clone(), base, self.rules.clone())
     }
 
     /// Asks no permission: the answers change nothing and hold none of what was judged, nor the

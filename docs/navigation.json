@@ -85,6 +85,10 @@
         "memory",
         "memory/global",
         "projects",
+        "spaces",
+        "spaces/limits",
+        "spaces/computers",
+        "spaces/web",
         "learning",
         "queue"
       ]
@@ -111,6 +115,7 @@
         "cli/subcommands",
         "cli/permissions",
         "cli/messaging",
+        "cli/spaces",
         "reference-configs",
         "logging",
         "telemetry",

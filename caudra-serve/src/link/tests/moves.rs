@@ -423,6 +423,7 @@ fn inventory(instance: &Locator, revision: u64, held: &[(SessionId, Counter)]) -
                 },
                 private: false,
                 epoch: *tenure,
+                space: None,
             })
             .collect(),
     }

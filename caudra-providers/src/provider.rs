@@ -16,6 +16,7 @@ use caudra_config::api_key::{ApiKeyError, ApiKeySetting};
 use caudra_config::providers::{
     ProvidersConfig, builtin_provider, custom_api_key_env, global_providers_path,
 };
+use caudra_config::spaces::SpaceContext;
 use caudra_storage::StateDir;
 use caudra_storage::endpoint_usage::{UNGROUPED, endpoint_label};
 use caudra_storage::thinking::{self, StoredThinking};
@@ -668,12 +669,14 @@ pub trait Provider: Send + Sync {
         Box::pin(async { Ok(false) })
     }
 
-    /// Called with a failed request's error before the agent waits to retry
-    /// it. A provider with several provider accounts may move the conversation `key`
-    /// names to another one, so the retry should go out at once.
+    /// Called with the error of a request made in `space`, before the agent
+    /// waits to retry it. A provider with several provider accounts may move the
+    /// conversation `cache_key` names to another one, so the retry should go out
+    /// at once.
     fn failover<'a>(
         &'a self,
         _error: &'a AgentError,
+        _space: Option<&'a SpaceContext>,
         _cache_key: Option<&'a CacheKey>,
     ) -> BoxFuture<'a, Failover> {
         Box::pin(async { Failover::STAY })
@@ -794,11 +797,27 @@ pub fn signed_in_defaults(
         .filter(|model| policy.allows(&model.spec()))
 }
 
-/// The model a run opens on when [`signed_in_defaults`] has none, taken from
-/// the `providers.toml` custom providers with a provider account in the order
-/// `custom::fallback_spec` gives. Models a server listed count only once this
-/// process ran discovery, since listings are not kept on disk.
-pub fn custom_default(policy: &ModelPolicy) -> Option<Model> {
+/// The model a run opens on when nobody named one `policy` allows: the first
+/// of [`signed_in_defaults`], else a custom provider's, else one that the
+/// limits of the space name.
+pub fn available_default(policy: &ModelPolicy) -> Option<Model> {
+    [ModelPurpose::Best, ModelPurpose::Fast]
+        .into_iter()
+        .find_map(|purpose| signed_in_defaults(purpose, policy).next())
+        .or_else(|| custom_default(policy))
+        .or_else(|| {
+            let named = policy.named_models().into_iter();
+            named
+                .filter_map(|spec| Model::from_spec(&spec).ok())
+                .find(|model| provider_available(&model.provider))
+        })
+}
+
+/// The first allowed model of the `providers.toml` custom providers with a
+/// provider account, in the order `custom::fallback_spec` gives. Models a
+/// server listed count only once this process ran discovery, since listings
+/// are not kept on disk.
+fn custom_default(policy: &ModelPolicy) -> Option<Model> {
     let spec = custom::fallback_spec(
         &ProvidersConfig::load(),
         crate::model_registry::known_ids,
@@ -1196,6 +1215,7 @@ mod tests {
     use caudra_config::providers::{ModelPurpose, Protocol, ProviderDef};
     use caudra_storage::StateClass;
     use caudra_storage::state::{self, SCOPE_GLOBAL, StateKey};
+    use serde_json::json;
     use tempfile::TempDir;
     use test_case::test_case;
 
@@ -1211,6 +1231,8 @@ mod tests {
     const TEST_KEY: &str = "test-key";
     const LISTED_ONCE: &str =
         "a model both declared and discovered must reach the picker once, not twice";
+    const NAMED_SPEC: &str = "openai/gpt-5.6-terra";
+    const SIGNED_OUT_SPEC: &str = "deepseek/deepseek-v4-pro";
     const FALLBACK_ENV: &str = "FALLBACK_KEY";
     const OWN_ENV: &str = "OWN_KEY";
     const LAST_DAY_OF_OPUS_5: &str = "2026-11-15T23:59:59Z";
@@ -1546,6 +1568,27 @@ mod tests {
         assert!(!specs.is_empty());
         assert!(specs.iter().all(|spec| spec.starts_with("openai/")));
         assert!(!specs.iter().any(|spec| spec == "openai/gpt-5.6-terra"));
+    }
+
+    /// The space blocks the default and the small model of the only provider
+    /// that is signed in.
+    #[test_case(&[SIGNED_OUT_SPEC, NAMED_SPEC], Some(NAMED_SPEC) ; "a_name")]
+    #[test_case(&["openai/gpt-5.6-terr?"], None ; "a_pattern")]
+    fn a_run_opens_on_a_model_that_the_space_names(only: &[&str], expected: Option<&str>) {
+        unsafe {
+            std::env::set_var("OPENAI_API_KEY", "sk-test-model-policy");
+            std::env::remove_var("DEEPSEEK_API_KEY");
+        }
+        let limits = json!({"models": {"chat": {"only": only}}});
+        let limits = serde_json::from_value(limits).unwrap();
+        let space = SpaceContext::detached()
+            .with_limits("scout", limits)
+            .unwrap();
+
+        let model = available_default(&policy(&[], &[]).within(&space));
+        unsafe { std::env::remove_var("OPENAI_API_KEY") };
+
+        assert_eq!(model.map(|model| model.spec()).as_deref(), expected);
     }
 
     #[test]

@@ -1,0 +1,395 @@
+//! What a space allows and what it has left to spend holds in a turn that is already running, in its
+//! subagents, in a session that is resumed, and in every space inside it.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
+use caudra_config::CODE_TOOL_NAME;
+use caudra_config::limits::{LimitPart, ModelUse};
+use caudra_storage::usage_ledger::LedgerPurpose;
+use http::Method;
+use serde_json::{Value, json};
+use test_case::test_case;
+
+use super::eventually;
+use super::space_hub::{
+    DONE, EMBEDDER, Hub, INNER, JUDGE, MODEL, OUTER, OWNER, REQUEST_TOKENS, SIBLING, Step, VECTOR,
+    VERDICT, project_of, run,
+};
+use super::spaces::{CODE_FIELD, returned, snippet, write_app};
+
+const PROMPT: &str = "Look around.";
+const NOTE: &str = "note.md";
+const CONTENT: &str = "kept by the release";
+const LIMITS: &str = "limits.toml";
+const NO_LISTING: &str = "[tools]\nexcept = [\"file_glob\"]\n";
+const BLOCKED: &str = "The space \\\"Caudra\\\" blocks the tool file_glob";
+const WALLED: &str = "is not open to the agents of this space";
+const PAUSED: &str = "is paused";
+const RELEASE_PAUSED: &str = r#"The space "Release" is paused"#;
+const SPENT: &str = "has spent its budget of 5 tokens a day";
+const TASK: &str = "Survey";
+const TASK_BLOCKED: &str = "The task \\\"Survey\\\" blocks the tool file_glob";
+const TASK_SPENT: &str = "The task \\\"Survey\\\" has spent its budget";
+const ASIDE: u64 = 20;
+const TITLED: &str = "the session gets a title";
+const PAID: &str = "everything is paid";
+const ANY_OBJECT: &str = r#"{"type":"object"}"#;
+const ITEMS: &str = "items.jsonl";
+const ANSWERS: &str = "answers.jsonl";
+const APP: &str = "jury";
+/// The tool of [`APP`], which asks [`EMBEDDER`] and [`JUDGE`].
+const ASK: &str = "ask";
+const APPS_PATH: &str = "/api/apps";
+
+fn list() -> Step {
+    Step::call("file_glob", json!({"pattern": "*"}))
+}
+
+impl Hub {
+    fn user(&self, args: &[&str]) -> Step {
+        Step::User(self.space(args))
+    }
+
+    fn spent(&self, space: &str) -> u64 {
+        let database = self.database();
+        let spaces = database.spaces();
+        let space = spaces.tree().expect("spaces").find(space).expect(space);
+        let every_day = 0..u32::MAX.into();
+        spaces
+            .spend(&[space].into(), every_day)
+            .expect("spend")
+            .tokens
+    }
+
+    /// The items of `part` that the page of `space` says its sessions used.
+    fn used(&self, space: &str, part: &str) -> Vec<String> {
+        let tree = self.database().spaces().tree().expect("spaces");
+        let id = tree.find(space).expect(space);
+        let path = format!("/api/spaces/{id}/activity");
+        let activity = self.browser.json(Method::GET, &path, None);
+        activity["used"]
+            .as_array()
+            .expect("what they used")
+            .iter()
+            .filter(|used| used["part"] == part)
+            .map(|used| used["item"].as_str().expect("an item").to_owned())
+            .collect()
+    }
+
+    /// What the requests of this machine were made for.
+    fn purposes(&self) -> BTreeSet<String> {
+        let buckets = self.database().usage_buckets(None).expect("ledger");
+        buckets.into_iter().map(|bucket| bucket.purpose).collect()
+    }
+
+    /// Has a new session of `space` make `calls` of modules, and returns what each was answered.
+    fn calls(&self, space: &str, calls: &[(&str, Value)]) -> Vec<String> {
+        let (mut acp, session) = self.open(space, MODEL);
+        let code = json!({CODE_FIELD: snippet(calls)});
+        self.model.play([Step::call(CODE_TOOL_NAME, code)]);
+        acp.prompt(&session, PROMPT);
+        returned(&self.model.answers()[0])
+    }
+
+    /// `--bare` and `caudra batch` with `flags` in `folder`, which ask [`JUDGE`] once each.
+    fn without_a_session(&self, flags: &[&str], folder: &Path) -> [Command; 2] {
+        let row = json!({"id": PROMPT, "messages": [{"role": "user", "content": PROMPT}]});
+        fs::write(folder.join(ITEMS), row.to_string()).expect("items");
+        let bare = ["--print", "--bare", "--prompt", PROMPT];
+        let batch = ["batch", ITEMS, "-o", ANSWERS];
+        [bare, batch].map(|command| {
+            let ask = ["-m", JUDGE, "--json-schema", ANY_OBJECT];
+            let mut command = self.home.caudra(&[flags, &command, &ask].concat());
+            command.current_dir(folder);
+            command
+        })
+    }
+}
+
+/// The source of [`APP`], whose tool asks `question`.
+fn asking_app(question: &Value) -> String {
+    format!(
+        r#"export const meta = {{
+  name: "{APP}",
+  description: "Has a model judge a text.",
+  tools: {{
+    {ASK}: {{ description: "Has a model judge a text.", input: {{ type: "object" }}, read_only: true }},
+  }},
+  uses: {{ embeddings: true, models: true }},
+}};
+
+export async function {ASK}(_input: {{}}, ctx: AppContext) {{
+  await ctx.embeddings.embed(["{PROMPT}"]);
+  return await ctx.models.structured({question});
+}}
+"#
+    )
+}
+
+#[test]
+fn a_change_reaches_the_turn_that_is_running() {
+    let hub = Hub::start();
+    let project = project_of(OWNER);
+    let note = hub.folder(OWNER).join(NOTE);
+    let limits = hub.home.0.path().join(LIMITS);
+    fs::write(&note, CONTENT).expect("note");
+    fs::write(&limits, NO_LISTING).expect("limits");
+    let limits = limits.to_str().expect("UTF-8 path");
+    let read = || Step::call("file_read", json!({"filePath": note}));
+
+    run(&mut hub.space(&["share", "project", &project, INNER]));
+    let (mut acp, session) = hub.open(INNER, MODEL);
+    hub.model.play([
+        read(),
+        hub.user(&["share", "project", &project, INNER, "--stop"]),
+        read(),
+        list(),
+        hub.user(&["set", OUTER, "--limits", limits]),
+        list(),
+        Step::call("task", json!({"description": PROMPT, "prompt": PROMPT})),
+        list(),
+    ]);
+    acp.prompt(&session, PROMPT);
+    let answers = hub.model.answers();
+    let [shared, unshared, listed, blocked, subagent] = answers.as_slice() else {
+        panic!("{answers:#?}");
+    };
+    assert!(shared.contains(CONTENT), "{shared}");
+    assert!(unshared.contains(WALLED), "{unshared}");
+    assert!(!listed.contains(BLOCKED), "{listed}");
+    assert!(blocked.contains(BLOCKED), "{blocked}");
+    assert!(subagent.contains(DONE), "{subagent}");
+    let requests = hub.model.requests();
+    let [.., subagents, _] = requests.as_slice() else {
+        panic!("{requests:#?}");
+    };
+    assert!(subagents.contains(BLOCKED), "{subagents}");
+
+    hub.model.play([hub.user(&["pause", OUTER]), list()]);
+    let ended = acp.turn(&session, PROMPT);
+    assert!(ended.to_string().contains(PAUSED), "{ended}");
+    assert_eq!(hub.model.requests().len(), 1);
+}
+
+#[test]
+fn limits_hold_in_a_resumed_session_and_in_a_headless_run() {
+    let hub = Hub::start();
+    let folder = hub.folder(INNER);
+    let (mut acp, session) = hub.open(INNER, MODEL);
+    acp.prompt(&session, PROMPT);
+    acp.close(&session);
+    let limits = hub.home.0.path().join(LIMITS);
+    fs::write(&limits, NO_LISTING).expect("limits");
+    run(&mut hub.space(&[
+        "set",
+        OUTER,
+        "--limits",
+        limits.to_str().expect("UTF-8 path"),
+    ]));
+    let blocked = || {
+        let answers = hub.model.answers();
+        assert!(answers[0].contains(BLOCKED), "{answers:#?}");
+    };
+
+    let loaded = acp.load(&folder, &session);
+    assert!(loaded["result"].is_object(), "{loaded}");
+    hub.model.play([list()]);
+    acp.prompt(&session, PROMPT);
+    blocked();
+    assert_eq!(hub.model.requests()[0].matches(PROMPT).count(), 2);
+
+    hub.model.play([list()]);
+    let mut headless = hub.home.caudra(&["--print", "--prompt", PROMPT]);
+    run(headless.current_dir(&folder));
+    blocked();
+}
+
+/// Nothing goes on with the turn of a run that has ended, so it only says why it ended.
+#[test_case("text"; "text")]
+#[test_case("json"; "json")]
+#[test_case("stream-json"; "stream_json")]
+fn a_run_its_space_refuses_fails_like_any_other(format: &str) {
+    let hub = Hub::start();
+    run(&mut hub.space(&["pause", OWNER]));
+    let command = ["--print", "--output-format", format, "--prompt", PROMPT];
+    let mut headless = hub.home.caudra(&command);
+    let output = headless.current_dir(hub.folder(OWNER)).output();
+    let output = output.expect("caudra runs");
+    let told = String::from_utf8(output.stdout).expect("UTF-8");
+    let last = told.lines().last().unwrap_or_default();
+    let result = serde_json::from_str::<Value>(last)
+        .map_or_else(|_| json!(last), |result| result["result"].clone());
+
+    assert_eq!(
+        (output.status.code(), result),
+        (Some(1), json!(RELEASE_PAUSED)),
+        "{told}"
+    );
+    assert!(hub.model.requests().is_empty());
+}
+
+/// A task answers to the limits of the call that started it, and the session goes on without them.
+#[test]
+fn a_task_ends_with_a_budget_of_its_own() {
+    let hub = Hub::start();
+    let (mut acp, session) = hub.open(INNER, MODEL);
+    hub.model.play([
+        Step::call(
+            "task",
+            json!({"description": TASK, "prompt": PROMPT, "limits": {
+                "tools": {"except": ["file_glob"]},
+                "budget": {"tokens": REQUEST_TOKENS + 1, "per": "day"},
+            }}),
+        ),
+        list(),
+        list(),
+        list(),
+    ]);
+    acp.prompt(&session, PROMPT);
+
+    let requests = hub.model.requests();
+    let [_, _, subagent, _, _] = requests.as_slice() else {
+        panic!("{requests:#?}");
+    };
+    assert!(subagent.contains(TASK_BLOCKED), "{subagent}");
+    let answers = hub.model.answers();
+    let [ended, listed] = answers.as_slice() else {
+        panic!("{answers:#?}");
+    };
+    assert!(ended.contains(TASK_SPENT), "{ended}");
+    assert!(!listed.contains("blocks"), "{listed}");
+}
+
+/// A title, a compaction, a side question and a subagent are paid like the turn itself, once each.
+#[test]
+fn a_space_pays_for_every_request_of_its_sessions() {
+    let hub = Hub::that_titles();
+    let (mut acp, session) = hub.open(INNER, MODEL);
+    acp.prompt(&session, PROMPT);
+    eventually(TITLED, || {
+        hub.purposes().contains(LedgerPurpose::Title.storage_name())
+    });
+    let mut asked = hub.model.requests().len();
+    hub.model.play([Step::call(
+        "task",
+        json!({"description": PROMPT, "prompt": PROMPT}),
+    )]);
+    acp.prompt(&session, PROMPT);
+    acp.send(
+        ASIDE,
+        "_caudra/btw/ask",
+        json!({"sessionId": session, "question": PROMPT}),
+    );
+    acp.until(|frame, _| frame["method"] == "_caudra/btw/ended");
+    acp.prompt(&session, "/compact");
+    asked += hub.model.requests().len();
+
+    let expected = asked as u64 * REQUEST_TOKENS;
+    let mut spent = 0;
+    eventually(PAID, || {
+        spent = hub.spent(INNER);
+        spent == expected
+    });
+    let purposes = [
+        LedgerPurpose::Btw,
+        LedgerPurpose::Chat,
+        LedgerPurpose::Compaction,
+        LedgerPurpose::Extract,
+        LedgerPurpose::Title,
+    ];
+    assert_eq!(
+        hub.purposes(),
+        purposes
+            .map(|purpose| purpose.storage_name().to_owned())
+            .into()
+    );
+    assert_eq!([OUTER, OWNER].map(|space| hub.spent(space)), [0, 0]);
+
+    run(&mut hub.space(&["set", OUTER, "--budget", "5 tokens/day"]));
+    hub.model.play([]);
+    let ended: Value = acp.turn(&session, PROMPT);
+    assert!(ended.to_string().contains(SPENT), "{ended}");
+    assert!(hub.model.requests().is_empty());
+}
+
+/// The app belongs to another space, which shares it and pays for what its page asks.
+#[test]
+fn a_session_pays_for_the_models_its_snippets_and_apps_ask() {
+    let hub = Hub::start();
+    run(&mut hub.home.caudra(&["embeddings", "use", EMBEDDER]));
+    let question = json!({"model": JUDGE, "input": PROMPT, "schema": {"type": "object"}});
+    let test = json!({"tool": ASK, "embeddings": [{"answer": {}}], "models": [{"answer": {}}]});
+    let draft = hub.folder(OWNER).join(APP);
+    write_app(&draft, &asking_app(&question), ASK, &test);
+    hub.calls(OWNER, &[("apps.publish", json!([APP]))]);
+    let published = hub.model.requests().len();
+    run(&mut hub.space(&["share", "app", APP, INNER]));
+
+    let answers = hub.calls(
+        INNER,
+        &[
+            ("embeddings.embed", json!([[PROMPT]])),
+            ("models.structured", json!([question])),
+            ("apps.call", json!([APP, ASK, {}])),
+        ],
+    );
+    let asked = hub.model.requests().len();
+    assert_eq!(hub.model.embedded(), 2, "{answers:#?}");
+    let apps = hub.browser.json(Method::GET, APPS_PATH, None);
+    let call = json!({"revision": apps["apps"][0]["revision"], "tool": ASK});
+    let page = format!("{APPS_PATH}/{APP}/call");
+    hub.browser.json(Method::POST, &page, Some(call));
+    assert_eq!(hub.model.embedded(), 3);
+
+    let [embedded, judged @ ..] = answers.as_slice() else {
+        panic!("{answers:#?}");
+    };
+    assert!(embedded.contains(VECTOR), "{answers:#?}");
+    let judged = judged.iter().filter(|answer| answer.contains(VERDICT));
+    assert_eq!(judged.count(), 2, "{answers:#?}");
+    let at_home = published + hub.model.requests().len() - asked;
+    let expected = [asked, at_home].map(|requests| requests as u64 * REQUEST_TOKENS);
+    eventually(PAID, || {
+        [INNER, OWNER].map(|space| hub.spent(space)) == expected
+    });
+    let embedding = LimitPart::Model(ModelUse::Embedding).path();
+    assert_eq!(
+        hub.used(INNER, embedding),
+        [format!("{EMBEDDER}/{EMBEDDER}")]
+    );
+}
+
+/// `--bare` and `caudra batch` work where a session in their folder would, or where they are told.
+#[test]
+fn a_space_pays_for_requests_without_a_session_until_its_budget_is_spent() {
+    let hub = Hub::start();
+    let folder = hub.folder(INNER);
+    let elsewhere = hub.without_a_session(&["--space", SIBLING], hub.home.0.path());
+    for mut command in hub
+        .without_a_session(&[], &folder)
+        .into_iter()
+        .chain(elsewhere)
+    {
+        run(&mut command);
+    }
+    assert_eq!(hub.model.requests().len(), 4);
+    eventually(PAID, || {
+        [INNER, SIBLING].map(|space| hub.spent(space)) == [2 * REQUEST_TOKENS; 2]
+    });
+
+    run(&mut hub.space(&["set", OUTER, "--budget", "5 tokens/day"]));
+    hub.model.play([]);
+    let answers = folder.join(ANSWERS);
+    fs::remove_file(&answers).expect("the answers");
+    for mut command in hub.without_a_session(&[], &folder) {
+        let output = command.output().expect("caudra runs");
+        let told = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{told}");
+        assert!(told.contains(SPENT), "{told}");
+    }
+    assert!(hub.model.requests().is_empty());
+    assert_eq!(fs::read_to_string(&answers).expect("no answers"), "");
+}

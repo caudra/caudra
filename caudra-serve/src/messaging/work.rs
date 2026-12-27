@@ -3,12 +3,14 @@ use std::sync::Arc;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use caudra_agent::peers::mail::{CommandAnswer, MailCommand};
+use caudra_agent::peers::mail::{CommandAnswer, MailActor, MailCommand};
 use caudra_agent::peers::parse_group;
+use caudra_storage::id::SpaceId;
 use caudra_storage::messages::{
     GroupChange, GroupPolicy, WorkAttempt, WorkDetail, WorkFilter, WorkGroup, WorkItem, WorkOwner,
     WorkState,
 };
+use caudra_storage::spaces::{GENERAL, scoped};
 use http::StatusCode;
 use serde::{Deserialize, Serialize};
 
@@ -37,6 +39,7 @@ pub(super) fn routes() -> Router<Arc<AppState>> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct NewGroup {
+    space: Option<SpaceId>,
     name: String,
     patterns: Vec<String>,
     #[serde(default)]
@@ -57,6 +60,10 @@ struct RemoveGroup {
 }
 
 async fn run(mail: &MailIngress, command: MailCommand) -> Result<CommandAnswer, MailError> {
+    let command = MailCommand::As {
+        actor: MailActor::Owner,
+        request: Box::new(command),
+    };
     match mail.router.command(mail.node.clone(), command).await {
         CommandAnswer::Refused { reason } => {
             Err(MailError::new(StatusCode::CONFLICT, REFUSED).with_detail(reason))
@@ -71,13 +78,17 @@ fn stale() -> MailError {
     )
 }
 
+/// The group `command` of `name` answers, under the name the page knows it
+/// by.
 async fn read_group(
     mail: &MailIngress,
-    command: MailCommand,
+    name: String,
+    command: impl FnOnce(String) -> MailCommand,
 ) -> Result<Json<WorkGroup>, MailError> {
-    let CommandAnswer::Group { group } = run(mail, command).await? else {
+    let CommandAnswer::Group { mut group } = run(mail, command(name.clone())).await? else {
         return Err(MailError::unavailable());
     };
+    group.name = name;
     Ok(Json(group))
 }
 
@@ -87,14 +98,12 @@ async fn create(
 ) -> Result<Json<WorkGroup>, MailError> {
     let mail = service(&state)?;
     let name = parse_group(&new.name).map_err(|why| MailError::bad(REFUSED).with_detail(why))?;
-    read_group(
-        &mail,
-        MailCommand::CreateGroup {
-            name,
-            patterns: new.patterns,
-            policy: new.policy,
-        },
-    )
+    let name = scoped(new.space.unwrap_or(GENERAL), &name);
+    read_group(&mail, name, |name| MailCommand::CreateGroup {
+        name,
+        patterns: new.patterns,
+        policy: new.policy,
+    })
     .await
 }
 
@@ -103,7 +112,7 @@ async fn group(
     Path(name): Path<String>,
 ) -> Result<Json<WorkGroup>, MailError> {
     let mail = service(&state)?;
-    read_group(&mail, MailCommand::Group { name }).await
+    read_group(&mail, name, |name| MailCommand::Group { name }).await
 }
 
 async fn edit(
@@ -115,14 +124,18 @@ async fn edit(
     }): Json<EditGroup>,
 ) -> Result<Json<WorkGroup>, MailError> {
     let mail = service(&state)?;
-    let Json(current) = read_group(&mail, MailCommand::Group { name: name.clone() }).await?;
+    let Json(current) = read_group(&mail, name.clone(), |name| MailCommand::Group { name }).await?;
     // Throughput doesn't invalidate a policy edit. Deletion also removes history,
     // so that confirmation covers counts too.
     expected.counts = current.counts.clone();
     if expected != current {
         return Err(stale());
     }
-    read_group(&mail, MailCommand::ChangeGroup { name, change }).await
+    read_group(&mail, name, |name| MailCommand::ChangeGroup {
+        name,
+        change,
+    })
+    .await
 }
 
 async fn remove(
@@ -131,7 +144,7 @@ async fn remove(
     Json(input): Json<RemoveGroup>,
 ) -> Result<StatusCode, MailError> {
     let mail = service(&state)?;
-    let Json(current) = read_group(&mail, MailCommand::Group { name: name.clone() }).await?;
+    let Json(current) = read_group(&mail, name.clone(), |name| MailCommand::Group { name }).await?;
     if current != input.expected {
         return Err(stale());
     }
@@ -295,19 +308,25 @@ async fn manage(
 
 #[cfg(test)]
 mod tests {
+    use caudra_storage::id::SpaceId;
+    use caudra_storage::sessions::SessionDatabase;
+    use caudra_storage::spaces::{GENERAL, scoped};
     use http::{Method, StatusCode};
     use serde_json::{Value, json};
+    use test_case::test_case;
 
     use super::{GROUPS, STALE, WORK};
     use crate::link::now_ms;
     use crate::mail_ingress::PUBLISH_PATH;
     use crate::mail_tokens::{CreatedToken, TOKENS_PATH};
     use crate::test_server::{Reply, TestServer};
+    use crate::workbench::page::encoded;
 
     const GROUP: &str = "ci-workers";
     const PATTERN: &str = "ci.*";
     const TOPIC: &str = "ci.failed";
     const BODY: &str = "private-payload";
+    const SPACE: &str = "Release";
 
     fn response(reply: Reply, expected: StatusCode) -> Value {
         assert_eq!(reply.status, expected, "{}", reply.body);
@@ -325,9 +344,16 @@ mod tests {
         assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
     }
 
-    #[test]
-    fn group_changes_validate_names_and_recheck_the_confirmation() {
+    fn new_space(server: &TestServer) -> SpaceId {
+        let database = SessionDatabase::open_state(&server.state_dir).unwrap();
+        database.spaces().made(SPACE)
+    }
+
+    #[test_case(false; "in_general")]
+    #[test_case(true; "in_another_space")]
+    fn group_changes_validate_names_and_recheck_the_confirmation(elsewhere: bool) {
         let server = TestServer::start();
+        let space = elsewhere.then(|| new_space(&server));
         let device = server.device_token();
         let send = |method, path: &str, body: Value| {
             server.send(method, path, |request| {
@@ -338,12 +364,14 @@ mod tests {
             send(
                 Method::POST,
                 GROUPS,
-                json!({"name":name, "patterns":[PATTERN]}),
+                json!({"space":space, "name":name, "patterns":[PATTERN]}),
             )
         };
         assert_eq!(create("not valid").status, StatusCode::BAD_REQUEST);
         let before = response(create(GROUP), StatusCode::OK);
-        let path = format!("{GROUPS}/{GROUP}");
+        let name = scoped(space.unwrap_or(GENERAL), GROUP);
+        assert_eq!(before["name"], name);
+        let path = format!("{GROUPS}/{}", encoded(&name));
         let edit = json!({"expected":before,"change":{"paused": true, "concurrency": 2}});
         let after = response(send(Method::PATCH, &path, edit.clone()), StatusCode::OK);
         assert_eq!(after["paused"], true);

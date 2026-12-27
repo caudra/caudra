@@ -2,6 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use caudra_config::ModelPolicy;
+use caudra_config::spaces::SpaceContext;
 use caudra_providers::provider::Provider;
 use caudra_providers::{
     AgentError, ContentBlock, MIN_THINKING_BUDGET, Message, Model, ModelPurpose, RequestOptions,
@@ -40,6 +41,7 @@ pub async fn for_prompt(
     model: &Model,
     timeouts: Timeouts,
     model_policy: &ModelPolicy,
+    space: &SpaceContext,
     prompt: &str,
     cancel: &CancelToken,
 ) -> Result<(SideModel, TitleOutcome), AgentError> {
@@ -52,7 +54,7 @@ pub async fn for_prompt(
         TITLE_OUTPUT_TOKENS,
     )
     .await;
-    let outcome = generate(&*resolved.provider, &resolved.model, prompt, cancel).await?;
+    let outcome = generate(&*resolved.provider, &resolved.model, space, prompt, cancel).await?;
     Ok((resolved, outcome))
 }
 
@@ -73,6 +75,7 @@ pub struct TitleOutcome {
 async fn generate(
     provider: &dyn Provider,
     model: &Model,
+    space: &SpaceContext,
     prompt: &str,
     cancel: &CancelToken,
 ) -> Result<TitleOutcome, AgentError> {
@@ -90,7 +93,7 @@ async fn generate(
         None,
         cancel,
         None,
-        RequestOptions::for_purpose(LedgerPurpose::Title.storage_name()),
+        RequestOptions::for_purpose(LedgerPurpose::Title.storage_name(), space),
         None,
     );
     let response = futures_lite::future::race(request, async {

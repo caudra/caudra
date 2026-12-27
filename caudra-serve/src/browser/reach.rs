@@ -143,7 +143,7 @@ impl Linked {
 
 enum Routed {
     Answered(AgentReply),
-    Here(AgentCall),
+    Here(Box<AgentCall>),
 }
 
 impl BrowserReach for Linked {
@@ -155,7 +155,7 @@ impl BrowserReach for Linked {
         let (mut routed, route) = oneshot::channel();
         thread::spawn(move || {
             let decided = match Self::host(&deciding, &state_dir, node_here) {
-                ServiceHost::Here => Routed::Here(call),
+                ServiceHost::Here => Routed::Here(Box::new(call)),
                 host => Routed::Answered(over_socket(&state_dir, host, &call, routed.closed())),
             };
             let _ = routed.send(decided);
@@ -163,7 +163,7 @@ impl BrowserReach for Linked {
         Box::pin(async move {
             match route.await {
                 Ok(Routed::Answered(reply)) => reply,
-                Ok(Routed::Here(call)) => here.call(call).await,
+                Ok(Routed::Here(call)) => here.call(*call).await,
                 Err(_) => AgentReply::Error(CALL_LOST.to_owned()),
             }
         })

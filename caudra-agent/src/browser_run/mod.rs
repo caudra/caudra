@@ -15,6 +15,7 @@ use caudra_browser::hold::{HandBack, HandBackState, Held};
 use caudra_browser::names::MAX_NAME;
 use caudra_browser::observe::Op;
 use caudra_config::browser::BrowserDriver;
+use caudra_config::spaces::SpaceContext;
 use caudra_storage::id::{BrowserRun, BrowserRunId};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -332,6 +333,7 @@ pub(crate) struct Driver {
     pub progress: Box<dyn Fn(String) + Send + Sync>,
     pub configured: BrowserDriver,
     pub session: Option<String>,
+    pub space: SpaceContext,
     pub clock: Arc<dyn Clock>,
 }
 
@@ -407,6 +409,7 @@ impl Driver {
             version: AGENT_PROTOCOL_VERSION,
             directory: self.directory.clone(),
             session: self.session.clone(),
+            space: self.space.caller(),
             request,
         }
     }

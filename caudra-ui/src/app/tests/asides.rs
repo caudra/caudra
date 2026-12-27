@@ -1278,6 +1278,20 @@ fn a_btw_answer_shows_the_tool_calls_it_made() {
 }
 
 #[test]
+fn a_btw_files_the_tools_it_used_with_the_session() {
+    let (mut app, script) = btw_scripted_app();
+    app.start_btw(BTW_QUESTION.into());
+    script.responses.send(btw_file_read()).unwrap();
+    script.responses.send(btw_reply(BTW_ANSWER)).unwrap();
+
+    app.await_btw_run();
+
+    let used = app.state.session.tool_usage();
+    let used: Vec<_> = used.iter().map(|row| (&*row.tool, row.calls)).collect();
+    assert_eq!(used, [(FILE_READ_TOOL_NAME, 1)]);
+}
+
+#[test]
 fn a_btw_follow_up_carries_the_tool_turns_before_it() {
     let (mut app, script) = btw_scripted_app();
     app.start_btw(BTW_QUESTION.into());

@@ -18,7 +18,7 @@ mod delegation;
 mod embeddings;
 mod endpoint_models;
 mod env;
-mod extract;
+pub(crate) mod extract;
 pub(crate) mod file_revert;
 mod goal;
 #[cfg(debug_assertions)]
@@ -71,7 +71,7 @@ pub(crate) use caudra_agent::session::choice::FAST_UNSUPPORTED as FAST_UNSUPPORT
 pub(crate) use caudra_agent::session::choice::THINKING_UNSUPPORTED as THINKING_UNSUPPORTED_MSG;
 use caudra_agent::session::peer_steward::PeerHold;
 use caudra_agent::session::persist::{
-    SessionWriter, Spend, WarmingWrite, file_tool_call, tool_calls,
+    SessionWriter, Spend, WarmingWrite, file_refusal, file_tool_call, file_uses, tool_calls,
 };
 use caudra_agent::session::query::{SessionQuery, ToolsPreviewSelection};
 use caudra_agent::session::scheduler::{self, WakeSuppression};
@@ -173,6 +173,7 @@ use crate::components::session_relocation::SessionRelocationPicker;
 use crate::components::settings_modal::{RoleEdit, SettingsModal};
 use crate::components::shell_modal::ShellModal;
 use crate::components::skills_modal::SkillsModal;
+use crate::components::spaces_modal::{SpacesAction, SpacesModal};
 use crate::components::stash_picker::StashPicker;
 use crate::components::status_bar::{
     PendingTrust, StatusBar, StatusBarHit, StatusBarHitTarget, context_share, model_leaf,
@@ -213,6 +214,7 @@ use caudra_agent::agent::task_runner::TaskHostContext;
 use caudra_agent::autopilot::{ActionName, DecisionKind};
 use caudra_agent::background::{BackgroundTasks, ShellSnapshot, ask_kind};
 use caudra_agent::card::names_tool;
+use caudra_agent::command::CustomCommand;
 use caudra_agent::commits::repo;
 use caudra_agent::context::{ContextKey, ContextSnapshot, ContextStore};
 use caudra_agent::headless::InteractiveRun;
@@ -225,7 +227,7 @@ use caudra_agent::permissions::{
     AutopilotNote, PermissionManager, PermissionPolicyError, PermissionRequest,
 };
 use caudra_agent::prompt::profile::PromptProfileCatalog;
-use caudra_agent::restart::{ReopenedView, RestoredInterruption};
+use caudra_agent::restart::{ReopenedView, RestoredInterruption, is_held_notice};
 use caudra_agent::session::RunCancels;
 use caudra_agent::session::control::{
     ClientImplement, ClientSpend, ControlError, ControlReply, GoalRequest, RunControl,
@@ -245,6 +247,7 @@ use caudra_agent::{
 };
 use caudra_config::models::ModelsConfig;
 use caudra_config::providers::ProvidersConfig;
+use caudra_config::spaces::{SpaceContext, SpaceView};
 use caudra_config::{
     Feature, FeatureDisabled, FeatureFlags, ModelPolicy, PermissionsConfig, SkillPacks,
     SnapshotsConfig, UiConfig,
@@ -318,6 +321,7 @@ const FLASH_CANCEL: &str = "Press esc again to stop...";
 const FLASH_REWIND: &str = "Press esc again to rewind...";
 const FLASH_EXIT: &str = "Press Ctrl+D again to exit...";
 const CONFIRMATION_DURATION: Duration = Duration::from_secs(3);
+const SPACE_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 #[cfg(test)]
 const RUNTIME_ANSWERED_WITHIN: Duration = Duration::from_secs(10);
 const FLASH_NO_CHORD: &str = "is not a chord";
@@ -689,6 +693,7 @@ pub struct App {
     task_picker_inputs: Option<tasks::PickerInputs>,
     pub(super) shell_modal: ShellModal,
     pub(crate) computers_modal: ComputersModal,
+    spaces_modal: SpacesModal,
     pub(crate) peer_manager: PeerManager,
     /// What the tab tells the session's runtime of whether its peer may take messages and work.
     pub(crate) peer_hold: PeerHold,
@@ -737,6 +742,9 @@ pub struct App {
     /// What the workbench's Caudra section was last pointed at.
     workbench_mounts: Option<MountScope>,
     pub(super) status_bar: StatusBar,
+    /// The space the session works in, `None` while another process runs it.
+    space: Watch<SpaceView>,
+    last_space_read: Option<Instant>,
     pub(super) status_hits: Vec<StatusBarHit>,
     pub(super) status_mouse_down: Option<StatusBarHit>,
     pub(super) status_hover: Option<StatusBarHitTarget>,
@@ -1016,7 +1024,7 @@ impl App {
         docs: DocsLibrary,
         release_notes: ReleaseNotesSource,
         permissions: Arc<PermissionManager>,
-        custom_commands: Arc<[caudra_agent::command::CustomCommand]>,
+        custom_commands: Arc<[CustomCommand]>,
         lua_event_handle: EventHandle,
         model_policy: Arc<ModelPolicy>,
         prompt_profiles: Arc<PromptProfileCatalog>,
@@ -1180,6 +1188,7 @@ impl App {
             task_picker_inputs: None,
             shell_modal: ShellModal::new(),
             computers_modal: ComputersModal::new(),
+            spaces_modal: SpacesModal::new(),
             peer_manager: PeerManager::new(),
             peer_hold: PeerHold::default(),
             hook_link: hooks::HookLink::default(),
@@ -1208,6 +1217,8 @@ impl App {
             workbench_layout: None,
             workbench_mounts: None,
             status_bar,
+            space: Watch::default(),
+            last_space_read: None,
             status_hits: Vec::new(),
             status_mouse_down: None,
             status_hover: None,
@@ -2632,6 +2643,7 @@ impl App {
             }
             return None;
         }
+        try_picker!(self.spaces_modal);
         try_picker!(self.session_picker);
         try_picker!(self.session_relocation_picker);
         try_picker!(self.worktree_picker);
@@ -3341,6 +3353,12 @@ impl App {
             guard_repeat!(false);
             let action = self.computers_modal.handle_key(key);
             return Some(self.handle_computers_action(action));
+        }
+        if self.spaces_modal.is_open() {
+            keyboard_text!(spaces_modal, self.spaces_modal.text_input_active());
+            guard_repeat!(false);
+            let action = self.spaces_modal.handle_key(key);
+            return Some(self.handle_spaces_action(action));
         }
         if self.memory_inspector.is_open() {
             if self.memory_inspector.text_input_active()
@@ -4813,6 +4831,20 @@ impl App {
         Vec::new()
     }
 
+    /// Lists the spaces of this machine, at the one the session works in.
+    fn open_spaces(&mut self) {
+        let current = self.space.get().map(SpaceView::space);
+        self.spaces_modal
+            .open(&self.storage, self.state.session.id, current);
+    }
+
+    fn handle_spaces_action(&mut self, action: SpacesAction) -> Vec<Action> {
+        if let SpacesAction::Copy(text) = action {
+            self.copy_labelled(&text, COPIED_SELECTION);
+        }
+        Vec::new()
+    }
+
     fn handle_logs_action(&mut self, action: LogsAction) {
         match action {
             LogsAction::Consumed => {}
@@ -5844,6 +5876,12 @@ impl App {
         }
 
         record_tool_call(&envelope.event, || self.state.session_mut());
+        if let AgentEvent::Error { message } = &envelope.event
+            && let Some(space) = self.permissions.space()
+            && let Some(refusal) = space.refusal_in(message)
+        {
+            file_refusal(self.state.session_mut(), &refusal);
+        }
         let state = &mut self.state;
         state
             .turn
@@ -6295,6 +6333,20 @@ impl App {
                         self.exit_request = ExitRequest::Success;
                     }
                 }
+                // A turn that goes on by itself offers no `/continue`, and the session goes
+                // through the queue as before.
+                ChatEventResult::Error(message) if is_held_notice(&message) => {
+                    self.mark_open_run_shut_down();
+                    self.bind_main_chat_sources();
+                    self.status = Status::Idle;
+                    self.escalate_questions();
+                    self.terminalize_turn(&message);
+                    self.retain_session_task_routes();
+                    self.flash(message);
+                    if self.exit_on_done {
+                        self.exit_request = ExitRequest::Error;
+                    }
+                }
                 ChatEventResult::Error(message) => {
                     self.settle_open_run();
                     self.bind_main_chat_sources();
@@ -6609,6 +6661,10 @@ impl App {
             }
             "/storage" => self.execute_storage(&cmd.args),
             "/computers" => vec![Action::OpenComputers],
+            "/space" => {
+                self.open_spaces();
+                vec![]
+            }
             "/logs" => {
                 self.logs_modal.open();
                 vec![]
@@ -7008,7 +7064,13 @@ impl App {
             self.flash(format!("Unknown command: {name}"));
             return vec![];
         };
-        let text = cmd.render(args);
+        let text = match self.render_command(cmd, args) {
+            Ok(text) => text,
+            Err(refusal) => {
+                self.flash(refusal.to_string());
+                return vec![];
+            }
+        };
         let mentions = self.scan_mentions(&text);
         let commits = self.scan_commits(&text);
         if let Some(task_id) = self.active_subagent_id().map(str::to_owned)
@@ -7034,6 +7096,20 @@ impl App {
             commits,
             paste_ranges: Vec::new(),
         })
+    }
+
+    /// The prompt `command` stands for, unless the session may not read the
+    /// project folder it is from.
+    fn render_command(
+        &self,
+        command: &CustomCommand,
+        args: &str,
+    ) -> Result<String, PermissionPolicyError> {
+        let space = self
+            .permissions
+            .space()
+            .unwrap_or_else(SpaceContext::detached);
+        command.render(args, &space, &self.permissions.project_cwd())
     }
 
     fn cmd_cd(&mut self, args: &str) -> Vec<Action> {
@@ -7080,10 +7156,7 @@ impl App {
         self.permission_review = None;
     }
 
-    pub(crate) fn reload_commands(
-        &mut self,
-        commands: Arc<[caudra_agent::command::CustomCommand]>,
-    ) {
+    pub(crate) fn reload_commands(&mut self, commands: Arc<[CustomCommand]>) {
         self.btw_palette.set_custom_commands(Arc::clone(&commands));
         self.command_palette.set_custom_commands(commands);
     }
@@ -7141,7 +7214,7 @@ impl App {
         inline_image::set_local_root(Path::new(&self.state.session.cwd));
     }
 
-    fn overlays(&self) -> [&dyn Overlay; 55] {
+    fn overlays(&self) -> [&dyn Overlay; 56] {
         [
             &self.workbench,
             &self.logs_modal,
@@ -7190,6 +7263,7 @@ impl App {
             &self.task_picker,
             &self.shell_modal,
             &self.computers_modal,
+            &self.spaces_modal,
             &self.peer_manager,
             &self.hooks_modal,
             &self.question_form,
@@ -7201,7 +7275,7 @@ impl App {
         ]
     }
 
-    fn overlays_mut(&mut self) -> [&mut dyn Overlay; 55] {
+    fn overlays_mut(&mut self) -> [&mut dyn Overlay; 56] {
         [
             &mut self.workbench,
             &mut self.logs_modal,
@@ -7250,6 +7324,7 @@ impl App {
             &mut self.task_picker,
             &mut self.shell_modal,
             &mut self.computers_modal,
+            &mut self.spaces_modal,
             &mut self.peer_manager,
             &mut self.hooks_modal,
             &mut self.question_form,
@@ -7574,6 +7649,7 @@ impl App {
             | self.tick_btw()
             | self.status_bar.poll_branch_update()
             | self.status_bar.clear_expired_hint()
+            | self.poll_space()
             | self.refresh_mcp_picker()
             | self.tick_permission_config_trust()
             | self.poll_record_index()
@@ -7586,6 +7662,7 @@ impl App {
             | self.poll_usage()
             | self.storage_modal.poll(&self.storage_slot)
             | self.computers_modal.poll()
+            | self.spaces_modal.poll()
             | self.decisions_modal.poll(&self.decisions_slot)
             | self.autopilot_panel.poll()
             | self.goal_panel.poll()
@@ -7621,6 +7698,23 @@ impl App {
             | self.poll_model_list_refresh()
             | self.page_in_view()
             | Dirty::any(self.chats.iter_mut().map(Chat::tick))
+    }
+
+    /// Follows the space the session works in, and rereads it once every
+    /// [`SPACE_REFRESH_INTERVAL`], since any process may change it. Where another process runs
+    /// the session, the tab's own permissions name the wrong space.
+    fn poll_space(&mut self) -> Dirty {
+        let due = self
+            .last_space_read
+            .is_none_or(|last| last.elapsed() >= SPACE_REFRESH_INTERVAL);
+        if due {
+            self.last_space_read = Some(Instant::now());
+        }
+        let space = self.permissions.space().filter(|_| self.runtime_in_process);
+        self.space.poll(space.map(|space| match due {
+            true => space.shown(),
+            false => space.held(),
+        }))
     }
 
     /// A settled quota fetch also moved the readings `/usage` lists per provider account.
@@ -7930,6 +8024,7 @@ impl App {
                 writer.record_tool_call(call);
             }
         }
+        file_uses(self.state.session_mut(), done);
     }
 
     /// The one place a turn's spend is recorded. The session keeps its own
@@ -8184,6 +8279,9 @@ impl App {
         try_picker!(self.task_picker);
         try_picker!(self.shell_modal);
         if self.computers_modal.handle_text(text, true) {
+            return;
+        }
+        if self.spaces_modal.handle_text(text, true) {
             return;
         }
         try_picker!(self.session_picker);

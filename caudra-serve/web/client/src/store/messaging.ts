@@ -1,6 +1,8 @@
 import type { StateCreator } from "zustand/vanilla"
 
 import { Refused, signedIn } from "@/lib/api"
+import { GENERAL, type SpaceId } from "@/spaces/api"
+import { scopedMemberships } from "@/spaces/names"
 import type { AppState } from "@/store"
 import type { Fetch, TokenStorage } from "@/store/shell"
 
@@ -18,6 +20,10 @@ export type Participant = {
   handle: string | null
   agent: string | null
   inbound: string
+  /** The space the session works in as far as this page knows, left out for General. The hub does not list it, so the
+   * page sets it where it draws the session. */
+  space?: SpaceId
+  /** Its topics and groups, by `scopedName` where the page draws them. */
   topics: string[]
   groups: string[]
   broadcasts: boolean
@@ -35,6 +41,7 @@ export type AgentDefinition = {
   enabled: boolean
   wake: { max_concurrent: number; per_hour: number }
   budget: { daily_usd?: number; chain_usd?: number; max_hops: number; chain_turns?: number } | null
+  /** Its topics and groups by `scopedName`. */
   topics?: string[]
   groups?: string[]
   broadcasts?: boolean
@@ -42,13 +49,16 @@ export type AgentDefinition = {
 
 export type AgentView = {
   wake?: { wakeable: boolean; reason?: string }
+  space?: SpaceId
   agent: { id: string; node: string; lifecycle: "active" | "paused" | "retired"; seen_ms: number }
   alias: { alias: string; requires_agent_id: boolean } | null
   revision: { revision: number; definition: AgentDefinition } | null
   conversation: { session: string; generation: number } | null
 }
 
-export type Topic = { name: string; description: string; archived: boolean; revision: number; count: number; latest_ms: number | null }
+/** `also` holds its names in the spaces it is shared with, where its bare name means it. The hub does not list them, so the
+ * page sets them. */
+export type Topic = { name: string; description: string; archived: boolean; revision: number; count: number; latest_ms: number | null; also?: string[] }
 export type WorkGroup = {
   name: string
   patterns: string[]
@@ -130,7 +140,11 @@ export function createMessagingSlice(fetch: Fetch, storage: TokenStorage): State
         ])
         if (ticket !== generation) return
         const wake = new Map(setup.facts.hub.status?.agents.map(agent => [agent.agent, agent]))
-        const agents = registered.map(entry => ({ ...entry, wake: wake.get(entry.agent.id) }))
+        const agents = registered.map(entry => ({
+          ...entry,
+          wake: wake.get(entry.agent.id),
+          revision: entry.revision && { ...entry.revision, definition: scopedMemberships(entry.revision.definition, entry.space ?? GENERAL) },
+        }))
         let next = snapshot.next
         while (next) {
           const page = await mailRequest<RosterPage>(`${MESSAGING}/participants?after=${encodeURIComponent(next)}`)
@@ -138,15 +152,7 @@ export function createMessagingSlice(fetch: Fetch, storage: TokenStorage): State
           snapshot.participants.push(...page.participants)
           next = page.next
         }
-        const topics = new Map(snapshot.topics.map(topic => [topic.name, topic]))
-        const subscriptions = [...snapshot.participants.map(peer => peer.topics), ...agents.map(agent => agent.revision?.definition.topics ?? [])]
-        for (const patterns of subscriptions) {
-          for (const name of patterns) {
-            if (!name.includes("*") && !topics.has(name)) topics.set(name, { name, description: "", archived: false, revision: 0, count: 0, latest_ms: null })
-          }
-        }
-        const data = { ...snapshot, agents, topics: [...topics.values()] }
-        set({ messaging: { data, updated: Date.now(), unavailable: false, error: null } })
+        set({ messaging: { data: { ...snapshot, agents }, updated: Date.now(), unavailable: false, error: null } })
       } catch (error) {
         if (ticket !== generation) return
         const unavailable = error instanceof Refused && error.status === UNAVAILABLE && error.message.includes("mail_unavailable")

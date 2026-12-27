@@ -5,9 +5,11 @@ import { within } from "@/lib/paths"
 import { checkoutAt, inProject, placeLabel, type ProjectSession } from "@/projects/api"
 import type { ListedSession, SessionMatch } from "@/sessions/api"
 import { needsUser, sessionAttention } from "@/sessions/organization"
+import { defaultPlace } from "@/sessions/place"
 import { sourceKey, type Source, type WorktreeFile } from "@/sessions/source"
 import { changedAt, TRIAGE_LABELS } from "@/sessions/triage"
 import { visitScore, type Visits } from "@/sessions/visits"
+import type { SpaceId } from "@/spaces/api"
 import type { AppState } from "@/store"
 import { machineLabel, nodeOffline, projectNode, remoteMachines } from "@/store/nodes"
 import { projectsOf } from "@/store/projects"
@@ -51,6 +53,8 @@ export interface Candidate {
   cwd: string
   group: TargetGroup
   reasons: string[]
+  /** The space it works in, as its row names it. */
+  space?: SpaceId | null
 }
 
 /** A session the source names itself, such as the one that drives a browser tab, and why. */
@@ -153,6 +157,7 @@ function projectRow(session: ProjectSession, node: NodeId): ListedSession {
     title: session.title || null,
     name: session.title || UNTITLED,
     updatedAt: new Date(session.updated_at * 1000).toISOString(),
+    space: session.space,
     ...(node === SELF_NODE ? {} : { node }),
   }
 }
@@ -170,12 +175,13 @@ export function targetGone(state: AppState, target: Pick<TargetRef, "id" | "node
 }
 
 function refRow(ref: TargetRef): ListedSession {
-  return { id: ref.id, cwd: ref.cwd, title: ref.title, name: ref.title, node: ref.node }
+  return { id: ref.id, cwd: ref.cwd, title: ref.title, name: ref.title, node: ref.node, space: ref.space }
 }
 
 /** Every session the page knows of and could add to: those lists showed, those the projects of
  * each machine hold, those the page opened, and the one the source chose before as it was chosen,
- * each once and none of `gone`. */
+ * each once and none of `gone`. A project tells which space its sessions work in now, while the row
+ * of an older list can name the one they were in before it moved. */
 function knownSessions(state: RankState, gone: ReadonlySet<string>): ListedSession[] {
   const rows = new Map<string, ListedSession>()
   const add = (row: ListedSession) => {
@@ -185,7 +191,11 @@ function knownSessions(state: RankState, gone: ReadonlySet<string>): ListedSessi
   for (const row of Object.values(state.known)) add(row)
   for (const node of [SELF_NODE, ...remoteMachines(state).map((machine) => machine.id)]) {
     for (const project of projectsOf(state, node) ?? []) {
-      for (const session of [...project.sessions, ...(project.worktrees ?? []).flatMap((tree) => tree.sessions)]) add(projectRow(session, node))
+      for (const session of [...project.sessions, ...(project.worktrees ?? []).flatMap((tree) => tree.sessions)]) {
+        const row = rows.get(session.id)
+        if (!row) add(projectRow(session, node))
+        else if (projectNode(state, nodeOf(row)) === node) rows.set(row.id, { ...row, space: session.space })
+      }
     }
   }
   for (const session of Object.values(state.sessions)) {
@@ -295,7 +305,7 @@ export function rankTargets(state: RankState, source: Source, signals: Signals):
     else if (pill === "working") group = "working"
     else if (finished++ < MAX_FINISHED) group = "finished"
     else return []
-    const candidate: Candidate = { id: row.id, title: row.title || state.sessions[row.id]?.title || row.name, node: nodeOf(row), cwd: row.cwd, group, reasons }
+    const candidate: Candidate = { id: row.id, title: row.title || state.sessions[row.id]?.title || row.name, node: nodeOf(row), cwd: row.cwd, space: row.space, group, reasons }
     const reachable = !nodeOffline(state, candidate.node) && takes(candidate)
     if (remembered === null && target === null && reachable && suited !== null) target = candidate
     if (row.id === remembered && reachable) target = candidate
@@ -328,16 +338,10 @@ export function foundCandidates(matches: readonly SessionMatch[], archived: bool
       title: match.title || UNTITLED,
       node: nodeOf(match),
       cwd: match.cwd,
+      space: match.space,
       group: archived ? "archived" : "older",
       reasons: [],
     }))
-}
-
-/** The project and machine a candidate shows under its title. The machine is null on a server
- * that links none. */
-export function candidatePlace(state: AppState, candidate: Candidate): { project: string; machine: string | null } {
-  const node = projectNode(state, candidate.node)
-  return { project: placeLabel(candidate.cwd, projectsOf(state, node) ?? []), machine: machineLabel(state, node) }
 }
 
 /** Where a new session for `source` starts, or null for a source with no project, whose user picks one. */
@@ -372,11 +376,15 @@ export function projectChoices(state: AppState): SessionPlace[] {
   })
 }
 
-/** The project a new session for a source with no project starts in by default: the one used
- * last while it is still listed, else the first. */
+/** The project a new session for a source with no project starts in by default. In a picked space
+ * it is the one {@link defaultPlace} starts in, if any. Else it is the one used last while it is
+ * still listed, else the first. */
 export function defaultProject(state: AppState, choices: readonly SessionPlace[]): SessionPlace | null {
-  const last = state.lastProject
-  return choices.find((choice) => last !== null && choice.node === last.node && choice.root === last.root) ?? choices[0] ?? null
+  const listed = (project: ProjectChoice | null) => choices.find((choice) => choice.node === project?.node && choice.root === project.root)
+  if (state.space === null) return listed(state.lastProject) ?? choices[0] ?? null
+  const place = defaultPlace(state)
+  const at = place && checkoutAt(place.cwd, projectsOf(state, place.node) ?? [])
+  return (at && listed({ node: place.node, root: at.project.root })) ?? null
 }
 
 /** Adds what `build` makes for `target` to its draft and keeps `target` as the session `source`

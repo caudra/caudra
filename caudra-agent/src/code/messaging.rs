@@ -676,11 +676,13 @@ mod tests {
     use std::time::Instant;
 
     use caudra_config::decisions::FeatureMode;
+    use caudra_config::spaces::SpaceContext;
     use caudra_config::{Effect, PermissionRule, PermissionsConfig, ToolKey};
     use caudra_providers::PeerAudience;
     use caudra_storage::StateDir;
     use caudra_storage::id::{CommissionId, SessionId};
     use caudra_storage::sessions::SessionDatabase;
+    use caudra_storage::spaces::GENERAL;
     use futures_lite::future;
     use serde_json::{Map, Value, json};
     use tempfile::{Builder, TempDir};
@@ -698,6 +700,7 @@ mod tests {
         ScriptOutput, ScriptReply, ScriptResume, ScriptRun, ScriptRunner, Started,
     };
     use crate::decisions::{Destination, Flag, Withholding};
+    use crate::hold::tests::pause;
     use crate::peers::mail::MailLink;
     use crate::peers::screening_testing::{CLEAN, FLAGGED, Reply, screening};
     use crate::peers::{PeerHost, PeerSession, RequestIdentity};
@@ -717,6 +720,7 @@ mod tests {
     const REQUESTED: &str = "requested";
     const NO_PROMPT: &str = "the call must ask before it sends";
     const NOT_A_TOOL_CALL: &str = "a messaging call runs its peer tool";
+    const NOT_DURABLE: &str = "a commission that waits is durable";
     const WORK_ID: &str = "ci.failures/812";
     const SUMMARY: &str = "Pinned the linker version";
     const REASON: &str = "The runner image is gone";
@@ -861,6 +865,15 @@ mod tests {
     fn waiting_snippet() -> String {
         format!(
             "try {{ return await messaging.commission({ASSIGNEE_TARGET:?}, {TEXT:?}, {{ wait: true }}); }} catch (error) {{ return (error as HostError).code; }}"
+        )
+    }
+
+    /// The call [`waiting_snippet`] makes.
+    fn waiting_call(gateway: &Gateway) -> ScriptCall {
+        gateway.javascript_call(
+            Some(MESSAGING_MODULE),
+            COMMISSION,
+            vec![json!(ASSIGNEE_TARGET), json!(TEXT), json!({ WAIT: true })],
         )
     }
 
@@ -1645,6 +1658,34 @@ mod tests {
         });
     }
 
+    /// The outcome of a commission that was let through is told in a space that was paused since.
+    #[test]
+    fn a_pause_withholds_no_outcome_that_is_waited_for() {
+        smol::block_on(async {
+            let fixture = Fixture::new().await;
+            let state = fixture.state();
+            let (mut ctx, ..) = fixture.ctx(&AgentMode::Build, PermissionMode::Yolo);
+            ctx.space = SpaceContext::enter(&state, None, GENERAL).unwrap();
+            let module = MessagingModule::for_session(&ctx);
+            let gateway = Gateway::new(ctx, vec![Arc::new(module)]);
+            let ScriptInvocation::Durable(start) = gateway.call(waiting_call(&gateway)) else {
+                panic!("{NOT_DURABLE}");
+            };
+            let (handles, reported) = flume::bounded(1);
+            let waiting = start(Started::new(move |handle| {
+                pause(&state, GENERAL, true);
+                handles.send(handle).unwrap();
+            }));
+            let declined = async {
+                let id = commission_of(&reported.recv_async().await.unwrap());
+                let declined = fixture.assignee.decline_commission(id, REASON).await;
+                declined.unwrap();
+            };
+            let (reply, ()) = future::zip(waiting, declined).await;
+            assert_eq!(reply.unwrap()["commission"]["state"], DECLINED);
+        });
+    }
+
     /// A resume of a run whose commission had started waits on that commission alone: it asks
     /// nothing, starts no other, marks the row resumed and returns the screened outcome.
     #[test]
@@ -1815,11 +1856,7 @@ mod tests {
                 ctx.clone(),
                 vec![Arc::new(MessagingModule::for_session(&ctx))],
             );
-            let call = gateway.javascript_call(
-                Some(MESSAGING_MODULE),
-                COMMISSION,
-                vec![json!(ASSIGNEE_TARGET), json!(TEXT), json!({ WAIT: true })],
-            );
+            let call = waiting_call(&gateway);
             let handle = json!({ COMMISSION_FIELD: CommissionId::generate().to_string() });
             let error = gateway.reattach(call, handle).reply().await.unwrap_err();
             assert_eq!(
@@ -1931,11 +1968,7 @@ mod tests {
     /// Waits again on commission `id` through `gateway`, as a resume does, for at most
     /// `timeout` seconds.
     async fn reattached(gateway: &Gateway, id: CommissionId, timeout: Option<f64>) -> ScriptReply {
-        let mut call = gateway.javascript_call(
-            Some(MESSAGING_MODULE),
-            COMMISSION,
-            vec![json!(ASSIGNEE_TARGET), json!(TEXT), json!({ WAIT: true })],
-        );
+        let mut call = waiting_call(gateway);
         call.timeout = timeout.map(Duration::from_secs_f64);
         let handle = json!({ COMMISSION_FIELD: id.to_string() });
         gateway.reattach(call, handle).reply().await

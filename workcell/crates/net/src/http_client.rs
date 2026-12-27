@@ -139,11 +139,17 @@ pub struct BoundedResponse {
     pub truncated: bool,
 }
 
+/// What a host asks of every hop besides the [`UrlPolicy`]. It is asked right
+/// before the hop, so its answer may change while a request runs. `Err` says
+/// why the hop may not reach the URL.
+pub type HopCheck = Arc<dyn Fn(&Url) -> Result<(), String> + Send + Sync>;
+
 /// Policy-enforcing, bounded HTTP client with injectable DNS and transport.
 #[derive(Clone)]
 pub struct HttpClient {
     pub(crate) policy: UrlPolicy,
     pub(crate) allowlist: Arc<PrivateAllowlist>,
+    pub(crate) hop_check: Option<HopCheck>,
     pub(crate) resolver: Arc<dyn DnsResolver>,
     pub(crate) transport: Arc<dyn HttpTransport>,
     pub(crate) proxy: ProxyConfiguration,
@@ -177,6 +183,7 @@ impl HttpClient {
         Self {
             policy,
             allowlist: Arc::default(),
+            hop_check: None,
             resolver,
             transport,
             proxy: ProxyConfiguration::direct(),
@@ -190,6 +197,13 @@ impl HttpClient {
     #[must_use]
     pub fn with_private_allowlist(mut self, allowlist: Arc<PrivateAllowlist>) -> Self {
         self.allowlist = allowlist;
+        self
+    }
+
+    /// Refuse the hops `check` refuses, before anything is sent or resolved.
+    #[must_use]
+    pub fn with_hop_check(mut self, check: Option<HopCheck>) -> Self {
+        self.hop_check = check;
         self
     }
 

@@ -148,6 +148,7 @@ impl ScreeningVerdict {
             DecisionError::Http { .. }
             | DecisionError::Invalid(_)
             | DecisionError::Rejected(_)
+            | DecisionError::Blocked(_)
             | DecisionError::Refused => Self::Failed,
         }
     }

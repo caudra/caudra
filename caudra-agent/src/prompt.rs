@@ -240,6 +240,15 @@ pub const MCP_SERVERS_PROMPT: &str = include_str!("prompts/mcp_servers.md");
 pub const MCP_SERVERS_WITHDRAWN_PROMPT: &str = include_str!("prompts/mcp_servers_withdrawn.md");
 pub const MCP_SERVERS_MARKER: &str = "# MCP servers";
 pub const CATALOG_SLOT: &str = "{catalog}";
+/// The space an agent works in, which the first text names and the second adds
+/// the limits to.
+pub const SPACE_PROMPT: &str = include_str!("prompts/space.md");
+pub const SPACE_LIMITS_PROMPT: &str = include_str!("prompts/space_limits.md");
+/// Withdraws them where there is neither a space to name nor a limit.
+pub const SPACE_UNLIMITED_PROMPT: &str = "\nNo space limits you any more.\n";
+pub const SPACE_MARKER: &str = "# Your space\n";
+pub const SPACE_SLOT: &str = "{space}";
+pub const LIMITS_SLOT: &str = "{limits}";
 pub const FAVORITES_SLOT: &str = "{favorites}";
 pub const AUTOPILOT_PROMPT: &str = include_str!("prompts/autopilot.md");
 /// Standing while autopilot is engaged, and withdrawn by the ended text, which
@@ -318,6 +327,7 @@ impl HostContract {
 /// has to restate it.
 pub(crate) const STANDING_KINDS: &[&[&str]] = &[
     &[ENVIRONMENT_MARKER],
+    &[SPACE_MARKER],
     &[INSTRUCTIONS_CHANGED_MARKER],
     &[MEMORY_UPDATED_MARKER],
     &[CONFIGURATION_CHANGED_MARKER],

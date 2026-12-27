@@ -492,9 +492,8 @@ impl Request {
         let options = RequestOptions {
             thinking: self.thinking.config()?,
             fast: self.fast,
-            cross: None,
             purpose: Some(purpose),
-            output: None,
+            ..RequestOptions::default()
         }
         .clamped(model);
         Ok(Call {
@@ -878,6 +877,7 @@ impl From<&AgentError> for Failure {
             AgentError::Timeout { .. } => Self::Timeout,
             AgentError::Io(_) => Self::Unreachable,
             AgentError::Http(transport) if transport.is_transient() => Self::Unreachable,
+            AgentError::Refused(_) => refused(Refusal::Denied),
             AgentError::Api { .. } if error.is_context_overflow() => Self::ContextOverflow,
             AgentError::Api { .. } if error.is_model_unavailable() => Self::ModelUnavailable,
             AgentError::Api { .. } if error.is_free_usage_exhausted() => refused(Refusal::Billing),

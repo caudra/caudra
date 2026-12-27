@@ -23,8 +23,9 @@ use caudra_link::{
     PIPE_CAPACITY, PublicIdentity, Responder,
 };
 use caudra_storage::StateDir;
-use caudra_storage::id::{NodeId, SessionId, SessionRef};
+use caudra_storage::id::{NodeId, SessionId, SessionRef, SpaceId};
 use caudra_storage::sessions::SessionName;
+use caudra_storage::spaces::told_space;
 use caudra_terminal_host::status::{BlockKind, PaneState};
 use futures_lite::future;
 use futures_lite::io::{AsyncWriteExt, BufReader, copy, split};
@@ -986,6 +987,7 @@ pub(super) async fn serve_control(link: &Link, served: &Served) -> LinkError {
 struct Shown {
     name: SessionName,
     project: String,
+    space: Option<Option<SpaceId>>,
     runner: Option<Runner>,
     told: Option<Told>,
 }
@@ -996,6 +998,7 @@ impl Shown {
             told: session.activity.as_ref().map(told),
             name: session.name,
             project: session.project,
+            space: None,
             runner: None,
         };
         (session.id, shown)
@@ -1005,6 +1008,7 @@ impl Shown {
         let shown = Self {
             name: session.name,
             project: session.project,
+            space: None,
             runner: Some(session.runner),
             told: session.told,
         };
@@ -1036,6 +1040,7 @@ async fn announce(link: &Link, served: &Served) -> LinkError {
     let mut told: BTreeMap<SessionId, Shown> = BTreeMap::new();
     let mut told_tenures = HashMap::new();
     let mut told_saved: HashSet<SessionId> = HashSet::new();
+    let clock = Arc::new(Mutex::new(SessionsClock::default()));
     let mut revision = 0;
     let mut ticks = time::interval(ANNOUNCE_EVERY);
     ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -1051,6 +1056,7 @@ async fn announce(link: &Link, served: &Served) -> LinkError {
             .map(|relayed| Arc::clone(&relayed.tuis));
         let state_dir = served.projects.storage().clone();
         let known = told_saved.clone();
+        let clock = Arc::clone(&clock);
         let read = task::spawn_blocking(move || {
             let own = source.sessions();
             let run_by_tuis: Vec<_> = tuis
@@ -1060,8 +1066,15 @@ async fn announce(link: &Link, served: &Served) -> LinkError {
                 .filter(|session| claimable(&own, session.id))
                 .map(Shown::run_by_tui)
                 .collect();
-            let sessions: BTreeMap<SessionId, Shown> =
+            let mut sessions: BTreeMap<SessionId, Shown> =
                 own.into_iter().map(Shown::own).chain(run_by_tuis).collect();
+            let saved_in = clock
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .spaces_of(&state_dir, sessions.keys().copied());
+            for (id, session) in &mut sessions {
+                session.space = saved_in.get(id).and_then(|space| told_space(*space));
+            }
             let saved = if tells_saved {
                 saved_open(&state_dir, sessions.keys().copied(), &known)
             } else {
@@ -1079,7 +1092,10 @@ async fn announce(link: &Link, served: &Served) -> LinkError {
         let listed = |sessions: &BTreeMap<SessionId, Shown>| {
             sessions
                 .iter()
-                .map(|(id, session)| (*id, session.name.clone(), session.project.clone()))
+                .map(|(id, session)| {
+                    let (name, project) = (session.name.clone(), session.project.clone());
+                    (*id, name, project, session.space)
+                })
                 .collect::<Vec<_>>()
         };
         let tenures = tenures.hold(
@@ -1135,7 +1151,8 @@ async fn marked(changes: &mut Option<watch::Receiver<()>>) {
 /// Tells the hub how often each list the node serves changed: once the link
 /// is up, then each time one moves, until the link ends. The session list
 /// is read off the runtime's workers, every [`SESSIONS_READ_EVERY`] and
-/// each time `lists` is marked.
+/// each time `lists` is marked. It names the spaces, so it moves as they do
+/// while they are used.
 async fn tell_changes(
     link: &Link,
     projects: &Projects,
@@ -1145,7 +1162,7 @@ async fn tell_changes(
     let _watching = projects.changes().watch_linked();
     let mut counts = projects.changes().subscribe();
     let clock = Arc::new(Mutex::new(SessionsClock::default()));
-    let mut sessions = 0;
+    let (mut sessions, mut spaces, mut used_spaces) = (0, 0, None);
     let mut told = None;
     let mut revision = 0;
     let mut reads = time::interval(SESSIONS_READ_EVERY);
@@ -1164,14 +1181,18 @@ async fn tell_changes(
         if read {
             let (clock, state_dir) = (Arc::clone(&clock), projects.storage().clone());
             match task::spawn_blocking(move || {
-                clock
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .tick(&state_dir)
+                let mut clock = clock.lock().unwrap_or_else(PoisonError::into_inner);
+                let sessions = clock.tick(&state_dir);
+                let spaces = &clock.spaces(&state_dir).tree;
+                (sessions, spaces.is_used().then(|| spaces.revision()))
             })
             .await
             {
-                Ok(read) => sessions = read,
+                Ok((clock, used)) => {
+                    sessions = clock;
+                    spaces += u64::from(used != used_spaces);
+                    used_spaces = used;
+                }
                 Err(error) => {
                     tracing::error!(%error, "could not read whether a node's session list changed")
                 }
@@ -1179,7 +1200,7 @@ async fn tell_changes(
         }
         let now = (
             counts.borrow_and_update().clone(),
-            sessions,
+            sessions + spaces,
             projects.browsers().known(),
         );
         if told.as_ref() == Some(&now) {
@@ -1239,6 +1260,9 @@ fn inventory(
             holder,
             private: false,
             epoch: tenures.get(id).copied().unwrap_or(Counter(0)),
+            space: session
+                .space
+                .map(|space| space.map(|space| space.to_string())),
         };
         current.push(entry.clone());
         if part(parts.len(), false, current.clone()).encode().is_ok() {

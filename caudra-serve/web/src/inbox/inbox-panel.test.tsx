@@ -1,14 +1,17 @@
-import { afterEach, expect, test } from "bun:test"
+import { afterEach, expect, mock, test } from "bun:test"
 import { act, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import {
+  budgetPath,
   CHANGED_TEXT,
   COMMISSIONS_PATH,
   commissionPath,
   INBOX_PATH,
+  ITEM_NOT_FOUND,
   itemPath,
   REVISION_CONFLICT,
+  SPACE_GONE_TEXT,
   STALE_REVIEW,
   STALE_TEXT,
   WORK_CHANGED_TEXT,
@@ -21,11 +24,13 @@ import {
   type InboxSummary,
   type Unlisted,
 } from "@/inbox/api"
+import { ShellContext, type Shell } from "#web/components/shell"
 import { ALL_REVIEWS, InboxList, NEEDS_APPROVAL, QUEUE_EMPTY } from "#web/inbox/inbox-panel"
-import { COMMISSION_DECIDED, COMMISSION_DISMISSED, EMPTY_INBOX, MESSAGING_UNAVAILABLE, NO_PAUSED_WORK, SECTIONS, threadContext, WEBHOOK_LABEL, WORK_REVIEWED } from "@/inbox/model"
+import { BUDGET_PUT_OFF, COMMISSION_DECIDED, COMMISSION_DISMISSED, EMPTY_INBOX, MESSAGING_UNAVAILABLE, NO_PAUSED_WORK, RAISE_BUDGET, SECTIONS, threadContext, WEBHOOK_LABEL, WORK_REVIEWED } from "@/inbox/model"
 import { GUIDANCE_QUEUED } from "#web/watch/commission-guide"
 import { createAppStore, DEVICE_TOKEN, StoreContext, type AppStore } from "@/store"
 
+const NO_CONTENT = 204
 const NOT_FOUND = 404
 const CONFLICT = 409
 const UNAVAILABLE = 503
@@ -63,6 +68,7 @@ const HELD: InboxItem = {
   block: null,
   commission: null,
   work: null,
+  budget: null,
 }
 const COMMISSION: CommissionView = {
   id: COMMISSION_ID,
@@ -105,6 +111,17 @@ const DECLINED: InboxItem = {
   finished_ms: SENT,
   commission: { ...COMMISSION, state: "declined", approval: "approved", deadline_ms: null, reason: REJECTION },
 }
+const SPENT: InboxItem = {
+  ...HELD,
+  kind: "budget",
+  row: null,
+  agent: null,
+  alias: null,
+  sender: null,
+  reason: `The space "Acme" has spent its budget of $20 a day; it starts over on 2026-11-02 (UTC).`,
+  expires_ms: null,
+  budget: { space: "spc_01m74j70wseejvse8rx38arjz9", name: "Acme", per: "day" },
+}
 const UNLISTED_FAILURES = 4
 const FLAG = "chunk 1 of 1: 97% injection, 99% addressed to agent"
 const REVIEW: HeldReview = { revision: REVISION, token: TOKEN, text: TEXT, summary: { sender_name: "nightly-ci", external: true, reason: "Held by the webhook's policy" } }
@@ -116,6 +133,9 @@ afterEach(() => {
   for (const root of mounted.splice(0)) act(() => root.unmount())
   document.body.replaceChildren()
 })
+
+const openBudget = mock()
+const SHELL = { openBudget } as Partial<Shell> as Shell
 
 type Asked = { method: string; path: string; body?: unknown }
 
@@ -131,6 +151,7 @@ function fakeHub(pages: Record<string, InboxPage | CommissionPage | CommissionVi
     if (path === itemPath(ROW, "review")) return Response.json(review)
     if (path === itemPath(ROW, "decision")) return decided.shift() ?? Response.json({ result: "queued" })
     if (path === workPath(WORK_NAME)) return decided.shift() ?? Response.json({ state: "pending" })
+    if (path === budgetPath(SPENT.budget!.space)) return decided.shift() ?? new Response(null, { status: NO_CONTENT })
     return new Promise<Response>(() => undefined)
   }
   return { fetch, asked }
@@ -158,7 +179,7 @@ function mount(store: AppStore, element: ReactNode) {
   document.body.append(container)
   const root = createRoot(container)
   mounted.push(root)
-  act(() => root.render(<StoreContext.Provider value={store}>{element}</StoreContext.Provider>))
+  act(() => root.render(<StoreContext.Provider value={store}><ShellContext.Provider value={SHELL}>{element}</ShellContext.Provider></StoreContext.Provider>))
 }
 
 async function click(element: Element | null | undefined) {
@@ -513,6 +534,58 @@ test("a review of paused work that changed meanwhile says so", async () => {
 })
 
 test.each([
+  ["day", "Continue tomorrow"],
+  ["week", "Continue next week"],
+  ["month", "Continue next month"],
+] as const)("a budget spent for the %s asks once, and %s takes it out of the inbox", async (per, button) => {
+  const spent: InboxItem = { ...SPENT, budget: { ...SPENT.budget!, per } }
+  const pages: Record<string, InboxPage> = { [INBOX_PATH]: page([spent, HELD]) }
+  const hub = fakeHub(pages)
+  const putOff = { method: "POST", path: budgetPath(SPENT.budget!.space) }
+  const store = hubStore(async (path, init) => {
+    const answer = await hub.fetch(path, init)
+    if (path === putOff.path) pages[INBOX_PATH] = page([HELD])
+    return answer
+  })
+  const cards = () => document.querySelectorAll(`${ITEM}[data-kind="budget"]`)
+  mount(store, <InboxList />)
+  await act(() => store.getState().refreshInbox())
+  await act(() => store.getState().refreshInbox())
+  expect(cards().length).toBe(1)
+  const card = cards()[0]!
+  expect(card.querySelector('[data-testid="inbox-recipient"]')?.textContent).toBe("Acme")
+  expect(card.querySelector('[data-testid="inbox-reason"]')?.textContent).toBe(SPENT.reason!)
+  expect(byTestId("put-off-budget")?.textContent).toBe(button)
+
+  await click(byTestId("put-off-budget"))
+
+  expect(hub.asked).toContainEqual(putOff)
+  expect(cards().length).toBe(0)
+  expect(byTestId("commission-said")?.textContent).toBe(BUDGET_PUT_OFF)
+})
+
+test("a spent budget can be raised in the editor of its space", async () => {
+  const store = hubStore(fakeHub({ [INBOX_PATH]: page([SPENT]) }).fetch)
+  mount(store, <InboxList />)
+  await act(() => store.getState().refreshInbox())
+  expect(byTestId("raise-budget")?.textContent).toBe(RAISE_BUDGET)
+
+  await click(byTestId("raise-budget"))
+
+  expect(openBudget).toHaveBeenCalledWith(SPENT.budget!.space)
+})
+
+test("an answer about a space that was deleted meanwhile says so", async () => {
+  const store = hubStore(fakeHub({ [INBOX_PATH]: page([SPENT]) }, [Response.json({ reason: ITEM_NOT_FOUND }, { status: NOT_FOUND })]).fetch)
+  mount(store, <InboxList />)
+  await act(() => store.getState().refreshInbox())
+
+  await click(byTestId("put-off-budget"))
+
+  expect(byTestId("commission-said")?.textContent).toBe(SPACE_GONE_TEXT)
+})
+
+test.each([
   ["lists only paused work", [PAUSED, HELD], ["work_review"]],
   ["says when none waits", [HELD], []],
 ])("the paused work filter %s", async (_, items, kinds) => {
@@ -527,7 +600,7 @@ test.each([
 })
 
 const HELD_WAITING = 3
-const SUMMARY: InboxSummary = { held: HELD_WAITING, commission: 1, commission_failed: 0, work_review: 0, approvals: [] }
+const SUMMARY: InboxSummary = { held: HELD_WAITING, commission: 1, commission_failed: 0, work_review: 0, budget: 0, approvals: [] }
 const HELD_QUEUE = `${INBOX_PATH}?kinds=held`
 const LATER_HELD: InboxItem = { ...HELD, row: ROW - 1 }
 

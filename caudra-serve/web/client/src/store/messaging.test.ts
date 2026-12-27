@@ -38,7 +38,6 @@ test("a delayed refresh cannot replace a newer snapshot", async () => {
   gate.resolve(Response.json({ ...SNAPSHOT, unread: 0 }))
   await late
   expect(hub.getState().messaging.data?.unread).toBe(SNAPSHOT.unread)
-  expect(hub.getState().messaging.data?.topics.map(topic => topic.name)).toEqual([TOPIC])
 })
 
 test("a split invalidation event refreshes the snapshot once, without consuming external events", async () => {

@@ -11,6 +11,8 @@ use super::{
     MESSAGE_COLUMN_COUNT, MESSAGE_COLUMNS, MessageLog, MessageLogError, StoredMessage,
     THREAD_JOINS, commissions, json_list, row_u64, sql_ms, stored_message,
 };
+use crate::id::SpaceId;
+use crate::spaces::{scoped, split_scoped};
 use crate::topics::{MAX_PATTERNS, parse_pattern, pattern_matches};
 use crate::words::derived_phrase;
 use rusqlite::types::Type;
@@ -587,16 +589,18 @@ impl MessageLog {
         read_group(self.database.connection(), name)
     }
 
-    /// Up to `limit` items `filter` selects queued before item `before`,
-    /// newest first.
+    /// Up to `limit` items `filter` selects in `space`, or in every space,
+    /// queued before item `before`, newest first.
     pub fn work(
         &self,
+        space: Option<SpaceId>,
         filter: &WorkFilter,
         before: Option<i64>,
         limit: usize,
     ) -> Result<Vec<WorkItem>, MessageLogError> {
         self.filtered_work(
             filter,
+            space,
             "w.id < ?1",
             "w.id DESC",
             before.unwrap_or(i64::MAX),
@@ -625,16 +629,24 @@ impl MessageLog {
         usize::try_from(count).map_err(|_| MessageLogError::Invalid("count"))
     }
 
-    /// Up to `limit` items `filter` selects whose latest change took a stamp
-    /// after `after`, oldest change first.
+    /// Up to `limit` items `filter` selects in `space` whose latest change took
+    /// a stamp after `after`, oldest change first.
     pub fn work_changed_after(
         &self,
+        space: SpaceId,
         filter: &WorkFilter,
         after: u64,
         limit: usize,
     ) -> Result<Vec<WorkItem>, MessageLogError> {
         let after = i64::try_from(after).map_err(|_| MessageLogError::Invalid("stamp"))?;
-        self.filtered_work(filter, "w.changed > ?1", "w.changed", after, limit)
+        self.filtered_work(
+            filter,
+            Some(space),
+            "w.changed > ?1",
+            "w.changed",
+            after,
+            limit,
+        )
     }
 
     /// The newest stamp any insert or state change of work took.
@@ -646,9 +658,32 @@ impl MessageLog {
         )?)
     }
 
+    /// Refuses work of another space as unknown, unless `token` holds it.
+    pub fn require_work(
+        &self,
+        space: SpaceId,
+        name: &str,
+        token: Option<&str>,
+    ) -> Result<(), MessageLogError> {
+        let allowed = self
+            .database
+            .connection()
+            .prepare_cached(
+                "SELECT 1 FROM group_work w JOIN work_groups g ON w.group_id = g.id
+                 WHERE w.name = ?1 AND (w.token = ?3
+                     OR g.internal = 0 AND substr(g.name, 1, instr(g.name, '/')) = ?2)",
+            )?
+            .exists(params![name, scoped(space, ""), token])?;
+        if !allowed {
+            return Err(WorkRefusal::UnknownWork(name.into()).into());
+        }
+        Ok(())
+    }
+
     fn filtered_work(
         &self,
         filter: &WorkFilter,
+        space: Option<SpaceId>,
         cursor: &str,
         order: &str,
         position: i64,
@@ -664,6 +699,7 @@ impl MessageLog {
         let mut statement = self.database.connection().prepare(&format!(
             "SELECT {MESSAGE_COLUMNS}, {WORK_COLUMNS} {WORK_FROM} {THREAD_JOINS}
              WHERE {cursor} AND {WORK_FILTER} {publisher}
+               AND (?7 IS NULL OR substr(g.name, 1, instr(g.name, '/')) = ?7)
              ORDER BY {order} LIMIT ?6"
         ))?;
         let items = statement.query_map(
@@ -673,7 +709,8 @@ impl MessageLog {
                 filter.owner,
                 json_list(&states, "states")?,
                 filter.publisher,
-                limit
+                limit,
+                space.map(|id| scoped(id, "")),
             ],
             work_row,
         )?;
@@ -1097,9 +1134,11 @@ fn matching(
     let mut matched = Vec::new();
     for group in groups {
         let (id, name, patterns, backlog) = group?;
-        if patterns
-            .iter()
-            .any(|pattern| pattern_matches(pattern, topic))
+        let (space, plain) = split_scoped(topic);
+        if split_scoped(&name).0 == space
+            && patterns
+                .iter()
+                .any(|pattern| pattern_matches(pattern, plain))
         {
             matched.push((id, name, backlog));
         }
@@ -1507,11 +1546,13 @@ mod tests {
         PAUSED_BY_USER, WorkFence, WorkFilter, WorkOutcome, WorkRefusal, WorkState, Worker,
     };
     use crate::StateDir;
+    use crate::id::SpaceId;
     use crate::mail_events::{EventKind, MailEvents};
     use crate::messages::{
         HistoryChannel, MessageAudience, MessageLog, MessageLogError, MessageRef, MessageSender,
         MessageThread, NewMessage, Retention,
     };
+    use crate::spaces::GENERAL;
     use crate::topics::{INVALID_PATTERN, MAX_PATTERNS};
     use std::sync::{Arc, Barrier};
     use std::thread;
@@ -1575,6 +1616,7 @@ mod tests {
                 token: None,
                 node_label: None,
                 hold: false,
+                space: None,
             },
             text: TEXT.into(),
             reply_to: None,
@@ -1953,6 +1995,25 @@ mod tests {
     }
 
     #[test]
+    fn work_of_another_space_answers_only_to_its_lease() {
+        let (_root, _state, mut log) = fixture();
+        group(&mut log, &GroupPolicy::default());
+        publish(&mut log, "a");
+        let assignment = claim(&mut log, WORKER, NOW_MS).unwrap();
+        let work = &assignment.work.name;
+        let elsewhere = SpaceId::generate();
+
+        log.require_work(elsewhere, work, Some(&assignment.token))
+            .unwrap();
+        for token in [None, Some(REASON)] {
+            assert_eq!(
+                refusal(log.require_work(elsewhere, work, token)),
+                WorkRefusal::UnknownWork(work.clone())
+            );
+        }
+    }
+
+    #[test]
     fn a_lapsed_lease_is_refused_before_any_sweep_returns_it() {
         let (_root, _state, mut log) = fixture();
         group(&mut log, &GroupPolicy::default());
@@ -2257,7 +2318,7 @@ mod tests {
         let recreated = log.group(GROUP).unwrap();
         assert_eq!(recreated.counts.cancelled, 0);
         assert!(
-            log.work(&WorkFilter::default(), None, PAGE)
+            log.work(None, &WorkFilter::default(), None, PAGE)
                 .unwrap()
                 .is_empty()
         );
@@ -2388,6 +2449,7 @@ mod tests {
         assert_eq!((counts.pending, counts.active, counts.completed), (1, 1, 1));
         let owned = log
             .work(
+                None,
                 &WorkFilter {
                     owner: Some(OTHER_WORKER.into()),
                     states: vec![WorkState::Leased, WorkState::Pausing, WorkState::Paused],
@@ -2401,14 +2463,14 @@ mod tests {
         assert_eq!(owned[0].name, second.work.name);
         assert_eq!(owned[0].message.message.text, TEXT);
         let newest_first: Vec<i64> = log
-            .work(&WorkFilter::default(), None, PAGE)
+            .work(None, &WorkFilter::default(), None, PAGE)
             .unwrap()
             .iter()
             .map(|item| item.id)
             .collect();
         assert!(newest_first.is_sorted_by(|newer, older| newer > older));
         assert_eq!(
-            log.work(&WorkFilter::default(), Some(newest_first[1]), PAGE)
+            log.work(None, &WorkFilter::default(), Some(newest_first[1]), PAGE)
                 .unwrap()
                 .len(),
             1
@@ -2473,7 +2535,11 @@ mod tests {
 
         let mut paged = Vec::new();
         let mut after = 0;
-        while let Some(item) = log.work_changed_after(&filter, after, 1).unwrap().pop() {
+        while let Some(item) = log
+            .work_changed_after(GENERAL, &filter, after, 1)
+            .unwrap()
+            .pop()
+        {
             after = item.changed;
             paged.push(item.name);
         }
@@ -2483,7 +2549,7 @@ mod tests {
             [mine[1].as_str(), mine[2].as_str(), mine[0].as_str()]
         );
         let every = log
-            .work_changed_after(&WorkFilter::default(), 0, PAGE)
+            .work_changed_after(GENERAL, &WorkFilter::default(), 0, PAGE)
             .unwrap();
         assert_eq!(every.len(), mine.len() + 1);
         assert!(every.is_sorted_by(|older, newer| older.changed < newer.changed));

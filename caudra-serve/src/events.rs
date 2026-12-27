@@ -29,8 +29,11 @@ use caudra_agent::peers::{bound_label, listed_shells};
 use caudra_link::Management;
 use caudra_link::control::ProcessKind;
 use caudra_link::todos::TodoSummary;
-use caudra_storage::id::SessionId;
+use caudra_storage::id::{SessionId, SpaceId};
+#[cfg(test)]
+use caudra_storage::present;
 use caudra_storage::sessions::{SessionDatabase, SessionError, session_holders};
+use caudra_storage::spaces::{HubTree, SpaceTree, told_space};
 use caudra_storage::{StateDir, StorageError};
 use caudra_terminal_host::status::{
     BlockKind, PaneMode, PaneShell, PaneState, PaneSubagent, RequestDelay, SessionStall, StallCause,
@@ -52,7 +55,7 @@ use crate::auth::{Principal, unauthorized};
 use crate::browser::BrowserState;
 use crate::device_routes::OpenRoute;
 use crate::lifetime::{Hold, Lifetime};
-use crate::link::{InstanceView, LinkHub};
+use crate::link::{InstanceView, LinkHub, SpacesView};
 use crate::node::{ChangeCounts, SELF_NODE, SessionsClock};
 use crate::projects::{Project, Projects};
 use crate::route::Route;
@@ -103,6 +106,9 @@ pub(crate) const APPS_SNAPSHOT_EVENT: &str = "apps";
 pub(crate) const APPS_EVENT: &str = "apps_changed";
 /// The hub's inbox may have changed: its version moved. Told only where the hub routes mail.
 pub(crate) const INBOX_EVENT: &str = "inbox";
+/// The spaces or what they hold changed: their revision moved. Told only while spaces are used,
+/// and once more as the last one goes.
+const SPACES_EVENT: &str = "spaces";
 /// The last event of a stream that reached its age, which its page answers
 /// by opening another at once, still showing what it heard until the new
 /// snapshot replaces it.
@@ -452,11 +458,17 @@ pub(crate) struct SessionStatus {
     /// negotiated `native`.
     #[serde(default, skip_serializing_if = "Not::not")]
     pub saved: bool,
+    /// The space it works in, `null` while nobody decided it and where the
+    /// server does not have the space its node told. Absent for General, and
+    /// while nobody uses spaces.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, serde(deserialize_with = "present"))]
+    pub space: Option<Option<SpaceId>>,
 }
 
 /// Whether a node has a process linked now, whether the server revoked it,
-/// each linked instance's policy, and whether it lets the server manage it,
-/// as a stream tells it.
+/// each linked instance's policy, whether it lets the server manage it, and
+/// where it stands with the server's spaces, as a stream tells it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub(crate) struct NodePresence {
     pub node: String,
@@ -473,13 +485,18 @@ pub(crate) struct NodePresence {
     /// version, so one of the two machines needs a Caudra update.
     #[serde(skip_serializing_if = "Not::not")]
     pub incompatible: bool,
+    /// `None` while the spaces are not in use, and for a process of this
+    /// machine.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spaces: Option<SpacesView>,
 }
 
 /// What the streams were told: every session open anywhere, each node
 /// that linked, unlinked, was revoked, or shared a policy since the server
 /// started, the lists of the server's own node and of each linked one, and
 /// the clock of each board of the server's own node, the clock of the
-/// signed-in devices, where each installed app stands, and the version of the hub's inbox.
+/// signed-in devices, where each installed app stands, the version of the hub's inbox, and the
+/// spaces.
 #[derive(Default)]
 struct Told {
     sessions: BTreeMap<SessionId, SessionStatus>,
@@ -490,6 +507,7 @@ struct Told {
     devices: u64,
     apps: Arc<BTreeMap<String, AppStand>>,
     inbox: Option<u64>,
+    spaces: Arc<HubTree>,
 }
 
 /// An `apps_changed` event, and one app of an `apps` event. A removed app has neither revision
@@ -528,6 +546,12 @@ pub(crate) struct DevicesTold {
 #[cfg_attr(test, derive(Deserialize))]
 pub(crate) struct InboxTold {
     pub version: u64,
+}
+
+/// A `spaces` event: the spaces or what they hold changed.
+#[derive(Serialize)]
+struct SpacesTold {
+    revision: u64,
 }
 
 /// What a node lists, each as its event tells it, `None` until first
@@ -588,13 +612,14 @@ struct BrowserTold<'a> {
 }
 
 /// What the lists were last listed for: the changes the node told, the
-/// session list clock, and how often what the lists show of the sessions
-/// open changed.
+/// session list clock, how often what the lists show of the sessions
+/// open changed, and the revision of the spaces.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Versions {
     counts: ChangeCounts,
     clock: u64,
     opened: u64,
+    spaces: u64,
 }
 
 /// What one listing found, `None` for each list it was not asked for. A
@@ -651,6 +676,7 @@ impl SessionStatus {
             held_by: None,
             offline: false,
             saved: false,
+            space: None,
         }
     }
 
@@ -683,6 +709,7 @@ impl SessionStatus {
             held_by: Some(held_by),
             offline,
             saved: false,
+            space: None,
         }
     }
 
@@ -741,6 +768,7 @@ impl SessionStatus {
             held_by: None,
             offline: false,
             saved: false,
+            space: self.space,
         }
     }
 }
@@ -841,6 +869,11 @@ struct Seen {
     clock: u64,
     boards: Arc<BTreeMap<String, u64>>,
     apps: Arc<BTreeMap<String, AppStand>>,
+    spaces: Arc<HubTree>,
+    /// The space each session open anywhere is saved in, where the server's
+    /// own store saves it, `None` while nobody decided it. Empty while nobody
+    /// uses spaces.
+    saved_in: HashMap<SessionId, Option<SpaceId>>,
 }
 
 impl EventHub {
@@ -1010,6 +1043,7 @@ impl Sources {
                 devices: *devices.borrow_and_update(),
                 apps: Arc::clone(&seen.apps),
                 inbox: inbox.as_mut().map(|inbox| *inbox.borrow_and_update()),
+                spaces: Arc::clone(&seen.spaces),
             };
             let asking = !streams.is_empty() || !waiting.is_empty();
             if let Some(clock) = lists.clock
@@ -1020,6 +1054,7 @@ impl Sources {
                     counts,
                     clock,
                     opened,
+                    spaces: seen.spaces.tree.revision(),
                 };
                 if listed_for.as_ref() != Some(&wanted) {
                     self.list(&mut listings, &wanted, listed_for.as_ref());
@@ -1042,12 +1077,14 @@ impl Sources {
     /// Lists, off the hub, what moved from `before` to `wanted`, and every
     /// list without a `before`. The projects embed the sessions, so they are
     /// listed again as the session list clock moves or a session opens,
-    /// closes, changes holder or is saved too.
+    /// closes, changes holder or is saved too. They name their spaces, so they
+    /// are listed again as those change.
     fn list(&self, listings: &mut JoinSet<Listed>, wanted: &Versions, before: Option<&Versions>) {
         let projects = before.is_none_or(|before| {
             before.counts.projects != wanted.counts.projects
                 || before.clock != wanted.clock
                 || before.opened != wanted.opened
+                || before.spaces != wanted.spaces
         });
         let terminals =
             before.is_none_or(|before| before.counts.terminals != wanted.counts.terminals);
@@ -1097,10 +1134,8 @@ impl Sources {
         let asked_at = Instant::now();
         let apps = Arc::clone(&self.apps);
         polls.spawn_blocking(move || {
-            let (clock, boards) = {
-                let mut clock = clock.lock().unwrap_or_else(PoisonError::into_inner);
-                (clock.tick(&state_dir), clock.boards())
-            };
+            let mut clock = clock.lock().unwrap_or_else(PoisonError::into_inner);
+            let (ticked, spaces) = (clock.tick(&state_dir), clock.spaces(&state_dir));
             let visible = host
                 .session_visibility()
                 .snapshot(&state_dir)
@@ -1123,9 +1158,11 @@ impl Sources {
                 elsewhere: elsewhere.into_iter().map(|held| held.id).collect(),
                 visible,
                 saved: HashSet::new(),
-                clock,
-                boards,
+                clock: ticked,
+                boards: clock.boards(),
                 apps: apps.clocks(),
+                spaces,
+                saved_in: HashMap::new(),
             };
             let open = seen
                 .own
@@ -1133,7 +1170,8 @@ impl Sources {
                 .chain(&seen.elsewhere)
                 .chain(&sharing)
                 .copied();
-            seen.saved = saved_open(&state_dir, open, &saved);
+            seen.saved = saved_open(&state_dir, open.clone(), &saved);
+            seen.saved_in = clock.spaces_of(&state_dir, open);
             (asked_at, seen)
         });
     }
@@ -1311,8 +1349,22 @@ impl Seen {
         statuses.retain(|session, _| self.visible.contains(*session));
         for status in statuses.values_mut() {
             status.saved |= self.saved.contains(&status.session);
+            status.space = self.space_of(status);
         }
         statuses
+    }
+
+    /// What to tell of the space of `status`: the one the server's own store
+    /// saved its session in, else what its node told, as the server knows it.
+    fn space_of(&self, status: &SessionStatus) -> Option<Option<SpaceId>> {
+        if !self.spaces.tree.is_used() {
+            return None;
+        }
+        let space = match self.saved_in.get(&status.session) {
+            Some(saved_in) => *saved_in,
+            None => status.space?.and_then(|space| self.spaces.resolve(space)),
+        };
+        told_space(space)
     }
 }
 
@@ -1375,6 +1427,10 @@ fn changes(sent: &Told, current: &Told) -> Vec<(&'static str, String)> {
         .inbox
         .filter(|version| sent.inbox != Some(*version))
         .map(told_inbox);
+    let (sent_spaces, current_spaces) = (&sent.spaces.tree, &current.spaces.tree);
+    let spaces = (current_spaces.revision() != sent_spaces.revision()
+        && (current_spaces.is_used() || sent_spaces.is_used()))
+    .then(|| told_spaces(current_spaces));
     sessions
         .chain(nodes)
         .chain(own)
@@ -1383,6 +1439,7 @@ fn changes(sent: &Told, current: &Told) -> Vec<(&'static str, String)> {
         .chain(devices)
         .chain(apps)
         .chain(inbox)
+        .chain(spaces)
         .collect()
 }
 
@@ -1447,7 +1504,8 @@ fn list_changes<'a>(
 /// every node presence in it, when it has any, then the lists of the
 /// server's own node and of each linked node: its projects, its terminals,
 /// its session list clock, its computers clock, then each of its browsers, the clock of the
-/// signed-in devices, where each app stands, and last the version of the hub's inbox.
+/// signed-in devices, where each app stands, the version of the hub's inbox, and last the
+/// revision of the spaces while they are used.
 /// However many there are, a stream opens with them all, ahead of its
 /// buffer.
 fn opening(info: &str, current: &Told) -> Vec<(&'static str, String)> {
@@ -1463,6 +1521,7 @@ fn opening(info: &str, current: &Told) -> Vec<(&'static str, String)> {
     });
     let unlisted = Lists::default();
     let lists = node_lists(current).flat_map(|(node, lists)| list_changes(node, lists, &unlisted));
+    let spaces = &current.spaces.tree;
     [(INFO_EVENT, info.to_owned()), snapshot]
         .into_iter()
         .chain(nodes)
@@ -1470,6 +1529,7 @@ fn opening(info: &str, current: &Told) -> Vec<(&'static str, String)> {
         .chain([told_devices(current.devices)])
         .chain([told_apps(&current.apps)])
         .chain(current.inbox.map(told_inbox))
+        .chain(spaces.is_used().then(|| told_spaces(spaces)))
         .collect()
 }
 
@@ -1484,6 +1544,11 @@ fn told_devices(clock: u64) -> (&'static str, String) {
 
 fn told_inbox(version: u64) -> (&'static str, String) {
     (INBOX_EVENT, json(&InboxTold { version }))
+}
+
+fn told_spaces(tree: &SpaceTree) -> (&'static str, String) {
+    let revision = tree.revision();
+    (SPACES_EVENT, json(&SpacesTold { revision }))
 }
 
 fn told_clock(node: &str, clock: u64) -> (&'static str, String) {
@@ -1583,19 +1648,23 @@ mod tests {
     use std::thread;
 
     use axum::body::to_bytes;
-    use caudra_agent::apps::host::{AgentAppHost, SecretSources};
+    use caudra_agent::apps::home_host;
     use caudra_agent::cancel::CancelToken;
     use caudra_agent::peers::MAX_LABEL_BYTES;
+    use caudra_agent::projects::bind;
     use caudra_apps::{AppClock, Bundle, Caller};
     use caudra_browser::wire::InstallProgress;
     use caudra_link::todos::{MAX_LIVE_TODOS, TodoState};
     use caudra_storage::StateClass;
     use caudra_storage::apps::Principal as RunPrincipal;
-    use caudra_storage::sessions::{OpenSession, Session, SessionLease};
+    use caudra_storage::project_registry::{DecidedBy, LOCAL_NODE, ProjectKind};
+    use caudra_storage::sessions::{OpenSession, SESSIONS_DB_FILE, Session, SessionLease};
+    use caudra_storage::spaces::{Access, GENERAL, ItemKind, THIS_NODE};
     use caudra_storage::state::{self, SCOPE_GLOBAL, StateKey};
     use caudra_terminal_host::status::BlockKind;
     use http::Method;
     use reqwest::Response as Reply;
+    use rusqlite::Connection;
     use serde_json::{Value, json};
     use tempfile::TempDir;
     use test_case::test_case;
@@ -1612,7 +1681,9 @@ mod tests {
     use crate::hub_name::HUB_PATH;
     use crate::projects::{PROJECT_PATH, PROJECTS_PATH, path_id};
     use crate::sessions::tests::{LeaseHolder, Message};
-    use crate::test_server::{Echo, Hang, TestServer, no_status, projects_of, self_path};
+    use crate::test_server::{
+        Echo, Hang, TestServer, no_status, projects_of, self_path, web_fixture,
+    };
     use crate::{DRAIN_BUDGET, Limits, RUNTIME_STOP_BUDGET, SERVE_LIMITS, ServeError};
 
     /// Far past the 1 s poll, so a change that never comes fails the test,
@@ -1690,6 +1761,27 @@ mod tests {
     const REPOSITORY_DIR: &str = "repository";
     const LINKED_DIR: &str = "linked";
     const LINKED_BRANCH: &str = "feature/linked";
+    const SPACE: &str = "Caudra";
+    const OTHER_SPACE: &str = "Client";
+    const SPACES_ACTOR: &str = "test";
+    const HIDE_SPACES_OF_SESSIONS: &str =
+        "ALTER TABLE sessions RENAME COLUMN space_id TO hidden_space_id";
+    const MANAGING_HUB: &str = "hub-1";
+    /// Where the web client's tests read what a stream tells of spaces, and
+    /// the ids its other fixtures name them by.
+    const WEB_FIXTURES: &str = "web/client/src/spaces/fixtures";
+    const EVENTS_FIXTURE: &str = "events";
+    const FIXTURE_SPACES: [&str; 2] = [
+        "spc_01kd0000000000000000000001",
+        "spc_01kd0000000000000000000002",
+    ];
+    const FIXTURE_SESSIONS: [&str; 3] = [
+        "ses_01kd0000000000000000000004",
+        "ses_01kd0000000000000000000005",
+        "ses_01kd0000000000000000000006",
+    ];
+    const FIXTURE_FOLDER: &str = "caudra";
+    const FIXTURE_ROOT: &str = "/work/caudra";
     /// Keeps the user's own git config out of the repositories tests make,
     /// and names who commits in them.
     const GIT_ENV: [(&str, &str); 6] = [
@@ -1704,13 +1796,10 @@ mod tests {
         ("GIT_COMMITTER_EMAIL", "caudra@example.com"),
     ];
 
-    #[test_case(false; "local_holder_arrives_first")]
-    #[test_case(true; "linked_owner_arrives_first")]
-    fn a_linked_tui_owns_a_shared_state_session_until_it_unlinks(linked_first: bool) {
-        let id = SessionId::generate();
-        let feed = StatusFeed::default();
-        let owner = SessionStatus::held(
-            id,
+    /// `session` as a linked TUI that works on it announces it.
+    fn held_by_a_tui(session: SessionId) -> SessionStatus {
+        SessionStatus::held(
+            session,
             HeldBy {
                 node: LINKED_NODE.into(),
                 instance: LINKED_INSTANCE.into(),
@@ -1720,7 +1809,15 @@ mod tests {
             },
             Some(PaneState::Working),
             false,
-        );
+        )
+    }
+
+    #[test_case(false; "local_holder_arrives_first")]
+    #[test_case(true; "linked_owner_arrives_first")]
+    fn a_linked_tui_owns_a_shared_state_session_until_it_unlinks(linked_first: bool) {
+        let id = SessionId::generate();
+        let feed = StatusFeed::default();
+        let owner = held_by_a_tui(id);
         let local = Seen {
             elsewhere: vec![id],
             ..Seen::default()
@@ -2043,6 +2140,304 @@ mod tests {
                 saved: true,
                 ..unsaved
             }
+        );
+    }
+
+    fn save_in(database: &mut SessionDatabase, id: SessionId, space: Option<SpaceId>) {
+        let mut session = Session::<Message, Value, Value>::new(MODEL, CWD);
+        session.id = id;
+        session.set_space(space);
+        database.save(&session, None).unwrap();
+    }
+
+    /// The spaces of a machine that a hub without any managed for a while,
+    /// which moved their revision.
+    fn unused_spaces(database: &SessionDatabase) -> HubTree {
+        let spaces = database.spaces();
+        spaces.install(MANAGING_HUB, &HubTree::default()).unwrap();
+        spaces.release(None).unwrap();
+        let unused = spaces.tree_for(THIS_NODE).unwrap();
+        assert_ne!(unused.tree.revision(), 0);
+        unused
+    }
+
+    #[test]
+    fn spaces_are_told_only_once_they_are_used() {
+        let state = TempDir::new().unwrap();
+        let state_dir = StateDir::from_path(state.path().to_owned());
+        let database = SessionDatabase::open_state(&state_dir).unwrap();
+        let mut clock = SessionsClock::default();
+        let mut told = || Told {
+            spaces: clock.spaces(&state_dir),
+            ..Told::default()
+        };
+        let fresh = told();
+        let revision = unused_spaces(&database).tree.revision();
+        let unused = told();
+        database.spaces().made(SPACE);
+        let used = told();
+
+        assert_eq!(unused.spaces.tree.revision(), revision);
+        assert!(changes(&fresh, &unused).is_empty());
+        assert_eq!(
+            opening(SERVER_INFO, &unused),
+            opening(SERVER_INFO, &Told::default())
+        );
+        let revision = database.spaces().revision().unwrap();
+        let event = (SPACES_EVENT, json!({ "revision": revision }).to_string());
+        assert_eq!(opening(SERVER_INFO, &used).last(), Some(&event));
+        assert_eq!(changes(&unused, &used), [event]);
+    }
+
+    #[test]
+    fn the_last_space_going_is_told() {
+        let (server, _feed) = serve(Vec::new(), SERVE_LIMITS);
+        let database = SessionDatabase::open_state(&server.state_dir).unwrap();
+        let space = database.spaces().made(SPACE);
+        let revision = || json!({ "revision": database.spaces().revision().unwrap() });
+        let mut events = Events::open(&server);
+        assert_eq!(events.next_named(&server, SPACES_EVENT), revision());
+
+        database
+            .spaces()
+            .delete(space, GENERAL, SPACES_ACTOR)
+            .unwrap();
+
+        assert_eq!(events.next_named(&server, SPACES_EVENT), revision());
+        assert!(!database.spaces().tree().unwrap().is_used());
+    }
+
+    #[test]
+    fn a_status_names_the_space_of_its_session() {
+        let ids = [(); 4].map(|()| SessionId::generate());
+        let (server, _feed) = serve(ids.to_vec(), SERVE_LIMITS);
+        let mut database = SessionDatabase::open_state(&server.state_dir).unwrap();
+        let space = database.spaces().made(SPACE);
+        let [in_general, in_a_space, undecided, _never_saved] = ids;
+        save_in(&mut database, in_general, Some(GENERAL));
+        save_in(&mut database, in_a_space, Some(space));
+        save_in(&mut database, undecided, None);
+
+        let told: HashMap<_, _> = Events::open(&server)
+            .snapshot(&server)
+            .into_iter()
+            .map(|status| (status.session, status.space))
+            .collect();
+
+        assert_eq!(
+            ids.map(|id| told[&id]),
+            [None, Some(Some(space)), Some(None), Some(None)]
+        );
+    }
+
+    #[test]
+    fn a_moved_session_is_told_again() {
+        let own = SessionId::generate();
+        let (server, _feed) = serve(vec![own], SERVE_LIMITS);
+        let mut database = SessionDatabase::open_state(&server.state_dir).unwrap();
+        let space = database.spaces().made(SPACE);
+        save_in(&mut database, own, Some(GENERAL));
+        let mut events = Events::open(&server);
+        let [opened]: [SessionStatus; 1] = events.snapshot(&server).try_into().unwrap();
+        assert_eq!(opened.space, None);
+
+        database
+            .spaces()
+            .move_sessions(&[own], space, SPACES_ACTOR)
+            .unwrap();
+
+        assert_eq!(
+            events.change(&server),
+            SessionStatus {
+                space: Some(Some(space)),
+                ..opened
+            }
+        );
+    }
+
+    #[test]
+    fn a_linked_status_names_only_a_space_the_server_has() {
+        let state = TempDir::new().unwrap();
+        let state_dir = StateDir::from_path(state.path().to_owned());
+        let database = SessionDatabase::open_state(&state_dir).unwrap();
+        let [heir, deleted] = [SPACE, OTHER_SPACE].map(|name| database.spaces().made(name));
+        database
+            .spaces()
+            .delete(deleted, heir, SPACES_ACTOR)
+            .unwrap();
+        let seen = Seen {
+            spaces: SessionsClock::default().spaces(&state_dir),
+            ..Seen::default()
+        };
+        let told = |space| {
+            let session = SessionId::generate();
+            let announced = SessionStatus {
+                space,
+                ..held_by_a_tui(session)
+            };
+            seen.statuses(&StatusFeed::default(), vec![announced])[&session].space
+        };
+
+        assert_eq!(told(Some(Some(heir))), Some(Some(heir)));
+        assert_eq!(told(Some(Some(deleted))), Some(Some(heir)));
+        assert_eq!(told(Some(Some(SpaceId::generate()))), Some(None));
+        assert_eq!(told(Some(None)), Some(None));
+        assert_eq!(told(None), None);
+    }
+
+    #[test]
+    fn a_session_stays_in_its_space_while_the_store_cannot_be_read() {
+        let state = TempDir::new().unwrap();
+        let state_dir = StateDir::from_path(state.path().to_owned());
+        let mut database = SessionDatabase::open_state(&state_dir).unwrap();
+        let space = database.spaces().made(SPACE);
+        let [known, opened_since] = [(); 2].map(|()| SessionId::generate());
+        for id in [known, opened_since] {
+            save_in(&mut database, id, Some(space));
+        }
+        let mut clock = SessionsClock::default();
+        clock.spaces_of(&state_dir, [known].into_iter());
+
+        Connection::open(state_dir.path().join(SESSIONS_DB_FILE))
+            .unwrap()
+            .execute_batch(HIDE_SPACES_OF_SESSIONS)
+            .unwrap();
+
+        for _ in 0..2 {
+            assert_eq!(
+                clock.spaces_of(&state_dir, [known, opened_since].into_iter()),
+                HashMap::from([(known, Some(space)), (opened_since, None)])
+            );
+        }
+    }
+
+    #[test]
+    fn projects_are_told_again_as_another_space_shares_one() {
+        let (server, _feed) = serve(Vec::new(), SERVE_LIMITS);
+        let mut database = SessionDatabase::open_state(&server.state_dir).unwrap();
+        let sharing = database.spaces().made(SPACE);
+        let directory = TempDir::new().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let session = Session::<Message, Value, Value>::new(MODEL, root.to_str().unwrap());
+        database.save(&session, None).unwrap();
+        let project = database
+            .project_registry()
+            .create(SPACE, ProjectKind::Folder, LOCAL_NODE, false)
+            .unwrap()
+            .id;
+        bind(&server.state_dir, &root, project, DecidedBy::Operator).unwrap();
+        let mut events = Events::open(&server);
+        let mut told = || events.next_named(&server, PROJECTS_EVENT)["tree"][0]["spaces"].clone();
+        assert_eq!(told(), json!([GENERAL]));
+
+        let (item, access) = (project.to_string(), Some(Access::Use));
+        database
+            .spaces()
+            .share(ItemKind::Project, &item, sharing, access, SPACES_ACTOR)
+            .unwrap();
+
+        assert_eq!(told(), json!([GENERAL, sharing]));
+    }
+
+    /// Someone who never used spaces reads a status byte for byte as it was
+    /// before there were any.
+    #[test]
+    fn a_status_is_told_as_before_while_nobody_uses_spaces() {
+        let state = TempDir::new().unwrap();
+        let state_dir = StateDir::from_path(state.path().to_owned());
+        let database = SessionDatabase::open_state(&state_dir).unwrap();
+        let [own, linked] = [(); 2].map(|()| SessionId::generate());
+        let seen = Seen {
+            own: HashSet::from([own]),
+            spaces: Arc::new(unused_spaces(&database)),
+            saved_in: HashMap::from([(own, None)]),
+            ..Seen::default()
+        };
+        let announced = SessionStatus {
+            space: Some(Some(SpaceId::generate())),
+            ..held_by_a_tui(linked)
+        };
+
+        let told = seen.statuses(&StatusFeed::default(), vec![announced]);
+
+        assert_eq!(
+            json(&told[&own]),
+            format!(
+                r#"{{"session":"{own}","node":"self","state":"idle","subagents":[],"more":0,"shells":0,"mode":"build","holder":"server"}}"#
+            )
+        );
+        assert_eq!(
+            json(&told[&linked]),
+            format!(
+                r#"{{"session":"{linked}","node":"local-node","state":"working","subagents":[],"more":0,"holder":"terminal","held_by":{{"node":"local-node","instance":"tui-instance","kind":"tui","pid":42,"tenure":0}}}}"#
+            )
+        );
+    }
+
+    #[test]
+    fn the_web_client_reads_what_a_stream_tells_of_spaces() {
+        let ids = FIXTURE_SESSIONS.map(|id| id.parse::<SessionId>().unwrap());
+        let (server, feed) = serve(ids.to_vec(), SERVE_LIMITS);
+        let mut database = SessionDatabase::open_state(&server.state_dir).unwrap();
+        let [home, sharing] = [SPACE, OTHER_SPACE].map(|name| database.spaces().made(name));
+        for (id, space) in ids.into_iter().zip([Some(GENERAL), Some(home), None]) {
+            save_in(&mut database, id, space);
+            feed.hosted(id, working());
+        }
+        let directory = TempDir::new().unwrap();
+        let root = directory
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join(FIXTURE_FOLDER);
+        fs::create_dir(&root).unwrap();
+        let project = database
+            .project_registry()
+            .create(SPACE, ProjectKind::Folder, LOCAL_NODE, false)
+            .unwrap()
+            .id;
+        bind(&server.state_dir, &root, project, DecidedBy::Operator).unwrap();
+        let (spaces, item) = (database.spaces(), project.to_string());
+        spaces
+            .set_home(ItemKind::Project, &item, home, SPACES_ACTOR)
+            .unwrap();
+        let access = Some(Access::Use);
+        spaces
+            .share(ItemKind::Project, &item, sharing, access, SPACES_ACTOR)
+            .unwrap();
+        let added = server.send(Method::POST, &self_path(PROJECTS_PATH), |request| {
+            request
+                .bearer_auth(server.server.secret().expose())
+                .json(&json!({"path": root}))
+        });
+        assert_eq!(added.status, StatusCode::CREATED, "{}", added.body);
+
+        let mut events = Events::open(&server);
+        let mut told = BTreeMap::new();
+        while !told.contains_key(SPACES_EVENT) {
+            let (name, data) = events.next(&server).expect(NEVER_SENT);
+            told.insert(name, data);
+        }
+        told.retain(|name, _| {
+            [SNAPSHOT_EVENT, PROJECTS_EVENT, SPACES_EVENT].contains(&name.as_str())
+        });
+
+        let fixture_root = Path::new(FIXTURE_ROOT);
+        let named = [
+            (json!(home), json!(FIXTURE_SPACES[0])),
+            (json!(sharing), json!(FIXTURE_SPACES[1])),
+            (json!(path_id(&root)), json!(path_id(fixture_root))),
+            (json!(root), json!(fixture_root)),
+        ];
+        let text = named
+            .iter()
+            .fold(json!(told).to_string(), |text, (real, fixed)| {
+                text.replace(&real.to_string(), &fixed.to_string())
+            });
+        web_fixture(
+            WEB_FIXTURES,
+            EVENTS_FIXTURE,
+            &serde_json::from_str(&text).unwrap(),
         );
     }
 
@@ -2645,6 +3040,7 @@ mod tests {
                         instances: Vec::new(),
                         management: None,
                         incompatible: false,
+                        spaces: None,
                     };
                     (node.clone(), presence)
                 })
@@ -2993,7 +3389,7 @@ mod tests {
             events.next_named(&server, APPS_EVENT),
             json!({ "app": APP_NAME, "revision": revision, "state_clock": 0, "activity_clock": 0, "health_clock": 0 })
         );
-        let host = AgentAppHost::new(SecretSources::default(), None, CancelToken::none());
+        let host = home_host(&server.state_dir, APP_NAME, CancelToken::none()).unwrap();
         let caller = Caller {
             principal: RunPrincipal::Session,
             id: None,

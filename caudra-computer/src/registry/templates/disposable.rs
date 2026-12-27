@@ -1,6 +1,7 @@
 use caudra_storage::auth::now_millis;
 use caudra_storage::computers::{Launch, LifecycleError, Origin, SystemId, SystemState};
-use caudra_storage::id::{ComputerId, NodeId};
+use caudra_storage::id::{ComputerId, NodeId, SpaceId};
+use caudra_storage::spaces::GENERAL;
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -83,7 +84,7 @@ impl Computers {
             .await?;
         self.reserve_private(
             record,
-            Some(Origin::Independent { from: Some(system) }),
+            Some((Origin::Independent { from: Some(system) }, GENERAL)),
             home_gib,
             Some(version),
             firewall.normalize()?.policy,
@@ -96,8 +97,10 @@ impl Computers {
         &self,
         request: DisposableRequest,
         owner: &str,
+        space: SpaceId,
     ) -> Result<Computer, RegistryError> {
-        self.launch_disposable(request, owner, None, None).await
+        self.launch_disposable(request, owner, space, None, None)
+            .await
     }
 
     /// Starts a disposable computer that is enrolled with `node`'s hub from its first boot.
@@ -106,7 +109,7 @@ impl Computers {
         request: DisposableRequest,
         node: NewNode,
     ) -> Result<Computer, RegistryError> {
-        self.launch_disposable(request, USER_CREATOR, None, Some(node))
+        self.launch_disposable(request, USER_CREATOR, GENERAL, None, Some(node))
             .await
     }
 
@@ -114,6 +117,7 @@ impl Computers {
         &self,
         request: DisposableRequest,
         owner: &str,
+        space: SpaceId,
         job: Option<String>,
         node: Option<NewNode>,
     ) -> Result<Computer, RegistryError> {
@@ -178,7 +182,14 @@ impl Computers {
                 job,
             },
         };
-        self.reserve_private(record, Some(origin), home_gib, None, firewall, node)
-            .await
+        self.reserve_private(
+            record,
+            Some((origin, space)),
+            home_gib,
+            None,
+            firewall,
+            node,
+        )
+        .await
     }
 }

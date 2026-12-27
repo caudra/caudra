@@ -22,6 +22,8 @@ caudra message log --topic 'ci.*' --limit 50 --json
 | `send --to <NAME>` | The live session that holds a [messaging name](/docs/messaging/#messaging-names), with or without its `@` |
 | `send --to-session <ID>` | One session by its id, such as `$CAUDRA_SESSION_ID` in a command the session runs. The message reaches the session under the name it holds when the message goes out, or queues under the name it saved while it is not live. See [Notify the session that started a script](/docs/messaging/programs/#notify-the-session-that-started-a-script) |
 
+- In your own terminal, put the [space](/docs/spaces/) first to name a topic or a session outside `General`, as in `Acme/ci.failures` or `@Acme/ci-watcher`. With more than one space, `broadcast` reaches only the sessions in `General`.
+- When a session runs the command, a name stands for what its own space reaches, and a name with a space in front is refused. `broadcast` reaches the sessions in the space of that session.
 - `publish` and `broadcast` reach at most `max_fanout` sessions, and the receipt counts the rest as skipped.
 - The text is the last argument. Without it, the command reads stdin, which must not be a terminal.
 - The text must be UTF-8 within 32 KiB. One trailing line ending on stdin is dropped.
@@ -78,11 +80,12 @@ Under [`[link]`](/docs/configuration/#link), `mail_hub` selects a paired hub by 
 | `--json` | One JSON object per message with `seq`, `message_id`, `sent_ms`, `kind`, `topic`, `sender`, `text`, `reply_to`, and `recipients`. A [thread](/docs/messaging/topics/#threads) reply adds `thread`, with the `seq` and `message_id` of its `root` and `parent` |
 
 - The filters cannot be combined. Without one, `log` prints messages of every kind, direct messages included.
+- A name or a pattern without a [space](/docs/spaces/) in front matches in every space. `--with General/ci-watcher` matches only in `General`.
 - `log`, `group`, and `work` read the hub's history. JSON output leaves out session ids.
 
 ### Consumer groups from the shell
 
-`caudra message group` creates and changes consumer groups, and `caudra message work` inspects and manages their work. Sessions join a group with `--group` or `/groups`, and only `group create` makes one.
+`caudra message group` creates and changes consumer groups, and `caudra message work` inspects and manages their work. Sessions join a group with `--group` or `/groups`, and only `group create` makes one. To name a group outside `General`, put its [space](/docs/spaces/) first, as in `Acme/build-fixes`.
 
 ```bash
 caudra message group create build-fixes --topic ci.failures --topic 'ci.flaky.*' --concurrency 2
@@ -136,6 +139,7 @@ caudra message tokens revoke mtk_01m74j70wseejvse8rx38arjz7
 | Flag | Description |
 |------|-------------|
 | `--label <LABEL>` | The sender name recipients see for the token's messages |
+| `--space <SPACE>` | With `create`, the [space](/docs/spaces/) the token reaches, `General` by default. `--to` and `--topic` then name what is in that space, without its name in front |
 | `--to <NAME>` | A messaging name the token may send to. Repeat for more |
 | `--topic <PATTERN>` | A topic pattern the token may publish to. Repeat for more |
 | `--policy <hold\|accept>` | `hold`, the default, holds every message for review. `accept` lets each recipient's inbound policy decide |
@@ -191,7 +195,7 @@ The command exits 1 when any line is an error, else 0. [Check your setup](/docs/
 
 ## caudra agents
 
-`caudra agents` manages the hub's [persistent agents](/docs/messaging/#persistent-agents), which wake on mail into a conversation of their own. Agents live on the hub, so these commands need `caudra serve` running on this machine. Name an agent by its id or its messaging name.
+`caudra agents` manages the hub's [persistent agents](/docs/messaging/#persistent-agents), which wake on mail into a conversation of their own. Agents live on the hub, so these commands need `caudra serve` running on this machine. Name an agent by its id or its messaging name. Outside `General`, put its [space](/docs/spaces/) first, as in `Acme/release`. The name alone is enough while no other space uses it. `create --alias` and `reclaim` take the name alone, because the space follows from the project the agent works in.
 
 ```bash
 caudra agents create --alias release --cwd /home/me/src/app --inbound hold
@@ -224,6 +228,7 @@ caudra agents reclaim release --old agt_01m7c3q9v0e5k8s2t4w6y8z0ab --new agt_01m
 | `--ceiling <ask\|auto\|yolo>` | The most permissive permission mode the agent's conversation may run in, `ask` by default |
 | `--max-concurrent <N>` | Wakes that may run at once, 1 by default |
 | `--per-hour <N>` | Wakes an hour may start, 60 by default |
+| `--limits <FILE>` | [Limits](/docs/spaces/limits/#limit-one-persistent-agent) the agent is held to besides those of its space, from a TOML file or from standard input for `-`. `edit --no-limits` removes them |
 | `--disabled` | With `create`, keep the agent from waking until `edit --enable` |
 | `--enable`, `--disable` | With `edit`, let the agent wake, or keep it from waking while its mail queues |
 | `--json` | Print each agent as one JSON object |

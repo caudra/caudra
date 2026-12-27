@@ -18,8 +18,9 @@ use caudra_storage::apps::{
     AppBinding, AppError, FinishOutcome, Installation, OccurrenceCursor, OccurrenceRecord,
     Principal, RunEnd, RunFinish, RunRecord, RunStart, SessionUser, SourceUse, StateRefusal,
 };
-use caudra_storage::id::{AppId, AppRunId};
+use caudra_storage::id::{AppId, AppRunId, SpaceId};
 use caudra_storage::sessions::SessionDatabase;
+use caudra_storage::spaces::GENERAL;
 use serde::Serialize;
 use serde_json::{Value, json};
 use workcell_js_runtime::{canonical_json, sha256_hex};
@@ -217,13 +218,15 @@ impl Apps {
         &self.limits
     }
 
-    /// Every installed app that has an active revision, by name.
-    pub fn installed(&self) -> Result<Vec<Installed>, InvokeError> {
+    /// Every installed app that has an active revision and a `visible` name, by name. Of the
+    /// others nothing is read, so an unreadable one fails nobody who may not see it.
+    pub fn installed(&self, visible: impl Fn(&str) -> bool) -> Result<Vec<Installed>, InvokeError> {
         let names: Vec<String> = self
             .database()
             .app_installations()?
             .into_iter()
             .map(|installation| installation.name)
+            .filter(|name| visible(name))
             .collect();
         let mut installed = Vec::with_capacity(names.len());
         for name in names {
@@ -232,6 +235,11 @@ impl Apps {
             }
         }
         Ok(installed)
+    }
+
+    /// Whether the name is taken, by an app that may have no active revision yet.
+    pub fn is_installed(&self, name: &str) -> Result<bool, InvokeError> {
+        Ok(self.database().app_installation(name)?.is_some())
     }
 
     /// The app's active revision and its header, `None` before its first publish.
@@ -278,31 +286,34 @@ impl Apps {
     /// active revision changes: a crash between the two leaves the old revision active, and it
     /// keeps only the bindings it would grant the same way. A revision may move the app's state
     /// version forward but never back. What is published is exactly what was validated. The
-    /// first publish of a name installs it afresh while holding the active file, dropping what
-    /// an uninstall a crash interrupted left of an earlier installation. Blocks.
+    /// first publish of a name installs it afresh in General while holding the active file,
+    /// dropping what an uninstall a crash interrupted left of an earlier installation. Blocks.
     pub fn publish(
         &self,
         bundle: &Bundle,
         expected: Option<&str>,
         bindings: &[AppBinding],
     ) -> Result<Published, InvokeError> {
-        self.publish_checked(bundle, expected, bindings, None)
+        self.publish_checked(GENERAL, bundle, expected, bindings, None)
     }
 
-    /// As [`publish`](Self::publish), only while the app's roles are still bound as `read`, the
-    /// bindings the change was planned from: a role bound otherwise since is not overwritten.
+    /// As [`publish`](Self::publish), installing a new app in `space`, only while the app's
+    /// roles are still bound as `read`, the bindings the change was planned from: a role bound
+    /// otherwise since is not overwritten.
     pub fn publish_over(
         &self,
+        space: SpaceId,
         bundle: &Bundle,
         expected: Option<&str>,
         bindings: &[AppBinding],
         read: &[AppBinding],
     ) -> Result<Published, InvokeError> {
-        self.publish_checked(bundle, expected, bindings, Some(read))
+        self.publish_checked(space, bundle, expected, bindings, Some(read))
     }
 
     fn publish_checked(
         &self,
+        space: SpaceId,
         bundle: &Bundle,
         expected: Option<&str>,
         bindings: &[AppBinding],
@@ -322,7 +333,7 @@ impl Apps {
                 self.still_bound(&meta.name, read)?;
             }
             let installation = match expected {
-                None => self.database().reinstall_app(&meta.name)?,
+                None => self.database().reinstall_app(&meta.name, space)?,
                 Some(_) => self.install(&meta.name)?.id,
             };
             self.admit_state_version(&meta.name, revision)?;

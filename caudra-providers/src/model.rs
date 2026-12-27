@@ -8,9 +8,9 @@ use std::borrow::Cow;
 use std::ops::{AddAssign, Range};
 use std::sync::Arc;
 
-use caudra_config::ModelPolicy;
 pub use caudra_config::providers::ModelPurpose;
 use caudra_config::providers::{ModelFields, ProvidersConfig, UnknownPurpose};
+use caudra_config::{ModelPolicy, ModelRefusal};
 use caudra_models::Api;
 use caudra_storage::sessions::{StoredTokenUsage, cache_hit_rate};
 use caudra_storage::thinking::{ReasoningOption, ReasoningOptions};
@@ -87,8 +87,8 @@ pub enum ModelError {
     NeedsNewerCaudra { model: String, reason: &'static str },
     #[error(transparent)]
     InvalidPurpose(#[from] UnknownPurpose),
-    #[error("model '{0}' is not allowed by provider model policy")]
-    NotAllowed(String),
+    #[error(transparent)]
+    NotAllowed(#[from] ModelRefusal),
     #[error("model purpose {0} is bound in a cycle")]
     PurposeCycle(ModelPurpose),
 }
@@ -719,7 +719,7 @@ impl Model {
     /// the catalog's provider key, not a builtin; metadata is read once from the
     /// catalog and cached on the `Model` so `supports_thinking`/`supports_vision`
     /// do not need a live catalog lookup.
-    fn from_catalog(
+    pub(crate) fn from_catalog(
         slug: &str,
         model_id: &str,
         meta: crate::providers::catalog::CatalogMetaView,
@@ -969,7 +969,7 @@ impl Model {
             return Err(ModelError::PurposeCycle(purpose));
         }
         seen.push(purpose);
-        match model_registry::binding(purpose) {
+        match model_registry::usable_binding(purpose, policy) {
             Some(binding) => Self::follow(&binding, anchor, policy, seen).map(Some),
             None => Self::auto(purpose, anchor, policy, seen),
         }
@@ -1094,9 +1094,7 @@ impl Model {
     }
 
     pub fn from_spec_with_policy(spec: &str, policy: &ModelPolicy) -> Result<Self, ModelError> {
-        if !policy.allows(spec) {
-            return Err(ModelError::NotAllowed(spec.to_string()));
-        }
+        policy.check(spec)?;
         Self::from_spec(spec)
     }
 
@@ -1374,8 +1372,10 @@ mod tests {
     use super::*;
     use crate::pricing::{Period, PricePeriod};
     use crate::providers::copilot;
+    use caudra_config::spaces::SpaceContext;
     use caudra_storage::StateDir;
     use jiff::civil;
+    use serde_json::json;
     use test_case::test_case;
 
     fn policy(allowed: &[&str], excluded: &[&str]) -> ModelPolicy {
@@ -1404,6 +1404,7 @@ mod tests {
     const UNKNOWN_CATALOG_SPEC: &str = "caudra-unknown-catalog-test-provider/model";
 
     const OPENAI_CHAT_SPEC: &str = "openai/gpt-5.6-sol";
+    const BLOCKED_SPEC: &str = "anthropic/claude-opus-5-5";
 
     #[test_case("anthropic", "claude-haiku-4-5", Some(ModelPurpose::Fast) ; "curated_table")]
     #[test_case("anthropic", "claude-opus-4-6", Some(ModelPurpose::Best) ; "curated_best")]
@@ -1662,7 +1663,10 @@ mod tests {
 
         let error = Model::from_spec_with_policy(spec, &policy).unwrap_err();
 
-        assert!(matches!(error, ModelError::NotAllowed(disallowed) if disallowed == spec));
+        assert!(matches!(
+            error,
+            ModelError::NotAllowed(ModelRefusal::Settings(disallowed)) if disallowed == spec
+        ));
     }
 
     #[test]
@@ -1762,6 +1766,44 @@ mod tests {
                 if provider == UNKNOWN_CATALOG_PROVIDER
         ));
         model_registry::clear_binding_and_persist(ModelPurpose::Plan, &state_dir).unwrap();
+    }
+
+    /// The settings bind a job for every space, so one that blocks the model
+    /// leaves the job to what serves it without a binding.
+    #[test_case(ModelPurpose::Plan, OPENAI_CHAT_SPEC ; "plan")]
+    #[test_case(ModelPurpose::Compact, OPENAI_CHAT_SPEC ; "compact")]
+    #[test_case(ModelPurpose::Title, "openai/gpt-5.6-luna" ; "title")]
+    fn a_binding_to_a_model_that_the_space_blocks_counts_as_none(
+        purpose: ModelPurpose,
+        expected: &str,
+    ) {
+        let anchor = Model::from_spec(OPENAI_CHAT_SPEC).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let state_dir = StateDir::from_path(temp.path().to_path_buf());
+        let bound = Binding::Exact(BLOCKED_SPEC.to_owned());
+        model_registry::set_binding_and_persist(purpose, bound.clone(), &state_dir).unwrap();
+        let limits = json!({"models": {"chat": {"except": [BLOCKED_SPEC]}}});
+        let limits = serde_json::from_value(limits).unwrap();
+        let space = SpaceContext::detached()
+            .with_limits("scout", limits)
+            .unwrap();
+        let in_space = policy(&[], &[]).within(&space);
+        let excluding = policy(&[], &[BLOCKED_SPEC]).within(&space);
+
+        let served = Model::resolve(purpose, &anchor, &in_space);
+        let asked_for = Model::resolve_binding(purpose, Some(&bound), &anchor, &in_space);
+        let left_out = Model::resolve(purpose, &anchor, &excluding);
+        model_registry::clear_binding_and_persist(purpose, &state_dir).unwrap();
+
+        assert_eq!(served.unwrap().spec(), expected);
+        assert!(matches!(
+            asked_for,
+            Err(ModelError::NotAllowed(ModelRefusal::Space(_)))
+        ));
+        assert!(matches!(
+            left_out,
+            Err(ModelError::NotAllowed(ModelRefusal::Settings(_)))
+        ));
     }
 
     #[test]

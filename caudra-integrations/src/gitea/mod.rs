@@ -30,7 +30,9 @@ use crate::media::Media;
 use crate::model::{Account, MergeMethod, ReferenceKind, UpdateMethod};
 use crate::references::References;
 use crate::repositories::Repositories;
-use api::Api;
+use api::{Api, REPOS};
+use issues::SEARCH;
+use pulls::ISSUES;
 
 const TOKEN_FIELD: &str = "token";
 const NUMBER_SIGIL: &str = "#";
@@ -257,6 +259,14 @@ impl Integration for Forge {
 
     fn repositories(&self) -> Option<&dyn Repositories> {
         Some(self)
+    }
+
+    fn repository_of(&self, path: &[&str]) -> Option<String> {
+        match path {
+            [REPOS, ISSUES, SEARCH, ..] => None,
+            [REPOS, owner, name, ..] => Some(format!("{owner}/{name}")),
+            _ => None,
+        }
     }
 
     fn media(&self) -> Option<&dyn Media> {

@@ -3,13 +3,14 @@ import { useEffect, useState } from "react"
 import type { CommissionView } from "@/inbox/api"
 import { assigneeOn, STATE_LABELS } from "@/inbox/model"
 import { useApp } from "@/store"
+import { splitName } from "@/spaces/names"
 import type { WorkGroup } from "@/store/messaging"
 import { Badge } from "#web/components/ui/badge"
 import { Button } from "#web/components/ui/button"
 import { CommissionCard } from "#web/watch/commission-card"
 import { WatchSteering } from "#web/watch/watch-parts"
 import { MembershipEditor, recipients, type Recipient, type Selection, SELECT } from "./memberships"
-import type { MessagingProps } from "./model"
+import { useReadNames, type MessagingProps } from "./model"
 import { Directory } from "./participants"
 import { GroupEditor, type GroupAction } from "./work-editor"
 import { Queue } from "./work-queue"
@@ -66,8 +67,9 @@ function backlog({ counts }: WorkGroup) {
 function Members({ people, group, data, refresh, go }: Pick<MessagingProps, "data" | "refresh" | "go"> & { people: Recipient[]; group: WorkGroup }) {
   const [selection, setSelection] = useState<Selection>()
   const members = people.filter(person => joined(person, group.name))
+  const joining = people.filter(({ space }) => space === splitName(group.name).space)
   const [target, setTarget] = useState("")
-  const person = people.find(member => member.id === target)
+  const person = joining.find(member => member.id === target)
   return <section className="space-y-2">
     <h4 className="font-medium">Members in scope</h4>
     {members.length === 0 && <p>No live or saved members in this scope.</p>}
@@ -85,7 +87,7 @@ function Members({ people, group, data, refresh, go }: Pick<MessagingProps, "dat
     <div className="flex flex-wrap gap-2">
       <select className={`${SELECT} flex-1`} aria-label="Member to add" value={person?.id ?? ""} onChange={event => setTarget(event.target.value)}>
         <option value="">Choose a session or agent</option>
-        {people.map(member => <option key={member.id} value={member.id}>{member.name} · {member.machine} · {member.id}</option>)}
+        {joining.map(member => <option key={member.id} value={member.id}>{member.name} · {member.machine} · {member.id}</option>)}
       </select>
       <Button size="sm" variant="outline" disabled={!person} onClick={() => person && setSelection({ action: "join", value: group.name, targets: [person] })}>Add member</Button>
     </div>
@@ -94,6 +96,7 @@ function Members({ people, group, data, refresh, go }: Pick<MessagingProps, "dat
 }
 
 export function Work({ data, search, go, refresh }: MessagingProps) {
+  const read = useReadNames()
   const [edit, setEdit] = useState<GroupAction>()
   const people = recipients(data).filter(member => !search.node || member.node === search.node)
   const groups = data.groups.filter(group => !search.node || people.some(member => joined(member, group.name)))
@@ -109,16 +112,16 @@ export function Work({ data, search, go, refresh }: MessagingProps) {
     {groups.length === 0 && <p>{search.node ? "No groups with known members on this machine." : "No consumer groups yet."}</p>}
     <div className="divide-y">
       {groups.map(group => <button key={group.name} className="grid w-full gap-1 rounded px-2 py-3 text-left hover:bg-muted aria-current:bg-muted" aria-current={current === group} onClick={() => go({ group: group.name })}>
-        <span className="flex flex-wrap items-center justify-between gap-2 font-medium">{group.name}{group.paused && <Badge variant="secondary">Paused</Badge>}</span>
+        <span className="flex flex-wrap items-center justify-between gap-2 font-medium">{read(group.name)}{group.paused && <Badge variant="secondary">Paused</Badge>}</span>
         <span className="font-mono text-xs">{group.patterns.join(", ")}</span>
         <span className="text-xs text-muted-foreground">{backlog(group)}/{group.policy.max_backlog} backlog · {group.counts.active} active · {group.counts.paused} paused · {group.counts.failed} failed</span>
       </button>)}
     </div>
     <Commissions data={data} search={search} go={go} />
   </div>
-  const detail = !current || !counts ? <p role="status">The group {search.group} is no longer available.</p> : <>
+  const detail = !current || !counts ? <p role="status">The group {read(search.group ?? "")} is no longer available.</p> : <>
     <div>
-      <h3 className="text-base font-medium">{current.name} · {current.paused ? "Paused" : "Active"}</h3>
+      <h3 className="text-base font-medium">{read(current.name)} · {current.paused ? "Paused" : "Active"}</h3>
       <p className="font-mono text-xs">{current.patterns.join(", ")}</p>
       <p className="mt-2">{backlog(current)}/{current.policy.max_backlog} backlog · {counts.pending} pending · {counts.active}/{current.policy.concurrency} active · {counts.paused} paused</p>
       <p>{current.policy.max_attempts} attempts per item · {counts.completed} completed · {counts.failed} failed · {counts.cancelled} cancelled</p>

@@ -9,6 +9,7 @@ import { boxesOutput, printing } from "@/chat/output-box"
 import { EMPTY_TRANSCRIPT } from "@/chat/reducer"
 import { rowDeriver, type TimelineRow } from "@/chat/timeline"
 import type { ChatItem, ChatSession, ToolCallState, ToolItem, Transcript } from "@/chat/types"
+import type { NodeId } from "@/lib/node"
 import { StoreContext, subscribeWhen, type AppState, type AppStore } from "@/store"
 
 /** A transcript a view reads piece by piece: each reader hears every change
@@ -24,6 +25,8 @@ export interface ChatServices {
   showDecisions?: boolean
   sessionId?: string
   rootSessionId?: string
+  /** The machine of a chat that no session holds, such as an incognito one. */
+  node?: NodeId
   childConversation?: boolean
   /** The child whose conversation the rows are, by the key the root session keeps it under. */
   lane?: string
