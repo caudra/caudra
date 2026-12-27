@@ -4,8 +4,8 @@
 //! manage/env/reveal` answers one literal `set` value. `POST`, `DELETE manage/env/secrets` and
 //! `POST manage/env/secrets/{move,renew}` save, replace, delete, move to every session and renew
 //! secrets, remembered or of one session. A secret's value goes one way: a write takes it, and
-//! no answer or log carries it back. A write that changes the file names the revision it read
-//! in `If-Match`.
+//! no answer or log carries it back. A write that changes the file, or saves a secret in a
+//! space, names the revision it read in `If-Match`.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -16,13 +16,17 @@ use axum::extract::State;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
-use caudra_agent::env_report::{EnvReport, Forwarding, HostVariable, forwarding, host_environment};
+use caudra_agent::env_report::{
+    EnvReport, Forwarding, HostVariable, SpaceSecretRow, forwarding, host_environment,
+    space_secrets,
+};
 use caudra_agent::secrets::scope::{
     ForeignEntry, delete_remembered_against, remember_against, remembered_names,
-    replace_remembered, save_remembered_against, space_of,
+    save_remembered_against, space_of,
 };
 use caudra_agent::secrets::{SecretError, SecretValue, SecretVaults};
-use caudra_config::atomic_file::{AtomicFileError, Locking};
+use caudra_agent::spaces;
+use caudra_config::atomic_file::{AtomicFileError, Locking, revision_of};
 use caudra_config::global_file::GlobalFileError;
 use caudra_config::shell_env::{GlobalShellEnvFile, ShellEnvEdit};
 use caudra_storage::StateDir;
@@ -45,6 +49,7 @@ use super::{ManageGuard, ManageRefusal};
 use crate::link::{HubProviderAccountsStore, config_id};
 use crate::node::NodeState;
 use crate::precondition::{STALE_KIND, if_match, refused, with_etag};
+use crate::spaces::{UNKNOWN_SPACE_KIND, unknown_space};
 
 pub(crate) const ENV_PATH: &str = "/manage/env";
 pub(crate) const REVEAL_PATH: &str = "/manage/env/reveal";
@@ -190,8 +195,8 @@ struct Named {
     name: String,
 }
 
-/// Where a secret lives: every session of General, every session of another space that remembers
-/// it already, or the session tree of one root session.
+/// Where a secret lives: every session of General, every session of another space, or the session
+/// tree of one root session.
 #[derive(Deserialize, Clone, Copy)]
 #[serde(rename_all = "snake_case")]
 enum Scope {
@@ -320,6 +325,9 @@ fn secret_refusal(error: SecretError) -> Response {
         SecretError::ForeignEntry(_) => (StatusCode::CONFLICT, FOREIGN_ENTRY, FOREIGN_ENTRY_KIND),
         SecretError::Undecided => (StatusCode::CONFLICT, UNDECIDED, UNDECIDED_KIND),
         SecretError::Config(error) => return Refusal::from(error).into_response(),
+        SecretError::Space(error) if let Some(refusal) = unknown_space(&error) => {
+            return refused(StatusCode::NOT_FOUND, &refusal, UNKNOWN_SPACE_KIND);
+        }
         error @ (SecretError::Taken(_)
         | SecretError::UnreferenceablePath(_)
         | SecretError::Storage(_)
@@ -362,17 +370,29 @@ fn files(state: &NodeState) -> Result<(PathBuf, StateDir), Refusal> {
     }
 }
 
-/// The file at `path`, while it is still at the revision `expected` names.
-fn load_at(path: &Path, expected: &str) -> Result<GlobalShellEnvFile, Refusal> {
+/// The revision of the environment: that of `file`, and the names of the secrets that spaces
+/// `hold`, which are not in it.
+fn env_revision(file: &GlobalShellEnvFile, hold: &[SpaceSecretRow]) -> String {
+    let mut known = etag(file.revision());
+    known.extend(hold.iter().map(|secret| scoped(secret.space, &secret.name)));
+    etag(&revision_of(Some(known.as_bytes())))
+}
+
+/// The file at `path`, while the environment is still at the revision `expected` names.
+fn load_at(
+    path: &Path,
+    state_dir: &StateDir,
+    expected: &str,
+) -> Result<GlobalShellEnvFile, Refusal> {
     let file = GlobalShellEnvFile::load(path)?;
-    match etag(file.revision()) == expected {
+    match env_revision(&file, &space_secrets(state_dir)) == expected {
         true => Ok(file),
         false => Err(Refusal::Stale),
     }
 }
 
-fn written(file: &GlobalShellEnvFile) -> Response {
-    let revision = etag(file.revision());
+fn written(file: &GlobalShellEnvFile, state_dir: &StateDir) -> Response {
+    let revision = env_revision(file, &space_secrets(state_dir));
     with_etag(&revision.clone(), Json(Written { revision }))
 }
 
@@ -411,8 +431,8 @@ async fn read(State(state): State<Arc<NodeState>>) -> Response {
     };
     blocking(move || {
         let file = GlobalShellEnvFile::load(&path)?;
-        let revision = etag(file.revision());
         let report = EnvReport::capture(&file, &state_dir, None);
+        let revision = env_revision(&file, &report.space_secrets);
         Ok(with_etag(
             &revision.clone(),
             Json(EnvReply { revision, report }),
@@ -446,7 +466,7 @@ async fn edit(
         .collect();
     let lending = state.hub_lending.clone();
     let response = blocking(move || {
-        let file = load_at(&path, &expected)?;
+        let file = load_at(&path, &state_dir, &expected)?;
         let edits = checked(&file, &state_dir, ops)?;
         let unset: Vec<String> = edits
             .iter()
@@ -459,7 +479,7 @@ async fn edit(
             .commit(|| file.apply_all(edits, Locking::Required))
             .map_err(Refusal::from)??;
         withdraw(lending.as_deref(), &unset);
-        Ok(written(&committed))
+        Ok(written(&committed, &state_dir))
     })
     .await;
     with_keys(response, named.iter().map(String::as_str))
@@ -656,7 +676,7 @@ fn withdraw(lending: Option<&HubProviderAccountsStore>, names: &[String]) {
 
 /// Runs `change` for the secret `name` under `guard` against the config as checked: at the
 /// `If-Match` revision when `revision_required`, so the change commits only while the config
-/// still holds it, else as it stands. Answers the file's revision then.
+/// still holds it, else as it stands. Answers the revision then.
 async fn secret_change(
     state: &NodeState,
     guard: ManageGuard,
@@ -675,13 +695,13 @@ async fn secret_change(
     };
     let response = blocking(move || {
         let file = match &expected {
-            Some(expected) => load_at(&path, expected)?,
+            Some(expected) => load_at(&path, &state_dir, expected)?,
             None => GlobalShellEnvFile::load(&path)?,
         };
         guard
             .commit(|| change(&file, &state_dir))
             .map_err(Refusal::from)??;
-        Ok(written(&GlobalShellEnvFile::load(&path)?))
+        Ok(written(&GlobalShellEnvFile::load(&path)?, &state_dir))
     })
     .await;
     with_keys(response, audited(name))
@@ -705,19 +725,24 @@ async fn save_secret(
     let value = SecretValue::new(value);
     let saving = name.clone();
     let scope = scope.resolved();
-    let remembered = matches!(scope, Scope::Remembered);
+    let of_a_session = matches!(scope, Scope::Session(_));
     secret_change(
         &state,
         guard,
         &headers,
         &name,
-        remembered,
+        !of_a_session,
         move |file, state_dir| match scope {
             Scope::Remembered => {
                 save_remembered_against(state_dir, file, &saving, &value, foreign(replace))
             }
             Scope::Space(space) => {
-                replace_remembered(state_dir, file.path(), &scoped(space, &saving), &value)
+                spaces::open(state_dir)
+                    .map_err(SpaceError::from)?
+                    .spaces()
+                    .check_holder(space)?;
+                let key = scoped(space, &saving);
+                save_remembered_against(state_dir, file, &key, &value, foreign(replace))
             }
             Scope::Session(session) => {
                 let secrets = SecretVaults::for_session(state_dir, session);
@@ -845,10 +870,11 @@ mod tests {
     use std::env;
     use std::fs;
 
+    use caudra_agent::StoredSession;
     use caudra_agent::secrets::scope::{remembered_reference, save_remembered};
-    use caudra_agent::{StoredSession, spaces};
     use caudra_config::config_file::{CONFIG_FILE, CONFIG_VERSION};
     use caudra_storage::secrets::{is_remembered_secret, load_remembered_secret, remembered_path};
+    use caudra_storage::spaces::ALL_SPACES;
     use http::Method;
     use http::header::{ETAG, IF_MATCH};
     use serde_json::{Value, json};
@@ -975,6 +1001,13 @@ mod tests {
             SecretVaults::for_session(self.state(), session)
                 .set(SESSION_NAME, SecretValue::new(SESSION.to_owned()))
                 .unwrap();
+        }
+
+        /// Saves `REPLACED` as the secret `name` of `space`.
+        fn save_in(&self, space: SpaceId, revision: Option<&str>, name: &str) -> Reply {
+            let scope = json!({ "space": space });
+            let body = json!({ "name": name, "value": REPLACED, "scope": scope });
+            self.send(Method::POST, SECRETS_PATH, revision, body)
         }
 
         /// Moves the secret of `session` to every session.
@@ -1474,25 +1507,65 @@ mod tests {
         );
 
         let key = scoped(space, SESSION_NAME);
-        let scope = json!({ "space": space });
-        let save = |name: &str| {
-            let body = json!({ "name": name, "value": REPLACED, "scope": scope });
-            node.send(Method::POST, SECRETS_PATH, None, body)
-        };
-        assert_eq!(save(SESSION_NAME).status, StatusCode::OK);
+        let replaced = node.save_in(space, Some(&node.revision()), SESSION_NAME);
+        assert_eq!(replaced.status, StatusCode::OK, "{}", replaced.body);
         assert_eq!(
             load_remembered_secret(node.state(), &key)
                 .unwrap()
                 .as_deref(),
             Some(REPLACED)
         );
-        assert_eq!(kind(&save(NEW_NAME)), UNKNOWN_SECRET_KIND);
 
-        let body = json!({ "name": SESSION_NAME, "scope": scope });
+        let body = json!({ "name": SESSION_NAME, "scope": { "space": space } });
         let deleted = node.send(Method::DELETE, SECRETS_PATH, None, body);
         assert_eq!(deleted.status, StatusCode::OK, "{}", deleted.body);
         assert!(!is_remembered_secret(node.state(), &key));
         assert_eq!(node.report().get("space_secrets"), None);
+    }
+
+    #[test]
+    fn a_new_secret_lands_in_the_space_it_names() {
+        let node = Node::serving();
+        let space = node.second_space();
+
+        let saved = node.save_in(space, Some(&node.revision()), NEW_NAME);
+
+        assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+        assert_eq!(saved.headers[ETAG], node.revision());
+        assert_eq!(
+            node.report()["space_secrets"],
+            json!([{ "name": NEW_NAME, "space": space, "path": SPACE }])
+        );
+        assert!(!node.set().contains_key(NEW_NAME));
+    }
+
+    #[test_case(SpaceId::generate() ; "nobody_knows")]
+    #[test_case(ALL_SPACES ; "that_only_holds_limits")]
+    fn no_secret_is_saved_in_a_space(space: SpaceId) {
+        let node = Node::serving();
+
+        let refused = node.save_in(space, Some(&node.revision()), NEW_NAME);
+
+        assert_eq!(refused.status, StatusCode::NOT_FOUND, "{}", refused.body);
+        assert_eq!(kind(&refused), UNKNOWN_SPACE_KIND);
+        let key = scoped(space, NEW_NAME);
+        assert!(!is_remembered_secret(node.state(), &key));
+    }
+
+    #[test]
+    fn a_secret_saved_in_a_space_since_the_read_is_not_overwritten() {
+        let node = Node::serving();
+        let space = node.second_space();
+        let read = node.revision();
+        node.remember(node.session_in(space));
+
+        let missing = node.save_in(space, None, SESSION_NAME);
+        let stale = node.save_in(space, Some(&read), SESSION_NAME);
+
+        assert_eq!(kind(&missing), REVISION_REQUIRED_KIND);
+        assert_eq!(kind(&stale), STALE_KIND);
+        let kept = load_remembered_secret(node.state(), &scoped(space, SESSION_NAME));
+        assert_eq!(kept.unwrap().as_deref(), Some(SESSION));
     }
 
     #[test]
@@ -1564,22 +1637,26 @@ mod tests {
     fn a_secret_name_shell_commands_cannot_take_is_refused(name: &str, expected: &str) {
         let node = Node::serving();
         let before = node.file();
+        let revision = node.revision();
 
-        let reply = node.send(
-            Method::POST,
-            SECRETS_PATH,
-            Some(&node.revision()),
-            json!({ "name": name, "value": SESSION, "scope": "remembered" }),
-        );
+        for scope in [json!("remembered"), json!({ "space": node.second_space() })] {
+            let reply = node.send(
+                Method::POST,
+                SECRETS_PATH,
+                Some(&revision),
+                json!({ "name": name, "value": SESSION, "scope": scope }),
+            );
 
-        assert_eq!(
-            reply.status,
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "{}",
-            reply.body
-        );
-        assert_eq!(kind(&reply), expected);
+            assert_eq!(
+                reply.status,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{}",
+                reply.body
+            );
+            assert_eq!(kind(&reply), expected);
+        }
         assert_eq!(node.file(), before);
+        assert_eq!(node.revision(), revision);
     }
 
     #[test]

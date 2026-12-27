@@ -205,6 +205,14 @@ The node returns only literal `set` values on request and audits each reveal by 
 | `/secrets` | `POST`, `DELETE` |
 | `/secrets/move`, `/secrets/renew` | `POST` |
 
+`POST /secrets` saves `{"name": "…", "value": "…", "scope": …}`. The `scope` says which sessions receive the secret:
+
+| `scope` | Sessions |
+| --- | --- |
+| `"remembered"` | All sessions of the [space](/docs/spaces/) `General` |
+| `{"space": "<id>"}` | All sessions of the space with that ID. A space the node does not know gets `404 Not Found` with the `kind` `unknown_space` |
+| `{"session": "<id>"}` | That session and its subagents. This only replaces a secret that the session already has |
+
 ## Node skills and prompts
 
 `Skills & prompts` at `/nodes/<id>/library` groups [skills](/docs/skills/), [system prompt profiles](/docs/system-prompts/), and [custom commands](/docs/commands/#custom-commands) under `This node's own`, `From the hub`, and `Builtin`. A node with only `library.read` among its library [operations](/docs/serve/api/) shows a read-only tab. Changes require `library.write`.
