@@ -23,9 +23,9 @@ use caudra_providers::provider_rename::renamed_provider;
 use caudra_providers::{
     AutopilotMessageKind, Billing, CacheKey, ContentBlock, DOCUMENT_TOKENS_PER_PAGE,
     DocumentSource, HarnessNotice, HistoryItem, HistoryItemKind, Message, Model, ModelError,
-    ModelPurpose, PeerScreeningKind, ReasoningSource, RequestOptions, Role, StandingReminderKind,
-    StopReason, StreamResponse, ThinkingConfig, Timeouts, TokenUsage, UserOrigin,
-    estimate_tokens_cached,
+    ModelPurpose, OutputControls, PeerScreeningKind, ReasoningSource, RequestOptions, Role,
+    StandingReminderKind, StopReason, StreamResponse, ThinkingConfig, Timeouts, TokenUsage,
+    UserOrigin, estimate_tokens_cached,
 };
 
 use super::budget::{CallAllowance, RequestSpend, RequestSpends};
@@ -1135,6 +1135,12 @@ impl<'h> Agent<'h> {
     /// What every turn's requests are for, in place of `chat`.
     pub fn with_purpose(mut self, purpose: &'static str) -> Self {
         self.opts.purpose = Some(purpose);
+        self
+    }
+
+    /// What every answer of this conversation must look like.
+    pub fn with_output(mut self, output: Option<Arc<OutputControls>>) -> Self {
+        self.opts.output = output;
         self
     }
 
@@ -6870,9 +6876,9 @@ mod tests {
     use caudra_providers::provider::{BoxFuture, Provider};
     use caudra_providers::{
         AutopilotMessageKind, AutopilotOrigin, ContentBlock, HookEventOrigin, ImageMediaType,
-        ImageSource, InvalidToolInput, Message, Model, ModelInfo, ModelPricing, OutputControls,
-        ProviderEvent, RequestOptions, Role, StandingReminderKind, SteeringKind, StopReason,
-        StreamResponse, TaskEventOrigin, TokenUsage, invalid_tool_input, project_messages,
+        ImageSource, InvalidToolInput, Message, Model, ModelInfo, ModelPricing, ProviderEvent,
+        RequestOptions, Role, StandingReminderKind, SteeringKind, StopReason, StreamResponse,
+        TaskEventOrigin, TokenUsage, invalid_tool_input, project_messages,
     };
     use caudra_storage::StateDir;
     use caudra_storage::decision_log::{DecisionFilter, DecisionLog, StatsThresholds};
