@@ -19,7 +19,7 @@ import { PickedContext } from "#web/projects/jump"
 import { ProjectTree, ScopePickedContext } from "#web/projects/project-tree"
 import { Overview, Scope } from "#web/projects/scope"
 import { NeedsYou, WorkingEverywhere } from "#web/sessions/across-spaces"
-import { moveFocus, SearchBox, SessionList } from "#web/sessions/session-list"
+import { SearchBox, SelectionBar, SessionList, SidebarScroller } from "#web/sessions/session-list"
 import { SessionRail } from "#web/sessions/session-rail"
 import { revealRow } from "#web/sessions/session-row"
 import { PageGroup } from "#web/spaces/page-group"
@@ -144,11 +144,7 @@ export function AppSidebar(props: ComponentProps<typeof Sidebar>) {
       )}
       <HoverCardsContext.Provider value={hover.cards}>
         <div className="relative flex min-h-0 flex-1 flex-col" {...hover.list}>
-          <div
-            className={cn("project-nav session-nav min-h-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain [scrollbar-gutter:stable] md:pointer-fine:[scrollbar-width:thin]", railed && "invisible")}
-            onKeyDown={moveFocus}
-            data-testid="sidebar-scroller"
-          >
+          <SidebarScroller className={cn("project-nav session-nav min-h-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain [scrollbar-gutter:stable] md:pointer-fine:[scrollbar-width:thin]", railed && "invisible")}>
             {!railed && (
               <>
                 <NeedsYou />
@@ -157,6 +153,7 @@ export function AppSidebar(props: ComponentProps<typeof Sidebar>) {
                 <div className="sticky top-0 z-2 border-t bg-sidebar" ref={measureTop}>
                   {scope}
                   {!browsing && <div className="px-2 pb-1"><SearchBox /></div>}
+                  <SelectionBar />
                 </div>
                 <ScopePickedContext.Provider value={showSessions}>
                   <Projects id={projectsId} active={browsing} />
@@ -164,7 +161,7 @@ export function AppSidebar(props: ComponentProps<typeof Sidebar>) {
               </>
             )}
             <div hidden={browsing}><SessionList /></div>
-          </div>
+          </SidebarScroller>
           {railed && <SessionRail />}
         </div>
       </HoverCardsContext.Provider>

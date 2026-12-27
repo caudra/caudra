@@ -30,10 +30,8 @@ export const shows = (id: string, within?: ParentNode) => testId(id, within) !==
 export const testIds = (id: string, within: ParentNode = document) => [...within.querySelectorAll<HTMLElement>(`[data-testid="${id}"]`)]
 /** What follows the name of `space` in each line that cuts the two apart. */
 export const cutAfter = (space: string, within: ParentNode = document) =>
-  [...within.querySelectorAll(".truncate")].filter(({ textContent }) => textContent === space).map(({ parentElement }) => parentElement!.lastElementChild!.textContent)
+  [...within.querySelectorAll(".truncate")].filter(({ textContent, nextElementSibling }) => textContent === space && nextElementSibling !== null).map(({ parentElement }) => parentElement!.lastElementChild!.textContent)
 export const saveButton = () => testId("space-edit-save") as HTMLButtonElement
-/** The box of the tool `name` in the form of a limit. */
-export const nameBox = (name: string) => document.querySelector<HTMLElement>(`[data-testid="set-name"][data-name="${name}"]`)
 export const buttonNamed = (name: string) => [...document.querySelectorAll("button")].find(({ textContent }) => textContent === name) ?? null
 
 export async function flush() {

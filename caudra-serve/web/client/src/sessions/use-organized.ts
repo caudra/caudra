@@ -45,28 +45,22 @@ function arrange(listed: ListedSession[], outside: ListedSession[], pill: (id: s
   return organized
 }
 
-/** The listed sessions by section: what needs the user first, then pins
- * in their order, then the sessions that work and need nobody, the latest to
- * start first, and last the rest newest first. What needs the user and what
- * works list whatever row is picked. A section that holds the same rows
- * keeps its identity, so a change to one row draws only its section. */
-export function useOrganized(includeWait?: (state: AppState, row: ListedSession) => boolean): Organized {
+/** The listed sessions by section: what needs the user first, then the
+ * sessions that work and need nobody, the latest to start first, then pins
+ * in their order, and last the rest newest first. What needs the user and
+ * what works list whatever row or space is picked. A section that holds the
+ * same rows keeps its identity, so a change to one row draws only its section. */
+export function useOrganized(): Organized {
   const listed = useApp((state) => state.listed) ?? NOT_LISTED
   const outside = useActiveOutside(listed)
-  return useApp(useKept((state) => {
-    const organized = arrange(listed, outside, (id) => sessionAttention(state, id), state.workingOrder)
-    if (includeWait) organized.needs = organized.needs.filter(row => includeWait(state, row))
-    return organized
-  }))
+  return useApp(useKept((state) => arrange(listed, outside, (id) => sessionAttention(state, id), state.workingOrder)))
 }
 
 /** The sessions as {@link useOrganized} has them in `state`, for what reads
  * them once, as a key press does, rather than drawing them. */
-export function organizedIn(state: AppState, includeWait?: (state: AppState, row: ListedSession) => boolean): Organized {
+export function organizedIn(state: AppState): Organized {
   const listed = state.listed ?? NOT_LISTED
-  const organized = arrange(listed, knownRows(state.known, activeOutside(state, listed)), (id) => sessionAttention(state, id), state.workingOrder)
-  if (includeWait) organized.needs = organized.needs.filter(row => includeWait(state, row))
-  return organized
+  return arrange(listed, knownRows(state.known, activeOutside(state, listed)), (id) => sessionAttention(state, id), state.workingOrder)
 }
 
 /** What the sessions the sidebar lists do together, but the open one,

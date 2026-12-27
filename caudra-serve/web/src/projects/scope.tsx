@@ -17,7 +17,6 @@ import { useOpenInTab } from "#web/workbench/open"
 import { worktreeRefOf } from "#web/workbench/use-worktree"
 
 export const SCOPE = "Sessions of"
-export const ELSEWHERE = "Elsewhere: "
 const GRAPH = "Graph"
 const CHOOSE_WORKTREE = "Choose a worktree"
 export const NO_WORKTREES = "Add a Git project to open Graph."
