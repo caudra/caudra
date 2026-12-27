@@ -7,7 +7,7 @@ import { preview, type PreviewServer } from "vite"
 import { chromium } from "@playwright/test"
 
 import { LIVE_SERVICE } from "./live"
-import { scriptedModel } from "./model"
+import { scriptedModel, SPARE_MODEL } from "./model"
 import { LINK_VARIABLE, parseLink, startSlowLink } from "./slow-link"
 
 const BINARY = process.env.CAUDRA_BIN ?? join(homedir(), "workspace/worktrees/caudra/orca/target/debug/caudra")
@@ -141,7 +141,7 @@ function stop() {
 for (const signal of ["SIGTERM", "SIGINT"] as const) process.once(signal, () => { void stop().finally(() => process.exit(1)) })
 
 try {
-  await writeFile(join(config, "providers.toml"), `version = 1\n[scripted]\nprotocol = "openai"\nbase_url = "http://127.0.0.1:${model.port}/v1"\napi_key = "local-test-only"\ndiscover_models = false\n[[scripted.models]]\nid = "scripted"\ncontext_window = 128000\nmax_output_tokens = 4096\nsupports_thinking = true\nsupports_vision = true\n`)
+  await writeFile(join(config, "providers.toml"), `version = 1\n[scripted]\nprotocol = "openai"\nbase_url = "http://127.0.0.1:${model.port}/v1"\napi_key = "local-test-only"\ndiscover_models = false\n[[scripted.models]]\nid = "scripted"\ncontext_window = 128000\nmax_output_tokens = 4096\nsupports_thinking = true\nsupports_vision = true\n[[scripted.models]]\nid = "${SPARE_MODEL}"\ncontext_window = 128000\nmax_output_tokens = 4096\n`)
   await writeFile(join(config, "caudra.toml"), `version = 11\n[provider]\ndefault_model = "scripted/scripted"\nallowed_models = ["scripted/*"]\n[models]\nrefresh = false\n[telemetry]\nenabled = false\n[ui]\ndefault_mode = "build"\n[browser]\nexecutable = ${JSON.stringify(process.env.CAUDRA_E2E_BROWSER_EXECUTABLE ?? chromium.executablePath())}\nallow_unsandboxed = true\n${serveSection.length > 0 ? `[serve]\n${serveSection.join("\n")}\n` : ""}`)
   const server = child([BINARY, "serve", "--port", "0", "--yolo"], { env, cwd: env.HOME! })
   server.stderr!.on("data", (chunk) => { void appendFile(join(ROOT, "server.log"), chunk) })

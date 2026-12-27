@@ -275,8 +275,8 @@ const sectionsOf = (container: HTMLElement) =>
   ])
 
 test("what needs the user lists first, pins keep their place while they work, and working sessions list above the rest", async () => {
-  const rows = ["idle", "busy", "asks", "failed", "planned", "pin"].map((id) => listedIn(id, APP))
-  const { store } = sessionsStore(heldAnswer, async () => onePage([...rows.slice(0, 5), { ...rows[5]!, pinned: true }]))
+  const rows = ["idle", "busy", "asks", "failed", "planned", "stalled", "pin"].map((id) => listedIn(id, APP))
+  const { store } = sessionsStore(heldAnswer, async () => onePage([...rows.slice(0, 6), { ...rows[6]!, pinned: true }]))
   await store.getState().refreshSessions()
   store.setState({
     statuses: {
@@ -284,6 +284,7 @@ test("what needs the user lists first, pins keep their place while they work, an
       asks: statusOf("asks", { blocked: "permission" }),
       failed: statusOf("failed", "error"),
       planned: statusOf("planned", { blocked: "plan" }),
+      stalled: statusOf("stalled", { blocked: "provider" }),
       pin: statusOf("pin", "working"),
     },
   })
@@ -291,7 +292,7 @@ test("what needs the user lists first, pins keep their place while they work, an
   const container = mount(store, <SessionList />)
 
   expect(sectionsOf(container)).toEqual([
-    ["needs", ["asks", "failed", "planned"]],
+    ["needs", ["asks", "failed", "planned", "stalled"]],
     ["pinned", ["pin"]],
     ["working", ["busy"]],
     ["recent", ["idle"]],

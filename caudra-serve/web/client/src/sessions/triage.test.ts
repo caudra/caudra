@@ -30,6 +30,13 @@ describe("triage", () => {
     expect(ids(sorted(rows, pills, null).needs)).toEqual(["approval-old", "approval-new", "input-old", "failed-old"])
   })
 
+  test("a stalled provider waits after decisions and before failures", () => {
+    const rows = [row("failed", 1), row("provider", 5), row("plan", 9)]
+    const pills: Record<string, Attention> = { failed: "failed", provider: "provider", plan: "plan" }
+
+    expect(ids(sorted(rows, pills, null).needs)).toEqual(["plan", "provider", "failed"])
+  })
+
   test("a secret waits as long as an answer does, after approvals and before plans", () => {
     const rows = [row("plan-old", 1), row("secret-new", 20), row("input-mid", 10), row("approval-new", 30)]
     const pills: Record<string, Attention> = { "plan-old": "plan", "secret-new": "secret", "input-mid": "input", "approval-new": "approval" }
