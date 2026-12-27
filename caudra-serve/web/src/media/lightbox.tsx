@@ -6,7 +6,8 @@ import type { MediaItem } from "@/media/model"
 import type { LiveSheet } from "@/media/sheet"
 import { imageCache } from "./image-cache"
 import ImageViewer from "./image-viewer"
-import { Stepper, type Browse } from "./stepper"
+import { MediaBar } from "./media-bar"
+import type { Browse } from "./stepper"
 
 const Preview = lazy(() => import("./preview"))
 /** A find bar in the preview, which closes on Escape before the dialog does. */
@@ -89,17 +90,12 @@ export default function Lightbox({
         }}
         onKeyDown={turn}
       >
-        <div className="media-toolbar @container/artifact flex-nowrap!">
-          <div className="min-w-0 flex-1 px-2">
-            <DialogTitle className="truncate">{item.title}</DialogTitle>
-            {heading}
-          </div>
-          {moves && <Stepper browse={moves} />}
+        <MediaBar title={<DialogTitle className="truncate">{item.title}</DialogTitle>} heading={heading} browse={moves}>
           {actions}
           <button className="media-action" aria-label="Close media" onClick={close}>
             <XIcon className="size-5" />
           </button>
-        </div>
+        </MediaBar>
         {item.kind === "image" ? (
           <ImageViewer key={viewKey} item={item} neighbours={moves ?? undefined} move={move} images={decoded} />
         ) : (

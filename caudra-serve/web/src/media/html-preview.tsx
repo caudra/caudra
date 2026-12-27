@@ -135,7 +135,7 @@ function StoredHtmlPreview({ item, panel, inlineActions }: { item: StoredPage; p
     >
       <div className="media-toolbar">
         <span className="media-html-title min-w-0 flex-1 truncate text-sm" title={item.title}>
-          {item.title}
+          {!panel && item.title}
           {!inlineActions && <span className="block text-xs text-muted-foreground">
             {item.source.bytes.toLocaleString()} bytes
           </span>}
@@ -173,7 +173,7 @@ function StoredHtmlPreview({ item, panel, inlineActions }: { item: StoredPage; p
         >
           <ExternalLinkIcon className="size-4" />
         </a>
-        {document.fullscreenEnabled && (
+        {!panel && document.fullscreenEnabled && (
           <button
             className="media-action"
             aria-label="Enter fullscreen"

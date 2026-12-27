@@ -38,11 +38,11 @@ export function withNewCount(label: string, count: number): string {
   return count === 0 ? label : `${label}, ${count} new`
 }
 
-/** How many artifacts are new, over the corner of the `relative` button around it. */
-export function NewCount({ count }: { count: number }) {
+/** How many artifacts are new, `inline` or over the corner of the `relative` button around it. */
+export function NewCount({ count, inline = false }: { count: number; inline?: boolean }) {
   if (count === 0) return null
   return (
-    <span aria-hidden data-testid="new-artifacts" className="pointer-events-none absolute top-0.5 right-0.5 grid h-4 min-w-4 place-items-center rounded-full bg-primary px-1 text-[10px] leading-none font-medium text-primary-foreground tabular-nums">
+    <span aria-hidden data-testid="new-artifacts" className={`pointer-events-none grid h-4 min-w-4 place-items-center rounded-full bg-primary px-1 text-[10px] leading-none font-medium text-primary-foreground tabular-nums ${inline ? "" : "absolute top-0.5 right-0.5"}`}>
       {count > MOST_COUNTED ? `${MOST_COUNTED}+` : count}
     </span>
   )

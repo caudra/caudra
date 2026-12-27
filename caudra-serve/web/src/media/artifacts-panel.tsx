@@ -13,8 +13,9 @@ import { ArtifactActions } from "./artifact-actions"
 import { ArtifactGallery, type GalleryPlace } from "./artifact-gallery"
 import { mediaError, probeMedia } from "./client"
 import { MediaProvider, useMediaRetry, useMediaTarget, useMediaWorktree, useMediaWorktreeKey } from "./context"
+import { MediaBar } from "./media-bar"
 import { useNewArtifacts } from "./new-artifacts"
-import { Stepper, type Browse } from "./stepper"
+import type { Browse } from "./stepper"
 
 const Preview = lazy(() => import("./preview"))
 const Lightbox = lazy(() => import("./lightbox"))
@@ -80,23 +81,24 @@ function SessionArtifacts({ sessionId }: { sessionId: string | null }) {
   const sentFrom = selection ? ({ kind: "other", key: `artifact:${sessionId}:${selection.artifact.id}` } as const) : undefined
   return (
     <div className="flex min-h-0 flex-1 flex-col" data-testid="media-panel">
-      <div className="media-toolbar @container/artifact shrink-0 flex-nowrap!">
-        <button
-          className="media-action"
-          aria-label={ALL_ARTIFACTS}
-          title={ALL_ARTIFACTS}
-          onClick={() => {
-            place.current.artifact = selection?.artifact.id ?? null
-            show({})
-          }}
-        >
-          <ArrowLeftIcon className="size-4" />
-        </button>
-        <div className="min-w-0 flex-1 px-1">
-          <h3 className="truncate text-sm font-medium" title={item?.title}>{item?.title}</h3>
-          {heading}
-        </div>
-        {browse && browse.count > 1 && <Stepper browse={browse} />}
+      <MediaBar
+        lead={
+          <button
+            className="media-action"
+            aria-label={ALL_ARTIFACTS}
+            title={ALL_ARTIFACTS}
+            onClick={() => {
+              place.current.artifact = selection?.artifact.id ?? null
+              show({})
+            }}
+          >
+            <ArrowLeftIcon className="size-4" />
+          </button>
+        }
+        title={<h3 className="truncate text-sm font-medium" title={item?.title}>{item?.title}</h3>}
+        heading={heading}
+        browse={browse}
+      >
         {item && !fullscreen && (
           <ArtifactActions item={item} sentFrom={sentFrom}>
             <button className="media-action" aria-label={FULLSCREEN} title={FULLSCREEN} onClick={() => setFullscreen(true)}>
@@ -104,7 +106,7 @@ function SessionArtifacts({ sessionId }: { sessionId: string | null }) {
             </button>
           </ArtifactActions>
         )}
-      </div>
+      </MediaBar>
       {!item ? (
         <p className="media-placeholder" role="status">
           {stray.error ? mediaError(stray.error) : LOADING_PREVIEW}

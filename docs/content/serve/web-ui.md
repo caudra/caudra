@@ -27,7 +27,7 @@ On a screen 1024 pixels wide or more, the sidebar, the center tabs, and the righ
 | Item | Opens |
 |---|---|
 | `Inbox…`, `Messaging`, `Apps`, and `Computers`, under `Workspace` | The [inbox](/docs/messaging/web/#the-inbox-in-the-web-ui), and the `Messaging`, `Apps`, and `Computers` [server pages](#server-pages) |
-| `Preferences` | A dialog for this browser alone: `Theme`, `Effects`, `Open new artifacts beside the chat`, and `Notifications`, as [Accessibility and appearance](#accessibility-and-appearance) describes |
+| `Preferences` | A dialog for this browser alone: `Theme`, `Effects`, `Open finished artifacts beside the chat`, and `Notifications`, as [Accessibility and appearance](#accessibility-and-appearance) describes |
 | `Manage` | A dialog that lists the server's pages and dialogs by what they affect, as the next table shows |
 | `Keyboard shortcuts` | The [shortcut list](#keyboard-shortcuts) |
 | The server's version | Its [Release notes](/docs/release-notes/) in the Docs panel |
@@ -60,7 +60,7 @@ The right panel has five tabs.
 |---|---|
 | `Files` | The [workbench](/docs/serve/files/)'s file tree. Files opened from it become [center tabs](#center-tabs) |
 | `Changes` | The workbench's Git changes. Diffs opened from it become center tabs |
-| `Artifacts` | The [pages, images, and files](/docs/serve/previews/) that the conversation showed |
+| `Artifacts` | A [gallery of the pages, images, and files](/docs/serve/previews/#artifacts) in the session |
 | `Tasks` | The session's [background work](/docs/serve/composer/#background-work) |
 | `Docs` | The [built-in docs](#built-in-docs) |
 
@@ -68,7 +68,7 @@ Closing the right panel offers an `Undo` button. As the panel narrows, its tabs 
 
 ### Phones and tablets
 
-Below 1024 pixels wide, on phones and most tablets, the page shows one panel at a time. The bottom bar's icons switch between `Tabs`, `Files`, `Changes`, and `Tasks`.
+Below 1024 pixels wide, on phones and most tablets, the page shows one panel at a time. The bottom bar's icons switch between `Tabs`, `Files`, `Changes`, `Artifacts`, and `Tasks`.
 
 - `Tabs` shows the center tabs. Its bar shows the open tab, with the sidebar toggle before it and `Menu` at the end, which holds `Search everything` and `New session`.
 - The number beside the tab counts the open tabs of every pane. Tap it to list them, pinned ones first, then pick one, close one, or touch and hold one for its menu. `New tab` sits above the list. Touch and hold the tab in the bar for its menu.

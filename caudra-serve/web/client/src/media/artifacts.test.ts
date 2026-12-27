@@ -91,7 +91,7 @@ describe("sessionArtifacts", () => {
     const entry = tool(ROW, batch([snippet([svg(FIRST), svg(SECOND), svg(THIRD, null)])]))
     const ordinary = tool("file", { SavedImage: { text: REPORT, path: "test.svg", media: { sha256: FOURTH, bytes: 1 } } })
     const artifacts = sessionArtifacts([page("1", FIRST), entry, ordinary])
-    expect(artifacts.map(({ id }) => id)).toEqual([`media:${FOURTH}`, `svg:${REPORT}`, `media:${THIRD}`, `page:${REPORT}`])
+    expect(artifacts.map(({ id }) => id)).toEqual([`media:${FOURTH}`, `media:${THIRD}`, `svg:${REPORT}`, `page:${REPORT}`])
     const [first, second] = itemMedia(entry)
     expect(first.scope).toBe(nestedScope(nestedScope(ROW, 0), 0))
     expect(selectArtifact(artifacts, shownChoice(first.media, first.scope))).toMatchObject({ version: 0, pinned: true })
@@ -206,6 +206,12 @@ describe("the role of an artifact", () => {
   test("media on a user's message is attached, and pages a compilation wrote as images are no artifacts", () => {
     const message = { type: "message", key: "prompt", role: "user", text: "", media: [{ kind: "image", title: "Attached image", source: { type: "media", ...STORED } }] } as ChatItem
     expect(sessionArtifacts([message, tool("1", compiled(["/project/page-1.png"]))]).map(({ role }) => role)).toEqual(["attached"])
+  })
+
+  test("an image a tool showed stays viewed when the replay repeats it as the user's, and one the user showed first stays attached", () => {
+    const message = { type: "message", key: "user:1", role: "user", text: "", media: [{ kind: "image", title: "Attached image", source: { type: "media", ...STORED } }] } as ChatItem
+    expect(sessionArtifacts([tool("1", looked), message])).toMatchObject([{ role: "viewed" }])
+    expect(sessionArtifacts([message, tool("1", looked)])).toMatchObject([{ role: "attached" }])
   })
 
   test("a workbook created and then edited opens at its latest version", () => {

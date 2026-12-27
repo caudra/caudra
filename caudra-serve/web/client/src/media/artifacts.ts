@@ -125,7 +125,8 @@ export function artifactId(item: MediaItem): string | null {
 export function sessionArtifacts(items: readonly ChatItem[]): Artifact[] {
   const byId = new Map<string, Artifact>()
   const changed = new Map<string, number>()
-  items.forEach((entry, position) => {
+  let shown = 0
+  for (const entry of items) {
     for (const { media: item, scope, role } of itemMedia(entry)) {
       const id = artifactId(item)
       if (id === null) continue
@@ -136,10 +137,11 @@ export function sessionArtifacts(items: readonly ChatItem[]): Artifact[] {
       if (!known) byId.set(id, { id, kind: item.kind, title: item.title, role, versions: [version] })
       else if (hash !== null && latest?.hash !== hash) known.versions.push(version)
       else if (latest?.origins.at(-1) !== scope) latest?.origins.push(scope)
-      if (known && ROLE_RANK[role] > ROLE_RANK[known.role]) known.role = role
-      changed.set(id, position)
+      // A replay repeats the images a tool showed as the user's, so only what the user showed first is attached.
+      if (known && role !== "attached" && ROLE_RANK[role] > ROLE_RANK[known.role]) known.role = role
+      changed.set(id, ++shown)
     }
-  })
+  }
   return [...byId.values()].sort((first, second) => changed.get(second.id)! - changed.get(first.id)!)
 }
 

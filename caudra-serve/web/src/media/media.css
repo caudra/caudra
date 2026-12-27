@@ -34,6 +34,18 @@
 .media-toolbar input {
   min-height: 44px;
 }
+.media-bar {
+  display: grid;
+  flex: 1;
+  min-width: 0;
+  grid-template: "lead title place actions" "lead heading place actions" / auto minmax(0, 1fr) auto auto;
+  align-items: center;
+}
+@container artifact (max-width: 28rem) {
+  .media-bar {
+    grid-template: "lead title actions" "heading heading place" / auto minmax(0, 1fr) auto;
+  }
+}
 .media-action {
   display: inline-flex;
   align-items: center;

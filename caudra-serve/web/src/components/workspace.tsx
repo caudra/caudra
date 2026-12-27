@@ -97,7 +97,7 @@ function TabButton({ id, phone = false, fit = "full", current, ...button }: Comp
   return <button {...button} aria-current={current ? "page" : undefined}
     className={`relative flex min-w-11 items-center justify-center gap-1 px-2 text-xs hover:bg-accent focus-visible:outline-2 focus-visible:outline-ring ${phone ? "min-h-11 flex-1" : "min-h-9 shrink-0 border-b-2 pointer-coarse:min-h-11"} ${current ? "border-primary bg-accent font-medium text-foreground" : "border-transparent text-muted-foreground"}`}>
     <Icon className={fit === "labels" ? "hidden" : phone ? "size-5" : "size-4"} /><span className={phone ? "sr-only" : fit === "icons" ? "hidden" : undefined}>{label}</span>
-    <NewCount count={count} />
+    <NewCount count={count} inline={!phone && fit !== "icons"} />
   </button>
 }
 

@@ -273,24 +273,38 @@ An inline visual is an SVG, chart, table, or HTML page that the agent publishes 
 
 ## Artifacts
 
-`Artifacts` collects conversation media and previewable project files the agent read or wrote. The panel opens on the last changed artifact. The toolbar's `Artifacts` button lists all items, newest change first.
+`Artifacts` is a gallery of the pages, images, documents, and other previewable files in one session. The tab opens on the gallery, with a picture of each artifact and the newest change first. Select an artifact to open it in the panel.
 
 | Control | Action |
 | --- | --- |
+| `Made`, `Attached`, `Viewed` | Choose what the gallery shows. `Made` is what the agent created or changed, `Attached` is what you sent, and `Viewed` is what the agent only read or looked at. The gallery starts with `Viewed` off. |
+| `Grid`, `List` | Show large pictures or a compact list. The browser remembers your choice. |
+| `Search artifacts` | Find an artifact by title. The box appears when the session has more than 12 artifacts. |
+
+A PDF shows its first page, and an HTML page runs in its picture while it is in view. Audio and video show an icon.
+
+An open artifact has these controls:
+
+| Control | Action |
+| --- | --- |
+| `All artifacts` | Return to the gallery at the same place, with the same filters. |
 | `Version` | Choose among `render` results sharing a title, `sheet` versions of one workbook, or `drawing` versions of one drawing. SVGs group apart from HTML pages, charts, and tables. Untitled results stand alone. Project files show only their current contents. |
-| `Open in Artifacts` on a chat card | Open the card's version. `Show latest` returns to following the newest version, the default. |
-| `Download` | Save the artifact. An SVG from `render.svg` saves as the same standalone `.svg` file. |
-| `Save to project` | Choose a worktree path for a page, image, SVG, PDF, drawing, audio, or video. Missing folders are created. If a file is already there, Caudra asks before replacing it. The limit is 16 MiB for drawings and 8 MiB otherwise. |
+| `Show latest` | Return to the newest version and follow it. `Open in Artifacts` on a chat card opens the card's version instead. |
+| `Previous artifact`, `Next artifact` | Move through the artifacts that the gallery's filters show. |
+| `Fullscreen` | Fill the page. `Left` and `Right` move between artifacts, `Home` and `End` go to the first and last, and `Escape` returns to the panel. The keys do nothing while the focus is in a page, a text field, a workbook, or a media player. |
 | `Add to` with a [session title](/docs/serve/composer/#add-to-a-session) | Add an image, the text of a page, SVG, table, or Markdown file, or workbook card cells as tab-separated text. The picker suggests the session whose chat showed the artifact, marked `Made this`. |
+| `More actions` > `Download` | Save the artifact. An SVG from `render.svg` saves as the same standalone `.svg` file. |
+| `More actions` > `Save to project` | Choose a worktree path for a page, image, SVG, PDF, drawing, audio, or video. Missing folders are created. If a file is already there, Caudra asks before replacing it. The limit is 16 MiB for drawings and 8 MiB otherwise. |
 
 A drawing attaches as a PNG in light colors, at most 1,568 pixels on its longest side and never larger than the drawing itself. While the picture is over 5 MiB, Caudra draws it smaller. A notice, attachment tooltip, and note to the model identify empty boxes, plain frames, and shortened frame names.
 
 ### Open new artifacts automatically
 
-A new artifact from a tool call during a turn opens `Artifacts` beside chat. To disable this in the current browser, open `Settings` > `Preferences` and turn off `Open new artifacts beside the chat`.
+A finished result that the agent makes during a turn opens in `Artifacts` beside the chat. Finished results are pages from `render.html` and anything else published with `display: "artifact"`, generated images, PDFs compiled with Typst, and new workbooks and drawings. To disable this in the current browser, open `Settings` > `Preferences` and turn off `Open finished artifacts beside the chat`.
 
-- The panel stays closed on phones, while another panel is open, and for the rest of a turn after you close it. Loading or replaying a session opens nothing.
-- The displayed artifact stays put while the panel has keyboard focus, a dialog is open, or you have selected a version.
+- Other files the agent makes or changes add to a count on the right panel button and the `Artifacts` tab. The button then opens `Artifacts`, and the gallery marks what is new. Files that the agent only reads or looks at do neither.
+- The panel stays closed on phones, while another panel or a dialog is open, and in a session where you closed `Artifacts`, until you open it there again. Loading or replaying a session opens nothing.
+- An artifact you have open stays open when the agent makes another one.
 - [Inline visuals](#inline-visuals) never open the panel. `Artifacts` lists them with every version.
 
 ## Theme and size messages
