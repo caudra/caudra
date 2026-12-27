@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use caudra_config::ModelPolicy;
 use caudra_config::spaces::SpaceContext;
-use caudra_providers::Model;
 use caudra_providers::provider_accounts::{cross_route, spent_until};
+use caudra_providers::{Model, spending};
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, ToSpan};
 
@@ -30,10 +30,10 @@ pub(crate) fn outlasts_a_hiccup(until_ms: u64) -> bool {
 }
 
 /// Why a task of `space` cannot start on `model`, while no account that the
-/// space allows has quota for it and nothing takes over. `None` for a model the
-/// space blocks, which the first request says. Blocks on storage.
+/// space allows has quota for it and nothing takes over. `None` where the space
+/// lets no request out, which the first request says. Blocks on storage.
 pub(crate) fn refusal(model: &Model, policy: &ModelPolicy, space: &SpaceContext) -> Option<String> {
-    if policy.space_blocks(&model.spec()) {
+    if spending::refusal(space, model).is_some() {
         return None;
     }
     let cross = cross_route(model, policy);
