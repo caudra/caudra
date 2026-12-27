@@ -527,6 +527,8 @@ mod tests {
         "messaging.cancel_commission",
         "decisions.decide",
         "decisions.rerank",
+        "embeddings.rank",
+        "embeddings.embed",
         "image.generate",
         "render.html",
         "render.svg",

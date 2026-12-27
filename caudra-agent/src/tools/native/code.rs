@@ -260,7 +260,7 @@ mod tests {
 
     const SNIPPET: &str = "return 1";
     /// What the always-loaded description may cost; the rest of every module loads with `help()`.
-    const DESCRIPTION_TOKENS: usize = 1_000;
+    const DESCRIPTION_TOKENS: usize = 1_020;
     const SUMMARY_CHARS: usize = 140;
     const SUMMARY_KEYWORDS: &str = "; ";
     const HELP_CALL: &str = "help(";

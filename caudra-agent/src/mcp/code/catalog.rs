@@ -12,7 +12,7 @@ use super::naming::Names;
 use super::signature::{one_line, signature, summary};
 use super::view::{ServerState, ServerView};
 use crate::agent::{last_announced, standing_notice};
-use crate::code::decide::GUIDANCE;
+use crate::code::{decide, embed};
 use crate::mcp::McpSession;
 use crate::prompt::{
     CATALOG_SLOT, MCP_SERVERS_MARKER, MCP_SERVERS_PROMPT, MCP_SERVERS_WITHDRAWN_PROMPT,
@@ -36,7 +36,18 @@ const MAX_FAILURE_CHARS: usize = 120;
 const DECISIONS_HEADING: &str = "\n\n## Decision helpers\n";
 /// Appended when the session has a decision engine, which the `decisions` module needs.
 static DECISIONS_SECTION: LazyLock<String> =
-    LazyLock::new(|| format!("{DECISIONS_HEADING}{GUIDANCE}"));
+    LazyLock::new(|| format!("{DECISIONS_HEADING}{}", decide::GUIDANCE));
+const EMBEDDINGS_HEADING: &str = "\n\n## Embedding helpers\n";
+/// Appended while an embedding endpoint is active, which the `embeddings` module needs.
+static EMBEDDINGS_SECTION: LazyLock<String> =
+    LazyLock::new(|| format!("{EMBEDDINGS_HEADING}{}", embed::GUIDANCE));
+
+/// The modules the reminder describes beside the servers, which only some sessions can use.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Helpers {
+    pub decisions: bool,
+    pub embeddings: bool,
+}
 
 /// What keeps a server's tools out of reach, or `None` when it is connected.
 pub fn unavailable(state: &ServerState) -> Option<String> {
@@ -54,13 +65,13 @@ pub fn unavailable(state: &ServerState) -> Option<String> {
 
 /// The `# MCP servers` block a turn should carry, `None` when the transcript already states it.
 /// `session` is what the agent reaches through the `code` tool, `None` when it cannot reach the
-/// tool; with nothing to list, a list still in force is withdrawn. `decisions` adds the decision
-/// helpers, which only a session with a decision engine has, and states the block even when no
-/// server is listed.
+/// tool; with nothing to list, a list still in force is withdrawn. `helpers` adds what
+/// a session with a decision engine or an embedding endpoint can also call, and states the block
+/// even when no server is listed.
 pub fn notice(
     history: &[Message],
     session: Option<&McpSession>,
-    decisions: bool,
+    helpers: Helpers,
 ) -> Option<Message> {
     let catalog = session
         .filter(|session| session.has_enabled_server())
@@ -69,10 +80,13 @@ pub fn notice(
             render(&servers, &Names::new(&servers))
         })
         .filter(|catalog| !catalog.is_empty());
-    let listed = (catalog.is_some() || decisions).then(|| {
+    let listed = (catalog.is_some() || helpers != Helpers::default()).then(|| {
         let mut body = catalog.unwrap_or_else(|| NO_SERVERS.to_owned());
-        if decisions {
+        if helpers.decisions {
             body.push_str(&DECISIONS_SECTION);
+        }
+        if helpers.embeddings {
+            body.push_str(&EMBEDDINGS_SECTION);
         }
         MCP_SERVERS_PROMPT.replace(CATALOG_SLOT, &body)
     });
@@ -265,6 +279,10 @@ mod tests {
     const INSTRUCTIONS: &str = "Prefer list_issues over search.";
     const STUB_TOOL: &str = "stub.list_issues";
     const OTHER_STUB_TOOL: &str = "stub.close_issue";
+    const DECIDING: Helpers = Helpers {
+        decisions: true,
+        embeddings: false,
+    };
     const LISTED: &str = "a list the transcript lacks must be announced";
     const REPEATED: &str = "a list the transcript already states must not repeat";
     const WITHDRAWN: &str = "an announced list must be withdrawn once nothing is left";
@@ -390,24 +408,24 @@ mod tests {
 
     #[test]
     fn nothing_is_said_without_a_server() {
-        assert!(notice(&[], None, false).is_none());
+        assert!(notice(&[], None, Helpers::default()).is_none());
     }
 
     #[test]
     fn a_list_is_stated_once_and_restated_when_it_changes() {
         let session = crate::mcp::stub_session(&[(STUB_TOOL, LONG_DESCRIPTION)]);
-        let listed = notice(&[], Some(&session), false).expect(LISTED);
+        let listed = notice(&[], Some(&session), Helpers::default()).expect(LISTED);
         let text = listed.user_text().unwrap();
         assert!(text.contains(MCP_SERVERS_MARKER), "{text}");
         assert!(text.contains("- list_issues("), "{text}");
         let history = [listed];
         assert!(
-            notice(&history, Some(&session), false).is_none(),
+            notice(&history, Some(&session), Helpers::default()).is_none(),
             "{REPEATED}"
         );
 
         let changed = crate::mcp::stub_session(&[(OTHER_STUB_TOOL, LONG_DESCRIPTION)]);
-        let restated = notice(&history, Some(&changed), false).expect(LISTED);
+        let restated = notice(&history, Some(&changed), Helpers::default()).expect(LISTED);
         assert!(restated.user_text().unwrap().contains("- close_issue("));
     }
 
@@ -415,7 +433,15 @@ mod tests {
     #[test_case(false ; "without_an_engine")]
     fn decision_helpers_are_listed_only_with_an_engine(decisions: bool) {
         let session = crate::mcp::stub_session(&[(STUB_TOOL, LONG_DESCRIPTION)]);
-        let listed = notice(&[], Some(&session), decisions).expect(LISTED);
+        let listed = notice(
+            &[],
+            Some(&session),
+            Helpers {
+                decisions,
+                embeddings: false,
+            },
+        )
+        .expect(LISTED);
         let text = listed.user_text().unwrap();
         assert_eq!(
             text.contains(DECISIONS_SECTION.as_str()),
@@ -428,10 +454,44 @@ mod tests {
     fn decision_helpers_are_stated_without_a_server() {
         let expected = MCP_SERVERS_PROMPT
             .replace(CATALOG_SLOT, &format!("{NO_SERVERS}{}", *DECISIONS_SECTION));
-        let listed = notice(&[], None, true).expect(LISTED);
+        let listed = notice(&[], None, DECIDING).expect(LISTED);
         assert_eq!(listed.user_text(), Some(expected.as_str()));
         let history = [listed];
-        assert!(notice(&history, None, true).is_none(), "{REPEATED}");
+        assert!(notice(&history, None, DECIDING).is_none(), "{REPEATED}");
+    }
+
+    #[test]
+    fn embedding_helpers_follow_the_decision_helpers() {
+        let listed = notice(
+            &[],
+            None,
+            Helpers {
+                embeddings: true,
+                ..DECIDING
+            },
+        )
+        .expect(LISTED);
+        let both = format!("{}{}", *DECISIONS_SECTION, *EMBEDDINGS_SECTION);
+        assert!(listed.user_text().unwrap().contains(&both));
+        let history = [listed];
+        let restated = notice(&history, None, DECIDING).expect(LISTED);
+        assert!(
+            !restated
+                .user_text()
+                .unwrap()
+                .contains(EMBEDDINGS_SECTION.as_str())
+        );
+    }
+
+    #[test]
+    fn embedding_helpers_stay_within_their_budget() {
+        const EMBEDDINGS_SECTION_TOKENS: usize = 150;
+        const OVER_BUDGET: &str = "the embedding helpers outgrew their share of the reminder";
+        let tokens = estimate_tokens(&EMBEDDINGS_SECTION) as usize;
+        assert!(
+            tokens <= EMBEDDINGS_SECTION_TOKENS,
+            "{OVER_BUDGET}: {tokens}"
+        );
     }
 
     #[test]
@@ -448,11 +508,14 @@ mod tests {
     #[test]
     fn an_announced_list_is_withdrawn_once() {
         let session = crate::mcp::stub_session(&[(STUB_TOOL, LONG_DESCRIPTION)]);
-        let history = [notice(&[], Some(&session), false).expect(LISTED)];
-        let withdrawal = notice(&history, None, false).expect(WITHDRAWN);
+        let history = [notice(&[], Some(&session), Helpers::default()).expect(LISTED)];
+        let withdrawal = notice(&history, None, Helpers::default()).expect(WITHDRAWN);
         assert_eq!(withdrawal.user_text(), Some(MCP_SERVERS_WITHDRAWN_PROMPT));
 
         let history = [history[0].clone(), withdrawal];
-        assert!(notice(&history, None, false).is_none(), "{REPEATED}");
+        assert!(
+            notice(&history, None, Helpers::default()).is_none(),
+            "{REPEATED}"
+        );
     }
 }

@@ -64,6 +64,7 @@ wire_unit_enum!(WireLedgerPurpose from LedgerPurpose {
     ChangeRequest,
     ToolJsonRepair,
     Decision,
+    Embedding,
     Image,
     Memory,
     Autopilot,

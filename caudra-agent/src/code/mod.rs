@@ -12,6 +12,7 @@ pub mod decide;
 pub mod declarations;
 pub mod drawing;
 pub mod editors;
+pub mod embed;
 pub mod gateway;
 pub mod graph;
 pub mod history;
@@ -57,6 +58,7 @@ pub static MODULE_DOCS: &[&ModuleDoc] = &[
     &messaging::DOC,
     &crate::mcp::code::module::DOC,
     &decide::DOC,
+    &embed::DOC,
     &tool_module::IMAGE_DOC,
     &tool_module::RENDER_DOC,
     &tool_module::SHEET_DOC,
