@@ -41,7 +41,7 @@ import { sessionOn, sessionTarget, type SocketTarget } from "@/nodes/routing"
 import { BACKGROUND_FEATURE, GUIDE_FEATURE, LIST_FEATURE, TRANSCRIPT_FEATURE, type BackgroundAnswer, type TaskRun, type TranscriptSaved } from "@/orchestration/model"
 import { listedSession, type ListedSession, type SessionPage } from "@/sessions/api"
 import { sessionFeatures as loadedFeatures, type RenameParams } from "@/sessions/rename"
-import { GENERAL, type SpaceId } from "@/spaces/api"
+import type { SpaceId } from "@/spaces/api"
 import { askedSpace } from "@/spaces/scope"
 import type { AppState } from "@/store"
 import { createChatRuntime, explained, type ChatDeps } from "@/store/chat-runtime"
@@ -495,13 +495,13 @@ export function createChatSlice(deps: ChatDeps): StateCreator<AppState, [], [], 
       answerProject: async (request, belongs) => {
         const start = get().starts[request]
         if (start?.question === undefined) return null
-        const { localId, project, space } = start.question
+        const { localId, project, space, otherwise } = start.question
         try {
           await projects.answer({ node: start.node === SELF_NODE ? null : start.node, local_id: localId }, project.id, belongs)
         } catch (error) {
           if (!decidedMeanwhile(error)) return failureText(error, get().refresh)
         }
-        dispatch({ type: "NewSessionRetry", request, space: belongs ? space.id : start.space ?? GENERAL })
+        dispatch({ type: "NewSessionRetry", request, space: (belongs ? space : otherwise).id })
         void get().refreshProjects()
         return null
       },

@@ -72,7 +72,7 @@ Caudra asks once before it starts a session in a folder whose binding is not [co
 | Answer in the terminal | Button in the web UI | What happens |
 | --- | --- | --- |
 | `y` | `Yes, use Acme` | Caudra confirms the binding, as `caudra project bind` does, and the session works in the space of the project. |
-| `n` | `No, use General`, or `No, use Release` if you picked `Release` | Caudra unbinds the folder, as `caudra project unbind` does. The session works in the space you picked, or in `General` if you picked none. |
+| `n` | `No, use General`, or another space | Caudra unbinds the folder, as `caudra project unbind` does. The session works in the space you picked. If you picked none, it works in the space of a folder around it that you bound, or else in `General`. |
 
 - If you named a space with `--space` that may not use the project, `y` confirms the folder but starts no session. Start again without `--space`.
 - `Cancel` in the web UI starts no session and leaves the folder as it is. Your prompt stays in the message box.

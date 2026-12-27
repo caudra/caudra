@@ -5,12 +5,12 @@ import { createRoot, type Root } from "react-dom/client"
 import { ProjectQuestionHost } from "#web/App"
 import { FEATURES, opened, OwnerAgent, until } from "#web/test/owner-agent"
 import { HUB_PROJECTS_BIND_PATH, HUB_PROJECTS_PATH, HUB_PROJECTS_UNBIND_PATH, NODE_OFFLINE_KIND, REVISION_CONFLICT_KIND } from "@/hub-projects/api"
-import { belongsTo, CANCEL, CHOICE_REMEMBERED, noUse, USE_GENERAL, USE_PICKED, yesUse } from "@/hub-projects/text"
+import { belongsTo, CANCEL, CHOICE_REMEMBERED, noUse, yesUse } from "@/hub-projects/text"
 import { SELF_NODE, type NodeId } from "@/lib/node"
-import { GENERAL, type SpaceId, type SpacesView } from "@/spaces/api"
+import type { SpaceId } from "@/spaces/api"
 import { StoreContext } from "@/store"
 import { testNodeId } from "@/test/ids"
-import { CLIENT, RELEASE, TEST_SPACES, TWO_RELEASES } from "@/test/spaces"
+import { CAUDRA, CLIENT, RELEASE, TEST_SPACES } from "@/test/spaces"
 
 const NEW_SESSION = "session/new"
 const STARTED = "s2"
@@ -19,9 +19,12 @@ const FOLDER = "/work/portal"
 const LOCAL_ID = `${FOLDER}/.git`
 const PROJECT = { id: "prj_1", name: "portal" }
 const HOME = "Client"
-const PICKED = "Release"
+const PICKED = { id: RELEASE, path: "Caudra/Release" }
+/** The space of the folder around this one, which the user bound. */
+const AROUND = { id: CAUDRA, path: "Caudra" }
 const TEXT = 'this folder looks like the project "portal" in "Client"'
-const ASKS = { code: -32602, message: TEXT, data: { details: TEXT, kind: "confirmProject", folder: FOLDER, localId: LOCAL_ID, project: PROJECT, space: { id: CLIENT, path: HOME } } }
+const asks = (otherwise: typeof PICKED) =>
+  ({ code: -32602, message: TEXT, data: { details: TEXT, kind: "confirmProject", folder: FOLDER, localId: LOCAL_ID, project: PROJECT, space: { id: CLIENT, path: HOME }, otherwise } })
 const OFFLINE = "This machine is not linked now."
 const UNKNOWN = "This machine has no such folder."
 const NO_HUB = "This server links no machines."
@@ -43,8 +46,9 @@ const buttons = () => [...dialog()!.querySelectorAll<HTMLButtonElement>("button:
 const press = (label: string) => act(async () => buttons().find(({ textContent }) => textContent === label)!.click())
 const escape = () => act(async () => void document.activeElement!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })))
 
-/** A page that shows `space`, whose server asks about the folder of the chat it starts on `node` and takes the answer as `answers` say in turn. */
-async function asking({ answers = [], node = SELF_NODE, space = RELEASE, spaces = TEST_SPACES }: { answers?: (Response | Promise<Response>)[]; node?: NodeId; space?: SpaceId | null; spaces?: SpacesView | null } = {}) {
+/** A page that shows `space`, or every space while the folder is inside one that is bound. Its server asks about the folder of the chat it starts on
+ * `node` and takes the answer as `answers` say in turn. */
+async function asking({ answers = [], node = SELF_NODE, space = RELEASE }: { answers?: (Response | Promise<Response>)[]; node?: NodeId; space?: SpaceId | null } = {}) {
   const agent = new OwnerAgent()
   const sent: [string, unknown][] = []
   const [store] = await opened(agent, undefined, async (path, init) => {
@@ -53,9 +57,9 @@ async function asking({ answers = [], node = SELF_NODE, space = RELEASE, spaces 
     return answers.shift()!
   })
   const refreshProjects = mock(async () => undefined)
-  store.setState({ refreshProjects, space, spaces, projectTree: [], nodeProjects: { [LINKED]: [] } })
+  store.setState({ refreshProjects, space, spaces: TEST_SPACES, projectTree: [], nodeProjects: { [LINKED]: [] } })
   agent.answers[NEW_SESSION] = { sessionId: STARTED, _meta: { caudra: { features: FEATURES } } }
-  agent.refusals[NEW_SESSION] = ASKS
+  agent.refusals[NEW_SESSION] = asks(space === null ? AROUND : PICKED)
   const root = createRoot(document.body.appendChild(document.createElement("div")))
   roots.push(root)
   act(() => root.render(<StoreContext.Provider value={store}><ProjectQuestionHost /></StoreContext.Provider>))
@@ -74,25 +78,15 @@ test("a chat in a folder that Caudra matched with a project waits for the person
   const { asked } = await asking()
 
   expect([dialog()!.querySelector("h2")?.textContent, dialog()!.querySelector("p")?.textContent]).toEqual([belongsTo(FOLDER, PROJECT.name, HOME), CHOICE_REMEMBERED])
-  expect(buttons().map(({ textContent }) => textContent)).toEqual([CANCEL, noUse(PICKED), yesUse(HOME)])
+  expect(buttons().map(({ textContent }) => textContent)).toEqual([CANCEL, noUse(PICKED.path), yesUse(HOME)])
   expect(asked()).toEqual([IN_PICKED_SPACE])
-})
-
-test.each<[string, SpaceId | null, SpacesView | null, string]>([
-  ["General where the chat asked for no space", null, TEST_SPACES, USE_GENERAL],
-  ["the path of a space whose name another has too", RELEASE, TWO_RELEASES, noUse("Caudra/Release")],
-  ["the picked space while its name is not read", RELEASE, null, USE_PICKED],
-])("the answer no names %s", async (_, space, spaces, label) => {
-  await asking({ space, spaces })
-
-  expect(buttons()[1]!.textContent).toBe(label)
 })
 
 test.each<[string, SpaceId | null, NodeId, string, unknown, SpaceId]>([
   [yesUse(HOME), RELEASE, SELF_NODE, HUB_PROJECTS_BIND_PATH, { node: null, local_id: LOCAL_ID, project: PROJECT.id, guess: PROJECT.id }, CLIENT],
   [yesUse(HOME), null, LINKED, HUB_PROJECTS_BIND_PATH, { node: LINKED, local_id: LOCAL_ID, project: PROJECT.id, guess: PROJECT.id }, CLIENT],
-  [noUse(PICKED), RELEASE, SELF_NODE, HUB_PROJECTS_UNBIND_PATH, { node: null, local_id: LOCAL_ID, guess: PROJECT.id }, RELEASE],
-  [USE_GENERAL, null, SELF_NODE, HUB_PROJECTS_UNBIND_PATH, { node: null, local_id: LOCAL_ID, guess: PROJECT.id }, GENERAL],
+  [noUse(PICKED.path), RELEASE, SELF_NODE, HUB_PROJECTS_UNBIND_PATH, { node: null, local_id: LOCAL_ID, guess: PROJECT.id }, RELEASE],
+  [noUse(AROUND.path), null, SELF_NODE, HUB_PROJECTS_UNBIND_PATH, { node: null, local_id: LOCAL_ID, guess: PROJECT.id }, CAUDRA],
 ])('"%s" decides the folder and starts the chat once in that space, also where someone decided the folder meanwhile', async (label, space, node, path, body, opensIn) => {
   for (const answer of [decided(), decidedMeanwhile()]) {
     const { asked, refreshProjects, sent, started } = await asking({ answers: [answer], node, space })
@@ -138,7 +132,7 @@ test("a chat that its server refuses after someone decided the folder otherwise 
   const { agent, asked, started, store } = await asking({ answers: [decidedMeanwhile()] })
   agent.refusals[NEW_SESSION] = { code: -32602, message: NOT_SHARED }
 
-  await press(noUse(PICKED))
+  await press(noUse(PICKED.path))
 
   expect(await started).toBeNull()
   expect(asked()).toEqual([IN_PICKED_SPACE, IN_PICKED_SPACE])

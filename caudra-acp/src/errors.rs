@@ -154,6 +154,7 @@ pub(crate) fn not_entered(error: &EnterError) -> AcpError {
         return invalid_params(error);
     };
     let text = guess.commands();
+    let (otherwise, otherwise_path) = &guess.otherwise;
     described(
         ErrorCode::InvalidParams,
         &text,
@@ -164,6 +165,7 @@ pub(crate) fn not_entered(error: &EnterError) -> AcpError {
             "localId": guess.local_id,
             "project": { "id": guess.project, "name": guess.name },
             "space": { "id": guess.space, "path": guess.home },
+            "otherwise": { "id": otherwise, "path": otherwise_path },
         }),
     )
 }

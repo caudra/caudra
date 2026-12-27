@@ -109,6 +109,9 @@ pub struct Guess {
     pub space: SpaceId,
     /// The path of that space.
     pub home: String,
+    /// The space a session works in if the folder is another project, and its
+    /// path.
+    pub otherwise: (SpaceId, String),
 }
 
 impl Guess {
@@ -264,14 +267,19 @@ fn space_among(
             home: tree.path(home(outermost)),
             asked: tree.path(asked),
         },
-        _ => EnterError::Unconfirmed(Box::new(Guess {
-            folder: folder.tree.clone(),
-            local_id: folder.local_id.clone(),
-            project: *nearest,
-            name: project_name(database, *nearest)?,
-            space: home(nearest),
-            home: tree.path(home(nearest)),
-        })),
+        _ => {
+            let around = if *bound { home(outermost) } else { GENERAL };
+            let otherwise = asked.unwrap_or(around);
+            EnterError::Unconfirmed(Box::new(Guess {
+                folder: folder.tree.clone(),
+                local_id: folder.local_id.clone(),
+                project: *nearest,
+                name: project_name(database, *nearest)?,
+                space: home(nearest),
+                home: tree.path(home(nearest)),
+                otherwise: (otherwise, tree.path(otherwise)),
+            }))
+        }
     })
 }
 
@@ -502,6 +510,7 @@ pub(crate) mod tests {
     const ACTOR: &str = "test";
     pub(crate) const OUTER: &str = "Caudra";
     pub(crate) const OTHER: &str = "Client";
+    const GENERAL_NAME: &str = "General";
     pub(crate) const PROJECT: &str = "api";
     const NEW_FOLDER: &str = "website";
     const LIBRARY: &str = "library";
@@ -644,7 +653,7 @@ pub(crate) mod tests {
             space.limits.skills = Some(ItemSet::Except([LIBRARY.to_owned()].into()));
         });
         let offer = asked().await.unwrap();
-        assert_eq!((offer.space, offer.path.as_str()), (GENERAL, "General"));
+        assert_eq!((offer.space, offer.path.as_str()), (GENERAL, GENERAL_NAME));
 
         change(state, GENERAL, |space| {
             space.limits = block(&space.limits, LimitPart::Tool, &offer.tool).unwrap();
@@ -809,13 +818,35 @@ pub(crate) mod tests {
         assert_eq!(fixture.enter(None).unwrap(), GENERAL);
     }
 
+    #[test_case(DecidedBy::Operator, OUTER; "the_space_of_the_folder_around_it_that_the_user_bound")]
+    #[test_case(DecidedBy::Auto, GENERAL_NAME; "general")]
+    fn a_folder_that_is_another_project_opens_in_the_space_the_question_names(
+        around: DecidedBy,
+        named: &str,
+    ) {
+        let fixture = Fixture::new(around);
+        let folder = fixture.nested();
+        settle(&fixture.state, &folder, fixture.other, DecidedBy::Auto);
+
+        let Err(EnterError::Unconfirmed(guess)) = fixture.enter_in(&folder, None) else {
+            panic!("the folder opened without a question");
+        };
+        projects::unbind(&fixture.state, &folder).unwrap();
+
+        let (otherwise, path) = guess.otherwise;
+        assert_eq!(path, named);
+        for asked in [None, Some(otherwise)] {
+            assert_eq!(fixture.enter_in(&folder, asked).unwrap(), otherwise);
+        }
+    }
+
     #[test]
     fn an_asked_space_does_not_hide_a_guess() {
         let guessed = Fixture::new(DecidedBy::Auto);
         let asked = Some(guessed.other);
         assert!(matches!(
             guessed.enter(asked),
-            Err(EnterError::Unconfirmed(_))
+            Err(EnterError::Unconfirmed(guess)) if guess.otherwise == (guessed.other, OTHER.to_owned())
         ));
         projects::unbind(&guessed.state, &guessed.cwd).unwrap();
         assert_eq!(guessed.enter(asked).unwrap(), guessed.other);

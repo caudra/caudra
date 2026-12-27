@@ -33,6 +33,7 @@ use crate::{AcpParams, AcpRuntime, locked};
 
 const PROJECT: &str = "spaces";
 const STORED_CWD: &str = "/project";
+const GENERAL_NAME: &str = "General";
 const SPACE: &str = "Release";
 /// A space inside [`SPACE`].
 const INNER: &str = "Hotfix";
@@ -242,6 +243,7 @@ fn an_unconfirmed_folder_answers_what_to_ask(open: fn(&mut Client, &Path) -> Val
                 "localId": folder.local_id,
                 "project": { "id": project, "name": CLIENT_SPACE },
                 "space": { "id": space, "path": CLIENT_SPACE },
+                "otherwise": { "id": GENERAL, "path": GENERAL_NAME },
             }),
             "{refused}"
         );

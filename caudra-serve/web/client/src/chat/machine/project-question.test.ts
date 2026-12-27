@@ -7,7 +7,7 @@ import { CLIENT, RELEASE } from "@/test/spaces"
 
 const START = "start-1"
 const SECOND = "start-2"
-const QUESTION: ProjectQuestion = { kind: "confirmProject", folder: DIR, localId: `${DIR}/.git`, project: { id: "prj_1", name: "portal" }, space: { id: CLIENT, path: "Client" } }
+const QUESTION: ProjectQuestion = { kind: "confirmProject", folder: DIR, localId: `${DIR}/.git`, project: { id: "prj_1", name: "portal" }, space: { id: CLIENT, path: "Client" }, otherwise: { id: RELEASE, path: "Caudra/Release" } }
 
 const starts = (request: string) => message({ type: "StartedNewSession", request, cwd: DIR, node: SELF, placement: "tab", space: CLIENT })
 const asks = (request: string) =>

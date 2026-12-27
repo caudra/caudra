@@ -3268,6 +3268,7 @@ mod tests {
             name: PROJECT.to_owned(),
             space: SpaceId::generate(),
             home: OTHER_SPACE.to_owned(),
+            otherwise: (GENERAL, String::new()),
         };
         let mut shown = Vec::new();
 
