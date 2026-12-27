@@ -15,7 +15,7 @@ private const val LATEST = "latest"
 private const val GENERATION = "generation."
 private const val ASK_SUFFIX = ":ask"
 private const val TURN_SEGMENT = ":turn:"
-private val ASKS = setOf("permission", "question", "plan", "secret", "browser", "review")
+private val ASKS = setOf("permission", "question", "plan", "secret", "browser", "provider", "review")
 private val OUTCOMES = setOf("finished", "failed")
 private const val DIGEST = "digest"
 

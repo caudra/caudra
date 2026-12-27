@@ -103,6 +103,7 @@ private fun JSONObject.entry(): Entry {
         "auth" -> "Sign-in required"
         "plan" -> "Plan ready for review"
         "secret" -> "Waiting for a secret"
+        "provider" -> "Model provider not answering"
         else -> "Waiting for you"
     } else from
     val preview = if (kind == Kind.HELD) null else sender?.text("text")
