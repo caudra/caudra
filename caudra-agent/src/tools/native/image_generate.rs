@@ -615,12 +615,14 @@ fn non_overwriting_path(requested: &str) -> Result<String, String> {
 mod tests {
 
     use caudra_config::images::ImageWire;
+    use caudra_storage::project_registry::DecidedBy;
     use caudra_storage::sessions::SessionDatabase;
     use caudra_storage::spaces::GENERAL;
     use test_case::test_case;
 
     use super::*;
     use crate::AgentMode;
+    use crate::spaces::tests::Fixture;
     use crate::tools::image_bytes::test_support::{png, write};
     use crate::tools::test_support::{stub_ctx, stub_ctx_in};
 
@@ -1019,20 +1021,26 @@ mod tests {
     }
 
     #[test]
-    fn the_account_of_an_image_is_chosen_after_its_references_are_read() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut ctx = stub_ctx(&AgentMode::Build);
-        ctx.config.images.model = Some(MODEL_WITHOUT_ACCOUNT.parse().unwrap());
-        let call = parse_call(&serde_json::json!({
-            "prompt": PROMPT,
-            "out": SESSION_OUT,
-            "images": [write(&dir, "notes.txt", b"just text")],
-        }))
-        .unwrap();
+    fn the_account_of_an_image_is_chosen_after_the_references_a_space_opens_are_read() {
+        let spaces = Fixture::new(DecidedBy::Operator);
+        let reference = spaces.cwd.join("notes.txt");
+        std::fs::write(&reference, b"just text").unwrap();
 
-        let failed = smol::block_on(call.run(&ctx)).unwrap_err();
+        let failed = [spaces.home, spaces.other].map(|space| {
+            let mut ctx = stub_ctx(&AgentMode::Build);
+            ctx.config.images.model = Some(MODEL_WITHOUT_ACCOUNT.parse().unwrap());
+            ctx.permissions.enter(&spaces.context(space));
+            let call = parse_call(&serde_json::json!({
+                "prompt": PROMPT,
+                "out": SESSION_OUT,
+                "images": [reference],
+            }))
+            .unwrap();
+            smol::block_on(call.run(&ctx)).unwrap_err()
+        });
 
-        assert!(failed.message.contains(NOT_AN_IMAGE), "{failed}");
+        assert!(failed[0].message.contains(NOT_AN_IMAGE), "{}", failed[0]);
+        assert_eq!(failed[1].failure, ToolFailure::Denied, "{}", failed[1]);
     }
 
     #[test]

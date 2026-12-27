@@ -85,6 +85,8 @@ mod tests {
 
     const RELEASE: &str = "Release";
     const GENERAL_NAME: &str = "\"General\"";
+    const OTHER_NOTICE: &str =
+        "<system-reminder>\n# Instructions\n\n## Space\n</system-reminder>\n";
     const ONE_SITE: &str = r#"{"websites":{"only":["docs.rs"]},"budget":{"usd":20.0,"per":"day"}}"#;
 
     fn parsed(limits: &str) -> Limits {
@@ -134,11 +136,12 @@ mod tests {
 
         let mut history = vec![notice(&[], &space.held()).unwrap()];
         assert!(!text(&history[0]).contains("limits"));
+        history.push(Message::observation(OTHER_NOTICE.to_owned()));
         assert!(notice(&history, &space.shown()).is_none());
 
         change(&state, release, |space| space.limits = parsed(ONE_SITE));
         history.push(notice(&history, &space.shown()).unwrap());
-        assert!(text(&history[1]).contains("websites only docs.rs"));
+        assert!(text(&history[2]).contains("websites only docs.rs"));
 
         let general = SpaceContext::enter(&state, None, GENERAL).unwrap();
         for history in [&history[..], &[]] {

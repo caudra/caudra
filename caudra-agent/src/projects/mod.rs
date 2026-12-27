@@ -585,20 +585,25 @@ mod tests {
             worktree
         }
 
+        /// A session of General in `cwd` that spent nothing, so no place is recorded for it.
+        fn unused_session_in(&self, cwd: &Path) -> SessionId {
+            let mut session = StoredSession::new(MODEL, cwd.to_str().unwrap());
+            session.set_space(Some(GENERAL));
+            open(&self.state).unwrap().save(&session, None).unwrap();
+            session.id
+        }
+
         /// A session of General that worked in `cwd` and spent something.
         fn session_in(&self, cwd: &Path) -> SessionId {
-            let cwd = cwd.to_str().unwrap();
-            let mut session = StoredSession::new(MODEL, cwd);
-            session.set_space(Some(GENERAL));
-            let mut database = open(&self.state).unwrap();
-            database.save(&session, None).unwrap();
-            database
+            let session = self.unused_session_in(cwd);
+            open(&self.state)
+                .unwrap()
                 .record_usage(&LedgerEntry {
                     bucket_start: 0,
                     provider: MODEL,
                     provider_account: "",
                     model: MODEL,
-                    cwd,
+                    cwd: cwd.to_str().unwrap(),
                     purpose: LedgerPurpose::Chat,
                     ephemeral: false,
                     subscription: false,
@@ -609,7 +614,7 @@ mod tests {
                     cost: None,
                 })
                 .unwrap();
-            session.id
+            session
         }
 
         fn hub_state(&self) -> StateDir {
@@ -948,7 +953,7 @@ mod tests {
         write_marker(&outer, around, false).unwrap();
         let marked = shared(&fixture.state).project_for(&outer, GENERAL);
         assert_eq!(marked.unwrap().project, around);
-        let sessions = [&inner, &outer].map(|cwd| fixture.session_in(cwd));
+        let sessions = [&inner, &outer].map(|cwd| fixture.unused_session_in(cwd));
         let [first, second] = [NAME, SECOND].map(|name| space(&fixture.state, name));
         let homes = || sessions.map(|session| fixture.space_of(session).unwrap());
 

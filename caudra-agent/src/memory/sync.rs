@@ -3073,6 +3073,7 @@ mod tests {
         rows.retire(&former.scope, former.revision, || Ok(()))
             .unwrap();
         request(space);
+        node.sync.creates().unwrap();
         node.sync.created(ASKED, GENERAL, created.unwrap()).unwrap();
 
         let shared = hub.sync.shared_with(NODE).unwrap();

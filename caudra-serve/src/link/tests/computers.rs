@@ -439,6 +439,7 @@ fn linked_call_keeps_space() {
     let space = space(&linked);
     let mut same_id = StoredSession::new(MODEL, env!("CARGO_MANIFEST_DIR"));
     same_id.id = SESSION.parse().unwrap();
+    same_id.set_space(Some(GENERAL));
     same_id.save(&state).unwrap();
 
     assert_eq!(

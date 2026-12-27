@@ -501,12 +501,15 @@ mod tests {
     use crate::tools::test_support::{stub_ctx, stub_ctx_in};
     use base64::Engine;
     use base64::engine::general_purpose::STANDARD as BASE64;
+    use caudra_config::spaces::SpaceContext;
     use caudra_providers::model::Model;
     use caudra_providers::{ContentBlock, DOCUMENT_UNREADABLE_PREFIX, adapt_attachments_for_model};
     use caudra_storage::media::{MediaHash, StoredMedia};
     use caudra_storage::project_registry::DecidedBy;
     use std::fs;
     use std::ops::RangeInclusive;
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
     use std::path::PathBuf;
     use std::sync::Arc;
     use std::time::{Duration, SystemTime};
@@ -527,6 +530,8 @@ mod tests {
     const NOT_A_PDF: &str = "notes on the spec";
     const TEXT_FILE: &str = "notes.txt";
     const IMAGE_FILE: &str = "shot.png";
+    #[cfg(unix)]
+    const HOME: &str = "~";
     const ERROR_ATTRIBUTE: &str = " error=";
     const MODEL_SPEC: &str = "anthropic/claude-sonnet-4-5";
     const CONTEXT_WINDOW: u32 = 200_000;
@@ -859,26 +864,45 @@ mod tests {
             blocking,
         ];
 
-        let refused = contexts.map(|space| {
-            let folder = TempDir::new().unwrap();
-            let mut ctx = stub_ctx_in(folder.path(), Vec::new());
-            ctx.model = Arc::new(pdf_model(true));
-            ctx.permissions.enter(&space);
-            register_text_read(&ctx.registry, folder.path());
-            let resolution = Resolution {
-                root: folder.path(),
-                registry: &ctx.registry,
-                whole_file: &ctx,
-                slice: &ctx,
-                vision: true,
-            };
-            let mut budget = MAX_TOTAL_BYTES;
-            let mention = [Mention::new(&file, None)];
-            let messages = smol::block_on(build(&mention, resolution, &mut budget));
-            text_of(&messages[0]).contains(ERROR_ATTRIBUTE)
-        });
+        let folder = TempDir::new().unwrap();
+        let refused = contexts.map(|space| is_refused(&space, folder.path(), &file));
 
         assert_eq!(refused, [false, true, true]);
+    }
+
+    /// Whether an agent of `space` that works in `root` gets an error for a mention of `file`.
+    fn is_refused(space: &SpaceContext, root: &Path, file: &Path) -> bool {
+        let mut ctx = stub_ctx_in(root, Vec::new());
+        ctx.model = Arc::new(pdf_model(true));
+        ctx.permissions.enter(space);
+        register_text_read(&ctx.registry, root);
+        let resolution = Resolution {
+            root,
+            registry: &ctx.registry,
+            whole_file: &ctx,
+            slice: &ctx,
+            vision: true,
+        };
+        let mut budget = MAX_TOTAL_BYTES;
+        let mention = [Mention::new(file, None)];
+        let messages = smol::block_on(build(&mention, resolution, &mut budget));
+        text_of(&messages[0]).contains(ERROR_ATTRIBUTE)
+    }
+
+    /// An image is read from the project's own folder `~`, not from the home directory.
+    #[cfg(unix)]
+    #[test]
+    fn an_image_is_refused_by_the_place_it_is_read_from() {
+        let spaces = Fixture::new(DecidedBy::Operator);
+        fs::write(spaces.cwd.join(IMAGE_FILE), png(1, 1)).unwrap();
+        let root = TempDir::new().unwrap();
+        symlink(&spaces.cwd, root.path().join(HOME)).unwrap();
+        let image = Path::new(HOME).join(IMAGE_FILE);
+
+        let refused = [spaces.home, spaces.other]
+            .map(|space| is_refused(&spaces.context(space), root.path(), &image));
+
+        assert_eq!(refused, [false, true]);
     }
 
     #[test_case(carried(MAX_PROMPT_PDF_BYTES, 0), pdfs_too_large() ; "bytes_past_the_cap")]

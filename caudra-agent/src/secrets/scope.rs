@@ -1114,7 +1114,7 @@ mod tests {
         let loaded = fixture.shell_env();
 
         move_remembered(fixture.state_dir(), &fixture.config, NAME, lender).unwrap();
-        fixture.remember(NAME, &format!("{REPLACED}{PASTED}"));
+        save_remembered_secret(fixture.state_dir(), NAME, &format!("{REPLACED}{PASTED}")).unwrap();
         fixture.share(NAME, borrower);
 
         let received = [GENERAL, borrower, lender].map(|space| {
