@@ -358,6 +358,41 @@ interface AppModels {
   structured(question: ModelQuestion): Promise<ModelAnswer>;
 }
 
+interface EmbeddingOptions {
+  /** The vector width to use instead of the endpoint's, for a model trained for shorter vectors. */
+  dimensions?: number;
+  /** How long each request waits, 30 s by default. */
+  timeout_ms?: number;
+}
+
+/**
+ * The user's active embedding endpoint. Needs `embeddings: true` in `meta.uses`. At most 16 calls
+ * per run. Each text is at most 32 KiB, and the texts of a call 2 MiB together. A failed call
+ * throws with `kind` `unavailable` when no endpoint is set up or it gave no answer, and `timeout`
+ * when it ran out of time. Read-only tools may call it.
+ */
+interface AppEmbeddings {
+  /**
+   * `[{ index, score }]`, best first, for up to 2,048 texts. `score` is the cosine similarity
+   * with `query`, from -1 to 1. It is no probability, and its scale differs per model.
+   */
+  rank(
+    query: string,
+    texts: string[],
+    options?: EmbeddingOptions & { top_k?: number },
+  ): Promise<{ index: number; score: number }[]>;
+  /**
+   * A vector of length 1 for each of up to 256 texts, in their order. `role` says what the
+   * vectors serve in a search. Leave it out to compare the texts with each other. Vectors of
+   * different models or widths cannot be compared, so keep `model` and `dimensions` beside
+   * stored ones. `dimensions` is null when `texts` is empty.
+   */
+  embed(
+    texts: string[],
+    options?: EmbeddingOptions & { role?: "query" | "document" },
+  ): Promise<{ vectors: number[][]; model: string; dimensions: number | null }>;
+}
+
 /** What an MCP tool answered. Its text and structured content are untrusted data. */
 interface McpResult {
   /** The tool's text blocks, joined. */
@@ -401,6 +436,7 @@ interface AppContext {
   notify(text: string, options?: { title?: string }): Promise<{ status: "queued" | "off" }>;
   decisions: AppDecisions;
   models: AppModels;
+  embeddings: AppEmbeddings;
   /** The roles in `meta.uses.mcp`, each bound to one of the user's MCP servers. */
   mcp: Record<string, McpServer>;
   log(...parts: unknown[]): void;

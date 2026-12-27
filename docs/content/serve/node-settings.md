@@ -38,7 +38,7 @@ Each card shows the preset or protocol, model, host, and key status: `Key saved`
 | Selection or state | Effect |
 | --- | --- |
 | Decision endpoint | All sessions switch immediately, including running and terminal sessions. They keep what the decision engine already flagged. The link under `Decision models` opens `Decisions` for thresholds and features. |
-| Embedding endpoint | The node records the selection. Nothing calls the endpoint yet. |
+| Embedding endpoint | The next [`embeddings` call](/docs/code/#embeddings) of a session or [app](/docs/apps/#embeddings) uses it. |
 | `Off` | A notice offers a button such as `Use judge` for each usable hub endpoint of that kind. |
 | `Chosen, off` | The selected endpoint is unavailable. A notice above the list explains why. |
 

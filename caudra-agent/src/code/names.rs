@@ -11,6 +11,7 @@ pub const MESSAGING_MODULE: &str = "messaging";
 pub const MCP_MODULE: &str = "mcp";
 pub const DECISIONS_MODULE: &str = "decisions";
 pub const MODELS_MODULE: &str = "models";
+pub const EMBEDDINGS_MODULE: &str = "embeddings";
 pub const IMAGE_MODULE: &str = "image";
 pub const RENDER_MODULE: &str = "render";
 pub const SHEET_MODULE: &str = "sheet";
@@ -31,6 +32,8 @@ pub const RESOURCES_HELPER: &str = "resources";
 pub const READ_RESOURCE_HELPER: &str = "read_resource";
 pub const DECIDE_HELPER: &str = "decide";
 pub const RERANK_HELPER: &str = "rerank";
+pub const EMBED_HELPER: &str = "embed";
+pub const RANK_HELPER: &str = "rank";
 /// Globals earlier versions defined, with the call that replaced each. They stay reserved so the
 /// hint is never shadowed by a server's namespace.
 pub const RENAMED_GLOBALS: &[(&str, &str)] = &[

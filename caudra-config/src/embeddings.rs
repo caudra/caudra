@@ -23,11 +23,12 @@ const FULL_ENDPOINT_MESSAGE: &str = "Caudra appends /embeddings; set base_url to
 const PLAIN_HTTP_MESSAGE: &str = "non-loopback HTTP endpoints send text and credentials without TLS; set allow_http = true on this endpoint to opt in";
 const MODEL_MESSAGE: &str = "must be nonempty and contain no control characters";
 const DIMENSIONS_MESSAGE: &str = "must be between 1 and 65536";
-const NO_DIMENSIONS_MESSAGE: &str = "is not taken at this address: the server reads its width from a field of its own, which Caudra does not send, so remove dimensions to get the model's own width";
 const BASE_URL_FIELD: &str = "base_url";
 const ALLOW_HTTP_FIELD: &str = "allow_http";
 const MODEL_FIELD: &str = "model";
 const DIMENSIONS_FIELD: &str = "dimensions";
+/// Where Voyage AI and Mistral read a vector width.
+const OUTPUT_DIMENSION_FIELD: &str = "output_dimension";
 
 /// How an embedding endpoint is spoken to.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -56,6 +57,31 @@ impl EmbeddingProtocol {
     }
 }
 
+/// What a text is embedded for. A search query and the documents it is
+/// compared with embed differently on many models.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmbeddingRole {
+    Query,
+    Document,
+}
+
+/// How a server is told a text's [`EmbeddingRole`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RoleField {
+    pub name: &'static str,
+    pub query: &'static str,
+    pub document: &'static str,
+}
+
+impl RoleField {
+    pub const fn value(&self, role: EmbeddingRole) -> &'static str {
+        match role {
+            EmbeddingRole::Query => self.query,
+            EmbeddingRole::Document => self.document,
+        }
+    }
+}
+
 /// A ready-made endpoint the login flows offer by name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EmbeddingPreset {
@@ -70,8 +96,11 @@ pub struct EmbeddingPreset {
     pub fallback_env: Option<&'static str>,
     /// Where to get a key for it.
     pub key_url: Option<&'static str>,
-    /// Whether the server takes `dimensions`, so a form offers a width.
-    pub takes_dimensions: bool,
+    /// The request field the server reads a vector width from.
+    pub width_field: &'static str,
+    /// The request field that tells the server a text's role, for a server
+    /// that takes one.
+    pub role_field: Option<RoleField>,
     /// The provider whose usage the endpoint's spend counts under.
     pub usage_provider: Option<&'static str>,
 }
@@ -85,7 +114,8 @@ pub static EMBEDDING_PRESETS: [EmbeddingPreset; 6] = [
         model: "text-embedding-3-small",
         fallback_env: Some(OPENAI_API_KEY_ENV),
         key_url: Some("https://platform.openai.com/api-keys"),
-        takes_dimensions: true,
+        width_field: DIMENSIONS_FIELD,
+        role_field: None,
         usage_provider: Some("openai"),
     },
     EmbeddingPreset {
@@ -96,7 +126,8 @@ pub static EMBEDDING_PRESETS: [EmbeddingPreset; 6] = [
         model: "gemini-embedding-2",
         fallback_env: Some("GEMINI_API_KEY"),
         key_url: Some("https://aistudio.google.com/apikey"),
-        takes_dimensions: true,
+        width_field: DIMENSIONS_FIELD,
+        role_field: None,
         usage_provider: Some("google"),
     },
     EmbeddingPreset {
@@ -107,7 +138,8 @@ pub static EMBEDDING_PRESETS: [EmbeddingPreset; 6] = [
         model: "mistral-embed",
         fallback_env: Some("MISTRAL_API_KEY"),
         key_url: Some("https://console.mistral.ai"),
-        takes_dimensions: true,
+        width_field: OUTPUT_DIMENSION_FIELD,
+        role_field: None,
         usage_provider: Some("mistral"),
     },
     EmbeddingPreset {
@@ -118,7 +150,12 @@ pub static EMBEDDING_PRESETS: [EmbeddingPreset; 6] = [
         model: "voyage-4",
         fallback_env: Some("VOYAGE_API_KEY"),
         key_url: Some("https://docs.voyageai.com/docs/api-key-and-installation"),
-        takes_dimensions: false,
+        width_field: OUTPUT_DIMENSION_FIELD,
+        role_field: Some(RoleField {
+            name: "input_type",
+            query: "query",
+            document: "document",
+        }),
         usage_provider: None,
     },
     EmbeddingPreset {
@@ -129,7 +166,12 @@ pub static EMBEDDING_PRESETS: [EmbeddingPreset; 6] = [
         model: "jina-embeddings-v5-text-small",
         fallback_env: Some("JINA_API_KEY"),
         key_url: Some("https://jina.ai/api-dashboard/key-manager"),
-        takes_dimensions: true,
+        width_field: DIMENSIONS_FIELD,
+        role_field: Some(RoleField {
+            name: "task",
+            query: "retrieval.query",
+            document: "retrieval.passage",
+        }),
         usage_provider: None,
     },
     EmbeddingPreset {
@@ -140,7 +182,8 @@ pub static EMBEDDING_PRESETS: [EmbeddingPreset; 6] = [
         model: "embeddinggemma",
         fallback_env: None,
         key_url: None,
-        takes_dimensions: true,
+        width_field: DIMENSIONS_FIELD,
+        role_field: None,
         usage_provider: Some("ollama"),
     },
 ];
@@ -252,9 +295,6 @@ impl EmbeddingEndpointDef {
         {
             return Err(invalid(DIMENSIONS_FIELD, DIMENSIONS_MESSAGE));
         }
-        if self.dimensions.is_some() && !self.takes_dimensions() {
-            return Err(invalid(DIMENSIONS_FIELD, NO_DIMENSIONS_MESSAGE));
-        }
         Ok(EmbeddingEndpoint {
             name: name.into(),
             protocol: self.protocol,
@@ -264,23 +304,6 @@ impl EmbeddingEndpointDef {
             api_key: self.api_key.clone(),
             allow_http: self.allow_http.unwrap_or(false),
             lent: false,
-        })
-    }
-
-    /// Whether the server takes `dimensions`: every one but a preset's that
-    /// reads its width from another field, such as Voyage AI's.
-    pub fn takes_dimensions(&self) -> bool {
-        let destination = Destination {
-            protocol: self.protocol.as_str(),
-            base_url: &self.base_url,
-        };
-        !EMBEDDING_PRESETS.iter().any(|preset| {
-            !preset.takes_dimensions
-                && Destination {
-                    protocol: preset.protocol.as_str(),
-                    base_url: preset.base_url,
-                }
-                .same_as(&destination)
         })
     }
 
@@ -350,7 +373,7 @@ impl EmbeddingEndpoint {
             max: Some(MAX_DIMENSIONS as u64),
             env: None,
             choices: &[],
-            description: "Vector width to ask for, sent as `dimensions` and checked against each answer. Unset takes the model's own width. Set it only for a model that takes it, such as `text-embedding-3-small`. An endpoint at Voyage AI's address refuses it, because Voyage AI reads its width from a field Caudra does not send.",
+            description: "Vector width to ask for, checked against each answer. Unset takes the model's own width. Set it only for a model trained for shorter vectors (Matryoshka), such as `text-embedding-3-small`. When a server ignores the width, Caudra shortens the vectors of models it knows to be trained for it, and refuses the answer of any other.",
             ..ConfigField::GLOBAL
         },
         API_KEY_CONFIG_FIELD,
@@ -379,9 +402,20 @@ impl EmbeddingEndpoint {
         endpoint
     }
 
+    /// The preset whose server this endpoint reaches.
+    pub fn preset(&self) -> Option<&'static EmbeddingPreset> {
+        EmbeddingPreset::serving(self.protocol, self.base_url.as_str())
+    }
+
+    /// The request field its server reads a vector width from.
+    pub fn width_field(&self) -> &'static str {
+        self.preset()
+            .map_or(DIMENSIONS_FIELD, |preset| preset.width_field)
+    }
+
     /// The variable the key falls back to: the preset's at its server.
     pub fn fallback_env(&self) -> Option<&'static str> {
-        EmbeddingPreset::serving(self.protocol, self.base_url.as_str())?.fallback_env
+        self.preset()?.fallback_env
     }
 
     /// Whether it looks for a key, so going without one is an error.
@@ -432,7 +466,7 @@ mod tests {
     use super::{
         DIMENSIONS_MESSAGE, EMBEDDING_PRESETS, EmbeddingEndpointDef, EmbeddingEndpointError,
         EmbeddingPreset, EmbeddingProtocol, FULL_ENDPOINT_MESSAGE, MODEL_MESSAGE,
-        NO_DIMENSIONS_MESSAGE, PLAIN_HTTP_MESSAGE,
+        PLAIN_HTTP_MESSAGE,
     };
     use crate::api_key::ApiKeySetting;
     use crate::named_endpoint::{INVALID_CREDENTIAL_MESSAGE, KeySource};
@@ -513,12 +547,14 @@ mod tests {
         assert_eq!(def.resolve(NAME).err().map(message), expected);
     }
 
-    #[test_case("https://api.voyageai.com/v1/", Some(NO_DIMENSIONS_MESSAGE) ; "at_voyage")]
-    #[test_case(OPENAI_BASE, None ; "at_openai")]
-    fn a_server_that_reads_no_dimensions_refuses_a_width(base_url: &str, expected: Option<&str>) {
+    #[test_case("https://api.voyageai.com/v1/", "output_dimension" ; "at_voyage")]
+    #[test_case("https://api.mistral.ai/v1", "output_dimension" ; "at_mistral")]
+    #[test_case(OPENAI_BASE, "dimensions" ; "at_openai")]
+    #[test_case("http://127.0.0.1:9000/v1", "dimensions" ; "at_an_own_server")]
+    fn a_width_goes_in_the_field_the_server_reads(base_url: &str, expected: &str) {
         let mut def = def(base_url);
         def.dimensions = Some(256);
-        assert_eq!(def.resolve(NAME).err().map(message), expected);
+        assert_eq!(def.resolve(NAME).unwrap().width_field(), expected);
     }
 
     #[test_case(" " ; "blank")]

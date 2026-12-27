@@ -3934,9 +3934,9 @@ mod tests {
     #[cfg(unix)]
     use caudra_providers::model_registry::Binding;
     use caudra_providers::{
-        AgentError, HistoryItem, HistoryItemKind, ImageMediaType, ModelPricing, ProviderEvent,
-        RequestOptions, StandingReminderKind, StopReason, StreamResponse, TaskEventOrigin,
-        active_history_items, expand_message, resolve_history_head,
+        AgentError, HistoryItem, HistoryItemKind, ImageMediaType, ModelPricing, OutputControls,
+        ProviderEvent, RequestOptions, StandingReminderKind, StopReason, StreamResponse,
+        TaskEventOrigin, active_history_items, expand_message, resolve_history_head,
     };
     use caudra_providers::{ContentBlock, Role};
     #[cfg(unix)]
@@ -3974,6 +3974,7 @@ mod tests {
 
     #[cfg(unix)]
     use jiff::Timestamp;
+    use serde_json::json;
     use serde_json::{Map, Value};
     use smol::Timer;
     use tempfile::TempDir;
@@ -11653,6 +11654,29 @@ mod tests {
             ] {
                 assert!(texts.iter().any(|text| text == notice), "{NOTICE_MISSING}");
             }
+        });
+    }
+
+    #[test]
+    fn every_answer_of_the_session_is_held_to_its_output_controls() {
+        smol::block_on(async {
+            let mut session = TestSession::new(false);
+            let output = Some(Arc::new(OutputControls {
+                schema: Some(json!({"type": "object"})),
+                ..OutputControls::default()
+            }));
+            session.output = output.clone();
+            let handle = session.spawn().await;
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            wait_for_turn(&handle.event_rx).await;
+            handle.queue.compact(None, None).unwrap();
+            wait_for_turn(&handle.event_rx).await;
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            wait_for_turn(&handle.event_rx).await;
+            shutdown_interactive(handle).await;
+
+            let sent = session.provider.outputs.lock().unwrap().clone();
+            assert_eq!(sent, [output.clone(), None, output]);
         });
     }
 

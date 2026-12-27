@@ -26,6 +26,7 @@ const QUESTION_BTW_BACK_CONTROL: usize = 0;
 #[test_case(LedgerPurpose::Autopilot; "autopilot")]
 #[test_case(LedgerPurpose::CacheWarm; "cache_warm")]
 #[test_case(LedgerPurpose::Learning; "learning")]
+#[test_case(LedgerPurpose::Embedding; "embedding")]
 #[test_case(LedgerPurpose::Image; "image")]
 #[test_case(LedgerPurpose::Browser; "browser")]
 #[test_case(LedgerPurpose::Computer; "computer")]

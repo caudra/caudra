@@ -547,6 +547,8 @@ mod tests {
         "decisions.decide",
         "decisions.rerank",
         "models.structured",
+        "embeddings.rank",
+        "embeddings.embed",
         "image.generate",
         "render.html",
         "render.svg",

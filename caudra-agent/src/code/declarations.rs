@@ -68,6 +68,7 @@ mod tests {
     use crate::AgentMode;
     use crate::code::board::BoardModule;
     use crate::code::decide::DecisionsModule;
+    use crate::code::embed::EmbeddingsModule;
     use crate::code::gateway::Gateway;
     use crate::code::history::HistoryModule;
     use crate::code::messaging::MessagingModule;
@@ -272,6 +273,7 @@ return issues.total_count;
             )),
             Arc::new(DecisionsModule::new(None)),
             Arc::new(ModelsModule),
+            Arc::new(EmbeddingsModule::for_session()),
             Arc::new(ToolModule::image(&ctx)),
             Arc::new(ToolModule::host(&ctx)),
             hooks::module(&ctx),

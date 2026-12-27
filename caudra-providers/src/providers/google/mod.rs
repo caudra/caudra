@@ -17,7 +17,7 @@ use crate::provider::{BoxFuture, Provider, WireRequest};
 use crate::provider_accounts::ResolvedProviderAccount;
 use crate::{
     AgentError, CacheKey, ContentBlock, Message, ProviderEvent, RequestOptions, Role, StopReason,
-    StreamResponse, ThinkingConfig, TokenUsage,
+    StreamResponse, TokenUsage,
 };
 
 use super::{ResolvedAuth, auth_proxy_route, http_client, next_sse_line, proxy_route};
@@ -137,13 +137,13 @@ impl Google {
         messages: &[Message],
         system: &str,
         tools: &Value,
-        thinking: &ThinkingConfig,
+        opts: &RequestOptions,
     ) -> WireRequest {
         let base = auth.base_url.as_deref().unwrap_or(BASE_URL);
         let encoded = super::urlenc(&model.id);
         WireRequest::post(
             format!("{base}/models/{encoded}:streamGenerateContent?alt=sse"),
-            self.build_body(model, messages, system, tools, thinking),
+            self.build_body(model, messages, system, tools, opts),
         )
     }
 
@@ -153,7 +153,7 @@ impl Google {
         messages: &[Message],
         system: &str,
         tools: &Value,
-        thinking: &ThinkingConfig,
+        opts: &RequestOptions,
     ) -> Value {
         let mut contents = convert_messages(messages);
         if validates_thought_signatures(&model.id) {
@@ -167,7 +167,7 @@ impl Google {
             body["systemInstruction"] = json!({"parts": [{"text": system}]});
         }
 
-        thinking.apply_google_thinking(&mut body, model);
+        opts.thinking.apply_google_thinking(&mut body, model);
 
         if let Some(max_output) = model.max_output_tokens {
             body["generationConfig"]["maxOutputTokens"] = json!(max_output);
@@ -177,6 +177,7 @@ impl Google {
         if !tool_defs_empty(&tool_decls) {
             body["tools"] = json!([{"functionDeclarations": tool_decls}]);
         }
+        apply_output_controls(&mut body, opts);
 
         body
     }
@@ -188,16 +189,9 @@ impl Google {
         system: &str,
         tools: &Value,
         event_tx: &Sender<ProviderEvent>,
-        thinking: ThinkingConfig,
+        opts: &RequestOptions,
     ) -> Result<StreamResponse, AgentError> {
-        let wire = self.request(
-            &self.current_auth(),
-            model,
-            messages,
-            system,
-            tools,
-            &thinking,
-        );
+        let wire = self.request(&self.current_auth(), model, messages, system, tools, opts);
         let request = self
             .build_request(wire.method, &wire.url)
             .header("content-type", "application/json")
@@ -213,6 +207,19 @@ impl Google {
             let error = AgentError::from_response(response).await;
             Err(refuse_zero_quota(error, &model.id))
         }
+    }
+}
+
+fn apply_output_controls(body: &mut Value, opts: &RequestOptions) {
+    if let Some(schema) = opts.schema() {
+        body["generationConfig"]["responseMimeType"] = json!("application/json");
+        body["generationConfig"]["responseJsonSchema"] = schema.clone();
+    }
+    if let Some(temperature) = opts.temperature() {
+        body["generationConfig"]["temperature"] = json!(temperature);
+    }
+    if let Some(seed) = opts.seed() {
+        body["generationConfig"]["seed"] = json!(seed);
     }
 }
 
@@ -256,7 +263,15 @@ impl Provider for Google {
         opts: RequestOptions,
         _cache_key: Option<&'a CacheKey>,
     ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
-        Box::pin(self.do_stream(model, messages, system, tools, event_tx, opts.thinking))
+        Box::pin(async move {
+            self.do_stream(model, messages, system, tools, event_tx, &opts)
+                .await
+        })
+    }
+
+    /// `generationConfig` has a field for every control.
+    fn refuses(&self, _model: &Model, _opts: &RequestOptions) -> Option<String> {
+        None
     }
 
     fn wire_request(
@@ -268,14 +283,7 @@ impl Provider for Google {
         opts: &RequestOptions,
         _cache_key: Option<&CacheKey>,
     ) -> Result<WireRequest, AgentError> {
-        Ok(self.request(
-            &self.current_auth(),
-            model,
-            messages,
-            system,
-            tools,
-            &opts.thinking,
-        ))
+        Ok(self.request(&self.current_auth(), model, messages, system, tools, opts))
     }
 
     fn list_models(&self) -> BoxFuture<'_, Result<Vec<crate::model::ModelInfo>, AgentError>> {
@@ -741,7 +749,7 @@ mod tests {
         pasted_image, peer_message_origin, restored, task_event_origin,
         task_observation_with_output_refs, unavailable_note,
     };
-    use crate::{ReasoningOptions, StandingReminderKind, SteeringKind};
+    use crate::{ReasoningOptions, StandingReminderKind, SteeringKind, ThinkingConfig};
     use caudra_config::client::Body;
     use std::sync::Arc;
     use test_case::test_case;

@@ -1,7 +1,8 @@
 //! What embedding models list at, from the `embedding_models` table of the
-//! model file. Caudra records no embedding spend: these are catalog prices.
+//! model file.
 
-use caudra_models::{EmbeddingModel, EmbeddingPricing};
+pub use caudra_models::EmbeddingModel;
+use caudra_models::EmbeddingPricing;
 use jiff::Timestamp;
 
 use crate::pricing::price_at;
@@ -24,11 +25,9 @@ pub fn embedding_pricing(entry: &EmbeddingModel, at: Timestamp) -> &EmbeddingPri
     price_at(&entry.pricing, &entry.price_periods, at)
 }
 
-/// What embedding `tokens` input tokens with `model` costs at the list price
-/// in force at `at`. `None` for a model outside the table.
-pub fn embedding_cost(backend: &str, model: &str, tokens: u64, at: Timestamp) -> Option<f64> {
-    let entry = embedding_entry(backend, model)?;
-    Some(tokens as f64 * embedding_pricing(&entry, at).input / TOKENS_PER_MILLION)
+/// What embedding `tokens` input tokens costs at the price `entry` has at `at`.
+pub fn embedding_cost(entry: &EmbeddingModel, tokens: u64, at: Timestamp) -> f64 {
+    tokens as f64 * embedding_pricing(entry, at).input / TOKENS_PER_MILLION
 }
 
 #[cfg(test)]
@@ -113,17 +112,15 @@ mod tests {
     #[test_case(GEMINI, GEMINI_MODEL, "2027-01-01T00:00:00Z", 0.2; "after_the_period")]
     fn a_million_tokens_cost_the_rate_in_force(backend: &str, model: &str, at: &str, rate: f64) {
         install_table();
-        let cost = embedding_cost(backend, model, MILLION, at.parse().unwrap()).unwrap();
+        let entry = embedding_entry(backend, model).unwrap();
+        let cost = embedding_cost(&entry, MILLION, at.parse().unwrap());
         assert!((cost - rate).abs() < TOLERANCE, "{cost} != {rate}");
     }
 
     #[test]
     fn a_model_outside_the_table_is_unpriced() {
         install_table();
-        assert_eq!(
-            embedding_cost(GEMINI, SMALL, MILLION, NOW.parse().unwrap()),
-            None
-        );
+        assert_eq!(embedding_entry(GEMINI, SMALL), None);
     }
 
     #[test]

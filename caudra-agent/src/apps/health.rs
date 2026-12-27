@@ -1,6 +1,6 @@
 //! What apps' health reads of their dependencies in an agent process: the saved connections, the
 //! user's MCP servers with what this process's pool saw of them, and whether the decision engine
-//! can answer. The apps page, the trigger preflight and `apps.list` read them through
+//! and the embedding endpoint can answer. The apps page, the trigger preflight and `apps.list` read them through
 //! [`Dependencies`], so all three name the same reasons. [`DependencyStamp`] moves when any of
 //! them may have changed, without reading them.
 
@@ -11,7 +11,7 @@ use std::time::{Duration, SystemTime};
 
 use caudra_apps::bindings::Available;
 use caudra_apps::health::{
-    Assessment, Context, DecisionsReadiness, McpObserved, McpServerState, McpServers,
+    Assessment, Context, EndpointReadiness, McpObserved, McpServerState, McpServers,
     McpUnusableCause, assess,
 };
 use caudra_apps::{Apps, Installed, InvokeError};
@@ -25,7 +25,7 @@ use caudra_storage::integrations::connections_path;
 use tracing::warn;
 
 use super::mcp::{McpPool, Observation, ReadConfig, pool};
-use super::{connections, decisions, settings};
+use super::{connections, decisions, embeddings, endpoints, settings};
 use crate::mcp::config::{McpConfig, McpServerStatus};
 
 /// What apps depend on now, read once for every app assessed with it. Connections that did not
@@ -33,7 +33,8 @@ use crate::mcp::config::{McpConfig, McpServerStatus};
 pub struct Dependencies {
     pub available: Option<Vec<Available>>,
     pub mcp: McpServers,
-    pub decisions: DecisionsReadiness,
+    pub decisions: EndpointReadiness,
+    pub embeddings: EndpointReadiness,
 }
 
 impl Dependencies {
@@ -52,6 +53,7 @@ impl Dependencies {
                 complete,
             },
             decisions: decisions::readiness(state),
+            embeddings: embeddings::readiness(state),
         }
     }
 
@@ -62,6 +64,7 @@ impl Dependencies {
             available: self.available.as_deref(),
             mcp: Some(&self.mcp),
             decisions: Some(self.decisions),
+            embeddings: Some(self.embeddings),
             now_ms,
             stalled_after,
         }
@@ -128,15 +131,15 @@ type Written = Option<(SystemTime, u64)>;
 
 /// What moves when an app's dependencies may have changed: the files they are read from, the
 /// servers the hub lends, the global `[decisions]`, and what this process saw of MCP servers and
-/// the decision engine. Reading it reads no file, only their metadata. The active decision
-/// endpoint lives in the state database, which it does not watch.
+/// the model endpoints. Reading it reads no file, only their metadata. The active endpoints live
+/// in the state database, which it does not watch.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DependencyStamp {
     files: Vec<Written>,
     lent: LentMcp,
     decisions: DecisionsConfig,
     mcp_generation: u64,
-    decisions_generation: u64,
+    endpoints_generation: u64,
 }
 
 impl DependencyStamp {
@@ -153,7 +156,7 @@ impl DependencyStamp {
             lent: lent_mcp(),
             decisions: settings().decisions,
             mcp_generation: pool(state).generation(),
-            decisions_generation: decisions::generation(),
+            endpoints_generation: endpoints::generation(),
         }
     }
 }

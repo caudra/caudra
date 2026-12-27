@@ -988,7 +988,7 @@ fn embedding_preset(preset: &EmbeddingPreset) -> Preset {
         model: preset.model.to_owned(),
         key_url: preset.key_url.map(str::to_owned),
         keyless: preset.fallback_env.is_none(),
-        dimensions: preset.takes_dimensions,
+        dimensions: true,
         usage_provider: preset.usage_provider,
     }
 }

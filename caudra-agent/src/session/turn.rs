@@ -876,6 +876,7 @@ impl TurnAssembler {
         .with_mcp(mcp)
         .with_code(wiring.code)
         .with_home_model(selected.home.clone())
+        .with_output(turn.options.output)
         .with_cache_warmer(wiring.cache_warmer)
         .with_local_tools(local_tools);
         if let Some(answers) = wiring.answers {

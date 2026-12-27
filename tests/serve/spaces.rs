@@ -175,6 +175,8 @@ const REACHES: &[(Reach, &[&str])] = &[
             "websearch",
             "decisions.decide",
             "decisions.rerank",
+            "embeddings.embed",
+            "embeddings.rank",
             "models.structured",
         ],
     ),

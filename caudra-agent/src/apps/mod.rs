@@ -13,6 +13,8 @@
 //! session together may send up to twice a service's in-flight cap.
 
 pub mod decisions;
+pub mod embeddings;
+pub mod endpoints;
 pub mod health;
 pub mod held;
 pub mod host;
@@ -48,6 +50,7 @@ use caudra_storage::spaces::ItemKind;
 use thiserror::Error;
 
 pub use self::decisions::decisions_target;
+pub use self::embeddings::embeddings_target;
 use self::host::{AgentAppHost, SecretSources};
 pub use self::models::ModelAccess;
 use crate::cancel::CancelToken;

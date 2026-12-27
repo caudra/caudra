@@ -131,7 +131,7 @@ Each flag below works on the run paths that [Flags by run path](#flags-by-run-pa
 | `--fork-session` | With `--continue` or `--session`, copy that session into a new one and go on there (SDK) |
 | `--system-prompt <TEXT>` | Replace the system prompt in `--print` and SDK mode |
 | `--append-system-prompt <TEXT>` | Append to the built-in system prompt in `--print` and SDK mode |
-| `--json-schema <FILE\|JSON>` | Hold the final answer to a [JSON Schema](/docs/headless/structured/#schemas). Anthropic and OpenAI models only |
+| `--json-schema <FILE\|JSON>` | Hold the final answer to a [JSON Schema](/docs/headless/structured/#schemas). Needs a [provider that takes one](/docs/headless/structured/#provider-support) |
 | `--effort <LEVEL>` | Reasoning effort for this run: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`. See [Effort and thinking](/docs/headless/structured/#effort-and-thinking) |
 | `--thinking <SETTING>` | Thinking for this run: an effort level, a budget in tokens, `adaptive`, `enabled`, or `disabled` |
 | `--bare` | With `--print`, send one request without tools or a session. See [Bare mode](/docs/headless/structured/#bare-mode) |

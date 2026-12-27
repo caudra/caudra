@@ -13,6 +13,10 @@ use caudra_storage::{StateDir, StorageError};
 use thiserror::Error;
 use tracing::{info, warn};
 
+pub mod script;
+#[cfg(test)]
+pub(crate) mod testing;
+
 use crate::named_endpoints::{self, EmbeddingEndpoints, EndpointsError, KeyInput, Removed, Saved};
 
 #[derive(Debug, Error)]
@@ -29,8 +33,16 @@ pub enum EmbeddingsError {
         "no embedding endpoint named `{0}` in {PROVIDERS_FILE}; run: caudra auth login --embedding"
     )]
     UnknownEndpoint(String),
+    #[error(
+        "no embedding endpoint is active: set one up with `caudra auth login --embedding` or on the web UI's Models page"
+    )]
+    NotConfigured,
+    #[error(
+        "the embedding endpoint needs a key and none is saved: run `caudra auth login --embedding`"
+    )]
+    NoKey,
     #[error(transparent)]
-    Test(#[from] EmbeddingError),
+    Client(#[from] EmbeddingError),
     #[error(transparent)]
     Endpoints(#[from] EndpointsError),
 }

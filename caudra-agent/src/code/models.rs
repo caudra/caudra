@@ -75,7 +75,7 @@ pub static DOC: ModuleDoc = ModuleDoc {
         returns: Type::Dict,
         replay_safe: false,
         read_first: false,
-        page: "Returns `{ outcome, structured_output, error, result, reasoning, stop_reason, usage, total_cost_usd, subscription_cost_usd, provider_account }`. `outcome` is `ok`, `schema_failure` or `refusal`; `structured_output` is null unless it is `ok`, and `error` says why. Check it before you use the answer.\n\nSchemas work on Anthropic and OpenAI models. Both want `additionalProperties: false` and every property in `required`. A model or schema that cannot do what you ask throws instead of answering freely.\n\nCalls run 8 at a time, so start many with `Promise.all`. A high effort can take minutes: raise `timeoutSec`. For hundreds of rows, tell the user about `caudra batch`, which resumes.",
+        page: "Returns `{ outcome, structured_output, error, result, reasoning, stop_reason, usage, total_cost_usd, subscription_cost_usd, provider_account }`. `outcome` is `ok`, `schema_failure` or `refusal`; `structured_output` is null unless it is `ok`, and `error` says why. Check it before you use the answer.\n\nMost providers take a schema, custom ones included. Set `additionalProperties: false` and list every property in `required`. A model or schema that cannot do what you ask throws instead of answering freely.\n\nCalls run 8 at a time, so start many with `Promise.all`. A high effort can take minutes: raise `timeoutSec`. For hundreds of rows, tell the user about `caudra batch`, which resumes.",
     }],
 };
 

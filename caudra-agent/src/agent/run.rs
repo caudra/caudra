@@ -24,9 +24,9 @@ use caudra_providers::spending::held_back;
 use caudra_providers::{
     AutopilotMessageKind, Billing, CacheKey, ContentBlock, DOCUMENT_TOKENS_PER_PAGE,
     DocumentSource, HarnessNotice, HistoryItem, HistoryItemKind, Message, Model, ModelError,
-    ModelPurpose, PeerScreeningKind, ReasoningSource, RequestOptions, Role, StandingReminderKind,
-    StopReason, StreamResponse, ThinkingConfig, Timeouts, TokenUsage, UserOrigin,
-    estimate_tokens_cached,
+    ModelPurpose, OutputControls, PeerScreeningKind, ReasoningSource, RequestOptions, Role,
+    StandingReminderKind, StopReason, StreamResponse, ThinkingConfig, Timeouts, TokenUsage,
+    UserOrigin, estimate_tokens_cached,
 };
 
 use super::budget::{CallAllowance, RequestSpend, RequestSpends};
@@ -70,7 +70,9 @@ use crate::background::{BackgroundTasks, JobScope, JobView, SessionWork};
 use crate::cancel::{CancelMap, CancelToken};
 use crate::code::gateway::builtin_modules;
 use crate::code::module::{MemberDoc, ModuleDoc};
-use crate::code::names::{DECISIONS_MODULE, MCP_MODULE, MESSAGING_MODULE, MODELS_MODULE};
+use crate::code::names::{
+    DECISIONS_MODULE, EMBEDDINGS_MODULE, MCP_MODULE, MESSAGING_MODULE, MODELS_MODULE,
+};
 use crate::code::{CodeSession, MODULE_DOCS, pstack};
 use crate::context::{
     BuiltinToolsInput, ContextCapture, ContextInventory, ContextMemoryInventory, ContextPublisher,
@@ -85,10 +87,12 @@ use crate::decisions::{
     memory_nudge as memory_nudge_decision, push_fitting, question_tool_nudge, redact_decision_text,
     redacted_excerpt, todo_nudge as todo_nudge_decision,
 };
+use crate::embeddings::script::is_active_now;
 use crate::hold;
 use crate::hooks::handle::HookHandle;
 use crate::hooks::outbox::claim_message;
 use crate::mcp::McpSession;
+use crate::mcp::code::catalog::Helpers;
 use crate::memory::collections::{Collections, LOCAL};
 use crate::memory::relevance::{Judge, Recall, RecallFocus, RecallQuery, Recalled};
 use crate::memory::search::significant_words;
@@ -1159,6 +1163,12 @@ impl<'h> Agent<'h> {
         self
     }
 
+    /// What every answer of this conversation must look like.
+    pub fn with_output(mut self, output: Option<Arc<OutputControls>>) -> Self {
+        self.opts.output = output;
+        self
+    }
+
     /// Keeps the main conversation's prefix in `slot` as each request binds
     /// it, for a host with no prefix of its own to offer a side question.
     pub fn with_main_prefix(mut self, slot: MainPrefix) -> Self {
@@ -2193,7 +2203,7 @@ impl<'h> Agent<'h> {
 
     async fn standing_reminders(&self, history: &[Message]) -> Vec<Message> {
         let listed = self.current_favorites().await;
-        self.standing_reminders_with_favorites(history, listed)
+        self.standing_reminders_with(history, listed, is_active_now().await)
     }
 
     async fn current_favorites(&self) -> Option<String> {
@@ -2204,10 +2214,11 @@ impl<'h> Agent<'h> {
         }
     }
 
-    fn standing_reminders_with_favorites(
+    fn standing_reminders_with(
         &self,
         history: &[Message],
         listed: Option<String>,
+        embeddings: bool,
     ) -> Vec<Message> {
         let tool_context = self.tool_context();
         let mcp = self.catalog_mcp();
@@ -2223,7 +2234,10 @@ impl<'h> Agent<'h> {
             favorites: self.chooses_task_models(&tool_context),
             model_policy: &self.model_policy,
             mcp: mcp.as_ref(),
-            decisions: self.permissions.decisions().is_some(),
+            helpers: Helpers {
+                decisions: self.permissions.decisions().is_some(),
+                embeddings: embeddings && !tool_context.is_incognito(),
+            },
             tools: &self.tool_filter,
         }
         .collect_resolved(history, |name| tool_context.tool_available(name), listed)
@@ -5476,6 +5490,7 @@ impl<'h> Agent<'h> {
             .race(self.current_favorites())
             .await
             .map_err(|_| AgentError::Cancelled)?;
+        let embeddings = is_active_now().await;
         if let Some(refresh) = &mut self.compaction_refresh {
             let refreshed = self
                 .cancel
@@ -5505,7 +5520,7 @@ impl<'h> Agent<'h> {
             self.collections = refreshed.collections;
         }
         let reminders =
-            self.standing_reminders_with_favorites(compacted.history.as_slice(), listed);
+            self.standing_reminders_with(compacted.history.as_slice(), listed, embeddings);
         compacted.refresh_reminders(reminders);
         compacted.finish(
             self.history,
@@ -6017,7 +6032,10 @@ pub(crate) fn module_shortlist<M: IntoIterator<Item = &'static MemberDoc>>(
     });
     let matches = modules.into_iter().filter_map(|(doc, members)| {
         let ns = doc.namespace;
-        if matches!(ns, MCP_MODULE | DECISIONS_MODULE | MODELS_MODULE) {
+        if matches!(
+            ns,
+            MCP_MODULE | DECISIONS_MODULE | EMBEDDINGS_MODULE | MODELS_MODULE
+        ) {
             return None;
         }
         let members: Vec<_> = members.into_iter().collect();
@@ -6956,9 +6974,9 @@ mod tests {
     use caudra_providers::provider::{BoxFuture, Provider};
     use caudra_providers::{
         AutopilotMessageKind, AutopilotOrigin, ContentBlock, HookEventOrigin, ImageMediaType,
-        ImageSource, InvalidToolInput, Message, Model, ModelInfo, ModelPricing, OutputControls,
-        ProviderEvent, RequestOptions, Role, StandingReminderKind, SteeringKind, StopReason,
-        StreamResponse, TaskEventOrigin, TokenUsage, invalid_tool_input, project_messages,
+        ImageSource, InvalidToolInput, Message, Model, ModelInfo, ModelPricing, ProviderEvent,
+        RequestOptions, Role, StandingReminderKind, SteeringKind, StopReason, StreamResponse,
+        TaskEventOrigin, TokenUsage, invalid_tool_input, project_messages,
     };
     use caudra_storage::StateDir;
     use caudra_storage::decision_log::{DecisionFilter, DecisionLog, StatsThresholds};
@@ -8652,7 +8670,12 @@ mod tests {
     fn available_module_names() -> BTreeSet<String> {
         all_module_docs()
             .map(|doc| doc.namespace)
-            .filter(|ns| !matches!(*ns, MCP_MODULE | DECISIONS_MODULE | MODELS_MODULE))
+            .filter(|ns| {
+                !matches!(
+                    *ns,
+                    MCP_MODULE | DECISIONS_MODULE | EMBEDDINGS_MODULE | MODELS_MODULE
+                )
+            })
             .map(str::to_owned)
             .collect()
     }

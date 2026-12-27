@@ -8,8 +8,9 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::engine::{Effect, ErrorKind};
-use crate::host::{AppHost, HostFailure, Redactor};
+use crate::endpoints::{Origin, Signature, admit};
+use crate::engine::Effect;
+use crate::host::{AppHost, Redactor};
 use crate::http::{Performed, Refusal, failed};
 
 /// The most decision calls one run may make.
@@ -17,15 +18,7 @@ pub const MAX_DECISION_CALLS: u32 = 16;
 /// The most candidates one `rerank` call judges, as the `code` tool's `decisions.rerank` does.
 pub const MAX_RERANK_CANDIDATES: usize = 256;
 pub const UNDECLARED_DECISIONS: &str = "ctx.decisions needs `decisions: true` in meta.uses";
-pub const TOO_MANY_DECISIONS: &str = "a run makes at most";
 pub const TOO_MANY_CANDIDATES: &str = "ctx.decisions.rerank judges at most";
-pub const UNKNOWN_OPTION: &str = "is not an option of";
-const DECIDE_ITEMS: &str = "questions";
-const RERANK_ITEMS: &str = "candidates";
-const DECIDE_OPTIONS: [&str; 2] = ["model", "timeout_ms"];
-const RERANK_OPTIONS: [&str; 4] = ["threshold", "top_k", "model", "timeout_ms"];
-const DECIDE_ARGUMENTS: [&str; 2] = ["input", DECIDE_ITEMS];
-const RERANK_ARGUMENTS: [&str; 2] = ["query", RERANK_ITEMS];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -48,48 +41,6 @@ pub struct DecisionCall {
     pub origin: Origin,
 }
 
-/// Who asks, for the decision log and the spend it books.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Origin {
-    pub app: String,
-    /// The tool running, or the trigger whose handler runs.
-    pub runner: String,
-    pub handler: bool,
-}
-
-/// Why the engine gave no answer, when the host knows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DecisionCause {
-    /// No decision engine is set up.
-    NotConfigured,
-    /// The engine needs a key and none is saved.
-    Credential,
-    /// The engine refused the key (HTTP 401).
-    Refused,
-    /// The engine took the key and refused access to the model, for its plan or region (HTTP
-    /// 403).
-    Forbidden,
-    /// The engine's quota or rate limit is spent.
-    Budget,
-}
-
-/// A decision call that has no answer.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DecisionFailure {
-    pub failure: HostFailure,
-    pub cause: Option<DecisionCause>,
-}
-
-impl From<HostFailure> for DecisionFailure {
-    fn from(failure: HostFailure) -> Self {
-        Self {
-            failure,
-            cause: None,
-        }
-    }
-}
-
 /// A call waiting for its turn, its arguments not yet read beyond their shape.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Pending {
@@ -107,41 +58,28 @@ pub(crate) fn check(
     declared: bool,
     made: u32,
 ) -> Result<Pending, Refusal> {
-    if !declared {
-        return Err(Refusal::Stop(
-            ErrorKind::Capability,
-            UNDECLARED_DECISIONS.to_owned(),
-        ));
-    }
-    if made >= MAX_DECISION_CALLS {
-        return Err(Refusal::Stop(
-            ErrorKind::Limit,
-            format!("{TOO_MANY_DECISIONS} {MAX_DECISION_CALLS} decision calls"),
-        ));
-    }
-    let Value::Object(arguments) = arguments else {
-        return Err(Refusal::Invalid(format!(
-            "{} options must be an object",
-            kind.call()
-        )));
+    admit(
+        declared,
+        UNDECLARED_DECISIONS,
+        made,
+        MAX_DECISION_CALLS,
+        "decision",
+    )?;
+    let signature = match kind {
+        DecisionKind::Decide => Signature {
+            call: kind.call(),
+            arguments: &["input", "questions"],
+            options: &["model", "timeout_ms"],
+            items: "questions",
+        },
+        DecisionKind::Rerank => Signature {
+            call: kind.call(),
+            arguments: &["query", "candidates"],
+            options: &["threshold", "top_k", "model", "timeout_ms"],
+            items: "candidates",
+        },
     };
-    let (named, options, list) = match kind {
-        DecisionKind::Decide => (&DECIDE_ARGUMENTS, &DECIDE_OPTIONS[..], DECIDE_ITEMS),
-        DecisionKind::Rerank => (&RERANK_ARGUMENTS, &RERANK_OPTIONS[..], RERANK_ITEMS),
-    };
-    if let Some(unknown) = arguments
-        .keys()
-        .find(|key| !named.contains(&key.as_str()) && !options.contains(&key.as_str()))
-    {
-        return Err(Refusal::Invalid(format!(
-            "{unknown} {UNKNOWN_OPTION} {}",
-            kind.call()
-        )));
-    }
-    let items = arguments
-        .get(list)
-        .and_then(Value::as_array)
-        .map_or(0, Vec::len);
+    let (arguments, items) = signature.read(arguments)?;
     if kind == DecisionKind::Rerank && items > MAX_RERANK_CANDIDATES {
         return Err(Refusal::Invalid(format!(
             "{TOO_MANY_CANDIDATES} {MAX_RERANK_CANDIDATES} candidates; filter the list first or split it"
@@ -206,10 +144,13 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        DecisionKind, ErrorKind, MAX_DECISION_CALLS, MAX_RERANK_CANDIDATES, Refusal,
-        TOO_MANY_CANDIDATES, TOO_MANY_DECISIONS, UNDECLARED_DECISIONS, UNKNOWN_OPTION, Value,
-        check,
+        DecisionKind, MAX_DECISION_CALLS, MAX_RERANK_CANDIDATES, Refusal, TOO_MANY_CANDIDATES,
+        UNDECLARED_DECISIONS, Value, check,
     };
+    use crate::endpoints::UNKNOWN_OPTION;
+    use crate::engine::ErrorKind;
+
+    const TOO_MANY_DECISIONS: &str = "a run makes at most 16 decision calls";
 
     fn reason(refusal: Refusal) -> String {
         match refusal {

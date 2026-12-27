@@ -393,6 +393,7 @@ pub enum LedgerPurpose {
     ChangeRequest,
     ToolJsonRepair,
     Decision,
+    Embedding,
     Image,
     Memory,
     Autopilot,
@@ -420,6 +421,7 @@ impl LedgerPurpose {
             Self::ChangeRequest => "change_request",
             Self::ToolJsonRepair => "tool_json_repair",
             Self::Decision => "decision",
+            Self::Embedding => "embedding",
             Self::Image => "image",
             Self::Memory => "memory",
             Self::Autopilot => "autopilot",
@@ -444,6 +446,7 @@ impl LedgerPurpose {
             "change_request" => Some(Self::ChangeRequest),
             "tool_json_repair" => Some(Self::ToolJsonRepair),
             "decision" => Some(Self::Decision),
+            "embedding" => Some(Self::Embedding),
             "image" => Some(Self::Image),
             "memory" => Some(Self::Memory),
             "autopilot" => Some(Self::Autopilot),
@@ -469,7 +472,10 @@ impl LedgerPurpose {
     /// Whether a missing cost must stay missing. Its tokens are not chat
     /// tokens, so pricing them at the session model's rates would invent one.
     pub const fn never_estimated(self) -> bool {
-        matches!(self, Self::Decision | Self::Image | Self::App)
+        matches!(
+            self,
+            Self::Decision | Self::Embedding | Self::Image | Self::App
+        )
     }
 }
 
@@ -2011,6 +2017,7 @@ mod tests {
     #[test_case(LedgerPurpose::ChangeRequest ; "change_request")]
     #[test_case(LedgerPurpose::ToolJsonRepair ; "tool_json_repair")]
     #[test_case(LedgerPurpose::Decision ; "decision")]
+    #[test_case(LedgerPurpose::Embedding ; "embedding")]
     #[test_case(LedgerPurpose::Image ; "image")]
     #[test_case(LedgerPurpose::Memory ; "memory")]
     #[test_case(LedgerPurpose::Autopilot ; "autopilot")]

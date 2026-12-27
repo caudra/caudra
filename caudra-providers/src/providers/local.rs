@@ -11,13 +11,11 @@ use caudra_config::providers::Protocol;
 use crate::model::Model;
 use crate::provider::{BoxFuture, Provider, WireRequest};
 use crate::provider_accounts::ResolvedProviderAccount;
-use crate::{
-    AgentError, CacheKey, Message, ProviderEvent, RequestOptions, StreamResponse, ThinkingConfig,
-};
+use crate::{AgentError, CacheKey, Message, ProviderEvent, RequestOptions, StreamResponse};
 
 use super::ResolvedAuth;
 use super::openai::responses;
-use super::openai_compat::{OpenAiCompatConfig, OpenAiCompatProvider};
+use super::openai_compat::{OpenAiCompatConfig, OpenAiCompatProvider, apply_output_controls};
 
 pub(crate) struct LocalEndpointConfig {
     pub slug: &'static str,
@@ -131,7 +129,7 @@ impl LocalEndpoint {
         messages: &[Message],
         system: &str,
         tools: &Value,
-        thinking: &ThinkingConfig,
+        opts: &RequestOptions,
     ) -> Result<WireRequest, AgentError> {
         let mut buf = String::new();
         let system = super::with_prefix(&self.system_prefix, system, &mut buf);
@@ -140,16 +138,18 @@ impl LocalEndpoint {
             let mut body = responses::build_body(model, messages, system, tools);
             body[RETURN_PROGRESS] = Value::Bool(true);
             // TODO: wire thinking budget into responses API when llama.cpp supports it
+            responses::apply_output_controls(&mut body, opts);
             return Ok(WireRequest::post(responses::responses_url(auth)?, body));
         }
 
         let mut body = self.compat.build_body(model, messages, system, tools);
         if self.thinking_budget_field {
-            thinking.apply_local_thinking(&mut body, model);
+            opts.thinking.apply_local_thinking(&mut body, model);
         }
         if matches!(self.discovery_mode, DiscoveryMode::LlamaCpp) {
             body[RETURN_PROGRESS] = Value::Bool(true);
         }
+        apply_output_controls(&mut body, opts);
         Ok(WireRequest::post(self.compat.chat_url(auth), body))
     }
 }
@@ -167,7 +167,7 @@ impl Provider for LocalEndpoint {
     ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
         Box::pin(async move {
             let auth = self.auth.lock().unwrap().clone();
-            let wire = self.request(&auth, model, messages, system, tools, &opts.thinking)?;
+            let wire = self.request(&auth, model, messages, system, tools, &opts)?;
 
             if matches!(self.protocol, Some(Protocol::OpenaiResponses)) {
                 return responses::do_stream(
@@ -187,6 +187,12 @@ impl Provider for LocalEndpoint {
         })
     }
 
+    fn refuses(&self, model: &Model, opts: &RequestOptions) -> Option<String> {
+        matches!(self.protocol, Some(Protocol::OpenaiResponses))
+            .then(|| responses::refuses(model, opts))
+            .flatten()
+    }
+
     fn wire_request(
         &self,
         model: &Model,
@@ -197,7 +203,7 @@ impl Provider for LocalEndpoint {
         _cache_key: Option<&CacheKey>,
     ) -> Result<WireRequest, AgentError> {
         let auth = self.auth.lock().unwrap().clone();
-        self.request(&auth, model, messages, system, tools, &opts.thinking)
+        self.request(&auth, model, messages, system, tools, opts)
     }
 
     fn list_models(&self) -> BoxFuture<'_, Result<Vec<crate::model::ModelInfo>, AgentError>> {
@@ -606,9 +612,10 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+    use crate::provider::{CONTROL_SCHEMA, CONTROL_SEED, CONTROL_TEMPERATURE};
     use crate::providers::openai::responses::RESPONSES_PATH;
     use crate::providers::openai_compat::CHAT_COMPLETIONS_PATH;
-    use crate::providers::test_support::CREDENTIAL_IN_URL;
+    use crate::providers::test_support::{CREDENTIAL_IN_URL, sent_controls};
 
     const TEST_TIMEOUTS: super::super::Timeouts = super::super::Timeouts {
         connect: std::time::Duration::from_secs(10),
@@ -644,6 +651,22 @@ mod tests {
 
         assert_eq!(wire.url, format!("{TEST_BASE_URL}{path}"));
         assert!(!wire.url.contains(TEST_API_KEY), "{CREDENTIAL_IN_URL}");
+    }
+
+    #[test_case(None, &[CONTROL_SCHEMA, CONTROL_TEMPERATURE, CONTROL_SEED] ; "chat_completions")]
+    #[test_case(Some(Protocol::OpenaiResponses), &[CONTROL_SCHEMA, CONTROL_TEMPERATURE] ; "responses_has_no_seed")]
+    fn controls_are_sent_or_refused(protocol: Option<Protocol>, sent: &[&str]) {
+        let endpoint = LocalEndpoint::build(
+            &LLAMACPP,
+            TEST_TIMEOUTS,
+            None,
+            Some(TEST_HOST.into()),
+            protocol,
+        )
+        .unwrap();
+        let model = Model::from_spec(LLAMACPP.default_model).unwrap();
+
+        assert_eq!(sent_controls(&endpoint, &model), sent);
     }
 
     #[test_case(&LLAMACPP, None, Some(true) ; "llama_cpp_chat_completions")]

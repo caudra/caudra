@@ -28,6 +28,7 @@ use super::args::{bind, text};
 use super::board::BoardModule;
 use super::decide::DecisionsModule;
 use super::declarations::declarations;
+use super::embed::EmbeddingsModule;
 use super::history::HistoryModule;
 use super::hosted::{HostedCall, HostedRun};
 use super::messaging::MessagingModule;
@@ -339,6 +340,7 @@ pub(crate) fn builtin_modules(ctx: &ToolContext) -> Vec<Arc<dyn HostModule>> {
         Arc::new(MessagingModule::for_session(ctx)),
         Arc::new(DecisionsModule::new(ctx.permissions.decisions())),
         Arc::new(ModelsModule),
+        Arc::new(EmbeddingsModule::for_session()),
         Arc::new(ToolModule::image(ctx)),
         Arc::new(ToolModule::render(ctx)),
         Arc::new(ToolModule::sheet(ctx)),
@@ -454,8 +456,8 @@ fn rendered(value: &Value) -> Option<String> {
 }
 
 /// Whether, and as what, a planned call asks before it runs. Only the gateway can make a call that
-/// asks nothing, and only for `decide()` and `rerank()`, whose answers are data that grants
-/// nothing from the user's own engine.
+/// asks nothing, and only for the `decisions` and `embeddings` modules, whose answers are data
+/// that grants nothing from an engine the user set up.
 pub struct Permission(Option<Box<Enforcement>>);
 
 struct Enforcement {
