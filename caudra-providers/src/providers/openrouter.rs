@@ -9,11 +9,11 @@ use crate::provider::{BoxFuture, Provider, WireRequest};
 use crate::provider_accounts::ResolvedProviderAccount;
 use crate::{
     AgentError, CacheKey, Message, ProviderEvent, ReasoningOption, ReasoningOptions,
-    RequestOptions, StreamResponse, ThinkingConfig,
+    RequestOptions, StreamResponse,
 };
 
 use super::ResolvedAuth;
-use super::openai_compat::{OpenAiCompatConfig, OpenAiCompatProvider};
+use super::openai_compat::{OpenAiCompatConfig, OpenAiCompatProvider, apply_output_controls};
 
 const REFERER: &str = "https://caudra.ai";
 const APP_TITLE: &str = "caudra";
@@ -72,7 +72,8 @@ impl OpenRouter {
         self
     }
 
-    /// What a turn posts, for the send and the dry run alike.
+    /// What a turn posts, for the send and the dry run alike. An upstream that
+    /// lacks a parameter ignores it, so output controls route past those.
     #[allow(clippy::too_many_arguments)]
     fn request(
         &self,
@@ -81,7 +82,7 @@ impl OpenRouter {
         messages: &[Message],
         system: &str,
         tools: &Value,
-        thinking: &ThinkingConfig,
+        opts: &RequestOptions,
         cache_key: Option<&CacheKey>,
     ) -> WireRequest {
         let mut buf = String::new();
@@ -91,13 +92,18 @@ impl OpenRouter {
         body["cache_control"] = json!({"type": "ephemeral"});
 
         if model.supports_thinking()
-            && let Some(effort) = thinking.effort_str(model)
+            && let Some(effort) = opts.thinking.effort_str(model)
         {
             body["reasoning"] = json!({"effort": effort});
         }
 
         if let Some(cache_key) = cache_key {
             body["session_id"] = json!(cache_key.as_str());
+        }
+
+        if opts.output.is_some() {
+            apply_output_controls(&mut body, opts);
+            body["provider"] = json!({"require_parameters": true});
         }
 
         WireRequest::post(self.compat.chat_url(auth), body)
@@ -208,20 +214,17 @@ impl Provider for OpenRouter {
     ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
         Box::pin(async move {
             let auth = self.auth.lock().unwrap().clone();
-            let wire = self.request(
-                &auth,
-                model,
-                messages,
-                system,
-                tools,
-                &opts.thinking,
-                cache_key,
-            );
+            let wire = self.request(&auth, model, messages, system, tools, &opts, cache_key);
             let extra_headers = [("HTTP-Referer", REFERER), ("X-OpenRouter-Title", APP_TITLE)];
             self.compat
                 .do_stream(model, &extra_headers, &wire, event_tx, &auth)
                 .await
         })
+    }
+
+    /// Chat Completions has a field for every control.
+    fn refuses(&self, _model: &Model, _opts: &RequestOptions) -> Option<String> {
+        None
     }
 
     fn wire_request(
@@ -234,15 +237,7 @@ impl Provider for OpenRouter {
         cache_key: Option<&CacheKey>,
     ) -> Result<WireRequest, AgentError> {
         let auth = self.auth.lock().unwrap().clone();
-        Ok(self.request(
-            &auth,
-            model,
-            messages,
-            system,
-            tools,
-            &opts.thinking,
-            cache_key,
-        ))
+        Ok(self.request(&auth, model, messages, system, tools, opts, cache_key))
     }
 
     fn list_models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>, AgentError>> {
@@ -258,6 +253,8 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+    use crate::providers::Timeouts;
+    use crate::{OutputControls, ThinkingConfig};
 
     const UNKNOWN_PRICE_STAYS_UNKNOWN: &str = "a price we cannot read must not become a zero price";
 
@@ -390,5 +387,38 @@ mod tests {
         m["architecture"]["output_modalities"] = output;
 
         assert!(parse_model(&m).is_none());
+    }
+
+    #[test_case(Some(Arc::new(OutputControls { schema: Some(json!({})), ..OutputControls::default() })), Some(true) ; "a_schema")]
+    #[test_case(None, None ; "no_controls")]
+    fn controls_route_only_to_upstreams_that_take_them(
+        output: Option<Arc<OutputControls>>,
+        required: Option<bool>,
+    ) {
+        let provider = OpenRouter::with_auth(
+            Arc::new(Mutex::new(ResolvedAuth::bearer("test-key"))),
+            Timeouts::default(),
+        );
+        let opts = RequestOptions {
+            output,
+            ..RequestOptions::default()
+        };
+        let body = provider
+            .wire_request(
+                &Model::from_spec("openrouter/openai/gpt-5.5").unwrap(),
+                &[],
+                "",
+                &Value::Null,
+                &opts,
+                None,
+            )
+            .unwrap()
+            .body;
+
+        assert_eq!(
+            body.pointer("/provider/require_parameters")
+                .and_then(Value::as_bool),
+            required
+        );
     }
 }

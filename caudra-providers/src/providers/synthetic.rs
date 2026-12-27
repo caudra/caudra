@@ -6,12 +6,10 @@ use serde_json::Value;
 use crate::model::Model;
 use crate::provider::{BoxFuture, Provider, WireRequest};
 use crate::provider_accounts::ResolvedProviderAccount;
-use crate::{
-    AgentError, CacheKey, Message, ProviderEvent, RequestOptions, StreamResponse, ThinkingConfig,
-};
+use crate::{AgentError, CacheKey, Message, ProviderEvent, RequestOptions, StreamResponse};
 
 use super::ResolvedAuth;
-use super::openai_compat::{OpenAiCompatConfig, OpenAiCompatProvider};
+use super::openai_compat::{OpenAiCompatConfig, OpenAiCompatProvider, apply_output_controls};
 
 static CONFIG: OpenAiCompatConfig = OpenAiCompatConfig {
     slug: "synthetic",
@@ -74,12 +72,13 @@ impl Synthetic {
         messages: &[Message],
         system: &str,
         tools: &Value,
-        thinking: &ThinkingConfig,
+        opts: &RequestOptions,
     ) -> WireRequest {
         let mut buf = String::new();
         let system = super::with_prefix(&self.system_prefix, system, &mut buf);
         let mut body = self.compat.build_body(model, messages, system, tools);
-        thinking.apply_reasoning_effort(&mut body, model);
+        opts.thinking.apply_reasoning_effort(&mut body, model);
+        apply_output_controls(&mut body, opts);
         WireRequest::post(self.compat.chat_url(auth), body)
     }
 }
@@ -97,11 +96,16 @@ impl Provider for Synthetic {
     ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
         Box::pin(async move {
             let auth = self.auth.lock().unwrap().clone();
-            let wire = self.request(&auth, model, messages, system, tools, &opts.thinking);
+            let wire = self.request(&auth, model, messages, system, tools, &opts);
             self.compat
                 .do_stream(model, &[], &wire, event_tx, &auth)
                 .await
         })
+    }
+
+    /// Chat Completions has a field for every control.
+    fn refuses(&self, _model: &Model, _opts: &RequestOptions) -> Option<String> {
+        None
     }
 
     fn wire_request(
@@ -114,7 +118,7 @@ impl Provider for Synthetic {
         _cache_key: Option<&CacheKey>,
     ) -> Result<WireRequest, AgentError> {
         let auth = self.auth.lock().unwrap().clone();
-        Ok(self.request(&auth, model, messages, system, tools, &opts.thinking))
+        Ok(self.request(&auth, model, messages, system, tools, opts))
     }
 
     fn list_models(&self) -> BoxFuture<'_, Result<Vec<crate::model::ModelInfo>, AgentError>> {
@@ -131,6 +135,7 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+    use crate::ThinkingConfig;
     use crate::model::lookup_entry;
 
     const SLUG: &str = "synthetic";

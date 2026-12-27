@@ -399,6 +399,7 @@ pub(super) struct ScriptedProvider {
     pub(super) systems: std::sync::Mutex<Vec<String>>,
     pub(super) tools: StdMutex<Vec<Value>>,
     pub(super) thinking: StdMutex<Vec<ThinkingConfig>>,
+    pub(super) outputs: StdMutex<Vec<Option<Arc<OutputControls>>>>,
     /// Answered before any response, last first.
     pub(super) errors: StdMutex<Vec<AgentError>>,
     /// Taken by the first title request, which sends on it once and then
@@ -438,6 +439,10 @@ impl ScriptedProvider {
 }
 
 impl Provider for ScriptedProvider {
+    fn refuses(&self, _: &Model, _: &RequestOptions) -> Option<String> {
+        None
+    }
+
     fn stream_message<'a>(
         &'a self,
         model: &'a Model,
@@ -461,6 +466,7 @@ impl Provider for ScriptedProvider {
             self.systems.lock().unwrap().push(system.to_owned());
             self.tools.lock().unwrap().push(tools.clone());
             self.thinking.lock().unwrap().push(options.thinking);
+            self.outputs.lock().unwrap().push(options.output);
             let routed = self
                 .routes
                 .lock()
@@ -560,6 +566,7 @@ impl TestSession {
                 systems: std::sync::Mutex::new(Vec::new()),
                 tools: StdMutex::default(),
                 thinking: StdMutex::default(),
+                outputs: StdMutex::default(),
                 errors: StdMutex::new(Vec::new()),
                 title_hold: StdMutex::new(None),
             }),

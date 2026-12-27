@@ -6,12 +6,10 @@ use serde_json::{Value, json};
 use crate::model::{Model, ThinkingSupport};
 use crate::provider::{BoxFuture, Provider, WireRequest};
 use crate::provider_accounts::ResolvedProviderAccount;
-use crate::{
-    AgentError, CacheKey, Message, ProviderEvent, RequestOptions, StreamResponse, ThinkingConfig,
-};
+use crate::{AgentError, CacheKey, Message, ProviderEvent, RequestOptions, StreamResponse};
 
 use super::ResolvedAuth;
-use super::openai_compat::{OpenAiCompatConfig, OpenAiCompatProvider};
+use super::openai_compat::{OpenAiCompatConfig, OpenAiCompatProvider, apply_output_controls};
 
 static CONFIG: OpenAiCompatConfig = OpenAiCompatConfig {
     slug: "mistral",
@@ -135,13 +133,17 @@ impl Mistral {
         messages: &[Message],
         system: &str,
         tools: &Value,
-        thinking: &ThinkingConfig,
+        opts: &RequestOptions,
     ) -> WireRequest {
         let mut buf = String::new();
         let system = super::with_prefix(&self.system_prefix, system, &mut buf);
         let mut body = self.compat.build_body(model, messages, system, tools);
-        thinking.apply_reasoning_effort(&mut body, model);
+        opts.thinking.apply_reasoning_effort(&mut body, model);
         convert_assistant_messages_in_place(&mut body["messages"]);
+        apply_output_controls(&mut body, opts);
+        if let Some(seed) = body.as_object_mut().and_then(|body| body.remove("seed")) {
+            body["random_seed"] = seed;
+        }
         WireRequest::post(self.compat.chat_url(auth), body)
     }
 }
@@ -159,7 +161,7 @@ impl Provider for Mistral {
     ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
         Box::pin(async move {
             let auth = self.auth.lock().unwrap().clone();
-            let wire = self.request(&auth, model, messages, system, tools, &opts.thinking);
+            let wire = self.request(&auth, model, messages, system, tools, &opts);
             let mut extra_headers = vec![];
             if let Some(cache_key) = cache_key {
                 extra_headers.push(("x-affinity", cache_key.as_str()));
@@ -168,6 +170,11 @@ impl Provider for Mistral {
                 .do_stream(model, &extra_headers, &wire, event_tx, &auth)
                 .await
         })
+    }
+
+    /// Chat Completions has a field for every control.
+    fn refuses(&self, _model: &Model, _opts: &RequestOptions) -> Option<String> {
+        None
     }
 
     fn wire_request(
@@ -180,7 +187,7 @@ impl Provider for Mistral {
         _cache_key: Option<&CacheKey>,
     ) -> Result<WireRequest, AgentError> {
         let auth = self.auth.lock().unwrap().clone();
-        Ok(self.request(&auth, model, messages, system, tools, &opts.thinking))
+        Ok(self.request(&auth, model, messages, system, tools, opts))
     }
 
     fn list_models(&self) -> BoxFuture<'_, Result<Vec<crate::model::ModelInfo>, AgentError>> {

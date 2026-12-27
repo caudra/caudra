@@ -8,9 +8,12 @@ extern crate dev_dylib;
 
 use std::env;
 use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpListener;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::sync::LazyLock;
+use std::thread;
 use std::time::Duration;
 
 use caudra_agent::StoredSession;
@@ -18,6 +21,7 @@ use caudra_agent::peers::NO_HUB;
 use caudra_agent::session::hooks::{TOOL_DONE, TOOL_START, TURN_END, TURN_ERROR, TURN_START};
 use caudra_config::CODE_TOOL_NAME;
 use caudra_config::config_file::{CONFIG_FILE, CONFIG_VERSION, INIT_LUA_FILE};
+use caudra_config::providers::{PROVIDERS_FILE, PROVIDERS_FORMAT};
 use caudra_providers::manifest::ManifestRegistry;
 use caudra_storage::StateDir;
 use caudra_storage::id::SessionId;
@@ -87,6 +91,11 @@ const FULL_CONTEXT: u64 = 4_000_000;
 const RESULT: &str = "result";
 const FAILED_TURN_KEEPS_ITS_LENGTH: &str = "a print run that fails records its failure before it stores the turn, so the turn keeps its length";
 
+const CUSTOM_MODEL: &str = "engine/answers";
+const CONTENT_LENGTH: &str = "content-length:";
+const STRUCTURED_OUTPUT: &str = "structured_output";
+const SCHEMA_NOT_SENT: &str = "every request of the run asks for the schema, tool turns included";
+
 /// A chat model the catalog prices cache reads for, so a compaction repeats the chat request on
 /// the tools lane. Found rather than named, so a pin that retires one model picks another.
 static MODEL_SPEC: LazyLock<String> = LazyLock::new(|| {
@@ -144,7 +153,55 @@ fn home_with(experimental: &[&str]) -> TempDir {
     home
 }
 
+/// An OpenAI-compatible server that streams `deltas` in order, one per request. Joining it
+/// gives the request bodies.
+fn serve_chat(deltas: Vec<Value>) -> (String, thread::JoinHandle<Vec<Value>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let base = format!("http://{}/v1", listener.local_addr().expect("address"));
+    let server = thread::spawn(move || {
+        deltas
+            .into_iter()
+            .map(|delta| {
+                let (mut stream, _) = listener.accept().expect("a request");
+                let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).expect("a header");
+                    let line = line.trim().to_ascii_lowercase();
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some(value) = line.strip_prefix(CONTENT_LENGTH) {
+                        length = value.trim().parse().expect("a length");
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).expect("a body");
+                let finish = if delta.get("tool_calls").is_some() {
+                    "tool_calls"
+                } else {
+                    "stop"
+                };
+                let chunk =
+                    json!({"choices": [{"index": 0, "delta": delta, "finish_reason": finish}]});
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {chunk}\n\ndata: [DONE]\n\n"
+                )
+                .expect("an answer");
+                serde_json::from_slice(&body).expect("a JSON body")
+            })
+            .collect()
+    });
+    (base, server)
+}
+
 fn print_run(home: &Path, format: &str, flags: &[&str]) -> Output {
+    print_run_on(&MODEL_SPEC, home, format, flags)
+}
+
+fn print_run_on(model: &str, home: &Path, format: &str, flags: &[&str]) -> Output {
     let mut command = Command::new(BINARY);
     for (variable, _) in env::vars_os() {
         if variable
@@ -161,7 +218,7 @@ fn print_run(home: &Path, format: &str, flags: &[&str]) -> Output {
         .args([
             "-p",
             "-m",
-            MODEL_SPEC.as_str(),
+            model,
             "--output-format",
             format,
             "--prompt",
@@ -170,11 +227,14 @@ fn print_run(home: &Path, format: &str, flags: &[&str]) -> Output {
         .args(flags)
         .env(HOME_ENV, home)
         .env(NAMESPACE_ENV, NAMESPACE)
-        .env(PROVIDER_REPLAY_ENV, home.join(CASSETTE))
         .current_dir(home.join(WORK_DIR))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    let cassette = home.join(CASSETTE);
+    if cassette.exists() {
+        command.env(PROVIDER_REPLAY_ENV, cassette);
+    }
     for (variable, dir) in XDG_HOMES {
         command.env(variable, home.join(dir));
     }
@@ -215,6 +275,68 @@ fn a_failed_print_run_stores_how_long_its_turn_took() {
             if turn.input_tokens == REQUEST_TOKENS && turn.duration_ms.is_some()),
         "{FAILED_TURN_KEEPS_ITS_LENGTH}: {turns:?}"
     );
+}
+
+#[test]
+fn a_print_run_with_tools_asks_for_the_schema_and_prints_the_object() {
+    let home = home_with(&[]);
+    let schema = json!({
+        "type": "object",
+        "properties": {"number": {"type": "integer"}},
+        "required": ["number"],
+        "additionalProperties": false,
+    });
+    let object = json!({"number": 1});
+    let (base, server) = serve_chat(vec![
+        json!({"tool_calls": [{
+            "index": 0,
+            "id": CALL_ID,
+            "type": "function",
+            "function": {
+                "name": CODE_TOOL_NAME,
+                "arguments": json!({"code": ANSWER_SNIPPET}).to_string(),
+            },
+        }]}),
+        json!({"content": object.to_string()}),
+    ]);
+    fs::write(
+        home.path()
+            .join(CONFIG_HOME)
+            .join(NAMESPACE)
+            .join(PROVIDERS_FILE),
+        format!(
+            r#"version = {}
+[engine]
+protocol = "openai"
+base_url = "{base}"
+api_key = ""
+discover_models = false
+[[engine.models]]
+id = "answers"
+"#,
+            PROVIDERS_FORMAT.latest
+        ),
+    )
+    .expect("providers");
+
+    let output = print_run_on(
+        CUSTOM_MODEL,
+        home.path(),
+        JSON,
+        &[YOLO, "--json-schema", &schema.to_string()],
+    );
+
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{said}");
+    let result: Value = serde_json::from_slice(&output.stdout).expect("a JSON result");
+    assert_eq!(result[STRUCTURED_OUTPUT], object);
+    for request in server.join().expect("the server answered both requests") {
+        assert!(request["tools"].is_array(), "{request}");
+        assert_eq!(
+            request["response_format"]["json_schema"]["schema"], schema,
+            "{SCHEMA_NOT_SENT}"
+        );
+    }
 }
 
 /// A print run has no TUI, yet each turn and tool event reaches plugin autocmds once, and a
