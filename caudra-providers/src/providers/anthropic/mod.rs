@@ -99,13 +99,21 @@ fn apply_fast_mode(body: &mut Value, model: &Model, opts: &RequestOptions) -> bo
     on
 }
 
-fn apply_output_controls(body: &mut Value, opts: &RequestOptions) {
+pub(crate) fn apply_output_controls(body: &mut Value, opts: &RequestOptions) {
     if let Some(schema) = opts.schema() {
         body["output_config"]["format"] = json!({"type": "json_schema", "schema": schema});
     }
     if let Some(temperature) = opts.temperature() {
         body["temperature"] = json!(temperature);
     }
+}
+
+pub(crate) fn refuses_controls(model: &Model, opts: &RequestOptions) -> Option<String> {
+    if opts.seed().is_some() {
+        return Some(refusal(model, CONTROL_SEED, NO_SEED));
+    }
+    (opts.temperature().is_some() && opts.thinking.resolve(model).is_enabled())
+        .then(|| refusal(model, CONTROL_TEMPERATURE, TEMPERATURE_WHILE_THINKING))
 }
 
 /// Newer models sign each thinking block over everything before it, and newer
@@ -1290,11 +1298,7 @@ impl Provider for Anthropic {
     }
 
     fn refuses(&self, model: &Model, opts: &RequestOptions) -> Option<String> {
-        if opts.seed().is_some() {
-            return Some(refusal(model, CONTROL_SEED, NO_SEED));
-        }
-        (opts.temperature().is_some() && opts.thinking.resolve(model).is_enabled())
-            .then(|| refusal(model, CONTROL_TEMPERATURE, TEMPERATURE_WHILE_THINKING))
+        refuses_controls(model, opts)
     }
 
     fn wire_request(

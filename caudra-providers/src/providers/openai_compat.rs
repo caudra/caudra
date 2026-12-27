@@ -13,10 +13,12 @@ use tracing::{debug, warn};
 use super::ResolvedAuth;
 use crate::provider::WireRequest;
 use crate::{
-    AgentError, ContentBlock, Message, ProviderEvent, Role, StopReason, StreamResponse, TokenUsage,
+    AgentError, ContentBlock, Message, ProviderEvent, RequestOptions, Role, StopReason,
+    StreamResponse, TokenUsage,
 };
 
 const STREAM_DONE: &str = "[DONE]";
+pub(crate) const SCHEMA_NAME: &str = "answer";
 pub(crate) const CHAT_COMPLETIONS_PATH: &str = "/chat/completions";
 /// `tool_calls[].index` comes straight off the wire; a bogus huge value must
 /// not size the accumulator vec.
@@ -403,6 +405,25 @@ pub fn convert_messages(messages: &[Message], system: &str) -> Vec<Value> {
     }
 
     out
+}
+
+/// The schema and sampling fields of Chat Completions, which nests the schema
+/// one level deeper than Responses does.
+pub(crate) fn apply_output_controls(body: &mut Value, opts: &RequestOptions) {
+    if let Some(schema) = opts.schema() {
+        body["response_format"] =
+            json!({"type": "json_schema", "json_schema": json_schema_format(schema)});
+    }
+    if let Some(temperature) = opts.temperature() {
+        body["temperature"] = json!(temperature);
+    }
+    if let Some(seed) = opts.seed() {
+        body["seed"] = json!(seed);
+    }
+}
+
+pub(crate) fn json_schema_format(schema: &Value) -> Value {
+    json!({"name": SCHEMA_NAME, "strict": true, "schema": schema})
 }
 
 pub fn convert_tools(anthropic_tools: &Value) -> Value {

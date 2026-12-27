@@ -319,7 +319,7 @@ pub struct Cli {
     #[arg(long)]
     pub append_system_prompt: Option<String>,
 
-    /// Hold the final answer of --print to a JSON Schema: a file, or the schema itself. Anthropic and OpenAI models only
+    /// Hold the final answer of --print to a JSON Schema: a file, or the schema itself. Most providers take one, custom ones included
     #[arg(long, value_name = "FILE|JSON", requires = "print")]
     pub json_schema: Option<String>,
 
