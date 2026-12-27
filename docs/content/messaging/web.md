@@ -152,7 +152,7 @@ Use the [API credential](/docs/serve/api/) for hub routes under `/api`. Supply a
 | --- | --- |
 | `GET /api/messaging/status` | Hub [setup check](/docs/messaging/#check-your-setup) with `facts`, `lines` containing `level` and `text`, and `passed`. Agents across machines show `wakeable` and a `reason` if false. Run `caudra message check` on each machine for screening. |
 | `GET /api/agents` | Non-retired agents with `agent`, `alias`, `revision`, and `conversation` |
-| `POST /api/agents` | Create with `definition` and optional `alias` and `node`. |
+| `POST /api/agents` | Create with `definition` and optional `alias`, `node`, and `space`, the ID of a [space](/docs/serve/api/#create-something-in-a-space). |
 | `GET /api/agents/<agent>` | Read one agent. |
 | `PATCH /api/agents/<agent>` | Replace `definition` with the current `revision`. A `definition` without `limits` keeps the agent's limits, and `"limits": {}` removes them. A stale revision returns `409 revision_conflict`. |
 | `POST /api/agents/<agent>/pause`, `…/resume`, `…/retire` | Pause, resume, or retire the agent. |

@@ -47,7 +47,7 @@ use crate::StateDir;
 use crate::id::{IdParseError, SpaceId};
 use crate::mail_events::{self, EventKind, MAX_EVENT_TEXT_BYTES, NewMailEvent};
 use crate::sessions::{SESSIONS_DB_FILE, SessionDatabase, SessionError, to_i64};
-use crate::spaces::{GENERAL, PATH_SEPARATOR, split_scoped};
+use crate::spaces::{GENERAL, PATH_SEPARATOR, SpaceError, split_scoped};
 use rusqlite::types::{ToSql, Type, Value};
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -209,6 +209,8 @@ pub enum MessageLogError {
     Random(getrandom::Error),
     #[error(transparent)]
     Request(#[from] RequestError),
+    #[error(transparent)]
+    Space(#[from] SpaceError),
     #[error("the thread a reply names is not a topic thread in the history")]
     UnknownThread,
     #[error("the thread holds {MAX_THREAD_REPLIES} replies already")]
@@ -1375,7 +1377,7 @@ mod tests {
     use crate::id::SpaceId;
     use crate::mail_events::MailEvents;
     use crate::sessions::{SESSIONS_DB_FILE, SessionError};
-    use crate::spaces::{Access, GENERAL, ItemKind, scoped};
+    use crate::spaces::{Access, GENERAL, ItemKind, SpaceError, scoped};
     use rusqlite::{Connection, params};
     use serde_json::{Value, json};
     #[cfg(unix)]
@@ -1696,7 +1698,8 @@ mod tests {
     #[test]
     fn a_topic_of_another_space_is_described_archived_and_restored() {
         let (_root, _state, mut log) = fixture();
-        let topic = scoped(PRIVATE, TOPIC);
+        let space = log.database.spaces().made(PRIVATE_NAME);
+        let topic = scoped(space, TOPIC);
         for (revision, archived) in [(0, true), (1, false)] {
             let saved = log
                 .save_topic(&topic, DESCRIPTION, archived, revision, NOW_MS)
@@ -1707,8 +1710,12 @@ mod tests {
             );
         }
         assert!(matches!(
-            log.save_topic(&scoped(PRIVATE, "ci.*"), "", false, 0, NOW_MS),
+            log.save_topic(&scoped(space, "ci.*"), "", false, 0, NOW_MS),
             Err(MessageLogError::Invalid(_))
+        ));
+        assert!(matches!(
+            log.save_topic(&scoped(PRIVATE, TOPIC), "", false, 0, NOW_MS),
+            Err(MessageLogError::Space(SpaceError::NotFound(_)))
         ));
     }
 
