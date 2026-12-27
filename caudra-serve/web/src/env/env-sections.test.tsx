@@ -2,7 +2,7 @@ import { afterEach, expect, mock, spyOn, test } from "bun:test"
 
 import { NodeEnvPage } from "#web/env/node-env-page"
 import { click, menuOf, mount, pickFromMenu, testId, testIds, type, unmount } from "#web/test/spaces"
-import { ENV_READ_OPERATION, ENV_WRITE_OPERATION, envPath, type EnvReply } from "@/env/api"
+import { ENV_READ_OPERATION, ENV_REVEAL_OPERATION, ENV_WRITE_OPERATION, envPath, type EnvReply } from "@/env/api"
 import { DELETE, REPLACE } from "@/env/text"
 import { SELF_NODE } from "@/lib/node"
 import { capabilitiesPath } from "@/settings/api"
@@ -56,4 +56,15 @@ test("a secret that several spaces saved under one name has a row for each, whic
   ])
   expect(await menuOf(menu(2))).toEqual([REPLACE, DELETE])
   expect(errors.mock.calls).toEqual([])
+})
+
+test("a variable that mixes text with a reference is listed beside the others and never shown", async () => {
+  const set: EnvReply["set"] = [{ name: "EDITOR", value: { kind: "literal" } }, { name: "PATH", value: { kind: "masked" } }]
+  const answers = {
+    [capabilitiesPath(SELF_NODE)]: { version: 1, operations: [ENV_READ_OPERATION, ENV_REVEAL_OPERATION] },
+    [envPath(SELF_NODE)]: { ...ENV, set },
+  }
+  await mount(spacesHub({ answers }), <NodeEnvPage node={SELF_NODE} />)
+
+  expect(testIds("env-variable").map((row) => [row.dataset.name, testId("env-variable-value-shown-reveal", row) !== null])).toEqual([["EDITOR", true], ["PATH", false]])
 })

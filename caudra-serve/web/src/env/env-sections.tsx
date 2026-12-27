@@ -224,7 +224,7 @@ function VariablesSection({ env, rows }: { env: NodeEnv; rows: readonly SetRow[]
               <span className={NAME_TEXT}>{row.name}</span>
               {row.value.kind === "reference"
                 ? <span className="font-mono text-xs break-all text-muted-foreground" data-testid="env-variable-reference">{row.value.reference}</span>
-                : <MaskedValue reveal={env.canReveal ? () => env.reveal(row.name) : null} testId="env-variable-value-shown" />}
+                : <MaskedValue reveal={env.canReveal && row.value.kind === "literal" ? () => env.reveal(row.name) : null} testId="env-variable-value-shown" />}
               <HubUsePill hub={row.hub} />
               {env.canWrite && <span className="ml-auto"><RowMenu label={ACTIONS_FOR(row.name)} actions={actions(row)} testId="env-variable-menu" /></span>}
             </li>

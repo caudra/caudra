@@ -35,10 +35,12 @@ const hubUseSchema = z.discriminatedUnion("state", [
 ])
 export type HubUse = z.infer<typeof hubUseSchema>
 
-/** A `set` value as written: a literal the node never shows unasked, or the reference text it reads. */
+/** A `set` value as written: a literal the node never shows unasked, the reference text it reads, or a mix of both that
+ * it never shows. */
 const setValueSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("literal") }),
   z.object({ kind: z.literal("reference"), reference: z.string() }),
+  z.object({ kind: z.literal("masked") }),
 ])
 
 const setRowSchema = z.object({ name: z.string(), value: setValueSchema, hub: hubUseSchema.nullish() })
