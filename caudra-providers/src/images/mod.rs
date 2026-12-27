@@ -18,8 +18,8 @@ use std::sync::atomic::AtomicBool;
 use caudra_config::images::ImageWire;
 
 pub use backend::{
-    BackendStatus, ImageBackend, ImageChoice, ImageSelection, NO_IMAGE_BACKEND, SelectionSource,
-    backend_status, choices, images_available, resolve_backend, select,
+    BackendStatus, DiscoveredImages, ImageBackend, ImageChoice, ImageSelection, NO_IMAGE_BACKEND,
+    SelectionSource, backend_status, choices, discover, images_available, resolve_backend, select,
 };
 pub use caudra_models::{ImageModel, ImagePricing};
 pub use pricing::{ImageCost, image_cost, image_entry, image_pricing, price_summary};

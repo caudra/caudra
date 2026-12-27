@@ -17,6 +17,9 @@ use caudra_config::interpolation::has_reference;
 use caudra_config::named_endpoint::{ApiKey, KeySource, ModelClass};
 use caudra_config::providers::{EndpointTable, PROVIDERS_FILE, ProvidersFile, ProvidersFileError};
 use caudra_providers::copilot_decisions::decision_sign_in;
+use caudra_providers::endpoint_models::{
+    ListedModel, ModelListError, decision_models, embedding_models,
+};
 use caudra_providers::provider_accounts::CredentialSource;
 use caudra_providers::provider_accounts::hub::{
     Lent, LentEndpoints, lent_endpoints, lent_key, rescreen_lent,
@@ -37,10 +40,14 @@ use caudra_storage::endpoint_usage::{UsageClass, rename_endpoint_usage};
 use caudra_storage::private_file::FileRevision;
 use caudra_storage::{StateDir, StorageError};
 use sha2::{Digest, Sha256};
+use smol::block_on;
 use thiserror::Error;
 use tracing::{error, info, warn};
 
 const SEPARATOR: &[u8] = &[0];
+/// Stands for the model of an endpoint asked for its models before one is
+/// chosen. Nothing sends it.
+const NO_MODEL_YET: &str = "none";
 const SIGNS_IN_MESSAGE: &str = "a GitHub Copilot endpoint takes no key: it sends your Copilot sign-in (caudra auth login copilot)";
 
 #[derive(Debug, Error)]
@@ -174,6 +181,19 @@ pub trait EndpointClass {
 
     /// `endpoint` under the name `name`.
     fn named(endpoint: &Self::Endpoint, name: &str) -> Self::Endpoint;
+
+    /// `def` with nothing that depends on its model, so it resolves before
+    /// one is chosen.
+    fn without_model(def: Self::Def) -> Self::Def;
+
+    /// Makes `model` the model of `def`, dropping what `model` cannot do.
+    fn use_model(def: &mut Self::Def, model: &ListedModel);
+
+    /// Asks `endpoint`'s server for its models, sending exactly `key`.
+    fn listed_models(
+        endpoint: &Self::Endpoint,
+        key: Option<&str>,
+    ) -> Result<Vec<ListedModel>, ModelListError>;
 }
 
 pub struct DecisionEndpoints;
@@ -233,6 +253,25 @@ impl EndpointClass for DecisionEndpoints {
             name: name.to_owned(),
             ..endpoint.clone()
         }
+    }
+
+    fn without_model(def: Self::Def) -> Self::Def {
+        DecisionEndpointDef {
+            model: None,
+            images: None,
+            ..def
+        }
+    }
+
+    fn use_model(def: &mut Self::Def, model: &ListedModel) {
+        def.model = Some(model.id.clone());
+    }
+
+    fn listed_models(
+        endpoint: &Self::Endpoint,
+        key: Option<&str>,
+    ) -> Result<Vec<ListedModel>, ModelListError> {
+        block_on(decision_models(endpoint, key))
     }
 }
 
@@ -299,6 +338,26 @@ impl EndpointClass for EmbeddingEndpoints {
             name: name.to_owned(),
             ..endpoint.clone()
         }
+    }
+
+    fn without_model(def: Self::Def) -> Self::Def {
+        EmbeddingEndpointDef {
+            model: NO_MODEL_YET.to_owned(),
+            dimensions: None,
+            ..def
+        }
+    }
+
+    fn use_model(def: &mut Self::Def, model: &ListedModel) {
+        def.model = model.id.clone();
+        def.dimensions = def.dimensions.filter(|width| model.takes_width(*width));
+    }
+
+    fn listed_models(
+        endpoint: &Self::Endpoint,
+        key: Option<&str>,
+    ) -> Result<Vec<ListedModel>, ModelListError> {
+        block_on(embedding_models(endpoint, key))
     }
 }
 
@@ -765,6 +824,51 @@ pub fn draft_probe<C: EndpointClass>(
             .map(|key| key.value),
     };
     Ok((endpoint, key))
+}
+
+/// The models the server of `name`'s endpoint lists for its class: of the
+/// saved endpoint, or of `draft`, an unsaved edit of it whose model may be
+/// blank. Signed with the key a test of it would send. Blocking: call it
+/// off the executor.
+pub fn available_models<C: EndpointClass>(
+    file: &ProvidersFile,
+    state_dir: &StateDir,
+    name: &str,
+    draft: Option<(C::Def, KeyInput<'_>)>,
+) -> Result<Result<Vec<ListedModel>, ModelListError>, EndpointsError> {
+    let (endpoint, key) = match draft {
+        None => saved_probe::<C>(file, state_dir, name)?,
+        Some((draft, key)) => {
+            draft_probe::<C>(file, state_dir, name, C::without_model(draft), key)?
+        }
+    };
+    Ok(C::listed_models(&endpoint, key.as_deref()).inspect_err(|error| {
+        warn!(class = C::CLASS, endpoint = %name, %error, "a model endpoint did not list its models");
+    }))
+}
+
+/// Makes `model` the model of this machine's own endpoint `name`, which
+/// keeps its address, its key and the rest of its table.
+pub fn set_model<C: EndpointClass>(
+    state_dir: &StateDir,
+    locking: Locking,
+    name: &str,
+    model: &ListedModel,
+) -> Result<Saved<C::Endpoint>, EndpointsError> {
+    edit(state_dir, None, locking, |file| {
+        let mut def = file
+            .endpoints::<C::Def>()
+            .get(name)
+            .cloned()
+            .ok_or_else(|| EndpointsError::Unknown {
+                class: C::CLASS,
+                name: name.to_owned(),
+            })?;
+        C::use_model(&mut def, model);
+        let mut persist = |file: &mut ProvidersFile| file.save_with(locking);
+        save_in::<C>(file, &mut persist, state_dir, name, def, KeyInput::Keep)
+    })
+    .map(|saved| saved.value)
 }
 
 /// Remembers `name` as the one of its class in use, or none, under the lock
@@ -1435,6 +1539,7 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+    use crate::decisions::serve;
     use crate::embeddings::resolve_active_embedding_endpoint;
 
     const CHILD_ENV: &str = "CAUDRA_TEST_NAMED_ENDPOINTS_CONFIG";
@@ -1454,6 +1559,11 @@ mod tests {
     const NEW_KEY: &str = "sk-new-embedding-key";
     const ENV_CANARY: &str = "sk-env-canary-77c1";
     const AUTH_DIR: &str = "auth";
+    const STATUS_OK: u16 = 200;
+    const LISTED: &str = r#"{"data": [
+        {"id": "judge", "supported_endpoints": ["/v1/decisions"]},
+        {"id": "vectors", "supported_endpoints": ["/v1/embeddings"], "embedding_dimensions": 1024}
+    ]}"#;
 
     fn state_dir() -> (TempDir, StateDir) {
         let tmp = TempDir::new().unwrap();
@@ -2434,6 +2544,116 @@ mod tests {
 
         assert_eq!(dropped, chosen != expected);
         assert_eq!(ACTIVE_EMBEDDING_ENDPOINT.selection(&dir), expected);
+    }
+
+    fn listed(id: &str, widths: &[u32]) -> ListedModel {
+        ListedModel {
+            id: id.into(),
+            suggested: true,
+            widths: widths.into(),
+        }
+    }
+
+    #[test]
+    fn a_saved_endpoint_lists_its_servers_models_with_its_own_key() {
+        let (_tmp, dir) = state_dir();
+        let mut file = ProvidersFile::default();
+        let (base_url, requests) = serve(STATUS_OK, LISTED);
+        saved(
+            &mut file,
+            &dir,
+            TUNNEL,
+            tunnel(&base_url),
+            KeyInput::Given(STORED_KEY),
+        )
+        .unwrap();
+
+        let models = available_models::<EmbeddingEndpoints>(&file, &dir, TUNNEL, None).unwrap();
+
+        assert_eq!(models.unwrap(), [listed("vectors", &[1024])]);
+        assert!(requests.recv().unwrap().contains(STORED_KEY));
+    }
+
+    #[test]
+    fn a_draft_lists_its_servers_models_before_one_is_chosen() {
+        let (_tmp, dir) = state_dir();
+        let file = ProvidersFile::default();
+        let (base_url, requests) = serve(STATUS_OK, LISTED);
+        let draft = DecisionEndpointDef {
+            protocol: DecisionProtocol::OpenAI,
+            base_url,
+            model: None,
+            api_key: None,
+            allow_http: None,
+            images: None,
+            usage_provider: None,
+        };
+
+        let models = available_models::<DecisionEndpoints>(
+            &file,
+            &dir,
+            TUNNEL,
+            Some((draft, KeyInput::Given(NEW_KEY))),
+        )
+        .unwrap();
+
+        assert_eq!(models.unwrap(), [listed("judge", &[])]);
+        assert!(requests.recv().unwrap().contains(NEW_KEY));
+    }
+
+    #[test]
+    fn a_draft_at_another_server_never_lists_with_the_saved_key() {
+        let (_tmp, dir) = state_dir();
+        let mut file = ProvidersFile::default();
+        saved(
+            &mut file,
+            &dir,
+            TUNNEL,
+            tunnel(TUNNEL_BASE_URL),
+            KeyInput::Given(STORED_KEY),
+        )
+        .unwrap();
+
+        let refused = available_models::<EmbeddingEndpoints>(
+            &file,
+            &dir,
+            TUNNEL,
+            Some((tunnel(MOVED_BASE_URL), KeyInput::Keep)),
+        );
+
+        assert!(matches!(refused, Err(EndpointsError::KeyRequired)));
+    }
+
+    #[test_case(&[256, 1024], Some(256) ; "a_width_the_model_takes_stays")]
+    #[test_case(&[], Some(256) ; "a_width_stays_when_the_model_reports_none")]
+    #[test_case(&[1024], None ; "a_width_the_model_lacks_goes")]
+    fn choosing_a_model_changes_only_the_model(widths: &[u32], dimensions: Option<u32>) {
+        in_own_config(|dir| {
+            let def = EmbeddingEndpointDef {
+                dimensions: Some(256),
+                ..tunnel(TUNNEL_BASE_URL)
+            };
+            save_endpoint(dir, TUNNEL, def.clone(), KeyInput::Given(STORED_KEY));
+
+            set_model::<EmbeddingEndpoints>(
+                dir,
+                Locking::BestEffort,
+                TUNNEL,
+                &listed("vectors", widths),
+            )
+            .unwrap();
+
+            let file = ProvidersFile::load().unwrap();
+            assert_eq!(
+                file.endpoints::<EmbeddingEndpointDef>().get(TUNNEL),
+                Some(&EmbeddingEndpointDef {
+                    model: "vectors".into(),
+                    dimensions,
+                    ..def
+                })
+            );
+            assert_eq!(stored(dir, TUNNEL).as_deref(), Some(STORED_KEY));
+        });
     }
 
     #[test]

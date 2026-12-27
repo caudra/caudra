@@ -13,10 +13,13 @@ use caudra_models::ImageModel;
 use caudra_storage::StateDir;
 use caudra_storage::auth::load_image_credentials;
 use caudra_storage::images::read_selected_image_model;
+use futures::future::join_all;
+use jiff::Timestamp;
 use tracing::warn;
 
-use super::{ImageEndpoint, image_entry, responses};
+use super::{ImageEndpoint, image_entry, image_pricing, price_summary, responses};
 use crate::AgentError;
+use crate::endpoint_models::{image_models, lists_image_models};
 use crate::model::Billing;
 use crate::provider_accounts::{api_key_provider_account, oauth_provider_account};
 
@@ -270,6 +273,13 @@ pub struct ImageSelection {
     pub source: SelectionSource,
 }
 
+fn picked(dir: &StateDir) -> Option<ImageSpec> {
+    read_selected_image_model(dir)?
+        .parse()
+        .inspect_err(|error| warn!(%error, "ignoring the picked image model"))
+        .ok()
+}
+
 /// The model the next image call runs: the one picked in `/model`, else
 /// `configured`, else the default of the first backend that is signed in.
 pub fn select(
@@ -277,12 +287,7 @@ pub fn select(
     configured: Option<&ImageSpec>,
     providers: &ProvidersConfig,
 ) -> Result<ImageSelection, AgentError> {
-    let picked = read_selected_image_model(dir).and_then(|spec| {
-        spec.parse::<ImageSpec>()
-            .inspect_err(|error| warn!(%error, "ignoring the picked image model"))
-            .ok()
-    });
-    let explicit = picked
+    let explicit = picked(dir)
         .map(|spec| (spec, SelectionSource::Picked))
         .or_else(|| configured.map(|spec| (spec.clone(), SelectionSource::Configured)));
     if let Some((spec, source)) = explicit {
@@ -328,26 +333,112 @@ pub struct ImageChoice {
     pub login_hint: Option<String>,
 }
 
-/// Every model of every backend, signed-in backends first.
+impl ImageChoice {
+    fn new(backend: &ImageBackend, model: String, login_hint: Option<String>) -> Self {
+        Self {
+            entry: image_entry(backend.name(), &[&model]),
+            spec: ImageSpec::new(backend.name(), model),
+            backend_display: backend.display_name().to_owned(),
+            login_hint,
+        }
+    }
+
+    /// The model file's name for the model, else its id. An id the file
+    /// only prices, by the entry of a shorter one, stays as it is.
+    pub fn label(&self) -> &str {
+        self.entry
+            .as_ref()
+            .filter(|entry| entry.id == self.spec.model)
+            .map_or(&self.spec.model, |entry| &entry.display_name)
+    }
+
+    /// Its list price in force now, in a few words.
+    pub fn price(&self) -> Option<String> {
+        let entry = self.entry.as_ref()?;
+        price_summary(image_pricing(entry, Timestamp::now()))
+    }
+}
+
+/// Every model of every backend, signed-in backends first, and the one
+/// picked when only its backend's own list holds it.
 pub fn choices(dir: &StateDir, providers: &ProvidersConfig) -> Vec<ImageChoice> {
+    let picked = picked(dir);
     let mut rows: Vec<ImageChoice> = ImageBackend::all(providers)
         .into_iter()
         .flat_map(|backend| {
             let login_hint = (!backend.ready(dir)).then(|| backend.login_hint());
-            backend
-                .models()
+            let mut models = backend.models();
+            if let Some(spec) = &picked
+                && spec.backend == backend.name()
+                && !models.contains(&spec.model)
+            {
+                models.push(spec.model.clone());
+            }
+            models
                 .into_iter()
-                .map(|model| ImageChoice {
-                    entry: image_entry(backend.name(), &[&model]),
-                    spec: ImageSpec::new(backend.name(), model),
-                    backend_display: backend.display_name().to_owned(),
-                    login_hint: login_hint.clone(),
-                })
+                .map(|model| ImageChoice::new(&backend, model, login_hint.clone()))
                 .collect::<Vec<_>>()
         })
         .collect();
     rows.sort_by_key(|row| row.login_hint.is_some());
     rows
+}
+
+/// The image models the signed-in backends list beyond [`choices`].
+#[derive(Debug, Default)]
+pub struct DiscoveredImages {
+    pub choices: Vec<ImageChoice>,
+    /// Each backend that did not list its models, by display name, and why.
+    pub failures: Vec<(String, String)>,
+}
+
+/// Asks every signed-in backend that has a list for its image models.
+/// [`select`] never takes one of these unasked.
+pub async fn discover(dir: &StateDir, providers: &ProvidersConfig) -> DiscoveredImages {
+    let known = choices(dir, providers);
+    discover_from(dir, ImageBackend::all(providers), &known).await
+}
+
+async fn discover_from(
+    dir: &StateDir,
+    backends: Vec<ImageBackend>,
+    known: &[ImageChoice],
+) -> DiscoveredImages {
+    let asked = backends
+        .into_iter()
+        .filter(|backend| lists_image_models(backend.wire()) && backend.ready(dir))
+        .map(|backend| async move {
+            let listed = match resolve_backend(dir, &backend) {
+                Ok(endpoint) => image_models(&endpoint, matches!(backend, ImageBackend::Custom(_)))
+                    .await
+                    .map_err(|error| error.to_string()),
+                Err(error) => Err(error.to_string()),
+            };
+            (backend, listed)
+        });
+    let mut discovered = DiscoveredImages::default();
+    for (backend, listed) in join_all(asked).await {
+        match listed {
+            Ok(models) => {
+                discovered.choices.extend(
+                    models
+                        .into_iter()
+                        .map(|model| ImageChoice::new(&backend, model.id, None))
+                        .filter(|choice| {
+                            known.iter().all(|known| known.spec != choice.spec)
+                                && choice.spec.to_string().parse::<ImageSpec>().is_ok()
+                        }),
+                );
+            }
+            Err(error) => {
+                warn!(backend = backend.name(), %error, "an image backend did not list its models");
+                discovered
+                    .failures
+                    .push((backend.display_name().to_owned(), error));
+            }
+        }
+    }
+    discovered
 }
 
 /// Whether `spec`'s backend exists and is signed in, for `/model` to say so
@@ -382,11 +473,15 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        ImageBackend, SelectionSource, UNKNOWN_BACKEND, auth_headers, resolve_backend, select,
+        ImageBackend, SelectionSource, UNKNOWN_BACKEND, auth_headers, choices, discover_from,
+        resolve_backend, select,
     };
+    use crate::providers::test_support::serve;
 
     const KEY: &str = "test-image-key";
     const PICKED: &str = "bfl/flux-2-pro";
+    const STATUS_OK: u16 = 200;
+    const STATUS_UNAVAILABLE: u16 = 503;
     const CONFIGURED: &str = "openai/gpt-image-2.5-flare";
 
     fn state() -> (TempDir, StateDir) {
@@ -444,6 +539,56 @@ mod tests {
         let endpoint = resolve_backend(&dir, &backend).unwrap();
         assert_eq!(endpoint.headers, auth_headers(ImageWire::Bfl, KEY));
         assert_eq!(endpoint.base_url, "https://api.bfl.ai/v1");
+    }
+
+    #[test_case(STATUS_OK, &["local/flux-new"], 0; "listed")]
+    #[test_case(STATUS_UNAVAILABLE, &[], 1; "refused")]
+    fn discovery_adds_the_labelled_models_a_backend_lists_beyond_its_own(
+        status: u16,
+        expected: &[&str],
+        failures: usize,
+    ) {
+        let (_tmp, dir) = state();
+        let reply = serde_json::json!({"data": [
+            {"id": "sd-turbo", "supported_endpoints": ["/v1/images/generations"]},
+            {"id": "flux-new", "supported_endpoints": ["/v1/images/generations"]},
+            {"id": "white space", "supported_endpoints": ["/v1/images/generations"]},
+            {"id": "chat", "supported_endpoints": ["/v1/chat/completions"]},
+            {"id": "silent-image"}
+        ]});
+        let (base_url, _requests) = serve(status, &reply.to_string());
+        let providers = providers(&format!(
+            "[images.local]\nwire = \"openai\"\nbase_url = \"{base_url}\"\nmodels = [\"sd-turbo\"]\n"
+        ));
+        let local = ImageBackend::find("local", &providers).unwrap();
+        let known = choices(&dir, &providers);
+        let discovered = smol::block_on(discover_from(&dir, vec![local], &known));
+        let specs: Vec<String> = discovered
+            .choices
+            .iter()
+            .map(|choice| choice.spec.to_string())
+            .collect();
+        assert_eq!(specs, expected);
+        assert_eq!(discovered.failures.len(), failures);
+    }
+
+    #[test]
+    fn a_picked_model_only_its_backend_lists_stays_a_choice() {
+        const DISCOVERED: &str = "local/flux-new";
+        let (_tmp, dir) = state();
+        let providers = providers(
+            "[images.local]\nwire = \"openai\"\nbase_url = \"http://127.0.0.1:9/v1\"\nmodels = [\"sd-turbo\"]\n",
+        );
+        let offered = || {
+            choices(&dir, &providers)
+                .iter()
+                .any(|choice| choice.spec.to_string() == DISCOVERED)
+        };
+        assert!(!offered());
+
+        persist_selected_image_model(&dir, Some(DISCOVERED)).unwrap();
+
+        assert!(offered());
     }
 
     #[test]
