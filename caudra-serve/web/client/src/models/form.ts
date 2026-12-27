@@ -1,5 +1,6 @@
 import { Refused } from "@/lib/api"
-import type { ClassReply, Endpoint, EndpointDraft, KeyState, Lapsed, ModelClass, Preset, Tested, UsageProvider } from "@/models/api"
+import type { OptionGroup } from "@/lib/options"
+import type { AvailableImages, ClassReply, Endpoint, EndpointDraft, ImageChoice, ImageModelsReply, KeyState, Lapsed, ListedModel, ModelClass, Preset, Tested, UsageProvider } from "@/models/api"
 import type { Applies } from "@/settings/api"
 
 const STALE_STATUS = 412
@@ -9,6 +10,10 @@ const NUMERIC_LOOPBACK = /^(127(\.\d{1,3}){3}|\[::1\])$/
 const MAX_DIMENSIONS = 65_536
 const MAX_NAME_LENGTH = 64
 const ENDPOINT_NAME = /^[a-z0-9][a-z0-9_-]*$/
+/** The name a new endpoint's server is asked for its models under, whatever the name field holds so far. */
+const UNSAVED_NAME = "new-endpoint"
+/** The image model field's value for the default, which no model takes. */
+export const DEFAULT_IMAGE_VALUE = ""
 
 export const CLASS_TITLES: Record<ModelClass, string> = { decisions: "Decision models", embeddings: "Embedding models" }
 export const CLASS_DETAILS: Record<ModelClass, string> = {
@@ -53,7 +58,7 @@ export const WHEN_APPLIED: Record<Applies, string | null> = {
   restart: "The node picks it up after a restart.",
 }
 export const changedNotice = (changed: string, applies: Applies) => [changed, WHEN_APPLIED[applies]].filter((part) => part !== null).join(" ")
-export const MODELS_DETAIL = "The decision and embedding models this node calls. Their keys never come back to this page."
+export const MODELS_DETAIL = "The models this node calls for decisions, embeddings, and images. Their keys never come back to this page."
 export const OFF = "Off"
 export const IN_USE = "In use"
 /** On a chosen endpoint the class does not use now, which the class's notice explains. */
@@ -71,6 +76,18 @@ export const nodesFollow = (nodes: number) =>
     ? "1 node borrows this model from this hub. It keeps the model under the new name, in use if it was."
     : `${nodes} nodes borrow this model from this hub. They keep the model under the new name, in use where it was.`
 export const MODEL_EMPTY = "Enter the model's name."
+export const URL_NEEDED_TO_LIST = "Enter the base URL to see the models its server lists."
+export const OTHER_MODELS = "Other models"
+export const DEFAULT_IMAGE = "Default"
+export const DEFAULT_IMAGE_DETAIL = "The model caudra.toml names, else the default of the first signed-in service"
+export const IMAGE_SOURCES: Record<NonNullable<ImageModelsReply["in_use"]>["source"], string> = {
+  picked: "Picked here or in /model",
+  configured: "Set by [images] model in caudra.toml",
+  automatic: "Default of the first signed-in service",
+}
+export const NO_IMAGE_SERVICE = "No image service is signed in, so this node cannot make images."
+export const IMAGE_SERVICE_GONE = "The chosen image model names a service this node does not have. Choose another model."
+export const imagesNotListed = (backend: string, reason: string) => `${backend} did not list its models: ${reason}`
 export const URL_EMPTY = "Enter the address its API answers at."
 export const URL_INVALID = "Use an http:// or https:// address with no user name, password, query, or fragment."
 export const DIMENSIONS_INVALID = `Enter a whole number from 1 to ${MAX_DIMENSIONS}, or leave it empty.`
@@ -101,6 +118,9 @@ export interface EndpointFields {
   /** The provider its spend counts under, empty to infer it. */
   usageProvider: string
 }
+
+/** Where the list of models a draft's server serves stands. `blocked`: not asked, because the form lacks what `message` names. */
+export type ListState = { state: "asking" } | { state: "listed"; models: ListedModel[] } | { state: "failed"; message: string } | { state: "blocked"; message: string }
 
 /** What the form edits: a new endpoint from `preset`, or none for a custom one, or the saved `endpoint`. */
 export type FormTarget = { kind: "new"; preset: Preset | null } | { kind: "edit"; endpoint: Endpoint }
@@ -272,6 +292,51 @@ export function movesKeyedEndpoint(fields: EndpointFields, target: FormTarget): 
 /** Why `fields` need a key, or to say they take none, before a test or a save, or null when they do not. */
 export function keyNeededForTest(fields: EndpointFields, target: FormTarget): string | null {
   return takesKey(fields.protocol) && movesKeyedEndpoint(fields, target) && fields.key.trim() === "" && !fields.keyless ? KEY_FOR_NEW_ADDRESS : null
+}
+
+/** Why the server `fields` name is not asked for its models yet, or null when it may be. */
+export function neededToList(fields: EndpointFields, target: FormTarget): string | null {
+  if (urlProblem(fields.baseUrl) !== null) return URL_NEEDED_TO_LIST
+  if (needsConsent(fields.baseUrl) && !fields.allowHttp) return CONSENT_NEEDED
+  return keyNeededForTest(fields, target)
+}
+
+/** The draft that asks for the server's models: only what decides whom to ask and with which key. */
+export const listDraftOf = (fields: EndpointFields, target: FormTarget, kind: ModelClass, presets: readonly Preset[]) =>
+  draftOf({ ...fields, model: "", dimensions: "" }, target, kind, presets, false)
+
+/** The name to ask for models under. For a new endpoint it is never the typed one, which may be blank, invalid, or
+ * a saved endpoint's, whose key the node would then send. */
+export const listNameOf = (target: FormTarget, taken: readonly string[]) => (target.kind === "edit" ? target.endpoint.name : freeName(UNSAVED_NAME, taken))
+
+/** `models` as the model field offers them, the suggested ones first. */
+export function modelGroups(models: readonly ListedModel[]): OptionGroup[] {
+  const options = (suggested: boolean) =>
+    models.filter((model) => model.suggested === suggested).map(({ id, widths }) => ({ value: id, label: id, ...(widths.length > 0 && { detail: `${widths.join(", ")} dimensions` }) }))
+  return [{ options: options(true) }, { label: OTHER_MODELS, options: options(false) }]
+}
+
+/** `dimensions` once `model` is picked: cleared when the model reports its widths and it is not one of them. */
+export const dimensionsFor = (model: ListedModel, dimensions: string) => (model.widths.length === 0 || model.widths.includes(Number(dimensions)) ? dimensions : "")
+
+/** The image models `reply` offers and those `found` adds, each once. */
+export function imageChoices(reply: ImageModelsReply, found: AvailableImages | null): ImageChoice[] {
+  const known = new Set(reply.choices.map((choice) => choice.model))
+  return [...reply.choices, ...(found?.choices.filter((choice) => !known.has(choice.model)) ?? [])]
+}
+
+/** `choices` as the image model field offers them: the default, then a group for each backend. */
+export function imageGroups(choices: readonly ImageChoice[]): OptionGroup[] {
+  const backends = [...new Set(choices.map((choice) => choice.backend))]
+  return [
+    { options: [{ value: DEFAULT_IMAGE_VALUE, label: DEFAULT_IMAGE, detail: DEFAULT_IMAGE_DETAIL }] },
+    ...backends.map((backend) => ({
+      label: backend,
+      options: choices
+        .filter((choice) => choice.backend === backend)
+        .map(({ model, label, price, login_hint }) => ({ value: model, label, detail: [price, login_hint].filter((part) => part !== null).join(" · ") })),
+    })),
+  ]
 }
 
 const kindOf = (error: unknown) => (error instanceof Refused ? (error.details as { kind?: unknown } | undefined)?.kind : undefined)

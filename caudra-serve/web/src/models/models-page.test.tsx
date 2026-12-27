@@ -4,11 +4,12 @@ import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { TooltipProvider } from "#web/components/ui/tooltip"
-import { KEY_HINTS, keyHint, SIGN_IN_HINT } from "#web/models/endpoint-dialog"
+import { KEY_HINTS, keyHint, LISTING_MODELS, MODEL_HINT, MODEL_LIST_HINT, SIGN_IN_HINT } from "#web/models/endpoint-dialog"
+import { NO_IMAGE_MATCH } from "#web/models/image-model"
 import { ModelsPage, MODELS_UNSUPPORTED } from "#web/models/models-page"
 import { testNodeId } from "@/test/ids"
-import { classPath, endpointPath, MODELS_READ_OPERATION, MODELS_TEST_OPERATION, MODELS_WRITE_OPERATION, modelsPath, renamePath, testPath, type ClassReply, type Endpoint, type EndpointDraft, type ModelsReply, type Preset } from "@/models/api"
-import { CHOSEN_BUT_OFF, CLASS_EMPTY, FROM_HUB, keepLabel, KEY_FOR_NEW_ADDRESS, KEY_LABELS, LAPSED_NOTICES, LENT_NAME_TAKEN, LENT_OFFERS, lentUseLabel, nodesFollow, OFF, referenceHint, RENAMED, STALE_FORM, switchOffer, TURNED_OFF } from "@/models/form"
+import { availableImagesPath, availablePath, classPath, endpointPath, IMAGE_MODELS_READ_OPERATION, IMAGE_MODELS_WRITE_OPERATION, imageModelsPath, MODELS_AVAILABLE_OPERATION, MODELS_READ_OPERATION, MODELS_TEST_OPERATION, MODELS_WRITE_OPERATION, modelsPath, renamePath, testPath, type ClassReply, type Endpoint, type EndpointDraft, type ImageModelsReply, type ModelsReply, type Preset } from "@/models/api"
+import { CHOSEN_BUT_OFF, CLASS_EMPTY, DEFAULT_IMAGE, FROM_HUB, IMAGE_SERVICE_GONE, IMAGE_SOURCES, imagesNotListed, keepLabel, KEY_FOR_NEW_ADDRESS, KEY_LABELS, LAPSED_NOTICES, LENT_NAME_TAKEN, LENT_OFFERS, lentUseLabel, NO_IMAGE_SERVICE, nodesFollow, OFF, OTHER_MODELS, referenceHint, RENAMED, STALE_FORM, switchOffer, TURNED_OFF, URL_NEEDED_TO_LIST } from "@/models/form"
 import { MODELS_ASSIGNMENT_SAVED } from "@/headless/use-hub-provider-accounts"
 import { KEY_ON_SAVE, LEND_THE_KEY, LENT_WITHOUT_KEY } from "#web/hub-provider-accounts/node-models"
 import { hubModelsPath, type HubModelsReply, type ListedHubEndpoint } from "@/hub-provider-accounts/api"
@@ -78,7 +79,7 @@ const settled = () => act(async () => { await new Promise((resolve) => setTimeou
 const testId = (id: string, within: ParentNode = document) => within.querySelector<HTMLElement>(`[data-testid="${id}"]`)
 
 /** Mounts the page for GPU, answering capabilities and the list from `operations` and the `current` reply, and anything else from `answer`. */
-async function mount(answer: (sent: Sent) => Response | undefined = () => undefined, operations = OPERATIONS, current = () => REPLY) {
+async function mount(answer: (sent: Sent) => Response | Promise<Response> | undefined = () => undefined, operations = OPERATIONS, current = () => REPLY) {
   const sent: Sent[] = []
   const answers: string[] = []
   const store = createAppStore({
@@ -576,4 +577,218 @@ test.each([
   [false, KEY_HINTS.new],
 ])("a new endpoint's key hint offers references only on a node that reads them: %p", (references, hint) => {
   expect(keyHint({ kind: "new", preset: VOYAGE }, VOYAGE, references)).toBe(hint)
+})
+
+const LISTING_OPERATIONS = [...OPERATIONS, MODELS_AVAILABLE_OPERATION]
+const SUGGESTED = { id: "embed-large", suggested: true, widths: [256, 1024] }
+const OTHER = { id: "chat-small", suggested: false, widths: [] }
+const LISTED = { outcome: "listed", models: [SUGGESTED, OTHER] }
+const LIST_REASON = "the server answered HTTP 401 when asked for its models"
+const UNLISTED = "my-own-model"
+const lists = ({ path }: Sent) => (path === availablePath(GPU, "embeddings", LOCAL.name) ? Response.json(LISTED) : undefined)
+const options = () => [...document.querySelectorAll<HTMLElement>('[role="option"]')]
+const option = (text: string) => options().find((shown) => shown.textContent?.includes(text)) ?? null
+const expanded = (id = "model-model") => testId(id)?.getAttribute("aria-expanded")
+const hintOf = (id: string) => document.getElementById(testId(id)!.getAttribute("aria-describedby")!)?.textContent
+const valueOf = (id: string) => (testId(id) as HTMLInputElement).value
+const asks = (sent: Sent[]) => sent.filter(({ path }) => path.endsWith("/available"))
+
+async function press(id: string, key: string) {
+  const event = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true })
+  await act(async () => void testId(id)!.dispatchEvent(event))
+  await settled()
+  return event
+}
+
+test("the model field asks the saved endpoint's server once opened, lists the suggested models first, and a pick clears a width the model lacks", async () => {
+  const { sent, writes } = await mount((request) => lists(request) ?? savesLocal(request), LISTING_OPERATIONS, () => ({ ...REPLY, embeddings: { ...REPLY.embeddings, endpoints: [{ ...LOCAL, dimensions: 512 }] } }))
+  await menuAction(card("local"), "model-edit")
+  expect(asks(sent)).toEqual([])
+  expect(expanded()).toBe("false")
+
+  await click(testId("model-model"))
+  expect(asks(sent)).toEqual([{ path: availablePath(GPU, "embeddings", "local"), method: "POST", ifMatch: null, body: { protocol: "openai", base_url: LOCAL.base_url, model: "" } }])
+  expect(options().map((shown) => shown.textContent)).toEqual(["embed-large256, 1024 dimensions", "chat-small"])
+  const other = option(OTHER.id)!.closest('[role="group"]')!
+  expect(document.getElementById(other.getAttribute("aria-labelledby")!)?.textContent).toBe(OTHER_MODELS)
+  await click(option(SUGGESTED.id))
+  expect([valueOf("model-model"), valueOf("model-dimensions"), expanded()]).toEqual([SUGGESTED.id, "", "false"])
+
+  await click(testId("model-dimensions"))
+  await click(option("1024"))
+  await click(testId("model-model"))
+  await click(testId("model-save"))
+  expect(asks(sent)).toHaveLength(1)
+  expect(writes().at(-1)?.body).toEqual({ protocol: "openai", base_url: LOCAL.base_url, model: SUGGESTED.id, dimensions: 1024 })
+})
+
+test("typing filters the list, the arrow keys and Enter pick, and Escape closes only the list", async () => {
+  await mount(lists, LISTING_OPERATIONS)
+  await menuAction(card("local"), "model-edit")
+  await click(testId("model-model"))
+
+  await type("model-model", "chat")
+  expect(options().map((shown) => shown.textContent)).toEqual([OTHER.id])
+  await press("model-model", "ArrowDown")
+  expect(testId("model-model")?.getAttribute("aria-activedescendant")).toBe(option(OTHER.id)!.id)
+  expect((await press("model-model", "Enter")).defaultPrevented).toBe(true)
+  expect(valueOf("model-model")).toBe(OTHER.id)
+
+  await press("model-model", "ArrowDown")
+  expect(expanded()).toBe("true")
+  await press("model-model", "Escape")
+  expect(expanded()).toBe("false")
+  expect(testId("model-dialog")).not.toBeNull()
+  await press("model-model", "Escape")
+  expect(testId("model-dialog")).toBeNull()
+})
+
+test("a typed name the server does not list saves as typed", async () => {
+  const { writes } = await mount((request) => lists(request) ?? savesLocal(request), LISTING_OPERATIONS)
+  await menuAction(card("local"), "model-edit")
+  await click(testId("model-model"))
+  await type("model-model", UNLISTED)
+  expect(options()).toEqual([])
+  await click(testId("model-save"))
+
+  expect((writes().at(-1)?.body as EndpointDraft).model).toBe(UNLISTED)
+})
+
+test.each([
+  ["a server that did not answer", () => Response.json({ outcome: "failed", reason: LIST_REASON }), LIST_REASON],
+  ["a node that refuses", () => Response.json({ error: "x", kind: "key_required" }, { status: 422 }), KEY_FOR_NEW_ADDRESS],
+])("%s shows why, typing still works, and Try again asks again", async (_, refuse, reason) => {
+  let failing = true
+  const { sent } = await mount((request) => (request.path.endsWith("/available") && failing ? refuse() : lists(request)), LISTING_OPERATIONS)
+  await menuAction(card("local"), "model-edit")
+  await click(testId("model-model"))
+
+  expect(hintOf("model-model")).toBe(reason)
+  await type("model-model", UNLISTED)
+  expect(valueOf("model-model")).toBe(UNLISTED)
+  expect(asks(sent)).toHaveLength(1)
+  failing = false
+  await click(testId("model-list-retry"))
+  expect(asks(sent)).toHaveLength(2)
+  expect(hintOf("model-model")).toBe(MODEL_LIST_HINT)
+  expect(testId("model-list-retry")).toBeNull()
+})
+
+test("a node that cannot list models keeps the plain field and is not asked", async () => {
+  const { sent } = await mount()
+  await menuAction(card("local"), "model-edit")
+  await click(testId("model-model"))
+  await type("model-model", UNLISTED)
+
+  expect(testId("model-model")?.getAttribute("role")).toBeNull()
+  expect(hintOf("model-model")).toBe(MODEL_HINT)
+  expect(asks(sent)).toEqual([])
+})
+
+test("a new endpoint asks only once it has an address, under a name no endpoint holds, and drops the answer for an older address", async () => {
+  const answers: ((response: Response) => void)[] = []
+  const { sent } = await mount(({ path }) => (path.endsWith("/available") ? new Promise<Response>((resolve) => answers.push(resolve)) : undefined), LISTING_OPERATIONS, () => ({ ...REPLY, embeddings: { ...REPLY.embeddings, endpoints: [{ ...LOCAL, name: "new-endpoint" }] } }))
+  await click(testId("models-add-embeddings"))
+  await click(testId("model-preset-custom"))
+  await click(testId("model-model"))
+  expect(hintOf("model-model")).toBe(URL_NEEDED_TO_LIST)
+  expect(asks(sent)).toEqual([])
+
+  const reopen = async (url: string) => {
+    await act(async () => testId("model-model")!.dispatchEvent(new FocusEvent("focusout", { bubbles: true })))
+    await type("model-base-url", url)
+    await click(testId("model-model"))
+  }
+  await reopen("https://old.example/v1")
+  await reopen("https://new.example/v1")
+  const asked = (url: string) => ({ path: availablePath(GPU, "embeddings", "new-endpoint-2"), method: "POST", ifMatch: null, body: { protocol: "openai", base_url: url, model: "" } })
+  expect(asks(sent)).toEqual([asked("https://old.example/v1"), asked("https://new.example/v1")])
+
+  await act(async () => answers[0]!(Response.json(LISTED)))
+  await settled()
+  expect(options()).toEqual([])
+  expect(hintOf("model-model")).toBe(LISTING_MODELS)
+  await act(async () => answers[1]!(Response.json({ outcome: "listed", models: [OTHER] })))
+  await settled()
+  expect(options().map((shown) => shown.textContent)).toEqual([OTHER.id])
+})
+
+const IMAGE_OPERATIONS = [...OPERATIONS, IMAGE_MODELS_READ_OPERATION, IMAGE_MODELS_WRITE_OPERATION]
+const SUNBURST = { model: "openai/sunburst", label: "Sunburst", backend: "OpenAI", price: "$0.04 an image", login_hint: null }
+const FLUX = { model: "bfl/flux", label: "FLUX", backend: "Black Forest Labs", price: null, login_hint: "Set BFL_API_KEY" }
+const FOUND = { model: "openai/found", label: "found", backend: "OpenAI", price: null, login_hint: null }
+const IMAGES: ImageModelsReply = { picked: null, in_use: { model: SUNBURST.model, source: "automatic" }, choices: [SUNBURST, FLUX] }
+const IMAGE_FAILURE = { backend: "xAI", reason: "could not reach the server" }
+
+/** Answers for a node whose image model is `IMAGES` until one is picked. */
+function serveImages({ path, method, body }: Sent) {
+  if (path === availableImagesPath(GPU)) return Response.json({ choices: [FOUND], failures: [IMAGE_FAILURE] })
+  if (path !== imageModelsPath(GPU)) return undefined
+  const picked = method === "PUT" ? (body as { model: string | null }).model : null
+  return Response.json(picked === null ? IMAGES : { ...IMAGES, picked, in_use: { model: picked, source: "picked" } })
+}
+
+test("the image model shows why it is in use, and its list adds what the services answer once opened", async () => {
+  const { sent } = await mount(serveImages, IMAGE_OPERATIONS)
+  expect(testId("image-model-in-use")?.textContent).toContain(SUNBURST.label)
+  expect(testId("image-model-in-use")?.textContent).toContain(IMAGE_SOURCES.automatic)
+  expect(valueOf("image-model-field")).toBe(DEFAULT_IMAGE)
+  expect(asks(sent)).toEqual([])
+
+  await click(testId("image-model-field"))
+  expect(asks(sent)).toHaveLength(1)
+  expect([...document.querySelectorAll('[role="group"]')].map((group) => group.textContent)).toEqual([
+    `${SUNBURST.backend}${SUNBURST.label}${SUNBURST.price}${FOUND.label}`,
+    `${FLUX.backend}${FLUX.label}${FLUX.login_hint}`,
+  ])
+  expect(options()[0]?.textContent).toContain(DEFAULT_IMAGE)
+  expect(testId("image-model-status")?.textContent).toBe(imagesNotListed(IMAGE_FAILURE.backend, IMAGE_FAILURE.reason))
+})
+
+test("an image model saves as it is picked, and Default hands the choice back", async () => {
+  const { sent, writes } = await mount(serveImages, IMAGE_OPERATIONS)
+  const puts = () => writes().filter(({ method }) => method === "PUT")
+  await click(testId("image-model-field"))
+  await type("image-model-field", "missing")
+  expect(testId("image-model-status")?.textContent).toBe(NO_IMAGE_MATCH)
+  await type("image-model-field", "found")
+  await press("image-model-field", "Enter")
+  expect(valueOf("image-model-field")).toBe(FOUND.label)
+  expect(testId("image-model-in-use")?.textContent).toContain(IMAGE_SOURCES.picked)
+
+  await click(testId("image-model-field"))
+  await click(option(DEFAULT_IMAGE))
+  expect(valueOf("image-model-field")).toBe(DEFAULT_IMAGE)
+  expect(puts()).toEqual([FOUND.model, null].map((model) => ({ path: imageModelsPath(GPU), method: "PUT", ifMatch: null, body: { model } })))
+  expect(asks(sent)).toHaveLength(1)
+})
+
+test("an image pick the node refuses says why and leaves the model as it was", async () => {
+  const refusal = "This node has no image backend by that name"
+  await mount((request) => (request.method === "PUT" ? Response.json({ error: refusal, kind: "unknown_image_backend" }, { status: 422 }) : serveImages(request)), IMAGE_OPERATIONS)
+  await click(testId("image-model-field"))
+  await click(option(FLUX.label))
+
+  expect(testId("image-model-failed")?.textContent).toBe(refusal)
+  expect(valueOf("image-model-field")).toBe(DEFAULT_IMAGE)
+})
+
+test.each([
+  ["no service is signed in", [FLUX], NO_IMAGE_SERVICE],
+  ["the chosen model's service is gone", [SUNBURST, FLUX], IMAGE_SERVICE_GONE],
+])("a node that can make no images says that %s", async (_, choices, said) => {
+  await mount(({ path }) => (path === imageModelsPath(GPU) ? Response.json({ picked: null, in_use: null, choices }) : undefined), IMAGE_OPERATIONS)
+
+  expect(testId("image-model-none")?.textContent).toBe(said)
+})
+
+test("the image model is read-only without the write operation, and absent and unread without the read one", async () => {
+  await mount(serveImages, [...OPERATIONS, IMAGE_MODELS_READ_OPERATION])
+  expect(testId("image-model-in-use")).not.toBeNull()
+  expect(testId("image-model-field")).toBeNull()
+  for (const root of mounted.splice(0)) act(() => root.unmount())
+
+  const { sent } = await mount(serveImages)
+  expect(testId("models-images")).toBeNull()
+  expect(sent.some(({ path }) => path === imageModelsPath(GPU))).toBe(false)
 })

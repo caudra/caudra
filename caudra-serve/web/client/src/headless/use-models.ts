@@ -1,17 +1,17 @@
 import { useCallback, useEffect, useState } from "react"
 
 import type { NodeId } from "@/lib/node"
-import { MODEL_CLASSES, MODELS_READ_OPERATION, MODELS_TEST_OPERATION, MODELS_WRITE_OPERATION, type Choice, type EndpointDraft, type ModelClass, type ModelsReply } from "@/models/api"
-import { changedNotice, inUse, isChosen, NOW_IN_USE, refusalOf, refusedPlainHttp, refusedStale, REMOVED, RENAMED, SAVED, TURNED_OFF, usableLent, type TestState } from "@/models/form"
+import { IMAGE_MODELS_READ_OPERATION, IMAGE_MODELS_WRITE_OPERATION, MODEL_CLASSES, MODELS_AVAILABLE_OPERATION, MODELS_READ_OPERATION, MODELS_TEST_OPERATION, MODELS_WRITE_OPERATION, type Choice, type EndpointDraft, type ModelClass, type ModelsReply } from "@/models/api"
+import { changedNotice, inUse, isChosen, NOW_IN_USE, refusalOf, refusedPlainHttp, refusedStale, REMOVED, RENAMED, SAVED, TURNED_OFF, usableLent, type ListState, type TestState } from "@/models/form"
 import { useApp } from "@/store"
 
 /** A node's models as the page shows them: not read yet, not served by the node, unreadable, or read, with
- * whether the node lets this page change and test them. */
+ * what the node lets this page do with them. */
 export type ModelsView =
   | { state: "loading" }
   | { state: "unsupported" }
   | { state: "failed"; message: string }
-  | { state: "ready"; reply: ModelsReply; canWrite: boolean; canTest: boolean }
+  | { state: "ready"; reply: ModelsReply; canWrite: boolean; canTest: boolean; canList: boolean; canReadImages: boolean; canPickImages: boolean }
 
 /** How a save from the form ended: saved, or refused with why, whether the node wants consent to plain HTTP, and
  * whether the models changed after the revision the form opened with. */
@@ -58,7 +58,15 @@ export function useNodeModels(node: NodeId, pollMs = LENT_POLL_MS) {
       const operations = await capabilities.operations(node, cancel.signal)
       if (!operations.includes(MODELS_READ_OPERATION)) return { state: "unsupported" }
       const reply = await client.read(node, cancel.signal)
-      return { state: "ready", reply, canWrite: operations.includes(MODELS_WRITE_OPERATION), canTest: operations.includes(MODELS_TEST_OPERATION) }
+      return {
+        state: "ready",
+        reply,
+        canWrite: operations.includes(MODELS_WRITE_OPERATION),
+        canTest: operations.includes(MODELS_TEST_OPERATION),
+        canList: operations.includes(MODELS_AVAILABLE_OPERATION),
+        canReadImages: operations.includes(IMAGE_MODELS_READ_OPERATION),
+        canPickImages: operations.includes(IMAGE_MODELS_WRITE_OPERATION),
+      }
     }
     read().then(
       (read) => { if (!cancel.signal.aborted) setView(read) },
@@ -162,6 +170,16 @@ export function useNodeModels(node: NodeId, pollMs = LENT_POLL_MS) {
     }
   }
 
+  /** Asks the server of `draft` for its models, under `name`. */
+  const available = async (kind: ModelClass, name: string, draft: EndpointDraft): Promise<ListState> => {
+    try {
+      const answer = await client.available(node, kind, name, draft)
+      return answer.outcome === "listed" ? { state: "listed", models: answer.models } : { state: "failed", message: answer.reason }
+    } catch (error) {
+      return { state: "failed", message: refusalOf(error) }
+    }
+  }
+
   const testSaved = async (kind: ModelClass, name: string) => {
     const key = testKey(kind, name)
     setTests((current) => ({ ...current, [key]: { state: "testing" } }))
@@ -171,7 +189,10 @@ export function useNodeModels(node: NodeId, pollMs = LENT_POLL_MS) {
 
   const canWrite = view.state === "ready" && view.canWrite
   const canTest = view.state === "ready" && view.canTest
-  return { view, revision, canWrite, canTest, notice, failure, busy, tests, activate, remove, rename, save, test, testSaved, reread, awaitLent, switchOffers, dismiss }
+  const canList = view.state === "ready" && view.canList
+  const canReadImages = view.state === "ready" && view.canReadImages
+  const canPickImages = view.state === "ready" && view.canPickImages
+  return { view, revision, canWrite, canTest, canList, canReadImages, canPickImages, notice, failure, busy, tests, activate, remove, rename, save, test, testSaved, available, reread, awaitLent, switchOffers, dismiss }
 }
 
 export type NodeModels = ReturnType<typeof useNodeModels>
