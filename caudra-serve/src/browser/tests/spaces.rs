@@ -66,6 +66,32 @@ impl Rig {
         self.share(ItemKind::BrowserProfile, WORK_PROFILE, self.space, access);
     }
 
+    fn share_project(&self, access: Option<Access>) {
+        let project = self.project.to_string();
+        self.share(ItemKind::Project, &project, GENERAL, access);
+    }
+
+    /// Lets the space use General's profile, and names the space.
+    fn lend_profile(&self) -> SpaceId {
+        self.share_profile(Some(Access::Use));
+        self.space
+    }
+
+    /// Lets General use the space's project, and names General.
+    fn lend_project(&self) -> SpaceId {
+        self.share_project(Some(Access::Use));
+        GENERAL
+    }
+
+    /// Deletes the space, which gives what it had to General.
+    fn delete_space(&self) {
+        let database = SessionDatabase::open_state(&self.fixture.server.state_dir).unwrap();
+        database
+            .spaces()
+            .delete(self.space, GENERAL, ACTOR)
+            .unwrap();
+    }
+
     /// Limits the space to every website but `host`, and says how it refuses that one.
     fn block(&self, host: &str) -> String {
         let limits = Limits {
@@ -250,19 +276,16 @@ fn unshare_revokes_all_browser_lookups() {
 }
 
 /// Two sessions can call their runs the same, so another session's end leaves the run.
-#[test_case(ItemKind::BrowserProfile, None ; "in_a_profile_no_longer_shared")]
-#[test_case(ItemKind::BrowserProfile, Some(Access::Read) ; "in_a_profile_it_may_only_read")]
-#[test_case(ItemKind::Project, None ; "in_a_project_no_longer_shared")]
-fn a_session_ends_its_run_where_it_may_no_longer_act(shared: ItemKind, left: Option<Access>) {
+#[test_case(Rig::lend_profile, |rig| rig.share_profile(None) ; "in_a_profile_no_longer_shared")]
+#[test_case(Rig::lend_profile, |rig| rig.share_profile(Some(Access::Read)) ; "in_a_profile_it_may_only_read")]
+#[test_case(Rig::lend_project, |rig| rig.share_project(None) ; "in_a_project_no_longer_shared")]
+#[test_case(Rig::lend_profile, Rig::delete_space ; "in_a_space_that_is_gone")]
+fn a_session_ends_its_run_where_it_may_no_longer_act(lend: fn(&Rig) -> SpaceId, lose: fn(&Rig)) {
     let Some(fixture) = Fixture::with_real_browser() else {
         return;
     };
     let rig = Rig::over(fixture);
-    let (item, borrower) = match shared {
-        ItemKind::Project => (rig.project.to_string(), GENERAL),
-        _ => (WORK_PROFILE.to_owned(), rig.space),
-    };
-    rig.share(shared, &item, borrower, Some(Access::Use));
+    let borrower = lend(&rig);
     let open = json!({ "action": "open", "url": PAGE });
     let AgentReply::Ok(opened) = rig.asked_by(SESSION, borrower, open) else {
         panic!("the agent could not open a page while it was shared");
@@ -283,7 +306,7 @@ fn a_session_ends_its_run_where_it_may_no_longer_act(shared: ItemKind, left: Opt
     );
     assert_eq!(started, AgentReply::Ok(tab.clone()));
 
-    rig.share(shared, &item, borrower, left);
+    lose(&rig);
 
     let end = json!({ "kind": "end", "run": RUN });
     drive(OTHER_SESSION, end.clone());

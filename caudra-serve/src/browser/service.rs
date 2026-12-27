@@ -993,7 +993,7 @@ impl Browsers {
 
     /// Ends the run of `session` that `request` ends, and answers as its tab does. `None` when no
     /// such run drives a tab. A session may end its run in a profile or a project it may no longer
-    /// use, since no other run can start on the tab until then.
+    /// use, or once its space is gone, since no other run can start on the tab until then.
     pub(super) fn end_own_run(
         &self,
         session: Option<&str>,
