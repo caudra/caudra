@@ -4140,7 +4140,7 @@ pub struct StorageConfig {
     #[config(key = "max_eager_load_mb", ty = "u64", default = DEFAULT_MAX_EAGER_LOAD_MB,
              min = MIN_MAX_EAGER_LOAD_MB, val = "self.max_eager_load_bytes / (1024 * 1024)",
              env = "CAUDRA_MAX_EAGER_LOAD_MB",
-             desc = "Largest session Caudra loads when opening one (MB), counted in uncompressed payload bytes rather than disk or memory. A larger session refuses to load, so trim it or raise this")]
+             desc = "Largest session Caudra loads all at once (MB), as the terminal UI and forks do, counted in uncompressed payload bytes rather than disk or memory. A larger session refuses to load there, so trim it, raise this, or open it in the web UI")]
     pub max_eager_load_bytes: u64,
 
     #[config(default = DEFAULT_LOG_LEVEL, ty = "string", default_doc = "info",

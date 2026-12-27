@@ -844,9 +844,10 @@ version = 14
 # Type: u32, at least 1.
 # max_log_files = 10
 
-# Largest session Caudra loads when opening one (MB), counted in uncompressed
-# payload bytes rather than disk or memory. A larger session refuses to load,
-# so trim it or raise this.
+# Largest session Caudra loads all at once (MB), as the terminal UI and forks
+# do, counted in uncompressed payload bytes rather than disk or memory. A
+# larger session refuses to load there, so trim it, raise this, or open it in
+# the web UI.
 # Type: u64, at least 64. Env: CAUDRA_MAX_EAGER_LOAD_MB.
 # max_eager_load_mb = 1024
 

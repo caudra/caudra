@@ -442,9 +442,11 @@ When the saved file is gone, the model gets a note with the PDF's URL, file name
 
 ## Size ceiling
 
-Opening a session loads all of it at once: the conversation, every tool card, and every subagent transcript. `storage.max_eager_load_mb` caps how much Caudra loads, at 1024 MB by default.
+`storage.max_eager_load_mb` caps the size of a session that Caudra loads all at once, at 1024 MB by default. The terminal UI loads a session that way: the conversation, every tool card, and every subagent transcript. So does a fork.
 
-- A session above the cap refuses to open. The error names both ways out: raise `storage.max_eager_load_mb`, or run `caudra storage trim <ID>` to drop the session's large tool outputs and rewind archives.
+- The web UI, editors that connect over ACP, and headless runs load tool cards and subagent transcripts when they need them. They open a session of any size.
+- A session above the cap refuses to open in the terminal UI. Open it in the web UI, raise `storage.max_eager_load_mb`, or run `caudra storage trim <ID>` to drop the session's large tool outputs and rewind archives.
+- Forking a session above the cap can fail with the same error, also in the web UI.
 - `CAUDRA_MAX_EAGER_LOAD_MB` raises the cap for a single run, which is the quickest way to reach a session that already refuses to open.
 - A tool card this version cannot show, such as the card of a tool that no longer exists, shows the text the model received instead.
 - The cap counts the session's uncompressed size, which is usually several times its size on disk.

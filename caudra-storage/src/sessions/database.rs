@@ -1046,7 +1046,7 @@ const MAX_JSON_DEPTH: usize = 64;
 const MAX_IMAGES_PER_ITEM: usize = 16;
 const MAX_DECODED_IMAGE_BYTES: usize = 24 * 1024 * 1024;
 pub(crate) const MAX_SQLITE_VALUE_BYTES: i32 = 40 * 1024 * 1024;
-/// Ceiling on `logical_bytes` a session may hydrate at. That figure is the sum
+/// Ceiling on the `logical_bytes` of a session hydrated in full. That figure is the sum
 /// of uncompressed payload lengths, so it is a proxy for hydration work rather
 /// than for resident bytes: the rows reach memory compressed and land as typed
 /// structures. Configurable because the right ceiling is a property of the
@@ -5503,9 +5503,7 @@ impl SessionDatabase {
         U: DeserializeOwned + Default + Send,
         T: DeserializeOwned + Send,
     {
-        self.session_read_transaction(retry, |transaction| {
-            selective_on(transaction, id, eager_load_limit(), &wanted)
-        })
+        self.session_read_transaction(retry, |transaction| selective_on(transaction, id, &wanted))
     }
 
     /// [`SessionDatabase::load_selective_for_session`] that can also project
@@ -5525,9 +5523,7 @@ impl SessionDatabase {
         T: DeserializeOwned + Send,
         E: From<StreamFacts>,
     {
-        self.session_read_transaction(retry, |transaction| {
-            projecting_on(transaction, id, eager_load_limit(), &wanted)
-        })
+        self.session_read_transaction(retry, |transaction| projecting_on(transaction, id, &wanted))
     }
 
     /// [`SessionDatabase::load_projecting_for_session`] that also answers, from the same
@@ -5547,7 +5543,7 @@ impl SessionDatabase {
         E: From<StreamFacts>,
     {
         self.session_read_transaction(retry, |transaction| {
-            let projected = projecting_on(transaction, id, eager_load_limit(), &wanted)?;
+            let projected = projecting_on(transaction, id, &wanted)?;
             let calls = shown(&projected.session);
             let outputs = shown_outputs_on(transaction, &projected.session, &calls)?;
             Ok((projected, outputs))
@@ -7148,8 +7144,10 @@ enum Hydration {
     /// again and saves needs.
     Everything { limit: usize },
     /// Everything but the tool outputs and subagent histories, which the
-    /// session holds as stored and unread, within the same budget.
-    Deferred { limit: usize },
+    /// session holds as stored and unread. No budget: like
+    /// [`Hydration::Conversation`] it reads the conversation alone, while the
+    /// stored size counts mostly the rows it leaves.
+    Deferred,
     /// The conversation and what the session records about it, without its
     /// tool outputs or its subagents' conversations, which a reader asks for
     /// by call.
@@ -7194,7 +7192,6 @@ where
 fn selective_on<M, U, T>(
     connection: &Connection,
     id: SessionId,
-    limit: usize,
     wanted: impl Fn(&Session<M, U, T>) -> SessionRows,
 ) -> Result<(Session<M, U, T>, SessionCursor), SessionError>
 where
@@ -7202,7 +7199,7 @@ where
     U: DeserializeOwned + Default + Send,
     T: DeserializeOwned + Send,
 {
-    projecting_on::<M, U, T, StreamFacts>(connection, id, limit, |session, _| ProjectedRows {
+    projecting_on::<M, U, T, StreamFacts>(connection, id, |session, _| ProjectedRows {
         rows: wanted(session),
         projected: Vec::new(),
     })
@@ -7234,7 +7231,6 @@ type ProjectedShown<M, U, T, E> = (Projected<M, U, T, E>, ShownOutputs<T>);
 fn projecting_on<M, U, T, E>(
     connection: &Connection,
     id: SessionId,
-    limit: usize,
     wanted: impl Fn(&Session<M, U, T>, &HashMap<String, E>) -> ProjectedRows,
 ) -> Result<Projected<M, U, T, E>, SessionError>
 where
@@ -7250,7 +7246,7 @@ where
         scalar_bytes,
         stored_task_specs,
         ..
-    } = hydrate_on(connection, id, Hydration::Deferred { limit })?;
+    } = hydrate_on(connection, id, Hydration::Deferred)?;
     let mut facts = query_stream_facts(connection, id, &session.deferred.streams)?;
     let unfilled = facts.len() != session.deferred.streams.len();
     let mut projections = HashMap::new();
@@ -7587,9 +7583,9 @@ where
         });
     }
     let everything = matches!(hydration, Hydration::Everything { .. });
-    let deferring = matches!(hydration, Hydration::Deferred { .. });
+    let deferring = matches!(hydration, Hydration::Deferred);
     let scalar_bytes = root.token_usage.len() + root.metadata.len() + root.workspace_binding.len();
-    if let Hydration::Everything { limit } | Hydration::Deferred { limit } = hydration
+    if let Hydration::Everything { limit } = hydration
         && root.logical_bytes > limit
     {
         return Err(SessionError::LoadBudgetExceeded {
@@ -7600,7 +7596,7 @@ where
     }
     // Ordinals are authoritative in storage; provider-owned graph IDs remain
     // inside opaque JSON and application graph validation remains authoritative.
-    // The root byte budget bounds eager hydration until keyset paging lands.
+    // The root byte budget bounds a full hydration until keyset paging lands.
     let messages = query_json_rows::<M>(
         connection,
         "SELECT payload FROM main_history_items WHERE session_id = ?1 ORDER BY ordinal",
@@ -23588,11 +23584,17 @@ CREATE TABLE subagents (
         use tempfile::TempDir;
         use test_case::test_case;
 
-        use super::{CWD, MODEL, TestMessage, TestSession, messages, state_dir, task_spec};
+        use super::{
+            CEILING_ADMITTED_ABOVE, CWD, MODEL, TestMessage, TestSession, messages, state_dir,
+            task_spec,
+        };
         use crate::id::SessionId;
-        use crate::sessions::database::{RewriteTargets, SessionCursor, id_from_bytes};
+        use crate::sessions::database::{
+            RewriteTargets, SessionCursor, eager_load_limit, id_from_bytes, set_eager_load_limit,
+        };
         use crate::sessions::{
-            SessionDatabase, SessionError, SessionOpenRetry, SessionRows, ToolOutcome,
+            ProjectedRows, SessionDatabase, SessionError, SessionOpenRetry, SessionRows,
+            StreamFacts, ToolOutcome,
         };
 
         const KEPT_CALL: &str = "kept";
@@ -24089,6 +24091,50 @@ CREATE TABLE subagents (
                 database.hydrate_all(&mut stale),
                 Err(SessionError::StaleUnreadRows { .. })
             ));
+        }
+
+        #[test]
+        fn a_session_past_the_ceiling_opens_selectively_and_keeps_its_unread_rows() {
+            let (_temp, mut database) = saved(&stored_session());
+            let id = stored_session_id(&database);
+            let unread_rows = |database: &SessionDatabase| {
+                let mut stored = stored_state(database, id);
+                stored
+                    .outputs
+                    .retain(|row| LOADED_UNREAD.contains(&row.0.as_str()));
+                stored
+                    .items
+                    .retain(|row| LOADED_UNREAD.contains(&row.0.as_str()));
+                (stored.outputs, stored.items)
+            };
+            let before = unread_rows(&database);
+            let retry = SessionOpenRetry::new(id, &|_| unreachable!(), &|| false);
+            let ceiling = eager_load_limit();
+            set_eager_load_limit(1);
+
+            let (mut session, cursor) = open_selective(&database, id);
+            let shown = database
+                .load_projecting_shown_for_session::<TestMessage, Value, Value, StreamFacts>(
+                    id,
+                    &retry,
+                    |session, _| ProjectedRows {
+                        rows: start_rows(session),
+                        projected: Vec::new(),
+                    },
+                    |_| vec![UNREAD_CALL.into()],
+                );
+            let full = database.load::<TestMessage, Value, Value>(id);
+            set_eager_load_limit(ceiling);
+
+            let (_, shown) = shown.unwrap();
+            assert!(shown.outputs.contains_key(UNREAD_CALL));
+            assert!(
+                matches!(full, Err(SessionError::LoadBudgetExceeded { .. })),
+                "{CEILING_ADMITTED_ABOVE}"
+            );
+            change(&database, &mut session, Change::Append);
+            database.save(&session, Some(&cursor)).unwrap();
+            assert_eq!(unread_rows(&database), before);
         }
 
         #[test]
