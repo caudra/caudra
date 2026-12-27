@@ -71,7 +71,7 @@ export function TopicEditor(props: MessagingProps & { close: () => void; edit?: 
     setBusy(true)
     setError("")
     try {
-      await request("/api/messaging/topics", { name: bare || name, ...(!original && { space: home.into }), description: description.trim(), archived, revision: original?.revision ?? 0 })
+      await request("/api/messaging/topics", { name, description: description.trim(), archived, revision: original?.revision ?? 0 })
       refresh()
       close()
       go({ view: "topics", topic: name, status: undefined })
@@ -207,7 +207,7 @@ export function Topics(props: MessagingProps) {
         </select>
       </div>
       {search.node && <p className="text-xs text-muted-foreground">Topics belong to the hub. The machine filter applies to subscribers.</p>}
-      <div className="divide-y rounded-xl border">
+      <section aria-label="Topics" tabIndex={-1} onFocus={inSpaces.keepFocus} className="divide-y rounded-xl border outline-none">
         {shown.map(topic => {
           const { name } = splitName(topic.name)
           return <div key={topic.name} className="flex items-center pr-2" data-testid="topic-row" data-topic={name}><button aria-current={topic === selected} className={ROW} onClick={() => go({ topic: topic.name })}>
@@ -220,7 +220,7 @@ export function Topics(props: MessagingProps) {
           </button><RowMenu label={`Actions for ${name}`} actions={actionsOf(topic)} testId="topic-menu" /></div>
         })}
         {!shown.length && <div className="space-y-2 p-4 text-center text-muted-foreground"><p>{data.topics.length ? "No matching topics." : "No topics yet."}</p><Button variant="outline" onClick={newTopic}>New topic</Button></div>}
-      </div>
+      </section>
       {(held.space === null || held.space.id === GENERAL) && <Button variant="ghost" onClick={() => compose("broadcast")}><RadioIcon /> Compose a broadcast</Button>}
     </Directory>
     {inSpaces.dialogs}

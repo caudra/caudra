@@ -21,6 +21,7 @@ import { MembershipEditor, NO_CONTROL, placeOf, recipients, SELECT, type Members
 import { useMailRequest, useReadNames, type MessagingProps } from "./model"
 
 const MAX_RECENT = 5
+const LIST = "Agents and sessions"
 const NO_AGENTS = "No agent here yet. An agent works in one folder and starts when a message comes in."
 const NO_MATCH = "No agent or session matches."
 const things = (count: number, one: string) => `${countText(count)} ${count === 1 ? one : `${one}s`}`
@@ -95,8 +96,9 @@ function MembershipList({ settings, title, target, edit, go }: Pick<MessagingPro
   settings: Memberships; title: string; target: Recipient; edit: Edit
 }) {
   const read = useReadNames()
+  const { sharedIn } = useHeld()
   const { topics = [], groups = [], broadcasts = false } = settings
-  const editable = settings === target.live ? target.live.control : !!target.agent?.revision
+  const editable = !sharedIn("agent", target.id) && (settings === target.live ? target.live.control : !!target.agent?.revision)
   return <section className="space-y-2 border-t pt-3">
     <h3 className="font-medium">{title}</h3>
     <div className="flex flex-wrap items-center gap-2">
@@ -187,7 +189,8 @@ export function Participants(props: MessagingProps) {
   const held = useHeld()
   const inSpaces = useItemMenu()
   const known = recipients(data).filter(t => !search.node || t.node === search.node)
-  const all = [...known.filter(t => t.agent), ...known.filter(t => !t.agent)]
+  const all = [...held.pick("agent", known.filter(t => t.agent), t => t.id), ...known.filter(t => !t.agent)]
+  const isEditable = (t: Recipient) => !held.sharedIn("agent", t.id) && !!(t.live?.control || t.agent?.revision)
   const actionsOf = (agent: NonNullable<Recipient["agent"]>): RowAction[] => {
     const { id, lifecycle } = agent.agent
     const paused = lifecycle === "paused"
@@ -208,7 +211,7 @@ export function Participants(props: MessagingProps) {
     const fields = [t.name, read(placeOf(t)), t.node, t.id, t.live?.handle, session, t.agent?.alias?.alias, t.agent?.wake?.reason, state, t.agent ? "agent" : "session"]
     return fields.join(" ").toLowerCase().includes(query.trim().replace(/^@/, "").toLowerCase())
   })
-  const editable = rows.filter(t => t.live?.control || t.agent?.revision)
+  const editable = rows.filter(isEditable)
   const targets = editable.filter(t => checked.includes(t.id))
   return <>
     <Directory selected={search.participant} back={() => go({ participant: undefined })} detail={selected ?
@@ -222,7 +225,7 @@ export function Participants(props: MessagingProps) {
         <Button variant="outline" className="pointer-coarse:min-h-11" onClick={() => setCommand({ action: "create" })} data-testid="agent-new"><PlusIcon /> New agent</Button>
       </div>
       {search.session && <Button size="sm" variant="secondary" onClick={() => go({ session: undefined })}>Clear session filter <XIcon /></Button>}
-      <div className="divide-y rounded-xl border">
+      <section aria-label={LIST} tabIndex={-1} onFocus={inSpaces.keepFocus} className="divide-y rounded-xl border outline-none">
         <div className="flex min-h-11 flex-wrap items-center gap-2 px-3 py-1 text-xs text-muted-foreground">
           <input type="checkbox" aria-label="Select all you can change" disabled={!editable.length} checked={!!targets.length && targets.length === editable.length} onChange={e => setChecked(e.target.checked ? editable.map(t => t.id) : [])} />
           {things(rows.filter(t => t.agent).length, "agent")}, {things(rows.filter(t => !t.agent).length, "session")}
@@ -233,7 +236,7 @@ export function Participants(props: MessagingProps) {
           const state = stateOf(t, data)
           const handle = t.agent?.alias?.alias ?? t.live?.handle
           return <div key={t.id} className="flex items-center gap-1 pr-2 pl-3" data-testid="agent-row" data-agent={t.agent?.agent.id}>
-            <input type="checkbox" aria-label={`Select ${t.name} on ${read(placeOf(t))}`} disabled={!t.live?.control && !t.agent?.revision} checked={checked.includes(t.id)} onChange={e => setChecked(e.target.checked ? [...checked, t.id] : checked.filter(id => id !== t.id))} />
+            <input type="checkbox" aria-label={`Select ${t.name} on ${read(placeOf(t))}`} disabled={!isEditable(t)} checked={checked.includes(t.id)} onChange={e => setChecked(e.target.checked ? [...checked, t.id] : checked.filter(id => id !== t.id))} />
             <button className={ROW} aria-current={t === selected} onClick={() => go({ participant: t.id })}>
               <Icon className="size-4 shrink-0 text-muted-foreground" />
               <span className="grid min-w-0 flex-1"><span className="truncate font-medium">{t.name}</span>
@@ -247,7 +250,7 @@ export function Participants(props: MessagingProps) {
           </div>
         })}
         {!rows.length && <p className="p-5 text-center text-pretty text-muted-foreground">{all.length > 0 ? NO_MATCH : NO_AGENTS}</p>}
-      </div>
+      </section>
     </Directory>
     {inSpaces.dialogs}
     {selection && <MembershipEditor {...props} selection={selection} close={() => edit(undefined)} />}

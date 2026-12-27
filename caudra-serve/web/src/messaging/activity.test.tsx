@@ -5,6 +5,7 @@ import { createRoot, type Root } from "react-dom/client"
 import { createAppStore, StoreContext } from "@/store"
 import { MESSAGING, OWNER, type Snapshot, type Trace } from "@/store/messaging"
 import { TEST_PAGE } from "@/test/page"
+import { Routed } from "#web/test/router"
 import { Messages } from "./messages"
 
 const INSTANCE = "ins_old"
@@ -53,9 +54,9 @@ async function open(instance: string) {
   const container = document.createElement("div")
   document.body.append(container)
   root = createRoot(container)
-  await act(async () => root.render(<StoreContext.Provider value={store}>
+  await act(async () => root.render(<StoreContext.Provider value={store}><Routed>
     <Messages data={data} search={{ view: "inbox", box: "messages", seq: SEQ }} go={noop} newTopic={noop} refresh={noop} compose={(_, target) => writes.push(String(target))} />
-  </StoreContext.Provider>))
+  </Routed></StoreContext.Provider>))
   return writes
 }
 

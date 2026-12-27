@@ -21,6 +21,7 @@ import {
   showAllMachines,
   THIS_HUB_TAG,
 } from "#web/messaging/overview"
+import { Routed } from "#web/test/router"
 import type { InboxItem, InboxSummary } from "@/inbox/api"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
 import type { InboxListing } from "@/store/inbox"
@@ -113,7 +114,9 @@ function mount({ data = DATA, search = {}, listing = LISTING, summary = null }: 
   mounted.push(root)
   act(() => root.render(
     <StoreContext.Provider value={hubStore(listing, summary)}>
-      <Overview data={data} search={search} go={(change) => went.push(change)} compose={() => undefined} newTopic={() => undefined} refresh={() => undefined} />
+      <Routed>
+        <Overview data={data} search={search} go={(change) => went.push(change)} compose={() => undefined} newTopic={() => undefined} refresh={() => undefined} />
+      </Routed>
     </StoreContext.Provider>,
   ))
   return went
