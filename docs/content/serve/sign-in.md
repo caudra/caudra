@@ -170,7 +170,7 @@ When the server cannot write `serve/devices.json`:
 
 ## Webhooks
 
-Open `Settings` > `Manage` > `Webhooks` to [manage tokens](/docs/messaging/programs/#webhooks-and-machine-senders) that let programs post [agent messages](/docs/messaging/) to the server. The dialog shows a new token's secret only once. Open `Settings` > `Inbox…` to see pending messages and [review held messages](/docs/messaging/web/#the-inbox-in-the-web-ui).
+Open `Agents and topics` > `Webhooks` to [manage tokens](/docs/messaging/programs/#webhooks-and-machine-senders) that let programs post [agent messages](/docs/messaging/) to the server. The dialog shows a new token's secret only once. Open `Settings` > `Inbox…` to see pending messages and [review held messages](/docs/messaging/web/#the-inbox-in-the-web-ui).
 
 ## Browser notifications
 

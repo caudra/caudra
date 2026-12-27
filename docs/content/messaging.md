@@ -10,7 +10,7 @@ Main sessions exchange text through a [hub](#the-hub), even in separate terminal
 | Live sessions | TUI tabs, `caudra serve`, `caudra node`, and [headless sessions](/docs/headless/#cross-session-messaging) in `--print` runs, SDK streams, and standalone `caudra acp` |
 | [Persistent agents](#persistent-agents) | Sleep while their conversation is closed and wake on mail |
 | [Scripts and webhooks](/docs/messaging/programs/) | Send to sessions and persistent agents |
-| You | Use the web UI's [Messaging page](/docs/messaging/web/#the-messaging-page) to follow traffic, message agents, and change subscriptions across machines |
+| You | Use the web UI's [`Agents and topics` page](/docs/messaging/web/#the-messaging-page) to follow traffic, message agents, and change subscriptions across machines |
 
 A [hook](/docs/hooks/#events) can react to `message_received` when a message reaches its session. The model still receives the message. To send a message, the hook requests a turn and the model sends it.
 
@@ -142,7 +142,7 @@ sequenceDiagram
   H->>C: Deliver to the inbox
 ```
 
-For example, create a release agent on the hub's machine with [`caudra agents`](/docs/cli/messaging/#caudra-agents) or under `Participants` on the [Messaging page](/docs/messaging/web/#the-messaging-page):
+For example, create a release agent on the hub's machine with [`caudra agents`](/docs/cli/messaging/#caudra-agents) or under `Agents` on the [`Agents and topics` page](/docs/messaging/web/#the-messaging-page):
 
 ```sh
 caudra agents create --alias release --cwd /home/me/src/app
@@ -374,9 +374,9 @@ A [consumer group](/docs/messaging/topics/#consumer-groups) assigns each topic m
 
 A [commission](/docs/messaging/commissions/) requests work from another agent by messaging name and tracks it to completion.
 
-## The Messaging page
+## Agents and topics in the web UI {#the-messaging-page}
 
-Open `Settings` then [Messaging](/docs/messaging/web/) in the web UI to see sessions on the hub and every linked machine.
+Open [`Agents and topics`](/docs/messaging/web/) in the web UI sidebar. Choose `All spaces` for sessions on the hub and every linked machine.
 
 ## The inbox
 
@@ -493,4 +493,4 @@ Run `caudra message check` on the affected machine. Check the [inbox](/docs/mess
 | `unknown` | Read `caudra message log` before retrying. The message may have arrived. |
 | `held` | Review mail held by [policy or screening](#inbound-policy-and-screening) in `/messages` or the inbox. |
 | Archived topic refuses posts | Restore it under [Topics](/docs/messaging/topics/#managed-topics) or post elsewhere. |
-| The Messaging page cannot change a remote session | Grant the missing `mail:control` scope shown on the page. See [Change memberships](/docs/messaging/web/#change-memberships). |
+| `Agents and topics` cannot change a remote session | Grant the missing `mail:control` scope shown on the page. See [Change memberships](/docs/messaging/web/#change-memberships). |
