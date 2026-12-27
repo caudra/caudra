@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from "react"
+import { useId, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react"
 import { useRouter } from "@tanstack/react-router"
 import { ChevronDownIcon, XIcon } from "lucide-react"
 
@@ -11,21 +11,22 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "#
 import { Field } from "#web/env/env-sections"
 import { useFocusReturn } from "#web/hooks/use-focus-return"
 import { moveKeyboardTo } from "#web/lib/soft-keyboard"
-import { AgentCommand, type AgentAction } from "#web/messaging/agent-command"
+import { AgentCommand, agentChanged, type AgentAction } from "#web/messaging/agent-command"
 import { readWhole, sayAgentName, sayChoice, sayFolder, sayTopic, topicWords } from "#web/messaging/agent-entry"
 import { useMailRequest, type MessagingProps } from "#web/messaging/model"
 import { money, readDollars, type Amount } from "#web/spaces/budget-entry"
-import { blockersOf, useLists } from "#web/spaces/entries"
+import { entriesIn, useActivity, useBlockers, useLists } from "#web/spaces/entries"
 import { EntryField, FieldSaid, type Entry, type Lists, type Said } from "#web/spaces/entry-field"
 import { useHeld, useNewHome } from "#web/spaces/page-scope"
 import { Option } from "#web/spaces/parts"
-import { pageAddress, pageNamed } from "#web/spaces/space-pages"
+import { pageAddress, pageNamed, useSpaceAddress } from "#web/spaces/space-pages"
+import { modelsOf } from "@/chat/machine/selectors"
 import { errorMessage } from "@/lib/error-message"
-import { SELF_NODE } from "@/lib/node"
+import { nodeIdSchema, SELF_NODE, type NodeId } from "@/lib/node"
 import { GENERAL, type SpaceId } from "@/spaces/api"
 import { bareMemberships, splitName } from "@/spaces/names"
-import { blockedBy, CANCEL, MODE_NAMES, spaceLabel } from "@/spaces/text"
-import { useApp } from "@/store"
+import { blockedBy, CANCEL, MODE_NAMES, SPACE_GONE, spaceLabel } from "@/spaces/text"
+import { followsSpaces, projectNode, projectsOf, useApp } from "@/store"
 import type { AgentDefinition, AgentView } from "@/store/messaging"
 
 export type { AgentAction }
@@ -44,7 +45,9 @@ const START_BY_ITSELF = "Start by itself"
 const START_BY_ITSELF_DETAIL = "A message that gets through starts a run. While this is off, messages wait until you open the agent."
 const ABOUT_CHAINS = "A chain is one message and all the work it starts, also in other agents. A handover is one agent writing to the next. Leave a field empty for no limit."
 const NO_PROFILE = "None. It starts with the prompt that comes with Caudra."
-const BUILTIN = { builtin: "The prompt that comes with Caudra." }
+const MACHINE = "Machine"
+const MACHINE_GONE = "This machine is no longer linked. Choose another machine."
+const MACHINE_HINT = "The agent uses the folders, models and prompt profiles on this machine."
 const DEFAULTS = { atOnce: "1", perHour: "60", handovers: "8" }
 const MOST_HANDOVERS = 64
 const TARGET = "pointer-coarse:min-h-11"
@@ -58,7 +61,7 @@ const NEW_MESSAGES: Record<string, { label: string; hint: string }> = {
 const PERMISSION_MODES: Record<string, { label: string; hint: string }> = {
   ask: { label: MODE_NAMES.ask, hint: "It asks you before it uses a tool." },
   auto: { label: MODE_NAMES.auto, hint: "An automatic check approves what is safe. The agent asks you about the rest." },
-  yolo: { label: MODE_NAMES.yolo, hint: "It never asks. Only the limits of its space still apply." },
+  yolo: { label: MODE_NAMES.yolo, hint: "It can use tools without asking, up to the limits you set." },
 }
 
 /** What an agent does with the messages that come in, as its settings call it. */
@@ -93,29 +96,26 @@ function Way({ label, value, ways, onChange, testId }: { label: string; value: s
     <Field id={id} label={label} problem={null}>
       <Select value={value} onValueChange={onChange}>
         <SelectTrigger id={id} aria-describedby={`${id}-means`} className={`w-full ${TARGET}`} data-testid={testId}><SelectValue /></SelectTrigger>
-        <SelectContent>{Object.entries(ways).map(([way, { label }]) => <SelectItem key={way} value={way} className={TARGET}>{label}</SelectItem>)}</SelectContent>
+        <SelectContent>
+          {!ways[value] && <SelectItem value={value}>{value}</SelectItem>}
+          {Object.entries(ways).map(([way, { label }]) => <SelectItem key={way} value={way} className={TARGET}>{label}</SelectItem>)}
+        </SelectContent>
       </Select>
       <p id={`${id}-means`} className="min-h-12 text-xs text-muted-foreground">{ways[value]?.hint}</p>
     </Field>
   )
 }
 
-/** The descriptions of the prompt profiles on this machine, by name. */
-function useProfileDescriptions(): Record<string, string> {
-  const client = useApp((state) => state.libraryClient)
-  const [descriptions, setDescriptions] = useState<Record<string, string>>({})
-  useEffect(() => {
-    let current = true
-    client.read(SELF_NODE).then(({ profiles: { own, hub } }) => {
-      if (current) setDescriptions({ ...BUILTIN, ...Object.fromEntries([...own, ...hub].flatMap(({ name, description }) => (description ? [[name, description]] : []))) })
-    }, () => {})
-    return () => { current = false }
-  }, [client])
-  return descriptions
+function useAgentChoices(part: "models.chat" | "profiles", space: SpaceId | null, node: NodeId | null, activity: ReturnType<typeof useActivity>) {
+  const { lists, status } = useLists(part, activity, node)
+  const items = useMemo(() => entriesIn(lists).map(({ id }) => id), [lists])
+  const blocker = useBlockers(part, space, items)
+  const mark = (entry: Entry) => {
+    const by = blocker(entry.id)
+    return by ? { ...entry, note: blockedBy(by), off: true } : entry
+  }
+  return { lists: lists.map(({ title, entries }) => ({ title, entries: entries.map(mark) })), status, blocker }
 }
-
-/** `lists` with `change` made to each entry. */
-const eachEntry = (lists: Lists, change: (entry: Entry) => Entry): Lists => (Array.isArray(lists) ? lists.map(({ title, entries }) => ({ title, entries: entries.map(change) })) : lists)
 
 interface Draft {
   name: string
@@ -159,17 +159,18 @@ const draftOf = (definition: AgentDefinition | undefined): Draft => ({
   handovers: definition?.budget ? written(definition.budget.max_hops) : DEFAULTS.handovers,
 })
 const required = (read: Amount): Amount => (read.amount === undefined ? { amount: null, said: { text: "Write a whole number, such as 20.", wrong: true } } : read)
-const numbersOf = (draft: Draft): Record<NumberField, Amount> => ({
+const dollars = (text: string, current?: number): Amount => text === written(current) ? { amount: current, said: null } : readDollars(text)
+const numbersOf = (draft: Draft, budget: AgentDefinition["budget"] | undefined): Record<NumberField, Amount> => ({
   atOnce: required(readWhole(draft.atOnce)),
   perHour: required(readWhole(draft.perHour)),
-  daily: readDollars(draft.daily),
-  chain: readDollars(draft.chain),
+  daily: dollars(draft.daily, budget?.daily_usd),
+  chain: dollars(draft.chain, budget?.chain_usd),
   turns: readWhole(draft.turns),
   handovers: required(readWhole(draft.handovers, MOST_HANDOVERS)),
 })
 
 /** Makes an agent, or changes one. Each field has the things of its space first, and says what its text does. */
-function AgentForm({ refresh, close, go, agent }: MessagingProps & { agent?: AgentView; close: () => void }) {
+function AgentForm({ data, search, refresh, close, go, agent }: MessagingProps & { agent?: AgentView; close: () => void }) {
   const id = useId()
   const router = useRouter()
   const request = useMailRequest()
@@ -178,11 +179,17 @@ function AgentForm({ refresh, close, go, agent }: MessagingProps & { agent?: Age
   const runs = useRef<HTMLDivElement>(null)
   const home = useNewHome()
   const { view, space: shown } = useHeld()
-  const projects = useApp((state) => state.projectTree) ?? []
+  const address = useSpaceAddress()
+  const hub = data.machines[0]?.node
+  const [machine, setMachine] = useState(agent?.agent.node ?? search.node ?? hub)
+  const selected = data.machines.find(({ node }) => node === machine)
+  const target = machine === hub ? SELF_NODE : nodeIdSchema.safeParse(machine).data
+  const node = target && selected?.online ? target : null
+  const tree = useApp((state) => node && (!view || followsSpaces(state, node)) ? projectsOf(state, projectNode(state, node)) : null)
+  const projects = tree ?? []
   const items = useApp((state) => state.spaceItems?.items) ?? []
-  const agents = useApp((state) => state.messaging.data?.agents) ?? []
-  const catalog = useApp((state) => state.modelCatalog)
-  const descriptions = useProfileDescriptions()
+  const agents = useApp((state) => state.messaging.data?.agents) ?? data.agents
+  const catalog = useApp((state) => node && modelsOf(state, { node }))
   const definition = agent?.revision?.definition
   const into = agent ? (agent.space ?? GENERAL) : home.into
   const [draft, setDraft] = useState(() => draftOf(definition))
@@ -191,40 +198,38 @@ function AgentForm({ refresh, close, go, agent }: MessagingProps & { agent?: Age
   const set = (change: Partial<Draft>) => setDraft({ ...draft, ...change })
   const nameOf = (space: SpaceId) => (view && spaceLabel(view, space)) ?? ""
 
-  const blockedModel = blockersOf(view, into, "models.chat")
-  const blockedProfile = blockersOf(view, into, "profiles")
-  const allowed = (blocker: (id: string) => string | undefined) => (entry: Entry): Entry => {
-    const space = blocker(entry.id)
-    return space === undefined ? entry : { ...entry, note: blockedBy(space), off: true }
-  }
-  const models = eachEntry(useLists("models.chat", into), allowed(blockedModel))
-  const profiles = eachEntry(useLists("profiles", into), (entry) => allowed(blockedProfile)({ ...entry, detail: descriptions[entry.id] }))
+  const activity = useActivity(into)
+  const models = useAgentChoices("models.chat", view && into, node, activity)
+  const profiles = useAgentChoices("profiles", view && into, node, activity)
   const folders: Lists = [{
     title: view ? `${PROJECTS} in ${nameOf(into)}` : PROJECTS,
     entries: projects.filter((project) => !view || (project.spaces ?? [GENERAL]).includes(into)).map(({ name, root }) => ({ id: root, name })),
   }]
-  const topics = items.filter(({ kind, home, shared }) => kind === "topic" && (home === into || shared.some(({ space }) => space === into)))
+  const topics = view ? items.filter(({ kind, home, shared }) => kind === "topic" && (home === into || shared.some(({ space }) => space === into)))
     .sort((a, b) => Number(b.home === into) - Number(a.home === into))
     .map(({ name, home }): Entry => ({ id: name, note: home === into ? undefined : `From ${nameOf(home)}` }))
+    : data.topics.filter(({ archived }) => !archived).map(({ name }) => ({ id: name }))
 
   const add = (topic: string) => set({ topics: draft.topics.includes(topic) ? draft.topics : [...draft.topics, topic], topic: "" })
-  const taken = agents.flatMap(({ alias, agent: known }) => (alias && known.id !== agent?.agent.id ? [alias.alias] : []))
+  const taken = agents.flatMap(({ alias, space = GENERAL }) => alias && space === into ? [alias.alias] : [])
   const name = sayAgentName(draft.name, taken)
   const folder = sayFolder(draft.folder, { projects, into, nameOf: view ? nameOf : null, move: agent ? null : home.move })
   const model = sayChoice(draft.model, {
-    lists: models,
+    ...models,
     thing: "model",
-    none: `The default of this machine, ${catalog?.models.find((known) => known.id === catalog.defaultModel)?.name ?? catalog?.defaultModel ?? ""}.`,
+    none: catalog?.defaultModel ? `The default of this machine, ${catalog.models.find((known) => known.id === catalog.defaultModel)?.name ?? catalog.defaultModel}.` : "The default of this machine.",
     about: ({ id, name }) => `${name ?? id} from ${catalog?.models.find((known) => known.id === id)?.providerName ?? "a provider of yours"}.`,
-    blocker: blockedModel,
   })
-  const profile = sayChoice(draft.profile, { lists: profiles, thing: "prompt profile", none: NO_PROFILE, about: ({ detail }) => detail ?? "The prompt it starts with.", blocker: blockedProfile })
+  const profile = sayChoice(draft.profile, { ...profiles, thing: "prompt profile", none: NO_PROFILE, about: ({ detail }) => detail ?? "The prompt it starts with." })
   const topic = sayTopic(draft.topic, { topics: draft.topics, known: topics.map((entry) => entry.id), add })
-  const numbers = numbersOf(draft)
+  const numbers = numbersOf(draft, definition?.budget)
   const mistaken = NUMBERS.find((field) => numbers[field].said !== null)
-  const latest = agent && agents.find((known) => known.agent.id === agent.agent.id)
-  const stale = agent !== undefined && latest?.revision?.revision !== agent.revision?.revision
-  const ready = [name, folder, model, profile, topic].every((field) => field.ready) && mistaken === undefined && !stale && !busy
+  const stale = agent && (!definition || agentChanged(agent, agents))
+  const gone = (address?.space && address.space !== GENERAL && !shown) || (into !== GENERAL && !nameOf(into))
+  const problem = stale ? CHANGED : gone ? SPACE_GONE : !agent && !selected ? MACHINE_GONE : null
+  const ready = name.ready && topic.ready && (folder.ready || definition?.cwd === draft.folder)
+    && (model.ready || definition?.model === draft.model) && (profile.ready || definition?.profile === draft.profile)
+    && mistaken === undefined && !problem && !busy
 
   async function save(event: FormEvent) {
     event.preventDefault()
@@ -232,25 +237,28 @@ function AgentForm({ refresh, close, go, agent }: MessagingProps & { agent?: Age
     setBusy(true)
     setFailure(null)
     const amount = (field: NumberField) => numbers[field].amount ?? undefined
-    const budget = { daily_usd: amount("daily"), chain_usd: amount("chain"), chain_turns: amount("turns"), max_hops: amount("handovers")! }
+    const budget = { ...definition?.budget, daily_usd: amount("daily"), chain_usd: amount("chain"), chain_turns: amount("turns"), max_hops: amount("handovers")! }
+    const choice = (text: string, existing?: string | null) => text === existing ? existing : text.trim() || null
     const next: AgentDefinition = {
       ...(definition && bareMemberships(definition)),
-      cwd: draft.folder.trim(), model: draft.model.trim() || null, profile: draft.profile.trim() || null, mode: "build",
+      cwd: definition?.cwd === draft.folder ? draft.folder : draft.folder.trim(),
+      model: choice(draft.model, definition?.model), profile: choice(draft.profile, definition?.profile), mode: definition?.mode ?? "build",
       inbound_policy: draft.messages, permission_ceiling: draft.mode, enabled: draft.enabled,
-      wake: { max_concurrent: amount("atOnce")!, per_hour: amount("perHour")! },
-      budget: draft.daily || draft.chain || draft.turns || draft.handovers !== DEFAULTS.handovers ? budget : null,
-      topics: draft.topics,
+      wake: { ...definition?.wake, max_concurrent: amount("atOnce")!, per_hour: amount("perHour")! },
+      budget: definition?.budget || draft.daily.trim() || draft.chain.trim() || draft.turns.trim() || draft.handovers !== DEFAULTS.handovers ? budget : null,
+      ...((definition?.topics || draft.topics.length) && { topics: draft.topics }),
     }
     try {
       const saved = agent
         ? await request<AgentView>(`/api/agents/${encodeURIComponent(agent.agent.id)}`, { revision: agent.revision?.revision, definition: next }, "PATCH")
-        : await request<AgentView>("/api/agents", { alias: draft.name.trim().replace(/^@/, "") || null, node: null, space: into, definition: next })
+        : await request<AgentView>("/api/agents", { alias: draft.name.trim().replace(/^@/, "") || null, node: machine, ...(view && { space: into }), definition: next })
       refresh()
       close()
-      if (shown === null || into === shown.id) go({ view: "participants", participant: saved.agent.id, session: undefined })
+      if (shown === null || into === shown.id) go({ view: "participants", participant: saved.agent.id, session: undefined, node: search.node && saved.agent.node })
       else void router.navigate({ to: pageAddress(pageNamed("agents"), into), search: { view: "participants", participant: saved.agent.id } })
     } catch (error) {
       setFailure(errorMessage(error))
+      refresh()
       setBusy(false)
     }
   }
@@ -261,7 +269,7 @@ function AgentForm({ refresh, close, go, agent }: MessagingProps & { agent?: Age
     </Field>
   )
   const saidOfNumbers: Said = (mistaken && numbers[mistaken].said) ?? { text: ABOUT_CHAINS }
-  const budgetWords = numbers.daily.amount ? `${money(numbers.daily.amount)} a day` : "no budget"
+  const budgetWords = numbers.daily.amount != null ? `${money(numbers.daily.amount)} a day` : "no daily budget"
 
   return (
     <Dialog open onOpenChange={(open) => { if (!open && !busy) close() }}>
@@ -278,6 +286,16 @@ function AgentForm({ refresh, close, go, agent }: MessagingProps & { agent?: Age
         <DialogForm noValidate onSubmit={(event) => void save(event)}>
           <DialogBody className="flex flex-col gap-2 *:shrink-0">
             {!agent && home.field}
+            {!agent && (data.machines.length > 1 || !selected) && (
+              <Field id={`${id}-machine`} label={MACHINE} hint={MACHINE_HINT} problem={null}>
+                <Select value={machine} onValueChange={setMachine}>
+                  <SelectTrigger id={`${id}-machine`} className={`w-full ${TARGET}`} data-testid="agent-machine"><SelectValue /></SelectTrigger>
+                  <SelectContent>{data.machines.map(({ node, machine, online }) => (
+                    <SelectItem key={node} value={node} className={TARGET}>{online ? machine : `${machine} (offline)`}</SelectItem>
+                  ))}</SelectContent>
+                </Select>
+              </Field>
+            )}
             {!agent && (
               <div className="flex flex-col gap-1 text-sm">
                 <label htmlFor={`${id}-name`} className="self-start font-medium">Name</label>
@@ -285,9 +303,9 @@ function AgentForm({ refresh, close, go, agent }: MessagingProps & { agent?: Age
                 <FieldSaid id={`${id}-name-said`} said={name.said} change={(text) => set({ name: text })} focus={() => moveKeyboardTo(document.getElementById(`${id}-name`))} testId="agent-name" />
               </div>
             )}
-            <EntryField label="Folder" value={draft.folder} onChange={(text) => set({ folder: text })} lists={folders} pick={(entry) => set({ folder: entry.id })} said={folder.said} none="No project here yet. Paste the path of a folder." over testId="agent-folder" />
-            <EntryField label="Model" value={draft.model} onChange={(text) => set({ model: text })} lists={models} pick={(entry) => set({ model: entry.id })} said={model.said} placeholder="Default" over testId="agent-model" />
-            <EntryField label="Prompt profile" value={draft.profile} onChange={(text) => set({ profile: text })} lists={profiles} pick={(entry) => set({ profile: entry.id })} said={profile.said} placeholder="None" over testId="agent-profile" />
+            <EntryField label="Folder" value={draft.folder} onChange={(text) => set({ folder: text })} lists={folders} pick={(entry) => set({ folder: entry.id })} said={folder.said} none={tree ? "No project here yet. Paste the path of a folder." : "Projects aren't available. Paste the path of a folder."} over testId="agent-folder" />
+            <EntryField label="Model" value={draft.model} onChange={(text) => set({ model: text })} lists={models.lists} status={models.status} pick={(entry) => set({ model: entry.id })} said={model.said} placeholder="Default" over testId="agent-model" />
+            <EntryField label="Prompt profile" value={draft.profile} onChange={(text) => set({ profile: text })} lists={profiles.lists} status={profiles.status} pick={(entry) => set({ profile: entry.id })} said={profile.said} placeholder="None" over testId="agent-profile" />
             <EntryField
               label="Topics"
               value={draft.topic}
@@ -319,7 +337,7 @@ function AgentForm({ refresh, close, go, agent }: MessagingProps & { agent?: Age
               </CollapsibleContent>
             </Collapsible>
           </DialogBody>
-          {(stale || failure !== null) && <p role="alert" className="text-sm wrap-anywhere text-destructive">{stale ? CHANGED : failure}</p>}
+          {(problem || failure) && <p role="alert" className="text-sm wrap-anywhere text-destructive">{problem ?? failure}</p>}
           <DialogFooter>
             <Button type="button" variant="outline" className={TARGET} disabled={busy} onClick={close}>{CANCEL}</Button>
             <Button type="submit" className={TARGET} disabled={!ready} data-testid="agent-save">{busy ? SAVING : agent ? SAVE : CREATE_AGENT}</Button>

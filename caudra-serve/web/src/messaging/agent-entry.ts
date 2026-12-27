@@ -1,8 +1,9 @@
 import type { Amount } from "#web/spaces/budget-entry"
 import type { Entry, Lists, Said } from "#web/spaces/entry-field"
+import { isAbsolute } from "@/lib/paths"
 import { checkoutAt, type Project } from "@/projects/api"
 import { GENERAL, type SpaceId } from "@/spaces/api"
-import { READING_LIST } from "@/spaces/text"
+import { blockedBy } from "@/spaces/text"
 import { validTopic } from "./memberships"
 
 const NAME = /^[a-z\d][a-z\d-]{0,31}$/
@@ -17,6 +18,16 @@ export interface Checked {
 const say = (text: string, fixes: Said["fixes"] = []): Checked => ({ said: { text, fixes }, ready: true })
 const wrong = (text: string, fixes: Said["fixes"] = []): Checked => ({ said: { text, fixes, wrong: true }, ready: false })
 const use = (text: string) => ({ label: `Use ${text}`, take: text })
+
+/** The only one of `things` that `text` names, in full or else by a part of its name. */
+function meantBy<Thing>(text: string, things: Thing[], namesOf: (thing: Thing) => (string | undefined)[]): Thing | undefined {
+  const sought = text.toLowerCase()
+  if (sought === "") return
+  const named = (matches: (name: string) => boolean) => things.filter((thing) => namesOf(thing).some((name) => name !== undefined && matches(name.toLowerCase())))
+  const exact = named((name) => name === sought)
+  const like = exact.length > 0 ? exact : named((name) => name.includes(sought))
+  return like.length === 1 ? like[0] : undefined
+}
 
 export function sayAgentName(text: string, taken: string[]): Checked {
   const name = text.trim().replace(/^@/, "")
@@ -34,9 +45,9 @@ const a = (name: string) => `${/^[aeiou]/i.test(name) ? "an" : "a"} ${name}`
 export function sayFolder(text: string, { projects, into, nameOf, move }: { projects: Project[]; into: SpaceId; nameOf: ((space: SpaceId) => string) | null; move: ((space: SpaceId) => void) | null }): Checked {
   const path = text.trim()
   if (path === "") return { ...say("Pick a project, or paste the path of a folder."), ready: false }
-  if (!path.startsWith("/")) {
-    const last = path.split("/").at(-1)
-    const meant = projects.find(({ name }) => name === last)
+  if (!isAbsolute(path)) {
+    const here = projects.filter(({ spaces }) => !nameOf || (spaces ?? [GENERAL]).includes(into))
+    const meant = meantBy(path.split(/[\\/]/).at(-1)!, here, ({ name }) => [name])
     return meant ? wrong("Write the whole path of the folder.", [use(meant.root)]) : { ...say("Pick a project below, or write the whole path of a folder."), ready: false }
   }
   const project = checkoutAt(path, projects)?.project
@@ -55,18 +66,13 @@ export function sayFolder(text: string, { projects, into, nameOf, move }: { proj
 export function sayChoice(text: string, { lists, thing, none, about, blocker }: { lists: Lists; thing: string; none: string; about: (entry: Entry) => string; blocker: (id: string) => string | undefined }): Checked {
   const id = text.trim()
   if (id === "") return say(none)
-  if (!Array.isArray(lists)) return say(lists === "reading" ? READING_LIST : "")
   const known = lists.flatMap(({ entries }) => entries)
-  const lower = id.toLowerCase()
   const entry = known.find((entry) => entry.id === id)
   const block = blocker(id)
-  if (block !== undefined && entry) return wrong(`${block} blocks ${entry.name ?? id}.`)
+  if (block !== undefined && entry) return wrong(`${entry.name ?? id}: ${blockedBy(block)}.`)
   if (entry) return say(about(entry))
-  const like = known.filter((entry) => entry.id.toLowerCase().includes(lower) || lower.startsWith(entry.id.toLowerCase()) || entry.name?.toLowerCase().includes(lower))
-  const near = like.filter((entry) => blocker(entry.id) === undefined)
-  const [other] = like
-  if (near.length === 0) return wrong(other ? `${blocker(other.id)} blocks ${other.name ?? other.id}.` : `No ${thing} is called ${id}.`)
-  return near.length === 1 ? wrong(`No ${thing} is called ${id}.`, near.map((entry) => use(entry.id))) : { ...say("Pick one below."), ready: false }
+  const meant = meantBy(id, known.filter(({ off }) => !off), ({ id, name }) => [id, name])
+  return say(`This ${thing} isn't listed. Check the ID before saving.`, meant ? [use(meant.id)] : [])
 }
 
 export const topicWords = (pattern: string) => (pattern.endsWith(BELOW) ? `All topics below ${pattern.slice(0, -BELOW.length)}` : pattern)
@@ -81,14 +87,13 @@ export function sayTopic(text: string, { topics, known, add }: { topics: string[
     { label: "This topic", pattern: topic },
     ...(parent && !topic.includes("*") ? [{ label: `All topics below ${parent}`, pattern: `${parent}${BELOW}` }] : []),
   ].filter(({ pattern }) => !topics.includes(pattern)).map(({ label, pattern }) => ({ label, take: () => add(pattern) }))
-  if (!validTopic(topic, true)) {
+  if (topic.includes("/") || !validTopic(topic, true)) {
     const right = topic.toLowerCase().replace(/[^a-z\d_-]+/g, ".").replace(/^\.|\.$/g, "")
     return wrong("Topics are lowercase words with dots between them.", validTopic(right) ? [use(right)] : [])
   }
   if (ways.length === 0) return { ...say("The agent already listens to this."), ready: false }
   if (topic.includes("*")) return { ...say("The agent listens to every topic that matches this, also to later ones.", [{ label: "Add it", take: () => add(topic) }]), ready: false }
   if (known.includes(topic)) return { ...say("What should it listen to?", ways), ready: false }
-  if (known.some((name) => name.startsWith(topic))) return { ...say("Pick one below, or write the whole name."), ready: false }
   return { ...say("No topic has this name yet. The agent listens to it once there is one.", ways), ready: false }
 }
 

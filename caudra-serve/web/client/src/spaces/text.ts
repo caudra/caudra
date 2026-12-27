@@ -108,6 +108,8 @@ export const SLIGHTLY_OVER = "Replies that are already running may finish, so a 
 export const OFFLINE_SPENDING = "An offline machine can spend what remained when it last synced. Other machines can spend that amount too. Replies already running can finish."
 export const NOT_DOLLARS = "Write the dollars as a number, such as 20 or 7.50."
 export const NOT_TOKENS = "Write the tokens as a whole number, such as 5,000,000."
+export const NO_TOKENS = "No model can run here."
+export const NO_DOLLARS = "Only models that cost nothing can run here."
 
 export const NEW_SPACE = "New space"
 export const NEW_SPACE_INSIDE = "New space inside"

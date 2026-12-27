@@ -11,7 +11,7 @@ import { useSaidSaved } from "#web/spaces/saved"
 import { SetEditor } from "#web/spaces/set-editor"
 import type { ItemSet, SetPart, SpacesView, SpaceView } from "@/spaces/api"
 import { choicesFor } from "@/spaces/choices"
-import { divided, inherited, mayHoldComputer, namesIn, partOf, SHELL, withPart, type Part, type PartValues } from "@/spaces/model"
+import { divided, inherited, mayHoldComputer, partOf, SHELL, withPart, type Part, type PartValues } from "@/spaces/model"
 import type { BlockedCall, Budget } from "@/spaces/refusal"
 import {
   INSIDE_COMPUTERS,
@@ -39,10 +39,11 @@ const UNSET = "unset"
 const TARGET = "pointer-coarse:min-h-11"
 
 /** The names of `part` that this machine knows, null while they cannot be read. */
-function useNames(part: Part): string[] | null {
+function useNames(part: Part | null): string[] | null {
   const store = useContext(StoreContext)!
   const [names, setNames] = useState<string[] | null>([])
   useEffect(() => {
+    if (part === null) return
     let current = true
     choicesFor(part, store.getState).then(
       (groups) => { if (current) setNames(groups.flatMap((group) => group.names)) },
@@ -79,7 +80,7 @@ export function LimitDialog({ view, space, part, offer, close }: { view: SpacesV
   const said = useSaidSaved()
   const computers = useApp((state) => mayHoldComputer(view, space.id, state))
   const linked = useApp((state) => remoteMachines(state).length > 0)
-  const tools = useNames("blocked")
+  const tools = useNames(part === "blocked" ? part : null)
   const own = partOf(space.limits, part)
   const [{ value, unfinished }, setDraft] = useState<{ value: PartValues[Part] | undefined; unfinished?: boolean }>({ value: offer ? { only: offer } : own })
   const [stopAsking, setStopAsking] = useState(false)
@@ -129,7 +130,7 @@ export function LimitDialog({ view, space, part, offer, close }: { view: SpacesV
         value={value as ItemSet | undefined}
         onChange={change}
         unset={unset}
-        above={around.flatMap((outer) => ("except" in (outer.value as ItemSet) ? [{ space: outer.space.name, names: namesIn(outer.value as ItemSet) }] : []))}
+        above={around.length > 0 ? space.parent : null}
         problem={problem}
       >
         {offer && offered && (

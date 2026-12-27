@@ -4,7 +4,7 @@ import { XIcon } from "lucide-react"
 import { Button } from "#web/components/ui/button"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "#web/components/ui/select"
 import { patternWords, reachesOf, sayCommand } from "#web/spaces/command-entry"
-import { useLists } from "#web/spaces/entries"
+import { useActivity, useLists } from "#web/spaces/entries"
 import { EntryField, type Said } from "#web/spaces/entry-field"
 import type { SpaceId } from "@/spaces/api"
 import { SHELL } from "@/spaces/model"
@@ -44,7 +44,7 @@ export function BlockedEditor({ space, tools, value = [], onChange, above, probl
   problem: string | null
 }) {
   const id = useId()
-  const lists = useLists("blocked", space)
+  const { lists, status } = useLists("blocked", useActivity(space))
   const [calls, setCalls] = useState(value)
   const [tool, setTool] = useState(SHELL)
   const [text, setText] = useState("")
@@ -71,7 +71,7 @@ export function BlockedEditor({ space, tools, value = [], onChange, above, probl
           {calls.map((call, index) => (
             <li key={`${call.tool} ${call.scope}`} className="flex min-h-9 items-center gap-2 py-0.5 pr-0.5 pl-2.5" data-testid="blocked-row">
               <span className="min-w-0 flex-1 font-mono text-xs break-all" data-testid="blocked-pattern">{call.tool === SHELL ? call.scope : `${call.tool} ${call.scope}`}</span>
-              {call.tool === SHELL && <span className="shrink-0 text-xs text-muted-foreground max-sm:hidden">{patternWords(call.scope)}</span>}
+              {call.tool === SHELL && <span className="max-w-1/2 shrink-0 text-xs wrap-anywhere text-muted-foreground max-sm:hidden">{patternWords(call.scope)}</span>}
               <Button type="button" variant="ghost" size="icon-sm" className="pointer-coarse:size-11" aria-label={`Stop blocking ${call.scope}`} title={`Stop blocking ${call.scope}`} onClick={() => change({ calls: calls.toSpliced(index, 1) })} data-testid="blocked-remove"><XIcon /></Button>
             </li>
           ))}
@@ -85,6 +85,7 @@ export function BlockedEditor({ space, tools, value = [], onChange, above, probl
         value={text}
         onChange={(next) => { setPicked(null); change({ text: next, from: next }) }}
         lists={shell ? lists : []}
+        status={shell ? status : undefined}
         pick={({ id: command }) => { setPicked(command); change({ text: command, from: command }) }}
         said={said}
         own={name === null ? null : () => change({ calls: [...calls, { tool, scope: name }], text: "", from: "" })}
@@ -112,7 +113,7 @@ export function BlockedEditor({ space, tools, value = [], onChange, above, probl
                   className="size-4 shrink-0 accent-primary"
                   data-testid="blocked-reach-choice"
                 />
-                <span className="shrink-0">{reach?.label ?? REACHES[index]}</span>
+                <span className="max-w-2/3 shrink-0 wrap-anywhere">{reach?.label ?? REACHES[index]}</span>
                 {reach && <span className="ml-auto min-w-0 truncate font-mono text-xs text-muted-foreground" title={reach.pattern}>{reach.pattern}</span>}
               </label>
             ))}

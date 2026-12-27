@@ -1,7 +1,8 @@
-import { useEffect, useId, useState, type KeyboardEvent, type ReactNode } from "react"
+import { useEffect, useId, useMemo, useState, type KeyboardEvent, type ReactNode } from "react"
 
+import { useDebounced } from "#web/hooks/use-debounced"
 import { useAutoFocus } from "#web/lib/soft-keyboard"
-import { entriesIn, useLists } from "#web/spaces/entries"
+import { entriesIn, useActivity, useBlockers, useLists } from "#web/spaces/entries"
 import { EntryField, type Entry, type Said } from "#web/spaces/entry-field"
 import { sayWebsite, siteOfLink } from "#web/spaces/website-entry"
 import type { ItemSet, SetPart, SpaceId } from "@/spaces/api"
@@ -14,6 +15,7 @@ const WEBSITE = "Website"
 const WEBSITE_EXAMPLE = "github.com, or a link to it"
 const NOTHING_OPENED = "No website was opened here yet. Paste a link or type one."
 const NOTHING_KNOWN = "Nothing to choose from yet. Type a name."
+const CHECK_NAME_MS = 300
 
 const setOf = (form: Form, names: string[]): ItemSet | undefined => (form === "unset" ? undefined : form === "only" ? { only: names } : { except: names })
 
@@ -43,42 +45,45 @@ export function SetEditor({ part, space, value, onChange, unset, above, problem,
   onChange: (value: ItemSet | undefined, unfinished: boolean) => void
   /** What setting nothing means here. */
   unset: { label: string; detail?: string }
-  /** What the spaces around this one block. */
-  above: { space: string; names: string[] }[]
+  /** The parent whose limits still hold after this change, if any. */
+  above: SpaceId | null
   problem: string | null
   /** What else to say of the list. */
   children?: ReactNode
 }) {
   const id = useId()
   const focusChosen = useAutoFocus<HTMLInputElement>(undefined, true)
-  const lists = useLists(part, space)
+  const { lists, status } = useLists(part, useActivity(space))
   const [form, setForm] = useState<Form>(value === undefined ? "unset" : "only" in value ? "only" : "except")
   const [names, setNames] = useState(() => (value ? namesIn(value) : []))
   const [first, setFirst] = useState(names)
   const [text, setText] = useState("")
   const [link, setLink] = useState<string | null>(null)
   const websites = part === "websites"
-  const known = entriesIn(lists)
+  const known = useMemo(() => entriesIn(lists), [lists])
   const only = form === "only"
   const { said, name, held = false } = websites
-    ? sayWebsite(text, { only, names, known: known.map((entry) => entry.id), link, above })
+    ? sayWebsite(text, { only, names, known: known.map((entry) => entry.id), link })
     : sayName(text, { only, names, known, spelling: spellingText(part) })
   const waiting = form !== "unset" && text.trim() !== "" && !held
+  const written = useDebounced(name, CHECK_NAME_MS)
+  const items = useMemo(() => [...new Set([...first, ...known.map((entry) => entry.id), ...(written ? [written] : [])])], [first, known, written])
+  const blockerOf = useBlockers(part, above, items)
+  const blocker = name && blockerOf(name)
+  const help = blocker ? { text: `${blockedBy(blocker)}. ${only ? `Adding ${name} here won't allow it.` : `You don't need to block ${name} here too.`}` } : said
   const forms = {
     unset,
     only: { label: ONLY_THESE, detail: ONLY_THESE_DETAIL },
     except: { label: ALL_EXCEPT_THESE, detail: ALL_EXCEPT_THESE_DETAIL },
   }
   const noted = (entry: Entry): Entry => {
-    const blocker = above.find((level) => level.names.includes(entry.id))
-    return blocker ? { ...entry, note: blockedBy(blocker.space) } : entry
+    const blocker = blockerOf(entry.id)
+    return blocker ? { ...entry, note: blockedBy(blocker) } : entry
   }
-  const shown = Array.isArray(lists)
-    ? [
-      { title: "", entries: first.map((name) => noted(known.find((entry) => entry.id === name) ?? { id: name })) },
-      ...lists.map(({ title, entries }) => ({ title, entries: entries.filter((entry) => !first.includes(entry.id)).map(noted) })),
-    ]
-    : lists
+  const shown = [
+    { title: "", entries: first.map((name) => noted(known.find((entry) => entry.id === name) ?? { id: name })) },
+    ...lists.map(({ title, entries }) => ({ title, entries: entries.filter((entry) => !first.includes(entry.id)).map(noted) })),
+  ]
 
   useEffect(() => { onChange(setOf(form, names), waiting) }, [form, names, waiting])
 
@@ -120,11 +125,12 @@ export function SetEditor({ part, space, value, onChange, unset, above, problem,
           label={websites ? WEBSITE : known.length > 0 ? FILTER_OR_TYPE : TYPE_A_NAME}
           placeholder={websites ? WEBSITE_EXAMPLE : undefined}
           value={text}
-          onChange={setText}
+          onChange={(next) => { setText(next); setLink((link) => next === link ? link : null) }}
           lists={shown}
+          status={status}
           ticked={names}
           pick={(entry) => { toggle(entry.id); setText("") }}
-          said={problem !== null && text === "" ? { text: problem, wrong: true } : said}
+          said={problem !== null && text === "" ? { text: problem, wrong: true } : help}
           own={name === null ? null : add}
           link={websites ? (pasted) => {
             const site = siteOfLink(pasted)

@@ -1,8 +1,9 @@
 import type { Said } from "#web/spaces/entry-field"
 
 const SCHEME = /^[a-z][a-z\d+.-]*:\/\//i
-const PAGE = /^[\w-]+(?:\.[\w-]+)+(?::\d+)?\//
-const HOST = /^[a-z\d](?:[a-z\d-]*[a-z\d])?(?:\.[a-z\d](?:[a-z\d-]*[a-z\d])?)*$/
+const PAGE = /^(?:[\w-]+(?:\.[\w-]+)+|localhost|\[[a-f\d:]+\])(?::\d+)?[/?#]/i
+const HOST = /^[\p{L}\p{N}.-]+$/u
+const IP = /^\[[a-f\d:.]+\]$/
 const ANYTHING_BELOW = "*."
 const WWW = /^www\.(?=.+\.)/
 const LOCAL = "localhost"
@@ -12,14 +13,11 @@ export function siteOfLink(text: string): string | null {
   const written = text.trim()
   if (/\s/.test(written) || !(SCHEME.test(written) || PAGE.test(written))) return null
   try {
-    return new URL(SCHEME.test(written) ? written : `https://${written}`).hostname.replace(WWW, "") || null
+    return new URL(SCHEME.test(written) ? written : `https://${written}`).hostname.replace(/\.$/, "") || null
   } catch {
     return null
   }
 }
-
-/** Whether a limit that names `site` holds for `other` too. */
-const covers = (site: string, other: string) => other === site || other.endsWith(`.${site}`)
 
 export interface SiteContext {
   /** Whether the list says what is allowed. Else it says what is blocked. */
@@ -29,13 +27,11 @@ export interface SiteContext {
   known: string[]
   /** The website the field got from a pasted link. */
   link: string | null
-  /** The websites that a space around this one blocks. */
-  above: { space: string; names: string[] }[]
 }
 
 /** What the field says of `text`, and the website it adds, null while it cannot add it. `held` says that the list covers it already. */
-export function sayWebsite(text: string, { only, names, known, link, above }: SiteContext): { said: Said; name: string | null; held?: boolean } {
-  const site = text.trim().toLowerCase()
+export function sayWebsite(text: string, { only, names, known, link }: SiteContext): { said: Said; name: string | null; held?: boolean } {
+  const site = text.trim().toLowerCase().replace(/\.$/, "")
   const say = (text: string) => ({ said: { text }, name: site })
   const wrong = (text: string, right?: string | null) => ({ said: { text, wrong: true, ...(right && { fixes: [{ label: `Use ${right}`, take: right }] }) }, name: null })
   if (site === "") {
@@ -48,21 +44,19 @@ export function sayWebsite(text: string, { only, names, known, link, above }: Si
   }
   const linked = siteOfLink(site)
   if (linked !== null) return wrong("A limit covers a whole website, not one page of it.", linked)
-  const [host = "", port] = site.split(":")
-  if (port !== undefined) return wrong("A limit covers every port of a website.", HOST.test(host) ? host : null)
-  if (!HOST.test(site)) return wrong("Write a website such as github.com, with letters, digits, dots and dashes.")
-  if (!site.includes(".") && site !== LOCAL) {
+  const port = /^(.+):\d+$/.exec(site)?.[1]
+  if (port && (HOST.test(port) || IP.test(port))) return wrong("A limit covers every port of a website.", port)
+  if (/[\s,;]/.test(site)) return wrong("Write one website at a time.")
+  if (!(HOST.test(site) || IP.test(site)) || site.includes("..") || !URL.canParse(`https://${site}`)) return wrong("Write a website such as github.com, with letters, digits, dots and dashes.")
+  if (names.includes(site)) return { said: { text: `${site} is in the list already.` }, name: null, held: true }
+  if (!site.includes(".") && site !== LOCAL && !IP.test(site) && site !== link && !known.includes(site)) {
     const right = known.find((name) => name.startsWith(`${site}.`))
-    return { said: { text: "Pick one below, or write the whole name, such as github.com.", ...(right !== undefined && { fixes: [{ label: `Use ${right}`, take: right }] }) }, name: null }
+    return wrong("Pick one below, or write the whole name, such as github.com.", right)
   }
-  const cover = names.find((name) => covers(name, site))
-  if (cover !== undefined) return { said: { text: cover === site ? `${site} is in the list already.` : `${cover} is in the list and covers this already.` }, name: null, held: true }
-  const blocker = above.find((level) => level.names.some((name) => covers(name, site)))
-  if (blocker) return say(only ? `${blocker.space} blocks ${site}, so it stays blocked here too.` : `${blocker.space} blocks ${site} already.`)
   if (link === site) return say(`Taken from your link. Covers all of ${site}, not only this page.`)
   if (WWW.test(site)) {
     const right = site.replace(WWW, "")
-    return { said: { text: `Covers only addresses that start with "www". ${right} covers them all.`, fixes: [{ label: `Use ${right}`, take: right }] }, name: site }
+    return { said: { text: `${right} also covers addresses without "www".`, fixes: [{ label: `Use ${right}`, take: right }] }, name: site }
   }
-  return say(`Covers ${site} and everything below it. Not added yet.`)
+  return say(IP.test(site) || /^[\d.]+$/.test(site) ? "Covers every port at this address. Not added yet." : `Covers ${site} and everything below it. Not added yet.`)
 }
