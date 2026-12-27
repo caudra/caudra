@@ -17,6 +17,7 @@ pub mod health;
 pub mod held;
 pub mod host;
 pub mod mcp;
+pub mod models;
 pub mod skill;
 
 use std::collections::HashMap;
@@ -48,6 +49,7 @@ use thiserror::Error;
 
 pub use self::decisions::decisions_target;
 use self::host::{AgentAppHost, SecretSources};
+pub use self::models::ModelAccess;
 use crate::cancel::CancelToken;
 use crate::secrets::scope::SpaceShellEnv;
 
@@ -75,6 +77,7 @@ struct Settings {
     transport: Option<Arc<dyn AppTransport>>,
     /// The global `[decisions]`, which `ctx.decisions` joins with the endpoint active at the call.
     decisions: DecisionsConfig,
+    models: ModelAccess,
     tools: ToolLists,
 }
 
@@ -141,12 +144,13 @@ pub fn connections(state: &StateDir) -> Arc<dyn Connections> {
 }
 
 /// Applies `[apps]`, the global `[agent.shell_env]`, the transport requests go out on, the
-/// global `[decisions]` and the global tool lists, for calls that start from now.
+/// global `[decisions]`, model policy and tool lists, for calls that start from now.
 pub fn configure(
     config: AppsConfig,
     shell_env: ShellEnvConfig,
     transport: Option<Arc<dyn AppTransport>>,
     decisions: DecisionsConfig,
+    models: ModelAccess,
     tools: ToolLists,
 ) {
     *SETTINGS.write().unwrap_or_else(PoisonError::into_inner) = Settings {
@@ -154,6 +158,7 @@ pub fn configure(
         shell_env,
         transport,
         decisions,
+        models,
         tools,
     };
 }

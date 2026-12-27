@@ -323,6 +323,8 @@ pub struct Uses {
     pub notify: bool,
     /// Tools and handlers may ask the user's decision engine through `ctx.decisions`.
     pub decisions: bool,
+    /// Tools and handlers may ask the models of the user's accounts through `ctx.models`.
+    pub models: bool,
     /// MCP servers the tools reach through `ctx.mcp`, by role.
     pub mcp: Vec<McpRole>,
 }
@@ -514,6 +516,8 @@ struct RawUses {
     notify: bool,
     #[serde(default)]
     decisions: bool,
+    #[serde(default)]
+    models: bool,
     #[serde(default)]
     mcp: Map<String, Value>,
 }
@@ -787,6 +791,7 @@ fn parse_uses(path: &str, value: Value) -> Result<Uses, MetaError> {
             .transpose()?,
         notify: raw.notify,
         decisions: raw.decisions,
+        models: raw.models,
         mcp,
     })
 }

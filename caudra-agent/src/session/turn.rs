@@ -13,8 +13,8 @@ use caudra_config::spaces::{SpaceContext, SpaceView};
 use caudra_config::{AgentConfig, CompactionBuffer, ProfileToolPolicy};
 use caudra_providers::provider::Provider;
 use caudra_providers::{
-    AgentError, ContentBlock, Message, Model, ModelPurpose, ReasoningTransport, RequestOptions,
-    ThinkingConfig,
+    AgentError, ContentBlock, Message, Model, ModelPurpose, OutputControls, ReasoningTransport,
+    RequestOptions, ThinkingConfig,
 };
 use caudra_storage::id::SessionRef;
 use caudra_storage::media::MediaStore;
@@ -214,6 +214,8 @@ pub struct TurnSession {
     pub excluded_tools: Vec<&'static str>,
     pub system_override: Option<String>,
     pub append_system: Option<String>,
+    /// What every answer of the main conversation must look like.
+    pub output: Option<Arc<OutputControls>>,
     pub local_tools: LocalTools,
     pub main_prefix: Option<MainPrefix>,
     pub prefix_hook: Option<PrefixHook>,
@@ -338,6 +340,7 @@ pub struct TurnAssembler {
     excluded_tools: Vec<&'static str>,
     system_override: Option<String>,
     append_system: Option<String>,
+    output: Option<Arc<OutputControls>>,
     local_tools: LocalTools,
     main_prefix: Option<MainPrefix>,
     prefix_hook: Option<PrefixHook>,
@@ -372,6 +375,7 @@ impl TurnAssembler {
             excluded_tools: session.excluded_tools,
             system_override: session.system_override,
             append_system: session.append_system,
+            output: session.output,
             local_tools: session.local_tools,
             main_prefix: session.main_prefix,
             prefix_hook: session.prefix_hook,
@@ -795,6 +799,7 @@ impl TurnAssembler {
         let options = RequestOptions {
             thinking,
             fast,
+            output: self.output.clone(),
             ..RequestOptions::default()
         };
         self.context_system.clone_from(&system);
@@ -1501,6 +1506,7 @@ pub(crate) mod tests {
             excluded_tools: Vec::new(),
             system_override: None,
             append_system: None,
+            output: None,
             local_tools: LocalTools::default(),
             main_prefix: None,
             prefix_hook: None,

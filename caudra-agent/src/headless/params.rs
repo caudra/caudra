@@ -5,8 +5,8 @@ use arc_swap::ArcSwap;
 use caudra_config::decisions::DecisionsConfig;
 use caudra_config::spaces::SpaceContext;
 use caudra_config::{ModelPolicy, SnapshotsConfig};
-use caudra_providers::Timeouts;
 use caudra_providers::model::Model;
+use caudra_providers::{OutputControls, Timeouts};
 use caudra_storage::id::{ControllerId, SessionId};
 use caudra_storage::sessions::{PermissionMode, StoredMode};
 
@@ -53,6 +53,11 @@ pub struct HeadlessParams {
     /// What hears the run's turn and tool calls.
     pub session_hooks: Option<Arc<dyn SessionHooks>>,
     pub system_prompt_profile: Option<Arc<crate::prompt::profile::SystemPromptProfile>>,
+    /// Replaces the system prompt Caudra builds.
+    pub system_prompt: Option<String>,
+    pub append_system_prompt: Option<String>,
+    /// What every answer of the main conversation must look like.
+    pub output: Option<Arc<OutputControls>>,
     pub prompt_profiles: Arc<PromptProfileCatalog>,
     pub excluded_tools: Vec<&'static str>,
     pub mcp_handle: Option<McpHandle>,

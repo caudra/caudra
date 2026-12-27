@@ -20,6 +20,8 @@ Caudra then reads NDJSON from stdin and writes NDJSON to stdout, one JSON object
 - Sessions, tools, and tool-call permissions follow the same policy as the TUI and the ACP server.
 - Approve project MCP startup trust through `/mcp` in the TUI before a headless run.
 - The [CLI flag matrix](/docs/cli/#flags-by-run-path) lists the SDK-only flags, such as `--system-prompt`, `--session-id`, `--fork-session`, `--permission-mode`, and `--include-partial-messages`.
+- `--json-schema` holds the final answer of each run to a schema and adds `structured_output` to its `result`. See [Structured answers](/docs/headless/structured/#answers-from-the-full-agent).
+- `--effort`, `--thinking`, and `--max-thinking-tokens` set [how much the model thinks](/docs/headless/structured/#effort-and-thinking) and override `always_thinking`. `--max-thinking-tokens 0` turns thinking off. `--effort` and `--thinking` win over it.
 - A headless run reads the active [decision endpoint](/docs/providers/#decision-endpoints) when it starts and keeps it until it exits. A switch made in the TUI or with `caudra decisions use` applies to the next run.
 - Auto mode works without a decision endpoint, and then prompts for every line that needs screening. See [SDK permission modes](/docs/cli/#permission-modes-sdk).
 

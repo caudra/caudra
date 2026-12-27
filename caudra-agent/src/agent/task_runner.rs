@@ -28,7 +28,6 @@ use caudra_storage::history_search::HistoryStream;
 use caudra_storage::id::SessionRef;
 use caudra_storage::spaces::limits::Limits;
 use caudra_storage::tool_outputs::ToolOutputStore;
-use jsonschema::Validator;
 use serde_json::Value;
 use tracing::info;
 
@@ -48,6 +47,7 @@ use crate::permissions::PermissionManager;
 use crate::prompt::ResolvedSlots;
 use crate::prompt::profile::PromptProfileCatalog;
 use crate::secrets::SessionSecrets;
+use crate::structured::{Schema, SchemaError};
 use crate::subagent_history::{SubagentHistoryStore, SubagentTaskMode};
 use crate::template::Vars;
 use crate::tools::native::plan::PlanTarget;
@@ -63,7 +63,6 @@ const STRUCTURED_OUTPUT_DESCRIPTION: &str =
 const STRUCTURED_OUTPUT_ACK: &str = "Output recorded.";
 const STRUCTURED_OUTPUT_PROMPT_SUFFIX: &str =
     "\n\nWhen finished, call the structured_output tool with your final result.";
-const MAX_SCHEMA_ERRORS: usize = 3;
 const SCHEMA_COMPILE_ERROR: &str = "invalid output_schema";
 const SCHEMA_ROOT_ERROR: &str = "output_schema must have type object";
 const STRUCTURED_MISSING_ERROR: &str = "subagent finished without calling structured_output";
@@ -547,13 +546,10 @@ fn structured_output_tool(
     report_ready: &Arc<AtomicBool>,
     check: Option<ReportCheck>,
 ) -> Result<(Value, LocalTools), String> {
-    if schema.get("type").and_then(Value::as_str) != Some("object") {
-        return Err(SCHEMA_ROOT_ERROR.to_owned());
-    }
-    let validator = jsonschema::options()
-        .offline()
-        .build(schema)
-        .map_err(|error| format!("{SCHEMA_COMPILE_ERROR}: {error}"))?;
+    let compiled = Schema::compile(schema.clone()).map_err(|error| match error {
+        SchemaError::Root => SCHEMA_ROOT_ERROR.to_owned(),
+        SchemaError::Invalid(error) => format!("{SCHEMA_COMPILE_ERROR}: {error}"),
+    })?;
     let definition = serde_json::json!({
         "name": STRUCTURED_OUTPUT_TOOL,
         "description": STRUCTURED_OUTPUT_DESCRIPTION,
@@ -563,7 +559,7 @@ fn structured_output_tool(
     let report_ready = Arc::clone(report_ready);
     let handler: LocalToolFn =
         crate::tools::typed_local_tool(ToolEffect::ReadOnly, move |input, ctx| {
-            let validated = validate(&validator, &captured, &input);
+            let validated = validate(&compiled, &captured, &input);
             let (captured, report_ready, check) = (
                 Arc::clone(&captured),
                 Arc::clone(&report_ready),
@@ -591,22 +587,12 @@ fn structured_output_tool(
 }
 
 /// Whether `input` matches the schema, keeping the errors when it does not.
-fn validate(
-    validator: &Validator,
-    captured: &Mutex<Captured>,
-    input: &Value,
-) -> Result<(), String> {
-    let errors: Vec<String> = validator
-        .iter_errors(input)
-        .take(MAX_SCHEMA_ERRORS)
-        .map(|error| error.to_string())
-        .collect();
-    if errors.is_empty() {
-        return Ok(());
-    }
-    let errors = errors.join("\n");
-    lock(captured).last_errors = Some(errors.clone());
-    Err(format!("{INVALID_INPUT_PREFIX}{errors}"))
+fn validate(schema: &Schema, captured: &Mutex<Captured>, input: &Value) -> Result<(), String> {
+    schema.check(input).map_err(|errors| {
+        let message = format!("{INVALID_INPUT_PREFIX}{errors}");
+        lock(captured).last_errors = Some(errors);
+        message
+    })
 }
 
 /// The captured state is only ever touched between awaits, so a poisoned lock
@@ -938,6 +924,7 @@ mod tests {
     use crate::agent::history::is_run_failure_marker;
     use crate::background::{BackgroundTasks, CLOSED, ShellJobMetadata};
     use crate::cancel::CancelTrigger;
+    use crate::structured::MAX_SCHEMA_ERRORS;
     use crate::tools::DescriptionContext;
     use crate::tools::registry::BoxFuture;
     use crate::tools::registry::{
@@ -1029,12 +1016,8 @@ mod tests {
     }
 
     /// What the tool answers `input` when no check stands in its way, keeping it once valid.
-    fn record(
-        validator: &Validator,
-        captured: &Mutex<Captured>,
-        input: Value,
-    ) -> Result<String, String> {
-        validate(validator, captured, &input)?;
+    fn record(schema: &Schema, captured: &Mutex<Captured>, input: Value) -> Result<String, String> {
+        validate(schema, captured, &input)?;
         lock(captured).value = Some(input);
         Ok(STRUCTURED_OUTPUT_ACK.to_owned())
     }
@@ -1083,13 +1066,13 @@ mod tests {
             "required": [REQUIRED_FIELD],
         });
         assert!(tool_for(&schema).is_ok());
-        let validator = jsonschema::options().offline().build(&schema).unwrap();
+        let schema = Schema::compile(schema).unwrap();
         let captured = Mutex::new(Captured::default());
-        assert!(record(&validator, &captured, json!({ REQUIRED_FIELD: 42 })).is_err());
+        assert!(record(&schema, &captured, json!({ REQUIRED_FIELD: 42 })).is_err());
         assert!(lock(&captured).value.is_none());
         let value = json!({ REQUIRED_FIELD: SUMMARY });
         assert_eq!(
-            record(&validator, &captured, value.clone()),
+            record(&schema, &captured, value.clone()),
             Ok(STRUCTURED_OUTPUT_ACK.to_owned())
         );
         assert_eq!(lock(&captured).value.as_ref(), Some(&value));
@@ -1111,12 +1094,12 @@ mod tests {
 
     #[test]
     fn a_valid_report_is_captured_and_acknowledged() {
-        let validator = jsonschema::validator_for(&answer_schema()).unwrap();
+        let schema = Schema::compile(answer_schema()).unwrap();
         let captured = Mutex::new(Captured::default());
         let value = json!({ REQUIRED_FIELD: SUMMARY });
 
         assert_eq!(
-            record(&validator, &captured, value.clone()),
+            record(&schema, &captured, value.clone()),
             Ok(STRUCTURED_OUTPUT_ACK.to_owned())
         );
         assert_eq!(lock(&captured).value.as_ref(), Some(&value));
@@ -1124,10 +1107,10 @@ mod tests {
 
     #[test]
     fn an_invalid_report_is_an_inline_error_the_subagent_can_fix() {
-        let validator = jsonschema::validator_for(&answer_schema()).unwrap();
+        let schema = Schema::compile(answer_schema()).unwrap();
         let captured = Mutex::new(Captured::default());
 
-        let error = record(&validator, &captured, json!({})).expect_err("missing required field");
+        let error = record(&schema, &captured, json!({})).expect_err("missing required field");
 
         assert!(error.starts_with(INVALID_INPUT_PREFIX), "got: {error}");
         assert!(
@@ -1142,10 +1125,10 @@ mod tests {
 
     #[test]
     fn reported_schema_errors_are_bounded() {
-        let validator = jsonschema::validator_for(&strict_schema()).unwrap();
+        let schema = Schema::compile(strict_schema()).unwrap();
         let captured = Mutex::new(Captured::default());
 
-        record(&validator, &captured, json!({})).expect_err("four fields missing");
+        record(&schema, &captured, json!({})).expect_err("four fields missing");
 
         let errors = lock(&captured)
             .last_errors
@@ -1156,11 +1139,11 @@ mod tests {
 
     #[test]
     fn a_later_valid_report_supersedes_an_earlier_failure() {
-        let validator = jsonschema::validator_for(&answer_schema()).unwrap();
+        let schema = Schema::compile(answer_schema()).unwrap();
         let captured = Mutex::new(Captured::default());
-        record(&validator, &captured, json!({})).expect_err("first attempt is invalid");
+        record(&schema, &captured, json!({})).expect_err("first attempt is invalid");
 
-        record(&validator, &captured, json!({ REQUIRED_FIELD: SUMMARY })).expect("second attempt");
+        record(&schema, &captured, json!({ REQUIRED_FIELD: SUMMARY })).expect("second attempt");
 
         let captured = std::mem::take(&mut *lock(&captured));
         assert!(report(true, captured, String::new()).is_ok());

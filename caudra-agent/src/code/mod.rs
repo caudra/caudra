@@ -20,6 +20,7 @@ pub mod hosted;
 pub mod integrations;
 pub mod js;
 pub mod messaging;
+pub mod models;
 pub mod module;
 pub mod names;
 pub mod office;
@@ -57,6 +58,7 @@ pub static MODULE_DOCS: &[&ModuleDoc] = &[
     &messaging::DOC,
     &crate::mcp::code::module::DOC,
     &decide::DOC,
+    &models::DOC,
     &tool_module::IMAGE_DOC,
     &tool_module::RENDER_DOC,
     &tool_module::SHEET_DOC,

@@ -129,6 +129,7 @@ async fn compact(
                 purpose: Some(LedgerPurpose::Compaction.storage_name()),
                 cross: None,
                 space: Some(base.space.clone()),
+                output: None,
                 ..last.opts.clone()
             },
             cache_key: last.cache_key.as_ref(),

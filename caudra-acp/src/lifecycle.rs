@@ -1830,6 +1830,7 @@ fn interactive_params(
         },
         system_prompt_override: None,
         append_system_prompt: None,
+        output: None,
         model_policy: Arc::clone(&params.model_policy),
         plugin_rules: Arc::clone(&runtime.plugin_rules),
         local_tools,

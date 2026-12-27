@@ -10,6 +10,7 @@ pub const BOARD_MODULE: &str = "board";
 pub const MESSAGING_MODULE: &str = "messaging";
 pub const MCP_MODULE: &str = "mcp";
 pub const DECISIONS_MODULE: &str = "decisions";
+pub const MODELS_MODULE: &str = "models";
 pub const IMAGE_MODULE: &str = "image";
 pub const RENDER_MODULE: &str = "render";
 pub const SHEET_MODULE: &str = "sheet";

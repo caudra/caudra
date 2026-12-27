@@ -546,6 +546,7 @@ mod tests {
         "messaging.cancel_commission",
         "decisions.decide",
         "decisions.rerank",
+        "models.structured",
         "image.generate",
         "render.html",
         "render.svg",

@@ -375,6 +375,7 @@ impl WirePrefix {
                 cross: None,
                 space: None,
                 purpose: None,
+                output: None,
             },
             cache_key: None,
             plan,

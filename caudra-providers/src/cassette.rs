@@ -201,6 +201,10 @@ impl Provider for Recording {
         })
     }
 
+    fn refuses(&self, model: &Model, opts: &RequestOptions) -> Option<String> {
+        self.inner.refuses(model, opts)
+    }
+
     fn wire_request(
         &self,
         model: &Model,

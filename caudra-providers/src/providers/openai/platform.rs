@@ -12,7 +12,9 @@ use tracing::{debug, info, warn};
 
 use crate::manifest::{ManifestRegistry, ProviderManifest};
 use crate::model::{Model, ModelInfo};
-use crate::provider::{BoxFuture, Provider, WireRequest};
+use crate::provider::{
+    BoxFuture, CONTROL_SEED, CONTROL_TEMPERATURE, Provider, WireRequest, refusal,
+};
 use crate::provider_accounts::{ResolvedProviderAccount, WindowKind};
 use crate::{
     AgentError, CacheKey, Message, ProviderEvent, ProviderUsage, RequestOptions, StreamResponse,
@@ -25,6 +27,11 @@ use super::responses::apply_prompt_cache_key;
 use crate::providers::oauth::ProviderAccountStore;
 use crate::providers::openai_compat::{OpenAiCompatConfig, OpenAiCompatProvider};
 use crate::providers::{ResolvedAuth, Timeouts, catalog, grouped};
+
+/// The name the API wants beside a schema, which the model sees.
+const SCHEMA_NAME: &str = "answer";
+const NO_SEED: &str = "the Responses API has no such field";
+const NO_PLAN_TEMPERATURE: &str = "a ChatGPT subscription does not accept one";
 
 static CONFIG: OpenAiCompatConfig = OpenAiCompatConfig {
     slug: "openai",
@@ -500,7 +507,37 @@ impl OpenAi {
         opts.thinking.apply_reasoning_effort(&mut body, model);
         apply_prompt_cache_key(&mut body, cache_key);
         apply_fast_mode(&mut body, model, opts);
+        apply_chat_output_controls(&mut body, opts);
         Ok(WireRequest::post(self.compat.chat_url(auth), body))
+    }
+}
+
+fn json_schema_format(schema: &Value) -> Value {
+    json!({"name": SCHEMA_NAME, "strict": true, "schema": schema})
+}
+
+/// Chat Completions nests the schema one level deeper than Responses does.
+fn apply_chat_output_controls(body: &mut Value, opts: &RequestOptions) {
+    if let Some(schema) = opts.schema() {
+        body["response_format"] =
+            json!({"type": "json_schema", "json_schema": json_schema_format(schema)});
+    }
+    if let Some(temperature) = opts.temperature() {
+        body["temperature"] = json!(temperature);
+    }
+    if let Some(seed) = opts.seed() {
+        body["seed"] = json!(seed);
+    }
+}
+
+fn apply_responses_output_controls(body: &mut Value, opts: &RequestOptions) {
+    if let Some(schema) = opts.schema() {
+        let mut format = json_schema_format(schema);
+        format["type"] = json!("json_schema");
+        body["text"]["format"] = format;
+    }
+    if let Some(temperature) = opts.temperature() {
+        body["temperature"] = json!(temperature);
     }
 }
 
@@ -548,6 +585,7 @@ fn responses_body(
     super::responses::apply_responses_reasoning(&mut body, &opts.thinking, model);
     apply_prompt_cache_key(&mut body, cache_key);
     apply_fast_mode(&mut body, model, opts);
+    apply_responses_output_controls(&mut body, opts);
     body
 }
 
@@ -730,6 +768,19 @@ impl Provider for OpenAi {
         })
     }
 
+    fn refuses(&self, model: &Model, opts: &RequestOptions) -> Option<String> {
+        if !uses_responses(model) {
+            return None;
+        }
+        if opts.seed().is_some() {
+            return Some(refusal(model, CONTROL_SEED, NO_SEED));
+        }
+        let auth = self.request_auth(&self.auth_snapshot(), true);
+        (opts.temperature().is_some()
+            && auth.base_url.as_deref() == Some(auth::CODING_PLAN_BASE_URL))
+        .then(|| refusal(model, CONTROL_TEMPERATURE, NO_PLAN_TEMPERATURE))
+    }
+
     fn wire_request(
         &self,
         model: &Model,
@@ -872,7 +923,7 @@ mod tests {
     use crate::providers::Timeouts;
     use crate::providers::openai_compat::CHAT_COMPLETIONS_PATH;
     use crate::providers::test_support::CREDENTIAL_IN_URL;
-    use crate::{HarnessNotice, ThinkingConfig};
+    use crate::{HarnessNotice, OutputControls, ThinkingConfig};
 
     const TEST_ACCESS: &str = "test-access";
     const TEST_REFRESH: &str = "test-refresh";
@@ -1205,6 +1256,60 @@ mod tests {
 
         assert_eq!(wire.url, format!("{base}{path}"));
         assert!(!wire.url.contains(TEST_ACCESS), "{CREDENTIAL_IN_URL}");
+    }
+
+    const SEED: u64 = 7;
+
+    fn controlled(temperature: Option<u64>, seed: Option<u64>) -> RequestOptions {
+        RequestOptions {
+            output: Some(Arc::new(OutputControls {
+                schema: Some(json!({"type": "object"})),
+                temperature: temperature.map(Into::into),
+                seed,
+            })),
+            ..RequestOptions::default()
+        }
+    }
+
+    #[test_case(CHAT_MODEL, false, Some(0), Some(SEED), "/response_format", json!({
+        "type": "json_schema",
+        "json_schema": {"name": SCHEMA_NAME, "strict": true, "schema": {"type": "object"}},
+    }) ; "chat_completions")]
+    #[test_case(CODEX_MODEL, false, Some(0), None, "/text/format", json!({
+        "type": "json_schema", "name": SCHEMA_NAME, "strict": true, "schema": {"type": "object"},
+    }) ; "responses_with_a_key")]
+    #[test_case(CODEX_MODEL, true, None, None, "/text/format", json!({
+        "type": "json_schema", "name": SCHEMA_NAME, "strict": true, "schema": {"type": "object"},
+    }) ; "responses_with_a_login")]
+    fn output_controls_reach_the_wire(
+        spec: &str,
+        oauth: bool,
+        temperature: Option<u64>,
+        seed: Option<u64>,
+        schema_at: &str,
+        format: Value,
+    ) {
+        let provider = provider_with_login(oauth);
+        let model = Model::from_spec(spec).unwrap();
+        let opts = controlled(temperature, seed);
+        let body = provider
+            .wire_request(&model, &[], SYSTEM_PROMPT, &Value::Null, &opts, None)
+            .unwrap()
+            .body;
+
+        assert_eq!(provider.refuses(&model, &opts), None);
+        assert_eq!(body.pointer(schema_at), Some(&format));
+        assert_eq!(body.get("temperature").and_then(Value::as_u64), temperature);
+        assert_eq!(body.get("seed").and_then(Value::as_u64), seed);
+    }
+
+    #[test_case(false, controlled(None, Some(SEED)), NO_SEED ; "seed_on_the_responses_api")]
+    #[test_case(true, controlled(Some(0), None), NO_PLAN_TEMPERATURE ; "temperature_on_a_subscription")]
+    fn refuses_what_the_endpoint_cannot_take(oauth: bool, opts: RequestOptions, reason: &str) {
+        let model = Model::from_spec(CODEX_MODEL).unwrap();
+        let refused = provider_with_login(oauth).refuses(&model, &opts);
+
+        assert!(refused.unwrap().ends_with(reason));
     }
 
     #[test_case("gpt-6-astra", Some(372_000))]

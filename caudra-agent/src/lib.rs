@@ -96,6 +96,7 @@ pub mod skill_pack;
 pub mod spaces;
 pub mod speed;
 mod stored_session;
+pub mod structured;
 mod subagent_history;
 pub mod template;
 #[cfg(debug_assertions)]
