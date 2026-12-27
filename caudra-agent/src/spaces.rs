@@ -1014,7 +1014,7 @@ pub(crate) mod tests {
         assert!(fixture.enter(Some(asked)).is_err());
     }
 
-    #[test_case(json!({"tools": {"only": ["shell", "file_*", "computer", "history:search", "code"]}}), &[]; "tools_modules_calls_and_patterns")]
+    #[test_case(json!({"tools": {"only": ["shell", "file_*", "computer", "history:search", "models:structured", "code"]}}), &[]; "tools_modules_calls_and_patterns")]
     #[test_case(json!({"tools": {"except": ["mcp:github", "apps:builds"]}}), &[]; "what_only_this_machine_has")]
     #[test_case(json!({"tools": {"except": ["shell", "bash"]}}), &[NO_BASH]; "a_wrong_name")]
     #[test_case(json!({"tools": {"except": ["send_message"]}}), &[NO_SEND_MESSAGE]; "the_tool_behind_a_module")]

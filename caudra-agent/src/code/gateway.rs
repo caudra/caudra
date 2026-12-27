@@ -2076,7 +2076,7 @@ mod tests {
 
     use async_trait::async_trait;
     use caudra_config::decisions::{DecisionFeatures, DecisionsConfig};
-    use caudra_config::limits::Refusal;
+    use caudra_config::limits::{ModelUse, Refusal};
     use caudra_config::spaces::SpaceContext;
     use caudra_config::{DefaultEffect, Effect, PermissionRule, PermissionsConfig};
     use caudra_decision::{
@@ -2107,8 +2107,8 @@ mod tests {
     use crate::code::module::{CallRun, MemberDoc, Reach, UNREAD_NOTE};
     use crate::code::names::HISTORY_MODULE;
     use crate::code::names::{
-        DECIDE_HELPER, DECISIONS_MODULE, READ_RESOURCE_HELPER, RERANK_HELPER, RESOURCES_HELPER,
-        SEARCH_HELPER, SERVERS_HELPER,
+        DECIDE_HELPER, DECISIONS_MODULE, MODELS_MODULE, READ_RESOURCE_HELPER, RERANK_HELPER,
+        RESOURCES_HELPER, SEARCH_HELPER, SERVERS_HELPER,
     };
     use crate::code::runner::ScriptException;
     use crate::code::runner::{ReplState, ScriptRunner, install};
@@ -2137,6 +2137,7 @@ mod tests {
     use crate::session::persist::tool_calls;
     use crate::spaces::activity::tests::offered;
     use crate::spaces::tests::offered_block;
+    use crate::structured::tests::{HAIKU, ITEM, gated};
     use crate::tools::native;
     use crate::tools::native::batch::BatchTool;
     use crate::tools::native::image_generate::ImageGenerate;
@@ -2170,6 +2171,7 @@ mod tests {
     const RECORD_ROOT: &str = "/workspace";
     const EXECUTOR: &str = "executor";
     const RESUME: &str = "resume";
+    const STRUCTURED: &str = "structured";
 
     #[derive(Debug, PartialEq)]
     enum Verdict {
@@ -3019,6 +3021,7 @@ mod tests {
                 Arc::new(BoardModule::for_session(&stub_ctx(&AgentMode::Build))),
                 Arc::new(AbsentModule::new(&MCP_DOC, NO_MCP)),
                 Arc::new(DecisionsModule::new(None)),
+                Arc::new(ModelsModule),
             ],
         )
     }
@@ -3083,13 +3086,14 @@ mod tests {
 
     /// `help()` and the module's own page name the calls the session's space blocks, so a snippet
     /// is not written around one.
-    #[test_case(None ; "the_index")]
-    #[test_case(Some(HISTORY_MODULE) ; "the_module_page")]
-    fn help_says_which_calls_the_space_blocks(topic: Option<&str>) {
-        let blocked = format!("{HISTORY_MODULE}{GUARD_NAME_SEPARATOR}{SEARCH_HELPER}");
+    #[test_case(None, HISTORY_MODULE, SEARCH_HELPER ; "the_index")]
+    #[test_case(Some(HISTORY_MODULE), HISTORY_MODULE, SEARCH_HELPER ; "the_module_page")]
+    #[test_case(Some(MODELS_MODULE), MODELS_MODULE, STRUCTURED ; "the_page_of_models")]
+    fn help_says_which_calls_the_space_blocks(topic: Option<&str>, module: &str, call: &str) {
+        let blocked = format!("{module}{GUARD_NAME_SEPARATOR}{call}");
         let shown = help(&help_gateway_in(held_to(&blocked)), topic).unwrap();
         let shown = shown.as_str().unwrap();
-        let note = format!("{BLOCKED_IN_SPACE}{SEARCH_HELPER}");
+        let note = format!("{BLOCKED_IN_SPACE}{call}");
         assert_eq!(shown.matches(&note).count(), 1, "{shown}");
         let free = help(&help_gateway(), topic).unwrap();
         assert!(!free.as_str().unwrap().contains(BLOCKED_IN_SPACE), "{free}");
@@ -3299,6 +3303,7 @@ mod tests {
                 Arc::new(FakeModule::default()),
                 Arc::new(host),
                 Arc::new(render),
+                Arc::new(ModelsModule),
             ],
         )
     }
@@ -3306,6 +3311,7 @@ mod tests {
     const SERVER_CALL: &str = "mcp:stub.lookup";
     const PLANNED_CALL: &str = "ledger:append";
     const HOSTED_CALL: &str = "host:environment";
+    const MODEL_CALL: &str = "models:structured";
 
     /// Limits know a module call by the name the plugins' guards do, and they reach a snippet that
     /// is already running.
@@ -3315,6 +3321,7 @@ mod tests {
     #[test_case(HOST_MODULE, ENVIRONMENT_METHOD, HOSTED_CALL, HOSTED_CALL ; "a_hosted_tool")]
     #[test_case(HOST_MODULE, ENVIRONMENT_METHOD, HOST_MODULE, HOSTED_CALL ; "a_whole_module")]
     #[test_case(MCP_MODULE, SEARCH_HELPER, "mcp:search", "mcp:search" ; "a_helper_of_mcp")]
+    #[test_case(MODELS_MODULE, STRUCTURED, MODEL_CALL, MODEL_CALL ; "a_structured_answer")]
     fn a_space_refuses_the_module_calls_it_blocks(
         namespace: &str,
         name: &str,
@@ -3405,6 +3412,35 @@ mod tests {
         allowance.spend();
         smol::block_on(invoke(&gateway, read_resource())).unwrap_err();
         assert!(gateway.finish().is_empty());
+    }
+
+    /// The row then offers the user to allow the model.
+    #[test_case(Value::Null ; "the_sessions_own")]
+    #[test_case(json!(HAIKU) ; "one_the_snippet_names")]
+    fn a_question_to_a_blocked_model_keeps_its_refusal(model: Value) {
+        let (_dir, state, space) = general();
+        let mut ctx = stub_ctx(&AgentMode::Build);
+        let target = gated([]);
+        ctx.provider = target.provider;
+        ctx.model = target.model;
+        ctx.model_policy = Arc::new(ctx.model_policy.within(&space));
+        ctx.space = space.clone();
+        let gateway = Gateway::new(ctx, vec![Arc::new(ModelsModule)]);
+        change(&state, GENERAL, |space| {
+            space.limits.models.chat = all_but(HAIKU);
+        });
+        let question = json!({"model": model, "input": ITEM, "schema": {"type": "object"}});
+        let call = ScriptCall {
+            args: vec![question],
+            ..plain_call(MODELS_MODULE, STRUCTURED)
+        };
+
+        let error = smol::block_on(invoke(&gateway, call)).unwrap_err();
+
+        let part = LimitPart::Model(ModelUse::Chat);
+        let refusal = space.check(part, HAIKU).unwrap_err();
+        assert!(error.message.contains(&refusal.to_string()), "{error:?}");
+        assert_eq!(gateway.finish()[0].refusal.as_deref(), Some(&refusal));
     }
 
     /// Why a server is not connected may be its own words, and a server the space kept from

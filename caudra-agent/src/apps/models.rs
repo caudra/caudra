@@ -101,12 +101,10 @@ mod tests {
     use super::*;
 
     const HAIKU: &str = "anthropic/claude-haiku-5-5";
+    const LEVEL: &str = "scout";
     const TIMEOUT: Duration = Duration::from_secs(60);
 
-    #[test_case(json!({ "model": HAIKU, "input": "x" }) ; "no_schema")]
-    #[test_case(json!({ "model": HAIKU, "input": "x", "schema": { "type": "array" } }) ; "no_object_root")]
-    #[test_case(json!({ "model": HAIKU, "input": "x", "schema": { "type": "object" }, "tools": [] }) ; "an_unknown_option")]
-    fn a_question_that_does_not_hold_is_the_apps_mistake(arguments: Value) {
+    fn failure(space: &SpaceContext, arguments: Value) -> HostFailure {
         let temp = TempDir::new().unwrap();
         let Value::Object(arguments) = arguments else {
             panic!("arguments are an object");
@@ -116,13 +114,30 @@ mod tests {
             arguments,
             timeout: TIMEOUT,
         };
-        let failure = structured(
+        structured(
             &StateDir::from_path(temp.path().to_path_buf()),
-            &SpaceContext::detached(),
+            space,
             call,
             &CancelToken::none(),
         )
-        .unwrap_err();
+        .unwrap_err()
+    }
+
+    #[test_case(json!({ "model": HAIKU, "input": "x" }) ; "no_schema")]
+    #[test_case(json!({ "model": HAIKU, "input": "x", "schema": { "type": "array" } }) ; "no_object_root")]
+    #[test_case(json!({ "model": HAIKU, "input": "x", "schema": { "type": "object" }, "tools": [] }) ; "an_unknown_option")]
+    fn a_question_that_does_not_hold_is_the_apps_mistake(arguments: Value) {
+        let failure = failure(&SpaceContext::detached(), arguments);
         assert_eq!(failure.kind, FailureKind::InvalidArgument);
+    }
+
+    #[test]
+    fn a_question_to_a_model_the_space_blocks_is_refused() {
+        let limits = json!({ "models": { "chat": { "except": [HAIKU] } } });
+        let space = SpaceContext::detached()
+            .with_limits(LEVEL, serde_json::from_value(limits).unwrap())
+            .unwrap();
+        let question = json!({ "model": HAIKU, "input": "x", "schema": { "type": "object" } });
+        assert_eq!(failure(&space, question).kind, FailureKind::Refused);
     }
 }

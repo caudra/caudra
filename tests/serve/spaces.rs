@@ -112,7 +112,7 @@ const TESTED_SOURCES: [&str; 2] = ["caudra-agent/src", "caudra-serve/src"];
 const INDENT: usize = 4;
 const TEST_ATTRIBUTE: &str = "#[test";
 const NO_KERNEL: &str = "computers need their Linux kernel first";
-const CODE_FIELD: &str = "code";
+pub(super) const CODE_FIELD: &str = "code";
 /// Comes before what a snippet returned.
 const RESULT: &str = "Result:";
 
@@ -175,6 +175,7 @@ const REACHES: &[(Reach, &[&str])] = &[
             "websearch",
             "decisions.decide",
             "decisions.rerank",
+            "models.structured",
         ],
     ),
     (
@@ -735,15 +736,19 @@ export async function {READ}(_input: {{}}, ctx: AppContext) {{
 }}
 "#
     );
+    write_app(draft, &source, mark, &json!({"tool": READ}));
+}
+
+/// Writes the draft of an app to the folder `draft`, with one `test` called `name`.
+pub(super) fn write_app(draft: &Path, source: &str, name: &str, test: &Value) {
     let tests = draft.join(APP_TESTS);
     fs::create_dir_all(&tests).expect("a draft");
     fs::write(draft.join(APP_SOURCE), source).expect("its source");
-    let test = json!({"tool": READ}).to_string();
-    fs::write(tests.join(mark).with_extension("json"), test).expect("its test");
+    fs::write(tests.join(name).with_extension("json"), test.to_string()).expect("its test");
 }
 
 /// Code that makes `calls` of modules one after another and returns what each was answered.
-fn snippet(calls: &[(&str, Value)]) -> String {
+pub(super) fn snippet(calls: &[(&str, Value)]) -> String {
     let calls: Vec<String> = calls
         .iter()
         .map(|(call, arguments)| {
@@ -774,7 +779,7 @@ return answers;",
 }
 
 /// What the calls of a [`snippet`] were answered, from what the model was told of its run.
-fn returned(told: &str) -> Vec<String> {
+pub(super) fn returned(told: &str) -> Vec<String> {
     let told: String = serde_json::from_str(told).expect("text");
     let (_, result) = told.split_once(RESULT).unwrap_or_else(|| panic!("{told}"));
     let mut results = Deserializer::from_str(result).into_iter();

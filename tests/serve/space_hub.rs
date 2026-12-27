@@ -31,6 +31,11 @@ pub(super) const GENERAL: &str = "General";
 pub(super) const MODEL: &str = "scripted/scripted";
 /// Edits files with patches, as models named like this one do.
 pub(super) const PATCHING_MODEL: &str = "scripted/gpt-scripted";
+/// Takes a schema, as Anthropic's models do, and answers [`VERDICT`] outside the script.
+pub(super) const JUDGE: &str = "judge/judge";
+/// How a request names it.
+const JUDGED: &str = r#""model":"judge""#;
+pub(super) const VERDICT: &str = r#"{"label":"good"}"#;
 /// What the model says once its script has ended.
 pub(super) const DONE: &str = "done";
 /// Holds the folder of every project.
@@ -104,8 +109,12 @@ impl ScriptedModel {
         let Some(request) = completion(&mut stream) else {
             return;
         };
+        let judged = request.contains(JUDGED);
         let mut script = script.lock().expect("script");
         script.requests.push(request);
+        if judged {
+            return judge(stream);
+        }
         let (step, asked) = (script.next(), script.requests.len());
         let (delta, reason) = match step {
             Some(Step::Silence) => return script.unanswered.push(stream),
@@ -174,6 +183,21 @@ impl ScriptedModel {
     }
 }
 
+/// Answers [`VERDICT`] in the form of Anthropic's models.
+fn judge(mut stream: TcpStream) {
+    let events = [
+        json!({"type": "message_start", "message": {"usage": {"input_tokens": PROMPT_TOKENS}}}),
+        json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text"}}),
+        json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": VERDICT}}),
+        json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": ANSWER_TOKENS}}),
+        json!({"type": "message_stop"}),
+    ];
+    for event in events {
+        let kind = event["type"].as_str().expect("type");
+        write!(stream, "event: {kind}\ndata: {event}\n\n").expect("SSE event");
+    }
+}
+
 pub(super) struct Hub {
     pub(super) model: ScriptedModel,
     pub(super) runtime: Runtime,
@@ -216,6 +240,11 @@ supports_vision = true
 id = "gpt-scripted"
 context_window = 1000000
 max_output_tokens = 4096
+[judge]
+protocol = "anthropic"
+base_url = "http://{address}"
+api_key = "local-test-only"
+discover_models = false
 [openai]
 api_key = "local-test-only"
 "#
@@ -229,7 +258,7 @@ api_key = "local-test-only"
 always_yolo = true
 [provider]
 default_model = "{MODEL}"
-allowed_models = ["scripted/*"]
+allowed_models = ["scripted/*", "judge/*"]
 [models]
 refresh = false
 [code_intel]

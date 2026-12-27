@@ -482,15 +482,20 @@ pub(crate) mod tests {
     use std::sync::Mutex;
 
     use caudra_providers::provider::BoxFuture;
+    use caudra_providers::timing::timed_for_tests;
     use caudra_providers::{ModelInfo, ProviderEvent};
     use caudra_storage::StateDir;
+    use caudra_storage::sessions::SessionDatabase;
+    use caudra_storage::spaces::GENERAL;
     use caudra_storage::usage_ledger::UsageLedger;
     use futures_lite::future;
     use tempfile::TempDir;
     use test_case::test_case;
 
     use super::*;
+    use crate::hold::tests::{Hold, limit};
 
+    const PROVIDER: &str = "anthropic";
     pub(crate) const HAIKU: &str = "anthropic/claude-haiku-5-5";
     const OPUS: &str = "anthropic/claude-opus-5-6";
     const BUDGETED: &str = "anthropic/claude-haiku-4-5";
@@ -500,6 +505,7 @@ pub(crate) mod tests {
     pub(crate) const MATCHING: &str = r#"{"label":"good"}"#;
     const REFUSED: &str = "this provider takes no controls";
     const CWD: &str = "/project";
+    const SPACE: &str = "Release";
     pub(crate) const HIGH: &str = "high";
     const MINIMAL: &str = "minimal";
     pub(crate) const USAGE: TokenUsage = TokenUsage {
@@ -599,18 +605,45 @@ pub(crate) mod tests {
         request: &Request,
         ledger: Option<&Ledger>,
     ) -> Result<Answer, AgentError> {
+        run_in(&SpaceContext::detached(), target, request, ledger)
+    }
+
+    fn run_in(
+        space: &SpaceContext,
+        target: &Target,
+        request: &Request,
+        ledger: Option<&Ledger>,
+    ) -> Result<Answer, AgentError> {
         smol::block_on(complete(
             target,
             request,
             Caller {
                 cache_key: &CacheKey::structured(CWD),
                 purpose: LedgerPurpose::Structured,
-                space: &SpaceContext::detached(),
+                space,
                 ledger,
                 progress: None,
                 cancel: &CancelToken::none(),
             },
         ))
+    }
+
+    /// [`HAIKU`] behind the gate that holds every request to its space.
+    pub(crate) fn gated(answers: impl IntoIterator<Item = StreamResponse>) -> Target {
+        let provider = ScriptedProvider {
+            answers: Mutex::new(answers.into_iter().collect()),
+            ..ScriptedProvider::default()
+        };
+        Target {
+            provider: timed_for_tests(PROVIDER, Box::new(provider)).into(),
+            ..target(Arc::default(), HAIKU)
+        }
+    }
+
+    fn state() -> (TempDir, StateDir) {
+        let temp = TempDir::new().unwrap();
+        let state = StateDir::from_path(temp.path().to_path_buf());
+        (temp, state)
     }
 
     #[test_case(json!({ "type": "array" }) ; "array_root")]
@@ -690,6 +723,39 @@ pub(crate) mod tests {
         };
         assert_eq!(row.purpose, LedgerPurpose::Structured.storage_name());
         assert_eq!((row.input, row.cwd.as_str()), (USAGE.input, CWD));
+    }
+
+    /// The provider has no answer to give, so a request that reached it would panic.
+    #[test_case(|state| Hold::Pause.begin(state, GENERAL) ; "a_paused_space")]
+    #[test_case(|state| Hold::SpentBudget.begin(state, GENERAL) ; "a_spent_budget")]
+    #[test_case(|state| limit(state, GENERAL, json!({ "models": { "chat": { "except": [HAIKU] } } })) ; "a_blocked_model")]
+    fn a_space_refuses_a_call_unsent_and_says_why(restrict: fn(&StateDir)) {
+        let (_temp, state) = state();
+        let space = SpaceContext::enter(&state, None, GENERAL).unwrap();
+        restrict(&state);
+
+        let error = run_in(&space, &gated([]), &request(), None).unwrap_err();
+
+        assert!(matches!(error, AgentError::Refused(_)), "{error}");
+        assert!(space.refusal_in(&error.user_message()).is_some(), "{error}");
+    }
+
+    #[test]
+    fn a_call_is_paid_by_the_space_it_is_made_in() {
+        let (_temp, state) = state();
+        let database = SessionDatabase::open_state(&state).unwrap();
+        let spaces = database.spaces();
+        let payer = spaces.made(SPACE);
+        let space = SpaceContext::enter(&state, None, payer).unwrap();
+        let target = gated([answering(MATCHING, StopReason::EndTurn)]);
+
+        run_in(&space, &target, &request(), None).unwrap();
+
+        let spent = |space| {
+            let every_day = 0..u32::MAX.into();
+            spaces.spend(&[space].into(), every_day).unwrap().tokens
+        };
+        assert_eq!([payer, GENERAL].map(spent), [USAGE.context_tokens(), 0]);
     }
 
     #[test_case(OPUS, ThinkingConfig::Off ; "a_model_that_always_thinks")]
