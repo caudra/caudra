@@ -1518,13 +1518,14 @@ fn tabs_in(
         }
     }
     let focused = match stored.focused.filter(|id| open.contains(id)) {
-        None => database.latest_id(cwd, Some(space))?,
+        None => database
+            .list(cwd)?
+            .into_iter()
+            .map(|session| session.id)
+            .find(|id| open.contains(id)),
         kept => kept,
     };
-    Ok(WorkspaceTabs {
-        focused: focused.filter(|id| open.contains(id)),
-        open,
-    })
+    Ok(WorkspaceTabs { open, focused })
 }
 
 /// The sessions a start opens. Those `--continue` finds belong to `space`, if
@@ -3195,6 +3196,7 @@ mod tests {
         let spaces = Divided::new(DecidedBy::Operator);
         let [older, newer, theirs] = [(spaces.outer, 1), (spaces.outer, 2), (spaces.other, 3)]
             .map(|(space, at)| spaces.save_session(space, at));
+        let _without_a_tab = spaces.save_session(spaces.outer, 4);
         let (folder, storage) = (&spaces.folder, &spaces.storage);
         let tabs = WorkspaceTabs {
             open: vec![theirs, older, newer],
