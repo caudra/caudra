@@ -11,8 +11,9 @@ use caudra_config::providers::{
 };
 
 use super::ResolvedAuth;
-use super::openai::responses;
-use super::openai_compat::{OpenAiCompatConfig, OpenAiCompatProvider};
+use super::openai::responses::{self, RESPONSES_PATH};
+use super::openai_compat::{CHAT_COMPLETIONS_PATH, OpenAiCompatConfig, OpenAiCompatProvider};
+use super::serves_endpoint;
 use crate::manifest::ManifestRegistry;
 use crate::model::{
     Billing, FastPricing, Model, ModelFacts, ModelFamily, ModelPricing, ThinkingSupport,
@@ -552,7 +553,20 @@ impl Provider for CustomOpenAiProvider {
 
     fn list_models(&self) -> BoxFuture<'_, Result<Vec<crate::model::ModelInfo>, AgentError>> {
         let auth = self.auth.lock().unwrap().clone();
-        Box::pin(async move { self.compat.do_list_models(&auth).await })
+        let path = if self.protocol == Protocol::OpenaiResponses {
+            RESPONSES_PATH
+        } else {
+            CHAT_COMPLETIONS_PATH
+        };
+        Box::pin(async move {
+            self.compat
+                .fetch_and_parse_models(&auth, |model| {
+                    serves_endpoint(&model["supported_endpoints"], path)
+                        .then(|| OpenAiCompatProvider::default_model_parser(model))
+                        .flatten()
+                })
+                .await
+        })
     }
 
     fn reasoning_transport(&self, _model: &Model) -> crate::ReasoningTransport {
@@ -568,10 +582,10 @@ impl Provider for CustomOpenAiProvider {
 mod tests {
     use super::*;
     use crate::model::{ModelInfo, ModelMarker};
-    use crate::providers::openai::responses::RESPONSES_PATH;
-    use crate::providers::openai_compat::CHAT_COMPLETIONS_PATH;
-    use crate::providers::test_support::CREDENTIAL_IN_URL;
+    use crate::providers::anthropic::Anthropic;
+    use crate::providers::test_support::{CREDENTIAL_IN_URL, serve};
     use crate::types::ThinkingConfig;
+    use serde_json::json;
 
     const ANTHROPIC_KEY_LEAKED: &str =
         "an OpenAI-compatible body must never carry Anthropic's `thinking` key";
@@ -579,6 +593,12 @@ mod tests {
     const SYSTEM_PROMPT: &str = "You are a careful engineer.";
     const TEST_BASE_URL: &str = "http://localhost:8000/v1";
     const TEST_API_KEY: &str = "custom-api-key";
+    const STATUS_OK: u16 = 200;
+    const CHAT_ID: &str = "muse-chat";
+    const UNLABELLED_ID: &str = "muse-unlabelled";
+    const COMPLETIONS_ID: &str = "completions-only";
+    const RESPONSES_ID: &str = "responses-only";
+    const MESSAGES_ID: &str = "messages-only";
 
     fn dry_run(
         protocol: Protocol,
@@ -603,6 +623,67 @@ mod tests {
         provider
             .wire_request(model, messages, system, &Value::Null, &opts, cache_key)
             .unwrap()
+    }
+
+    /// The ids a custom provider lists from a server that answers with `models`.
+    fn discovered_ids(protocol: Protocol, models: Value) -> Vec<String> {
+        let listing = json!({"object": "list", "data": models}).to_string();
+        let (base_url, _requests) = serve(STATUS_OK, &listing);
+        let auth = |base_url: &str| {
+            Arc::new(Mutex::new(ResolvedAuth {
+                base_url: Some(base_url.into()),
+                ..ResolvedAuth::bearer(TEST_API_KEY)
+            }))
+        };
+        let provider: Box<dyn Provider> = match protocol {
+            Protocol::Anthropic => Box::new(Anthropic::with_auth(
+                auth(base_url.trim_end_matches("/v1")),
+                Timeouts::default(),
+            )),
+            _ => Box::new(CustomOpenAiProvider {
+                compat: OpenAiCompatProvider::new(&CUSTOM_OPENAI_CONFIG, Timeouts::default()),
+                auth: auth(&base_url),
+                protocol,
+            }),
+        };
+        smol::block_on(provider.list_models())
+            .unwrap()
+            .into_iter()
+            .map(|model| model.id)
+            .collect()
+    }
+
+    #[test_case::test_case(Protocol::Openai ; "chat_completions")]
+    #[test_case::test_case(Protocol::OpenaiResponses ; "responses")]
+    #[test_case::test_case(Protocol::Anthropic ; "messages")]
+    fn discovery_leaves_out_decision_and_embedding_models(protocol: Protocol) {
+        let ids = discovered_ids(
+            protocol,
+            json!([
+                {"id": CHAT_ID, "supported_endpoints": ["/v1/chat/completions", "/v1/responses", "/v1/messages"]},
+                {"id": "muse-decision", "max_state_tokens": 65536, "supported_endpoints": ["/v1/decisions"]},
+                {"id": "muse-embedding", "embedding_dimensions": 4096, "matryoshka_dimensions": [64, 4096], "max_item_tokens": 8192, "supported_endpoints": ["/v1/embeddings"]},
+                {"id": UNLABELLED_ID},
+            ]),
+        );
+
+        assert_eq!(ids, [CHAT_ID, UNLABELLED_ID]);
+    }
+
+    #[test_case::test_case(Protocol::Openai, COMPLETIONS_ID ; "chat_completions")]
+    #[test_case::test_case(Protocol::OpenaiResponses, RESPONSES_ID ; "responses")]
+    #[test_case::test_case(Protocol::Anthropic, MESSAGES_ID ; "messages")]
+    fn discovery_keeps_models_its_protocol_can_call(protocol: Protocol, expected: &str) {
+        let ids = discovered_ids(
+            protocol,
+            json!([
+                {"id": COMPLETIONS_ID, "supported_endpoints": ["/v1/chat/completions"]},
+                {"id": RESPONSES_ID, "supported_endpoints": ["/v1/responses"]},
+                {"id": MESSAGES_ID, "supported_endpoints": ["/v1/messages"]},
+            ]),
+        );
+
+        assert_eq!(ids, [expected]);
     }
 
     fn openai_def(model_id: &str) -> ProviderDef {

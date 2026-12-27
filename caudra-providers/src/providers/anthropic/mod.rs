@@ -983,6 +983,9 @@ impl Anthropic {
             let body_text = response.body_mut().text().await?;
             let page: ModelsPage = serde_json::from_str(&body_text)?;
             for m in page.data {
+                if !super::serves_endpoint(&m.supported_endpoints, MESSAGES_PATH) {
+                    continue;
+                }
                 if m.max_input_tokens >= shared::LONG_CONTEXT_WINDOW {
                     models.push(crate::model::ModelInfo::id_only(format!(
                         "{}{}",
@@ -1399,11 +1402,14 @@ struct ApiModelInfo {
     id: String,
     #[serde(default)]
     max_input_tokens: u32,
+    #[serde(default)]
+    supported_endpoints: Value,
 }
 
 #[derive(Deserialize)]
 struct ModelsPage {
     data: Vec<ApiModelInfo>,
+    #[serde(default)]
     has_more: bool,
     last_id: Option<String>,
 }

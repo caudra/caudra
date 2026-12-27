@@ -248,7 +248,7 @@ impl OpenAiCompatProvider {
         Ok(models)
     }
 
-    fn default_model_parser(m: &Value) -> Option<crate::model::ModelInfo> {
+    pub(crate) fn default_model_parser(m: &Value) -> Option<crate::model::ModelInfo> {
         let id = m["id"].as_str()?;
         let context_window = m["context_length"]
             .as_u64()

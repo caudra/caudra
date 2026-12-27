@@ -602,6 +602,7 @@ Each provider table sets connection and model options for one slug.
 - Without `api_key`, custom providers use `<SLUG>_API_KEY`. An explicit key reads only variables it names. `api_key = ""` sends no key.
 - [Variables](/docs/configuration/#environment-variables) come from the process or global `.env`, never project `.env`. Invalid references such as names containing spaces prevent loading. See [Provider accounts](/docs/accounts/#keys-from-the-environment).
 - Built-ins retain their protocol, sign-in, and [model list](#model-list), ignoring `protocol`, `discover_models` and `enable_free_models`. Opencode accepts `enable_free_models`. Only `context_window` and `max_output_tokens` apply in `model_defaults` and `models`. See [Built-in limits](#model-limits-on-a-built-in-provider).
+- `discover_models` reads each model's `supported_endpoints` when the server reports it. Caudra leaves out a model whose list lacks the endpoint of the provider's `protocol`: `/v1/chat/completions` for `openai`, `/v1/responses` for `openai-responses`, or `/v1/messages` for `anthropic`. Models without that field stay listed, and so does every `models` entry.
 
 `[SLUG.purposes]` accepts these keys:
 
