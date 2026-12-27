@@ -1090,6 +1090,16 @@ fn a_machine_counts_as_linked_without_a_name_until_it_is_revoked() {
     assert!(!linked());
 }
 
+/// With `umask 002`, `~/.local` is a folder its group can change. A server
+/// below it runs, but links no machine.
+#[cfg(unix)]
+#[test]
+fn a_server_below_a_group_writable_folder_has_no_linked_machine() {
+    let server = TestServer::start_claimed_in_group_writable();
+
+    assert!(!has_linked_machine(&server.state_dir).unwrap());
+}
+
 /// A pin under the invitation's hub id, of a key other than the one the
 /// invitation pins, is no pairing with that hub.
 #[test]
