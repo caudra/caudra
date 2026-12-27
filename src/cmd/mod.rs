@@ -1,5 +1,6 @@
 mod acp;
 mod agents;
+mod batch;
 mod browser_open;
 mod browser_profiles;
 mod commissions;
@@ -37,6 +38,7 @@ mod session_controls;
 mod session_holder;
 mod speed;
 mod storage;
+mod structured;
 mod subcmd;
 mod tui;
 mod usage;
@@ -752,6 +754,7 @@ pub fn dispatch(
             Some(ModelsAction::Refresh) => subcmd::refresh_models(&cli)?,
             Some(ModelsAction::Speed { json, action }) => speed::run(&cli.startup, json, action)?,
         },
+        Some(Command::Batch(args)) => return batch::run(args, &cli).map(Finish::Exit),
         Some(Command::Mcp { action }) => {
             let storage = StateDir::resolve().context("resolve data directory")?;
             match action {

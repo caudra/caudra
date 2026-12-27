@@ -20,6 +20,7 @@ use caudra_agent::peers::PeerHost;
 use caudra_agent::permissions::PluginRuleStore;
 use caudra_agent::session::changes::ChangeStores;
 use caudra_agent::session::turn::SlotContext;
+use caudra_agent::structured::Schema;
 use caudra_agent::tools::{QUESTION_TOOL_NAME, REQUEST_SECRET_TOOL_NAME};
 use caudra_agent::types::AutopilotEvent;
 use caudra_agent::{
@@ -49,7 +50,7 @@ use crate::sdk_mode::{
 };
 
 const AGENT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
-const NO_PROMPT: &str = "no prompt: pass --prompt \"<text>\" or pipe text on stdin";
+pub(crate) const NO_PROMPT: &str = "no prompt: pass --prompt \"<text>\" or pipe text on stdin";
 const SYSTEM_EVENT: &str = "system";
 const AUTOPILOT_ENDED: &str = "Autopilot ended";
 const AUTOPILOT_CAVEAT: &str = "autopilot";
@@ -59,7 +60,7 @@ const TIME_SPENT: &str = "time limit reached";
 
 // Fails fast: silently dropping an image the caller explicitly attached
 // would be worse than erroring.
-fn load_images(paths: &[PathBuf]) -> Result<Vec<ImageSource>> {
+pub(crate) fn load_images(paths: &[PathBuf]) -> Result<Vec<ImageSource>> {
     paths
         .iter()
         .map(|path| {
@@ -99,6 +100,10 @@ struct PrintResult {
     duration_ms: u128,
     num_turns: u32,
     result: String,
+    /// Only with `--json-schema`: the answer parsed, or null when it does not
+    /// match, which `is_error` also reports.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    structured_output: Option<Value>,
     stop_reason: Option<DoneReason>,
     session_id: SessionRef,
     total_cost_usd: f64,
@@ -109,6 +114,32 @@ struct PrintResult {
     /// Only when `--autopilot` engaged the run.
     #[serde(skip_serializing_if = "Option::is_none")]
     autopilot: Option<AutopilotSummary>,
+}
+
+/// A run's result once its answer is held against `--json-schema`.
+pub(crate) struct StructuredResult {
+    pub is_error: bool,
+    pub result: String,
+    pub structured_output: Option<Value>,
+}
+
+impl StructuredResult {
+    /// A mismatch fails the run and keeps the answer as the result, with the
+    /// reason on stderr.
+    pub(crate) fn of(schema: Option<&Schema>, is_error: bool, result: String) -> Self {
+        let parsed = schema.map(|schema| match is_error {
+            true => Err(None),
+            false => schema.parse(&result).map_err(Some),
+        });
+        if let Some(Err(Some(mismatch))) = &parsed {
+            eprintln!("error: {mismatch}");
+        }
+        Self {
+            is_error: is_error || matches!(parsed, Some(Err(_))),
+            result,
+            structured_output: parsed.map(Result::unwrap_or_default),
+        }
+    }
 }
 
 /// How autopilot fared over the run: whether it ended and why, the
@@ -344,6 +375,9 @@ pub fn run(
     lua_handle: EventHandle,
     fast: bool,
     thinking: caudra_providers::ThinkingConfig,
+    schema: Option<Arc<Schema>>,
+    system_prompt: Option<String>,
+    append_system_prompt: Option<String>,
     system_prompt_profile: Option<Arc<caudra_agent::prompt::profile::SystemPromptProfile>>,
     prompt_profiles: Arc<caudra_agent::prompt::profile::PromptProfileCatalog>,
     model_policy: Arc<ModelPolicy>,
@@ -405,6 +439,9 @@ pub fn run(
         prompt_slots,
         session_hooks: Some(Arc::new(lua_handle)),
         system_prompt_profile,
+        system_prompt,
+        append_system_prompt,
+        output: schema.as_deref().map(Schema::controls),
         prompt_profiles,
         excluded_tools: vec![QUESTION_TOOL_NAME, REQUEST_SECRET_TOOL_NAME],
         mcp_handle,
@@ -784,6 +821,11 @@ pub fn run(
         is_error = true;
     }
     let autopilot = autopilot.map(|autopilot| tally.summary(&autopilot));
+    let StructuredResult {
+        is_error,
+        result: result_text,
+        structured_output,
+    } = StructuredResult::of(schema.as_deref(), is_error, result_text);
 
     let duration_ms = start.elapsed().as_millis();
     // Zero on an unpriced model, which is what its turns reported too.
@@ -802,6 +844,7 @@ pub fn run(
                 duration_ms,
                 num_turns,
                 result: result_text,
+                structured_output,
                 stop_reason,
                 session_id,
                 total_cost_usd,
@@ -857,6 +900,7 @@ mod tests {
     use caudra_storage::autopilot::{AutopilotStopper, DecisionOutcome};
     use test_case::test_case;
 
+    const MATCHING: &str = r#"{"label":"good"}"#;
     const RETRY_PARENT_ID: &str = "toolu_task_1";
     const RETRY_ERROR: &str = "overloaded";
     const PARENT_KEY: &str = "parent_tool_use_id";
@@ -883,6 +927,25 @@ mod tests {
         "error",
         "session_id",
     ];
+
+    #[test_case(true, false, MATCHING, false, Some(json!({ "label": "good" })) ; "matching")]
+    #[test_case(true, false, "Looks good.", true, Some(Value::Null) ; "prose")]
+    #[test_case(true, false, "{}", true, Some(Value::Null) ; "mismatch")]
+    #[test_case(true, true, MATCHING, true, Some(Value::Null) ; "failed_run")]
+    #[test_case(false, false, "Looks good.", false, None ; "no_schema")]
+    fn an_answer_is_held_against_the_schema(
+        with_schema: bool,
+        failed: bool,
+        answer: &str,
+        is_error: bool,
+        structured_output: Option<Value>,
+    ) {
+        let schema = Schema::compile(json!({ "type": "object", "required": ["label"] })).unwrap();
+        let result = StructuredResult::of(with_schema.then_some(&schema), failed, answer.into());
+        assert_eq!(result.is_error, is_error);
+        assert_eq!(result.result, answer);
+        assert_eq!(result.structured_output, structured_output);
+    }
 
     #[test]
     fn spend_is_attributed_to_its_billing_source() {
@@ -915,6 +978,7 @@ mod tests {
             total_cost_usd: 0.003,
             subscription_cost_usd: 0.0,
             usage: TokenUsage::default(),
+            structured_output: None,
             autopilot: None,
         };
         let json: Value = serde_json::to_value(&result).unwrap();
@@ -1090,6 +1154,7 @@ mod tests {
             total_cost_usd: 0.0,
             subscription_cost_usd: 0.0,
             usage: TokenUsage::default(),
+            structured_output: None,
             autopilot,
         };
         serde_json::to_value(&result)

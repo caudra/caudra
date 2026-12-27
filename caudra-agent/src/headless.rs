@@ -25,8 +25,8 @@ use caudra_providers::pricing::settle_session;
 use caudra_providers::provider::{self, Provider};
 use caudra_providers::{
     AutopilotMessageKind, AutopilotOrigin, CacheKey, HistoryItem, HistoryItemKind,
-    HistoryProjectionError, HookEventOrigin, Message, RequestOptions, Timeouts, TranscriptPath,
-    UserOrigin, active_history_items, active_history_refs, resolve_history_head,
+    HistoryProjectionError, HookEventOrigin, Message, OutputControls, RequestOptions, Timeouts,
+    TranscriptPath, UserOrigin, active_history_items, active_history_refs, resolve_history_head,
     transcript_history_path, transcript_history_refs,
 };
 #[cfg(debug_assertions)]
@@ -2212,8 +2212,9 @@ pub fn spawn(mut params: HeadlessParams) -> Result<HeadlessHandle, InteractiveSt
                 model_slot,
                 mode: Arc::new(ArcSwap::from_pointee(input.mode.clone())),
                 excluded_tools: params.excluded_tools,
-                system_override: None,
-                append_system: None,
+                system_override: params.system_prompt,
+                append_system: params.append_system_prompt,
+                output: params.output,
                 local_tools: LocalTools::default(),
                 main_prefix: None,
                 prefix_hook: None,
@@ -2418,6 +2419,8 @@ pub struct InteractiveParams {
     pub session_permission_mode: Option<PermissionMode>,
     pub system_prompt_override: Option<String>,
     pub append_system_prompt: Option<String>,
+    /// What every answer of the main conversation must look like.
+    pub output: Option<Arc<OutputControls>>,
     pub model_policy: Arc<ModelPolicy>,
     pub plugin_rules: Arc<PluginRuleStore>,
     /// Host-side overrides that shadow a registered tool's execution while
@@ -5949,6 +5952,9 @@ mod tests {
             prompt_slots: ResolvedSlots::default(),
             session_hooks: None,
             system_prompt_profile: None,
+            system_prompt: None,
+            append_system_prompt: None,
+            output: None,
             prompt_profiles: Arc::new(PromptProfileCatalog::default()),
             excluded_tools: Vec::new(),
             mcp_handle: None,

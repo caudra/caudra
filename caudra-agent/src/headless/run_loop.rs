@@ -690,6 +690,7 @@ pub(super) async fn spawn_prepared_session(
         excluded_tools: std::mem::take(&mut params.excluded_tools),
         system_override: params.system_prompt_override.take(),
         append_system: params.append_system_prompt.take(),
+        output: params.output.take(),
         local_tools: Arc::clone(&params.local_tools),
         main_prefix: Some(Arc::clone(&main_prefix)),
         prefix_hook: Some(prefix.hook()),

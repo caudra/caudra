@@ -37,6 +37,7 @@
         "autopilot",
         "headless",
         "headless/sdk",
+        "headless/structured",
         "acp",
         "acp/sessions",
         "acp/session-controls",

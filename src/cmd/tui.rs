@@ -59,6 +59,7 @@ use caudra_workcell::editor_adapter::{
 use super::commissions::OwnerDesk;
 use super::computer;
 use super::restart::Restart;
+use super::structured;
 use super::worktree::{self, Executed, Handled};
 use super::{ConfigFlags, LuaLayers, load_recorded_settings, resolve_config, settings_reloader};
 use super::{Finish, restart};
@@ -1385,7 +1386,7 @@ fn resolve_sessions(
     })
 }
 
-fn resolve_prompt(flag: Option<String>) -> Result<Option<String>> {
+pub(super) fn resolve_prompt(flag: Option<String>) -> Result<Option<String>> {
     let piped = if io::stdin().is_terminal() {
         None
     } else {
@@ -1443,6 +1444,14 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
     if cli.incognito {
         return run_incognito(cli);
     }
+    if cli.bare {
+        return structured::run_bare(cli);
+    }
+    let schema = cli
+        .json_schema
+        .as_deref()
+        .map(structured::load_schema)
+        .transpose()?;
     let invoked = restart::invoked_binary();
     caudra_providers::tokens::warm_up();
     let permission_mode_override = cli.permission_mode_override();
@@ -1517,12 +1526,8 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
 
     if cli.is_sdk_mode() {
         let fast = stack.config.always_fast && stack.model.supports_fast();
-        let thinking = stack
-            .config
-            .always_thinking
-            .clone()
-            .map(caudra_providers::ThinkingConfig::from)
-            .unwrap_or_default();
+        let thinking =
+            structured::agent_thinking(&cli, stack.config.always_thinking.as_ref(), &stack.model)?;
         let prompt_slots = stack.plugin_host.event_handle().collect_prompt_slots(
             &stack.config.agent,
             &SlotContext::new(&stack.model, &AgentMode::Build),
@@ -1544,6 +1549,7 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
             prompt_profiles: stack.prompt_profiles,
             fast,
             thinking,
+            schema,
             model_policy: Arc::new(stack.config.provider.model_policy.clone()),
             plugin_rules: stack.plugin_host.plugin_rules(),
             hooks: stack.config.hooks,
@@ -1564,12 +1570,8 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
             eprintln!("note: {notice}");
         }
         let fast = stack.config.always_fast && stack.model.supports_fast();
-        let thinking = stack
-            .config
-            .always_thinking
-            .clone()
-            .map(caudra_providers::ThinkingConfig::from)
-            .unwrap_or_default();
+        let thinking =
+            structured::agent_thinking(&cli, stack.config.always_thinking.as_ref(), &stack.model)?;
         let timeouts = stack.timeouts();
         let (peer_host, _mail_link) = linked_messaging(&stack.config, &storage);
         let ran = crate::print::run(
@@ -1588,6 +1590,9 @@ pub fn run(mut cli: Cli, tightened: Vec<PathBuf>) -> Result<Finish> {
             stack.plugin_host.event_handle(),
             fast,
             thinking,
+            schema,
+            cli.system_prompt,
+            cli.append_system_prompt,
             stack.default_prompt_profile,
             Arc::clone(&stack.prompt_profiles),
             Arc::new(stack.config.provider.model_policy.clone()),

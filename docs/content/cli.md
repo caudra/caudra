@@ -79,7 +79,9 @@ flowchart TD
 | `--autopilot` | yes | yes | yes |
 | `--image` | no (paste with `Ctrl+V`) | yes | via wire protocol |
 | `--verbose`, `--output-format` | no | yes | stream only |
-| `--system-prompt`, `--append-system-prompt` | no | no | yes |
+| `--system-prompt`, `--append-system-prompt` | no | yes | yes |
+| `--json-schema`, `--effort`, `--thinking` | no | yes | yes |
+| `--bare`, `--include-reasoning`, `--dry-run` | no | yes | no |
 | `--session-id`, `--fork-session` | no | no | yes |
 | `--permission-mode` | no | no | yes |
 | `--include-partial-messages` | no | no | yes |
@@ -121,8 +123,14 @@ Each flag below works on the run paths that [Flags by run path](#flags-by-run-pa
 | `--max-turns <N>` | Cap agent turns |
 | `--session-id <ID>` | Session id for SDK mode |
 | `--fork-session` | Load a session's history under a new id (SDK) |
-| `--system-prompt <TEXT>` | Replace the system prompt (SDK only) |
-| `--append-system-prompt <TEXT>` | Append to the built-in system prompt (SDK only) |
+| `--system-prompt <TEXT>` | Replace the system prompt in `--print` and SDK mode |
+| `--append-system-prompt <TEXT>` | Append to the built-in system prompt in `--print` and SDK mode |
+| `--json-schema <FILE\|JSON>` | Hold the final answer to a [JSON Schema](/docs/headless/structured/#schemas). Anthropic and OpenAI models only |
+| `--effort <LEVEL>` | Reasoning effort for this run: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`. See [Effort and thinking](/docs/headless/structured/#effort-and-thinking) |
+| `--thinking <SETTING>` | Thinking for this run: an effort level, a budget in tokens, `adaptive`, `enabled`, or `disabled` |
+| `--bare` | With `--print`, send one request without tools or a session. See [Bare mode](/docs/headless/structured/#bare-mode) |
+| `--include-reasoning` | With `--bare`, add the provider's reasoning summary to the JSON result |
+| `--dry-run` | With `--bare`, print the request body and send nothing |
 | `--permission-mode <MODE>` | SDK: `default`, `auto`, `acceptEdits`, `plan`, or `bypassPermissions`. See [Permission modes (SDK)](#permission-modes-sdk) |
 | `--include-partial-messages` | Stream partial deltas in SDK mode |
 
@@ -131,7 +139,7 @@ Caudra accepts these Claude Code flags for compatibility and ignores them. Only 
 | Argument | Ignored flags |
 |----------|---------------|
 | None | `--strict-mcp-config`, `--include-hook-events` |
-| One value | `--permission-prompt-tool`, `--fallback-model`, `--settings`, `--setting-sources`, `--add-dir`, `--mcp-config`, `--tools`, `--betas`, `--max-thinking-tokens`, `--effort`, `--json-schema`, `--max-budget-usd`, `--thinking`, `--thinking-display` |
+| One value | `--permission-prompt-tool`, `--fallback-model`, `--settings`, `--setting-sources`, `--add-dir`, `--mcp-config`, `--tools`, `--betas`, `--max-budget-usd`, `--thinking-display` |
 
 ### Tool name lists
 
@@ -232,7 +240,7 @@ Caudra sends its own requests through the proxy that `HTTPS_PROXY`, `HTTP_PROXY`
 
 ## Subcommands
 
-[CLI subcommands](/docs/cli/subcommands/) covers `caudra auth`, `models`, `mcp`, `update`, `serve`, `link`, `node`, `connect`, `config`, `storage`, `usage`, and the rest. [Permission rules from the shell](/docs/cli/permissions/) covers `caudra permissions`.
+[CLI subcommands](/docs/cli/subcommands/) covers `caudra auth`, `models`, `batch`, `mcp`, `update`, `serve`, `link`, `node`, `connect`, `config`, `storage`, `usage`, and the rest. [Permission rules from the shell](/docs/cli/permissions/) covers `caudra permissions`.
 
 `caudra update`, `caudra rollback`, `caudra logs`, `caudra config`, and `caudra open` work even with a broken `caudra.toml`. `caudra update` uses `auto` if it cannot read the global `ui.update_channel`.
 

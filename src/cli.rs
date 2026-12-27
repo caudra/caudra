@@ -47,6 +47,27 @@ const MAX_MESSAGE_LIMIT: i64 = 1000;
 const PERMISSION_MODE_CONFLICT: &str = "--auto cannot be used with --yolo";
 const INCOGNITO_CONFLICT: &str =
     "--incognito opens an interactive tab. Use it alone or with --model and --account.";
+const INCOGNITO_FLAGS: &[&str] = &["incognito", "model", "provider_accounts"];
+const BARE_FLAGS: &[&str] = &[
+    "bare",
+    "print",
+    "prompt",
+    "images",
+    "model",
+    "provider_accounts",
+    "system_prompt",
+    "append_system_prompt",
+    "effort",
+    "thinking",
+    "max_thinking_tokens",
+    "json_schema",
+    "output_format",
+    "include_reasoning",
+    "dry_run",
+    "ephemeral",
+];
+const BARE_CONFLICT: &str = "--bare sends one request without tools or a session. Use it with --print, --prompt, --image, --model, --account, --system-prompt, --append-system-prompt, --effort, --thinking, --json-schema, --output-format, --include-reasoning and --dry-run only.";
+const BARE_STREAM_CONFLICT: &str = "--bare prints one result. Use --output-format text or json.";
 const NO_REFERENCE: &str = "this file has no reference";
 const ACP_CONFLICT: &str = "cannot be used with acp";
 const AUTOPILOT_FLAG: &str = "--autopilot";
@@ -63,6 +84,8 @@ const EVENT_KINDS: [EventKind; 5] = [
     EventKind::Undelivered,
 ];
 const INVALID_COMMISSION_ID: &str = "a commission id looks like com_01m74j70wseejvse8rx38arjz7";
+const DEFAULT_BATCH_CONCURRENCY: u16 = 4;
+const MAX_BATCH_CONCURRENCY: i64 = 64;
 const DEFAULT_COMMISSION_LIMIT: u32 = 20;
 /// The subcommand group whose help leaves out the session flags, which it accepts and ignores.
 const COMPUTER_COMMAND: &str = "computer";
@@ -129,6 +152,10 @@ pub struct Cli {
     /// Non-interactive mode. Runs the prompt and exits. Compatible with Claude Code's --print flag
     #[arg(short, long)]
     pub print: bool,
+
+    /// With --print, send one request that holds only --system-prompt and the prompt: no tools, MCP servers, instruction files, memory, skills or session
+    #[arg(long, requires = "print")]
+    pub bare: bool,
 
     /// Initial message. Combined with piped stdin when both are present
     #[arg(long, value_name = "TEXT", allow_hyphen_values = true)]
@@ -292,6 +319,26 @@ pub struct Cli {
     #[arg(long)]
     pub append_system_prompt: Option<String>,
 
+    /// Hold the final answer of --print to a JSON Schema: a file, or the schema itself. Anthropic and OpenAI models only
+    #[arg(long, value_name = "FILE|JSON", requires = "print")]
+    pub json_schema: Option<String>,
+
+    /// Reasoning effort of --print: none, minimal, low, medium, high, xhigh or max, as far as the model has the level
+    #[arg(long, value_name = "LEVEL", requires = "print")]
+    pub effort: Option<String>,
+
+    /// Thinking of --print: an effort level, a budget in tokens, or adaptive, enabled or disabled
+    #[arg(long, value_name = "SETTING", requires = "print")]
+    pub thinking: Option<String>,
+
+    /// With --bare, add the provider's summary of the model's reasoning to the JSON result
+    #[arg(long, requires = "bare")]
+    pub include_reasoning: bool,
+
+    /// With --bare, print the request body without sending it
+    #[arg(long, requires = "bare")]
+    pub dry_run: bool,
+
     /// Permission mode for SDK
     #[arg(long)]
     pub permission_mode: Option<String>,
@@ -303,6 +350,10 @@ pub struct Cli {
     /// Permission prompt tool (accepted for compatibility but ignored)
     #[arg(long, hide = true)]
     pub permission_prompt_tool: Option<String>,
+
+    /// The thinking budget Claude Code SDK callers pass, which `--thinking` and `--effort` win over.
+    #[arg(long, hide = true)]
+    pub max_thinking_tokens: Option<u32>,
 
     // Accepted but ignored, so Claude Code SDK callers don't break.
     #[arg(long, hide = true)]
@@ -324,15 +375,7 @@ pub struct Cli {
     #[arg(long, hide = true)]
     pub betas: Option<String>,
     #[arg(long, hide = true)]
-    pub max_thinking_tokens: Option<String>,
-    #[arg(long, hide = true)]
-    pub effort: Option<String>,
-    #[arg(long, hide = true)]
-    pub json_schema: Option<String>,
-    #[arg(long, hide = true)]
     pub max_budget_usd: Option<String>,
-    #[arg(long, hide = true)]
-    pub thinking: Option<String>,
     #[arg(long, hide = true)]
     pub thinking_display: Option<String>,
 
@@ -346,15 +389,19 @@ impl Cli {
     pub fn parse_validated(args: impl IntoIterator<Item = OsString>) -> Result<Self, CliError> {
         let mut command = Self::parsing_command();
         let mut matches = command.try_get_matches_from_mut(args)?;
-        if matches.get_flag("incognito")
-            && (matches.subcommand_name().is_some()
+        let given_besides = |allowed: &[&str]| {
+            matches.subcommand_name().is_some()
                 || command.get_arguments().any(|arg| {
                     let id = arg.get_id().as_str();
                     matches.value_source(id) == Some(ValueSource::CommandLine)
-                        && !matches!(id, "incognito" | "model" | "provider_accounts")
-                }))
-        {
+                        && !allowed.contains(&id)
+                })
+        };
+        if matches.get_flag("incognito") && given_besides(INCOGNITO_FLAGS) {
             return Err(Self::command().error(ErrorKind::ArgumentConflict, INCOGNITO_CONFLICT));
+        }
+        if matches.get_flag("bare") && given_besides(BARE_FLAGS) {
+            return Err(Self::command().error(ErrorKind::ArgumentConflict, BARE_CONFLICT));
         }
         Self::from_arg_matches_mut(&mut matches)
             .map_err(|error| error.format(&mut Self::command()))?
@@ -394,6 +441,9 @@ impl Cli {
                 Self::command().error(ErrorKind::ArgumentConflict, PERMISSION_MODE_CONFLICT)
             );
         }
+        if self.bare && matches!(self.output_format, OutputFormat::StreamJson) {
+            return Err(Self::command().error(ErrorKind::ArgumentConflict, BARE_STREAM_CONFLICT));
+        }
         if self.autopilot && matches!(self.command, Some(Command::Acp { .. })) {
             return Err(Self::command().error(
                 ErrorKind::ArgumentConflict,
@@ -428,11 +478,7 @@ impl Cli {
             ("mcp-config", self.mcp_config.is_some()),
             ("tools", self.tools.is_some()),
             ("betas", self.betas.is_some()),
-            ("max-thinking-tokens", self.max_thinking_tokens.is_some()),
-            ("effort", self.effort.is_some()),
-            ("json-schema", self.json_schema.is_some()),
             ("max-budget-usd", self.max_budget_usd.is_some()),
-            ("thinking", self.thinking.is_some()),
             ("thinking-display", self.thinking_display.is_some()),
         ];
         for (flag, set) in &ignored {
@@ -474,6 +520,28 @@ fn parse_bind(value: &str) -> Result<IpAddr, String> {
         }
         ip => Ok(ip),
     }
+}
+
+#[derive(Debug, Args)]
+pub struct BatchArgs {
+    /// One JSON object per line: id and messages, and optionally model, system, json_schema, effort, temperature and seed
+    #[arg(value_name = "INPUT")]
+    pub input: PathBuf,
+    /// Where the answers go, one JSON object per line. An existing file is continued
+    #[arg(short, long, value_name = "OUTPUT")]
+    pub output: PathBuf,
+    /// How many requests to have running per model
+    #[arg(long, value_name = "N", default_value_t = DEFAULT_BATCH_CONCURRENCY, value_parser = value_parser!(u16).range(1..=MAX_BATCH_CONCURRENCY))]
+    pub concurrency: u16,
+    /// JSON Schema for the rows without a json_schema: a file, or the schema itself
+    #[arg(long, value_name = "FILE|JSON")]
+    pub json_schema: Option<String>,
+    /// Reasoning effort for the rows without one: none, minimal, low, medium, high, xhigh or max
+    #[arg(long, value_name = "LEVEL")]
+    pub effort: Option<String>,
+    /// Add the provider's summary of the model's reasoning to every answer
+    #[arg(long)]
+    pub include_reasoning: bool,
 }
 
 #[derive(Debug, PartialEq, Eq, Subcommand)]
@@ -519,6 +587,10 @@ pub enum Command {
         #[arg(long)]
         jobs: bool,
     },
+    /// Send each row of a JSONL file as one request without tools, and write the answers as JSONL
+    ///
+    /// Running the same command again continues where the output file ends.
+    Batch(BatchArgs),
     /// Run the index tool on a file to see how it looks like
     Index { path: String },
     /// Open files as tabs of the page, from a terminal of the Caudra web UI
@@ -1638,7 +1710,8 @@ impl Command {
     pub fn loads_settings(&self) -> bool {
         matches!(
             self,
-            Self::Index { .. }
+            Self::Batch(_)
+                | Self::Index { .. }
                 | Self::Models { .. }
                 | Self::Acp { .. }
                 | Self::Serve { .. }
@@ -3418,6 +3491,29 @@ mod tests {
     const MACHINE_PROFILE_NAME: &str = "dev:python";
     const PLUGIN_TOOL: &str = "probe_tool";
     const CAPITALIZED_PLUGIN_TOOL: &str = "ProbeTool";
+
+    #[test_case(&["--print", "--model", MODEL_SPEC, "--effort", "high"], true ; "request_flags")]
+    #[test_case(&["--print", "--json-schema", "{}", "--output-format", "json", "--dry-run"], true ; "dry_run")]
+    #[test_case(&[], false ; "not_printing")]
+    #[test_case(&["--print", "--allowed-tools", "bash"], false ; "tools")]
+    #[test_case(&["--print", "--continue"], false ; "session")]
+    #[test_case(&["--print", "--autopilot"], false ; "autopilot")]
+    #[test_case(&["--print", "--output-format", "stream-json"], false ; "stream_json")]
+    #[test_case(&["--print", "models"], false ; "subcommand")]
+    fn bare_only_accepts_what_shapes_one_request(flags: &[&str], accepted: bool) {
+        let args = ["caudra", "--bare"].iter().chain(flags);
+        let parsed = Cli::parse_validated(args.map(OsString::from));
+        assert_eq!(parsed.is_ok_and(|cli| cli.bare), accepted);
+    }
+
+    #[test_case("--effort=high" ; "effort")]
+    #[test_case("--thinking=adaptive" ; "thinking")]
+    #[test_case("--json-schema={}" ; "json_schema")]
+    #[test_case("--dry-run" ; "dry_run")]
+    #[test_case("--include-reasoning" ; "include_reasoning")]
+    fn a_request_flag_needs_its_mode(flag: &str) {
+        assert!(Cli::parse_validated(["caudra", flag].map(OsString::from)).is_err());
+    }
 
     #[test_case(&[], true; "private_tab_only")]
     #[test_case(&["--model", "custom/model", "--account", "anthropic:auto"], true; "model_and_account")]
