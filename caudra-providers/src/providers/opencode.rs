@@ -20,7 +20,7 @@ use crate::{AgentError, CacheKey, Message, ProviderEvent, RequestOptions, Stream
 
 use super::{ResolvedAuth, with_prefix};
 
-const ZEN_SLUG: &str = "opencode";
+pub(crate) const ZEN_SLUG: &str = "opencode";
 
 static CATALOG_CHAT_CONFIG: OpenAiCompatConfig = OpenAiCompatConfig {
     slug: ZEN_SLUG,

@@ -129,8 +129,9 @@ pub(crate) fn never_admits(policy: &ModelPolicy, spec: &str) -> bool {
     policy.space_blocks(spec)
         || Model::from_spec(spec).is_ok_and(|model| {
             let answers = answering(&model);
+            let hands_on = matches!(answers, Cow::Owned(_));
             let providers = BTreeSet::from([&model.provider, &answers.provider]);
-            !limits.allows(CHAT_MODEL, &answers.spec())
+            hands_on && !limits.allows(CHAT_MODEL, &answers.spec())
                 || providers
                     .into_iter()
                     .any(|provider| check_provider(provider, limits).is_err())

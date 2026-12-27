@@ -9,6 +9,7 @@ use crate::model::{
 };
 use crate::pricing::{Period, PricePeriod, PricingSchedule};
 use crate::providers::catalog::CatalogMetaView;
+use crate::providers::opencode::ZEN_SLUG;
 use crate::providers::{custom, dynamic};
 
 #[derive(Debug, Clone, Copy)]
@@ -250,23 +251,31 @@ impl ManifestRegistry {
     }
 
     /// Every name the provider of the model `spec` has for it: each prefix of
-    /// its entry with the rest of `spec`, such as a date.
+    /// its entry with the rest of `spec`, such as a date. A model that OpenCode
+    /// hands on goes by its names at the other provider too.
     fn names_of(spec: &str) -> Vec<String> {
-        let names = |(slug, model_id): (&str, &str)| {
-            let (rest, entry) = Self::model_supply_manifest(slug)?
+        let spec = spec.to_lowercase();
+        let Some((slug, model_id)) = spec.split_once('/') else {
+            return Vec::new();
+        };
+        if slug == ZEN_SLUG && model_id.contains('/') {
+            let mut names = Self::names_of(model_id);
+            names.push(model_id.to_owned());
+            return names;
+        }
+        let entry = Self::model_supply_manifest(slug).and_then(|manifest| {
+            manifest
                 .models
                 .iter()
                 .flat_map(|entry| entry.prefixes.iter().map(move |prefix| (prefix, entry)))
                 .filter_map(|(prefix, entry)| Some((model_id.strip_prefix(prefix)?, entry)))
-                .min_by_key(|(rest, _)| rest.len())?;
+                .min_by_key(|(rest, _)| rest.len())
+        });
+        let names = entry.map(|(rest, entry)| {
             let prefixes = entry.prefixes.iter();
-            Some(
-                prefixes
-                    .map(|prefix| format!("{slug}/{prefix}{rest}"))
-                    .collect(),
-            )
-        };
-        spec.split_once('/').and_then(names).unwrap_or_default()
+            prefixes.map(move |prefix| format!("{slug}/{prefix}{rest}"))
+        });
+        names.into_iter().flatten().collect()
     }
 
     /// Which size lane the curated table files `model_id` under.
@@ -349,6 +358,8 @@ mod tests {
 
     #[test_case("openai/gpt-5.6", true ; "its_short_name")]
     #[test_case("openai/gpt-5.6-2026-07-08", true ; "a_release_of_its_short_name")]
+    #[test_case("OpenAI/GPT-5.6", true ; "its_short_name_in_capitals")]
+    #[test_case("opencode/openai/gpt-5.6", true ; "handed_on_by_opencode")]
     #[test_case("openai/gpt-5.6-terra", false ; "another_model")]
     fn a_blocked_model_stays_blocked_by_every_name_of_its_entry(spec: &str, blocked: bool) {
         let limits = json!({"models": {"chat": {"except": ["openai/gpt-5.6-sol"]}}});
