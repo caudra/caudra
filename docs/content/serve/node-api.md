@@ -21,7 +21,7 @@ For conditional writes, copy the `revision` from the read response's `ETag` into
 
 ### Management capabilities
 
-`GET /api/n/<node>/manage/capabilities` lists supported operations as `{"version": 1, "operations": ["provider_accounts.read", "provider_accounts.refresh", "provider_accounts.write", "logins.choices", "logins.begin", "logins.read", "logins.finish", "logins.cancel", "settings.read", "settings.write", "limits.read", "limits.write", "models.read", "models.write", "models.test", "mcp.read", "mcp.write", "mcp.auth", "usage.read", "usage.write", "speed.read", "speed.reset", "efficiency.read", "env.read", "env.write", "env.reveal", "library.read", "library.write", "memory.read", "memory.write", "providers.read", "providers.write"]}`.
+`GET /api/n/<node>/manage/capabilities` lists supported operations as `{"version": 1, "operations": ["provider_accounts.read", "provider_accounts.refresh", "provider_accounts.write", "logins.choices", "logins.begin", "logins.read", "logins.finish", "logins.cancel", "settings.read", "settings.write", "limits.read", "limits.write", "models.read", "models.write", "models.test", "models.available", "image_models.read", "image_models.write", "mcp.read", "mcp.write", "mcp.auth", "usage.read", "usage.write", "speed.read", "speed.reset", "efficiency.read", "env.read", "env.write", "env.reveal", "library.read", "library.write", "memory.read", "memory.write", "providers.read", "providers.write"]}`.
 
 - New operations do not change `version`. Only a change in meaning does.
 - Nodes too old for management cannot link. `GET /api/nodes` marks them `incompatible`.
@@ -183,6 +183,7 @@ For a listed project or checkout, `?project=<root>` includes `.caudra/caudra.tom
 | `POST …/manage/models/<kind>/<name>/rename` | [Rename a local endpoint](#rename-a-model-endpoint) |
 | `PUT …/manage/models/<kind>` | Selects a local endpoint with `{"active": "local"}`, a borrowed one with `{"active": "judge", "source": "hub"}`, or none with `{"active": null}`. Returns `{"revision": "…", "active": "local", "active_source": "own", "applies": "new_session"}`. A local name conflict blocks hub selection with `409` (`kind: "name_taken"`) |
 | `POST …/manage/models/<kind>/<name>/test` | [Test an endpoint](#test-a-model-endpoint) |
+| `POST …/manage/models/<kind>/<name>/available` | [List the models of an endpoint's server](#list-endpoint-models) |
 
 ### Add or replace a model endpoint
 
@@ -234,6 +235,37 @@ It answers `{"outcome": "passed", "latency_ms": 212, "model": "…", "width": 15
 |---|---|---|
 | `409` | `test_running` | Test already running for this endpoint |
 | `422` | `key_required` | New address without a key or `keyless: true`. Saved keys never follow address changes |
+
+### List endpoint models
+
+`POST /api/n/<node>/manage/models/<kind>/<name>/available` asks the server of the saved endpoint, or of an unsaved `PUT` body, for the [models it lists](/docs/providers/#listed-endpoint-models) for `<kind>`. The body's `model` may be missing, and the request needs no `If-Match`.
+
+It answers `{"outcome": "listed", "models": [{"id": "…", "suggested": true, "widths": [256, 1024]}]}` or `{"outcome": "failed", "reason": "…"}`:
+
+| Field | Value |
+|---|---|
+| `suggested` | `true` if the server or the model's name says it fits `<kind>`, `false` if the server says nothing about it. Suggested models come first |
+| `widths` | Vector widths an embedding model reports, or `[]` |
+
+A new address without a key or `keyless: true` returns `422` (`kind: "key_required"`), as in a test.
+
+### Image model of a node
+
+These routes read and select the [image model](/docs/providers/#image-endpoints) for `image_generate`.
+
+| Route | What it does |
+|---|---|
+| `GET /api/n/<node>/manage/image-models` | Returns `{"picked": "openai/…", "in_use": {"model": "openai/…", "source": "picked"}, "choices": [{"model": "openai/…", "label": "…", "backend": "OpenAI", "price": "…", "login_hint": null}]}` |
+| `PUT /api/n/<node>/manage/image-models` | Selects a model with `{"model": "<backend>/<model>"}`, or the default with `{"model": null}`. Needs no `If-Match` and returns the `GET` body |
+| `POST /api/n/<node>/manage/image-models/available` | Asks signed-in backends for [models not in `choices`](/docs/providers/#listed-image-models). Returns `{"choices": […], "failures": [{"backend": "OpenAI", "reason": "…"}]}` |
+
+| Field | Value |
+|---|---|
+| `picked` | The selected model, or `null` for the default |
+| `in_use` | The model the next image uses, or `null` if no backend is signed in or the chosen model's backend no longer exists. `source` is `picked`, `configured` for `[images] model`, or `automatic` |
+| `login_hint` | How to sign in to a backend without a credential, otherwise `null` |
+
+A model whose backend the node does not have returns `422` (`kind: "unknown_image_backend"`).
 
 ### Usage of a node
 

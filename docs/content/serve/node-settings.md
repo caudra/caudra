@@ -50,6 +50,7 @@ Each card shows the preset or protocol, model, host, and key status: `Key saved`
 | --- | --- |
 | Base URL | Required for custom endpoints and local servers such as Ollama. Outside numeric loopback, `http://` requires permission for plain HTTP (`allow_http`). |
 | `Get a key` | Opens the service's key page. |
+| `Model` | Lists the [models of the endpoint's server](/docs/providers/#listed-endpoint-models) when you open it. Type to filter, or enter a name that is not listed. |
 | `Count usage under` | Sets `usage_provider` for spending reports. `Automatic` names the provider the node would choose. |
 | `Test` | Tests the unsaved form or a saved card as `caudra decisions test` or `caudra embeddings test` does. Shows latency, vector width for embeddings, or the failure reason. |
 | Card menu | Offers `Edit`, `Rename`, `Use this one`, and `Remove`. Removal requires confirmation. |
@@ -61,6 +62,14 @@ The node lists references as written in `providers.toml`. These rules protect sa
 - A URL containing a user name, password, query, or fragment never reaches the browser. The card omits the host and `Edit` asks for the address again.
 
 If the models changed since the form opened, the node refuses the save. `Reload` loads the current endpoint or closes the form if the endpoint is gone. Read-only access hides `Add` and menu actions that change models. Without permission to test, the tab hides `Test`.
+
+### Choose the image model
+
+`Image model` on the node's `Models` tab shows the model the next image uses and why: your selection, [`[images] model`](/docs/configuration/#images), or the first signed-in backend.
+
+`Model to use` searches the known image models and [those your signed-in backends list](/docs/providers/#listed-image-models). A selection applies to the next image in every session, like `Images` in `/model`. `Default` clears it.
+
+To sign in to a backend, run `caudra auth login --image <backend>` on the machine.
 
 ### Rename a model endpoint
 
