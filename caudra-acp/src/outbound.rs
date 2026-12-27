@@ -5356,7 +5356,7 @@ mod tests {
             &sid(),
             Arc::new(move |change| {
                 if let ActivityChange::Doing(activity) = change {
-                    locked(&sink).push(activity);
+                    locked(&sink).push(*activity);
                 }
             }),
         );

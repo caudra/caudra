@@ -914,6 +914,7 @@ pub(crate) struct StreamRetry {
 }
 
 impl StreamRetry {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn wait(
         &mut self,
         error: AgentError,

@@ -45,7 +45,7 @@ pub struct SessionActivity {
 /// then that it ended.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ActivityChange {
-    Doing(SessionActivity),
+    Doing(Box<SessionActivity>),
     /// The session closed and stopped, so nothing more is told of it.
     Ended {
         session: String,
@@ -193,7 +193,7 @@ impl Activity {
         }
         self.told = Some((state, shells.to_vec(), request.clone()));
         self.moved = false;
-        (self.sink)(ActivityChange::Doing(SessionActivity {
+        (self.sink)(ActivityChange::Doing(Box::new(SessionActivity {
             session: self.session.0.to_string(),
             state,
             subagents: self.subagents.clone(),
@@ -202,7 +202,7 @@ impl Activity {
             mode,
             request,
             stall: self.first_stall(),
-        }));
+        })));
     }
 
     pub(crate) fn end(&self) {
