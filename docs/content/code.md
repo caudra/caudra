@@ -90,6 +90,7 @@ A module groups async calls that reach outside the runtime. Use `await` with the
 | `mcp` | `search`, `servers`, `resources`, `read_resource`. Each MCP server is also a namespace of its own, such as `github` |
 | `messaging` | `sessions`, `send`, `publish`, `read`, `work` and the `*_work` calls, `commission`, `commissions` and the `*_commission` calls: [agent messaging](/docs/messaging/) |
 | `decisions` | `decide`, `rerank`: [judgements from the decision engine](#decisions-and-reranking) |
+| `embeddings` | `rank`, `embed`: [similarity of meaning](#embeddings) from the embedding endpoint |
 | `image` | `generate`: a raster image, as [Image generation](#image-generation) describes |
 | `render` | `svg`, `chart`, `table`, `html`, `screenshot`: SVG illustrations, charts, tables, and HTML pages shown in the chat, as [The render module](/docs/serve/previews/#the-render-module) describes |
 | `sheet` | `create`, `open`, `write`, `set`, `format`, `read`: `.xlsx` workbooks |
@@ -411,6 +412,40 @@ Both calls work in plan mode without approval. Answers never grant permission. T
 
 Both rows open in full. Click the footer to switch to the returned JSON or back. Selecting any part of either view copies all the JSON. The [web UI](/docs/serve/chat/) shows the same results without the JSON view.
 
+## Embeddings
+
+An active [embedding endpoint](/docs/providers/#embedding-endpoints) lets snippets compare many texts by meaning. Without one, calls throw an `Error` naming `caudra auth login --embedding`.
+
+| Call | Returns |
+| --- | --- |
+| `await embeddings.rank(query, texts, { top_k, dimensions, timeout_ms })` | `[{ index, score }]`: the texts closest to `query`, best first |
+| `await embeddings.embed(texts, { role, dimensions, timeout_ms })` | `{ vectors, model, dimensions }`: one vector per text, in order |
+
+Use `rank()` to shortlist more texts than `rerank()` takes, then judge the shortlist:
+
+```ts
+const top = await embeddings.rank("crashes at startup", titles, { top_k: 100 });
+const kept = await decisions.rerank("reports of a crash at startup", top.map((hit) => titles[hit.index]), { threshold: 0.6 });
+return kept.map((hit) => titles[top[hit.index].index]);
+```
+
+- `score` is the cosine similarity with the query, from -1 to 1. It is not a probability, and its scale differs per model, so keep the best few with `top_k` instead of cutting at a fixed score.
+- `rank()` compares the vectors outside the snippet and returns only the scores.
+- `embed()` returns vectors of length 1, rounded to six decimals. The dot product of two vectors is their cosine similarity. Vectors of different models or widths cannot be compared.
+- `role` is `"query"` or `"document"`, for vectors that serve a search. `rank()` sets both itself. Leave `role` out to compare the texts with each other, for example to find duplicates. [Queries and documents](/docs/providers/#queries-and-documents) lists the models that use it.
+- `dimensions` asks for [shorter vectors](/docs/providers/#shorter-vectors) in this call.
+
+| Limit | Value |
+| --- | --- |
+| Texts per call | 2,048 for `rank()`, 256 for `embed()` |
+| Size | 32 KiB per text, 2 MiB per call |
+| Requests | Up to 64 texts or 32 KiB each, 4 at once |
+| `timeout_ms` | 30,000 for each request by default |
+
+An empty list returns an empty result without a request. A blank or oversized text throws a `RangeError` naming its index. One failed request fails the entire call.
+
+Both calls work in plan mode without approval, and send the texts to the endpoint's server. [`/usage`](/docs/token-economy/#lifetime-spend) lists their spend under `embedding`. The card shows the ten best texts with their scores for `rank()`, and the count, width, and model for `embed()`.
+
 ## Tools reached from `code`
 
 The model calls these built-in tools only through modules. A direct call, even in `batch`, fails with the module call to use.
@@ -562,6 +597,7 @@ Starting `code` needs no prompt by default. Caudra reviews each call separately 
 | `history` in the current project | Allowed |
 | `history` in another project, or `scope: "all"` | Asks, as [Privacy and permissions](#privacy-and-permissions) describes |
 | `decisions.decide()`, `decisions.rerank()` | Allowed |
+| `embeddings.rank()`, `embeddings.embed()` | Allowed |
 | `image`, `render`, `sheet`, `drawing`, `graph`, `typst`, `pdf`, `docs`, `host`, `browser` | Under the rules of the tool the call runs, such as `image_generate`. The prompt shows the call as the snippet made it |
 | `pstack.log()`, an `orch` command that changes the store, `statechart` with a `.tla` file, `from-spec` or `from-chart` | Asks, scoped to `pstack:<script>`, naming the log file, store directory, or the input and output paths, so file rules and protected paths apply. Plan mode refuses them because they write files |
 | `pstack.check_plan()`, `pstack.worktree_audit()`, `pstack.watch_pr()`, `statechart`'s help and `compare`, `orch`'s help and read-only commands such as `unit list`, `gate list`, and `frontier show` | Asks, scoped to `pstack:<script>`, naming the file or store a call reads. Plan mode allows them. `worktree_audit` still fetches the base branch |

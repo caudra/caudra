@@ -94,7 +94,7 @@ On `Overview`, each role shows the state of its connection or MCP server:
 
 ## When something an app needs goes away
 
-Caudra checks each app's bindings, saved connections, MCP servers, and decision engine. `Overview` lists each problem, even when a higher-priority [health status](#health) hides `Needs setup`.
+Caudra checks each app's bindings, saved connections, MCP servers, decision engine, and embedding endpoint. `Overview` lists each problem, even when a higher-priority [health status](#health) hides `Needs setup`.
 
 | Reason | What to do |
 |---|---|
@@ -105,6 +105,7 @@ Caudra checks each app's bindings, saved connections, MCP servers, and decision 
 | An MCP server no longer lists a granted tool, or now marks a tool granted as a read as one that writes | Ask the agent to bind the role again with `apps.bind`, so you can approve the tool as one that writes, or to publish again. |
 | Your MCP config did not load, so Caudra cannot tell whether a server changed | Fix the error the `MCP` page shows. |
 | The decision engine is not set up, has no key, or refused its key | Set up the engine or save a working key on the `Models` page. |
+| The embedding endpoint is not set up, has no key, or refused its key | Set up the endpoint or save a working key on the `Models` page. |
 
 While `caudra serve` runs, the Apps page, each app's page, and `Needs you` on [Home](/docs/serve/web-ui/#home) update as soon as an app's health or its reasons change. `apps.list()` returns the same `health` and `reasons`.
 
@@ -122,7 +123,7 @@ flowchart TD
   E -->|still blocked after 24 hours| D
 ```
 
-- Lasting causes are a missing binding, a connection that went away, an MCP server that was removed, disabled, or changed, a granted MCP tool that is gone or now writes, and a decision engine with no endpoint or no key.
+- Lasting causes are a missing binding, a connection that went away, an MCP server that was removed, disabled, or changed, a granted MCP tool that is gone or now writes, and a decision engine or embedding endpoint that is not set up or has no key.
 - A cause that may pass on its own, such as a server that did not start, lets the run go ahead. The run fails with that cause if it still holds.
 - Caudra refuses a blocked schedule occurrence immediately. Its history entry starts with `Needs setup:`. The next occurrence checks again.
 - For a webhook or [`on_commission_finished`](/docs/apps/triggers/#when-a-commissioned-turn-ends), Caudra checks again when dependencies change and at least every 5 minutes. It refuses an event still blocked 24 hours after recording it.
