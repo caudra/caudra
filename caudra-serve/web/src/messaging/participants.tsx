@@ -26,6 +26,8 @@ const NO_AGENTS = "No agent here yet. An agent works in one folder and starts wh
 const NO_MATCH = "No agent or session matches."
 const things = (count: number, one: string) => `${countText(count)} ${count === 1 ? one : `${one}s`}`
 export const ROW = "flex w-full min-w-0 items-center gap-2 p-3 text-left hover:bg-muted/60 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring aria-current:bg-accent"
+/** What a row says of its thing, with the space below it where it has no room beside it. */
+export const ROW_TEXT = "flex min-w-0 flex-1 flex-wrap items-center gap-x-3 gap-y-1"
 
 export function Directory({ children, selected, back, detail }: {
   children: ReactNode; selected?: string; back: () => void; detail: ReactNode
@@ -239,10 +241,12 @@ export function Participants(props: MessagingProps) {
             <input type="checkbox" aria-label={`Select ${t.name} on ${read(placeOf(t))}`} disabled={!isEditable(t)} checked={checked.includes(t.id)} onChange={e => setChecked(e.target.checked ? [...checked, t.id] : checked.filter(id => id !== t.id))} />
             <button className={ROW} aria-current={t === selected} onClick={() => go({ participant: t.id })}>
               <Icon className="size-4 shrink-0 text-muted-foreground" />
-              <span className="grid min-w-0 flex-1"><span className="truncate font-medium">{t.name}</span>
-                <SpaceLine space={t.agent ? null : spaceBefore(spaces, t.space, held.view ? held.space?.id ?? ALL_SPACES : undefined)} rest={`${t.machine} · ${t.agent ? "Agent" : "Session"}${handle && t.name !== `@${handle}` ? ` · @${handle}` : t.live ? ` · ${t.live.session}` : ""}`} className="text-xs text-muted-foreground" />
+              <span className={ROW_TEXT}>
+                <span className="grid min-w-0 flex-1 basis-48"><span className="truncate font-medium">{t.name}</span>
+                  <SpaceLine space={t.agent ? null : spaceBefore(spaces, t.space, held.view ? held.space?.id ?? ALL_SPACES : undefined)} rest={`${t.machine} · ${t.agent ? "Agent" : "Session"}${handle && t.name !== `@${handle}` ? ` · @${handle}` : t.live ? ` · ${t.live.session}` : ""}`} className="text-xs text-muted-foreground" />
+                </span>
+                {t.agent && <ItemPlace kind="agent" id={t.id} />}
               </span>
-              {t.agent && <span className="flex shrink-0 max-sm:hidden"><ItemPlace kind="agent" id={t.id} /></span>}
               <span className="text-xs">{state}</span>
             </button>
             {t.agent && <RowMenu label={`Actions for ${t.name}`} actions={actionsOf(t.agent)} testId="agent-menu" />}

@@ -62,11 +62,13 @@ function BrowserProfiles({ profiles: { names, failed, retry } }: { profiles: Pro
             const label = itemOf("browser_profile", name)?.name ?? name
             const offered = actions("browser_profile", name)
             return (
-              <li key={name} className="flex flex-wrap items-center gap-x-3 gap-y-1 py-2.5" data-testid="browser-profile" data-name={name}>
-                <GlobeIcon aria-hidden className="size-4 text-muted-foreground" />
-                <span className="text-sm wrap-anywhere">{label}</span>
-                <ItemPlace kind="browser_profile" id={name} />
-                {offered.length > 0 && <span className="ml-auto"><RowMenu label={moreFor(label)} actions={offered} testId="browser-profile-menu" /></span>}
+              <li key={name} className="flex items-center gap-x-3 py-2.5" data-testid="browser-profile" data-name={name}>
+                <GlobeIcon aria-hidden className="size-4 shrink-0 text-muted-foreground" />
+                <span className="flex min-w-0 flex-1 flex-wrap items-center gap-x-3 gap-y-1">
+                  <span className="text-sm wrap-anywhere">{label}</span>
+                  <ItemPlace kind="browser_profile" id={name} />
+                </span>
+                {offered.length > 0 && <RowMenu label={moreFor(label)} actions={offered} testId="browser-profile-menu" />}
               </li>
             )
           })}

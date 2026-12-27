@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useState, type FocusEvent, type ReactNode } from "react"
+import { Fragment, useEffect, useState, type ComponentProps, type FocusEvent, type ReactNode } from "react"
 import { Link, useRouterState } from "@tanstack/react-router"
 import { FolderInputIcon, LayersIcon, Share2Icon, UnlinkIcon } from "lucide-react"
 import { useShallow } from "zustand/react/shallow"
@@ -161,6 +161,11 @@ export function useNewHome({ hint, node = SELF_NODE, original = GENERAL }: { hin
   }
 }
 
+/** Names spaces beside a thing. A long name breaks inside the pill. */
+function PlacePill(props: ComponentProps<typeof StatusPill>) {
+  return <StatusPill size="sm" className="h-auto max-w-full whitespace-normal wrap-anywhere [&>svg]:shrink-0" data-testid="item-place" {...props} />
+}
+
 /** Where a thing in a list is from: its space on a page of every space, and on a page of one the space that shares it or
  * the ones it is shared with. */
 export function ItemPlace({ kind, id }: { kind: ItemKind; id: string }) {
@@ -172,9 +177,9 @@ export function ItemPlace({ kind, id }: { kind: ItemKind; id: string }) {
   const others = item.shared.map((share) => label(share.space))
   const share = item.shared.find((known) => known.space === space?.id)
   const title = pathText(view, home)
-  if (share) return <StatusPill size="sm" icon={Share2Icon} label={fromSpace(label(home.id), share.access)} title={title} data-testid="item-place" />
-  if (space === null) return <StatusPill size="sm" icon={LayersIcon} label={inAndSharedWith(label(home.id), others)} title={title} data-testid="item-place" />
-  return others.length > 0 && <StatusPill size="sm" icon={Share2Icon} label={sharedWith(others)} data-testid="item-place" />
+  if (share) return <PlacePill icon={Share2Icon} label={fromSpace(label(home.id), share.access)} title={title} />
+  if (space === null) return <PlacePill icon={LayersIcon} label={inAndSharedWith(label(home.id), others)} title={title} />
+  return others.length > 0 && <PlacePill icon={Share2Icon} label={sharedWith(others)} />
 }
 
 type Question = { ask: "move" | "share"; of: ItemRef } | { ask: "stop"; of: ItemRef; space: SpaceId }

@@ -395,16 +395,18 @@ export function SecretsSection({ env, node, rows: saved }: { env: NodeEnv; node:
       {rows.length === 0 ? <p className="text-sm text-muted-foreground">{NO_SECRETS}</p> : (
         <ul className="flex flex-col divide-y">
           {rows.map((row) => (
-            <li key={`${(row.session ?? row.space)?.id ?? ""}:${row.name}`} className={ROW} data-testid="env-secret" data-name={row.name} data-session={row.session?.id}>
-              <span className={NAME_TEXT}>{row.name}</span>
-              {row.session
-                ? node === SELF_NODE
-                  ? <Link to="/sessions/$sessionId" params={{ sessionId: row.session.id }} className="text-xs text-primary underline-offset-2 hover:underline" data-testid="env-secret-scope">{sessionScope(row.session.title, row.session.id)}</Link>
-                  : <StatusPill size="sm" label={sessionScope(row.session.title, row.session.id)} data-testid="env-secret-scope" />
-                : place(row)}
-              {row.session && <StatusPill size="sm" tone={row.session.expired ? "error" : "muted"} label={row.session.expired ? EXPIRED : timeLeft(row.session.expiresAtMs, now)} data-testid="env-secret-expiry" />}
-              <HubUsePill hub={row.hub} />
-              {env.canWrite && <span className="ml-auto"><RowMenu label={inSpace(ACTIONS_FOR(row.name), savedIn(row))} actions={actions(row)} testId="env-secret-menu" /></span>}
+            <li key={`${(row.session ?? row.space)?.id ?? ""}:${row.name}`} className="flex items-center gap-x-3 py-2.5" data-testid="env-secret" data-name={row.name} data-session={row.session?.id}>
+              <span className="flex min-w-0 flex-1 flex-wrap items-center gap-x-3 gap-y-1">
+                <span className={NAME_TEXT}>{row.name}</span>
+                {row.session
+                  ? node === SELF_NODE
+                    ? <Link to="/sessions/$sessionId" params={{ sessionId: row.session.id }} className="text-xs text-primary underline-offset-2 hover:underline" data-testid="env-secret-scope">{sessionScope(row.session.title, row.session.id)}</Link>
+                    : <StatusPill size="sm" label={sessionScope(row.session.title, row.session.id)} data-testid="env-secret-scope" />
+                  : place(row)}
+                {row.session && <StatusPill size="sm" tone={row.session.expired ? "error" : "muted"} label={row.session.expired ? EXPIRED : timeLeft(row.session.expiresAtMs, now)} data-testid="env-secret-expiry" />}
+                <HubUsePill hub={row.hub} />
+              </span>
+              {env.canWrite && <RowMenu label={inSpace(ACTIONS_FOR(row.name), savedIn(row))} actions={actions(row)} testId="env-secret-menu" />}
             </li>
           ))}
         </ul>

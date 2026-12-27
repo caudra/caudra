@@ -12,7 +12,7 @@ import { Textarea } from "#web/components/ui/textarea"
 import { ItemPlace, useHeld, useItemMenu, useNewHome } from "#web/spaces/page-scope"
 import { matchingGroups, matchingPatterns, MembershipEditor, namesOf, placeOf, reaches, recipients, SELECT, validTopic, type Selection } from "./memberships"
 import { useMailRequest, useReadNames, type MessagingProps } from "./model"
-import { Directory, Recent, ROW, stateOf } from "./participants"
+import { Directory, Recent, ROW, ROW_TEXT, stateOf } from "./participants"
 
 function category(topic: Topic) {
   return topic.archived ? "Archived" : topic.revision ? "Managed" : "Observed"
@@ -212,10 +212,12 @@ export function Topics(props: MessagingProps) {
           const { name } = splitName(topic.name)
           return <div key={topic.name} className="flex items-center pr-2" data-testid="topic-row" data-topic={name}><button aria-current={topic === selected} className={ROW} onClick={() => go({ topic: topic.name })}>
             <HashIcon className="size-4 shrink-0 text-muted-foreground" />
-            <span className="grid min-w-0 flex-1"><span className="truncate font-medium">{name}</span>
-              <span className="truncate text-xs text-muted-foreground">{category(topic)}{topic.description && ` · ${topic.description}`}</span>
+            <span className={ROW_TEXT}>
+              <span className="grid min-w-0 flex-1 basis-48"><span className="truncate font-medium">{name}</span>
+                <span className="truncate text-xs text-muted-foreground">{category(topic)}{topic.description && ` · ${topic.description}`}</span>
+              </span>
+              <ItemPlace kind="topic" id={topic.name} />
             </span>
-            <span className="flex shrink-0 max-sm:hidden"><ItemPlace kind="topic" id={topic.name} /></span>
             <span className="shrink-0 text-right text-xs text-muted-foreground">{topic.count} messages{topic.latest_ms !== null && <span className="block">{new Date(topic.latest_ms).toLocaleDateString()}</span>}</span>
           </button><RowMenu label={`Actions for ${name}`} actions={actionsOf(topic)} testId="topic-menu" /></div>
         })}
