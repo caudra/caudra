@@ -311,7 +311,7 @@ function TokenCard({ token, onDetails }: { token: MailToken; onDetails: () => vo
               <LockIcon aria-hidden className="size-3" />
             </span>
           )}
-          <span data-testid="webhook-used">{used}</span>
+          <span className="min-w-0 flex-1" data-testid="webhook-used">{used}</span>
         </>
       }
       menu={<RowMenu label={`Actions for ${token.label}`} actions={actions} />}
