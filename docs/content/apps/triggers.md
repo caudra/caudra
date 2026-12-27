@@ -224,7 +224,7 @@ export async function on_commission_finished(event: CommissionFinishedEvent, ctx
 | `trigger` | The trigger whose handler commissioned the session |
 | `session` | The session's id |
 | `outcome` | `completed`, `failed`, or `cancelled`. A turn you stop ends `cancelled`. So does a turn that `caudra serve` stopped before it ended, when the server next starts. |
-| `reply` | The model's last reply as `{ text, truncated, untrusted: true }`, or `null` for no reply. Treat `text` as untrusted data. `truncated` is `true` if the reply exceeded 16 KiB. |
+| `reply` | The model's last reply as `{ text, truncated, untrusted: true }`, or `null` for no reply. It is also `null` if you moved the app or the session to another [space](/docs/spaces/). Treat `text` as untrusted data. `truncated` is `true` if the reply exceeded 16 KiB. |
 
 - `commission_finished` is a reserved name that no trigger may take.
 - The handler runs with the app's grants, under `caudra serve` only.

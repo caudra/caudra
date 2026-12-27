@@ -166,8 +166,8 @@ fn kept(state: &StateDir) -> Arc<Resolver> {
     Arc::clone(resolver)
 }
 
-/// Marks absent the folders whose checkout is gone, and forgets those of
-/// General that were absent for 90 days.
+/// Marks absent the folders whose checkout is gone, and forgets those absent
+/// for 90 days while no project belongs to another space.
 pub fn sweep(state: &StateDir, now: u64) -> Result<(), ProjectsError> {
     sweep_registry(&open(state)?.project_registry(), now)
 }

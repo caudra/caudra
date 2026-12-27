@@ -121,6 +121,7 @@ The limit does not hold for:
 `models.chat` covers every request an agent sends to a chat model, including titles, compaction and side questions. `models.decisions` and `models.images` cover decision models and image generation. `effort` is the highest reasoning effort, such as `medium`. A request that asks for more goes out with that level, or with the lowest one the model has if that is higher.
 
 - Under `except`, the name of a model blocks every other name of the same model: its releases, such as `-latest` or a date, its long context window (`-1m`) and variants such as `:free`. Where a provider has several names for a model, such as `openai/gpt-5.6` and `openai/gpt-5.6-sol`, each one blocks them all. Under `only`, a name allows itself and no other. Case does not matter. The same model at another provider, such as OpenRouter, needs its own entry.
+- Each version of a decision model, such as `typesafe/jev-latest` and `typesafe/jev-1.16`, counts as a model of its own. To block them all, name `typesafe/jev-*`.
 - A model such as `opencode/groq/openai/gpt-oss-120b` runs at Groq with your Groq account. The space has to allow this name, `groq/openai/gpt-oss-120b` and the account. The [budget](#set-a-budget) counts the price at Groq.
 - ChatGPT draws an image with the help of a chat model. `models.images` decides about that request, and the tokens of the chat model count towards the [budget](#set-a-budget).
 - A session that has no model of its own starts on your default model. If the space blocks that one, Caudra picks the recommended model of a signed-in provider that the space allows, or else one that the space names in full. If there is none, the first message is refused until you choose an allowed model.
@@ -152,7 +153,7 @@ While repositories are limited, a request has to name one:
 | Jira | Requests for an issue, whose key names the project |
 | GitLab | None. Every request is refused. Apps can still use `issue` and `search`. |
 
-GraphQL and searches over all repositories are refused, because their answers can hold any repository. So are requests that name a repository by its number, or by a name it had before it moved. Case does not matter in names. When the [issue search of an app](/docs/apps/#call-a-connection) names no repository, its results leave out the issues of blocked ones.
+GraphQL and searches over all repositories are refused, because their answers can hold any repository. So are requests that name a repository by its number, or by a name it had before it moved. Jira still answers for an issue under the key it had in another project, so an agent that knows the old key can reach it. Case does not matter in names. When the [issue search of an app](/docs/apps/#call-a-connection) names no repository, its results leave out the issues of blocked ones.
 
 These two limits do not cover MCP servers, `pstack`, pages that `webfetch` or the browser opens, or `git` and `gh` in a shell.
 

@@ -120,9 +120,7 @@ pub mod workspace_binding;
 pub mod worktree_origins;
 pub mod worktrees;
 
-pub use words::{
-    DESCRIPTIVE_ID_MAX_LEN, DescriptiveIdCandidates, derived_phrase, random_task_id,
-};
+pub use words::{DESCRIPTIVE_ID_MAX_LEN, DescriptiveIdCandidates, derived_phrase, random_task_id};
 
 pub use sessions::{
     INSTANCES_LOCK_FILE, InstanceHold, InstanceLock, NodeLock, ServeLock, hold_instance,

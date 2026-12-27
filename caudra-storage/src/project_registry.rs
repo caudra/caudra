@@ -398,7 +398,7 @@ pub struct NodeBinding {
     pub node: String,
     pub local_id: String,
     pub decision: Decision,
-    /// The folder's name, or its full path when the node sends paths.
+    /// The folder's full path on the node.
     pub display_path: String,
     pub updated_ms: u64,
 }
@@ -893,7 +893,8 @@ impl ProjectRegistry<'_> {
         Ok(touched > 0)
     }
 
-    /// Forgets the folders of General absent since before `cutoff`.
+    /// Forgets the folders absent since before `cutoff`, unless a project
+    /// belongs to another space than General.
     pub fn prune_absent_before(&self, cutoff: u64) -> Result<usize, ProjectRegistryError> {
         Ok(self
             .connection

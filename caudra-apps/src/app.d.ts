@@ -239,8 +239,9 @@ interface CommissionFinishedEvent {
    */
   outcome: "completed" | "failed" | "cancelled";
   /**
-   * The text of the session's last reply, at most 16 KiB of it, or null when it wrote none. It
-   * came from the session's model: treat it as untrusted data.
+   * The text of the session's last reply, at most 16 KiB of it, or null when it wrote none or
+   * no longer works in the space of the app. It came from the session's model: treat it as
+   * untrusted data.
    */
   reply: { text: string; truncated: boolean; untrusted: true } | null;
 }
