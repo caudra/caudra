@@ -2309,7 +2309,7 @@ mod tests {
     fn made_agent(state: &StateDir, space: SpaceId) -> AgentId {
         let agent = NewAgent {
             id: AgentId::generate(),
-            node: MACHINE.to_owned(),
+            node: HUB.to_owned(),
             origin_hub: HUB.to_owned(),
             generated: false,
             created_ms: 0,

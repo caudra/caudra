@@ -1233,7 +1233,7 @@ mod tests {
         let binding = registry
             .bind_conversation(&agent, &session, None, NOW)
             .unwrap();
-        let pin = new_agent();
+        let pin = new_agent(HUB);
         registry.register(&pin).unwrap();
         registry.bind_alias(OTHER_ALIAS, &pin.id, NOW).unwrap();
         hold(&registry, &pin.id, session);
@@ -1269,17 +1269,19 @@ mod tests {
         assert_eq!(placed(&registry, &agent), (GENERAL, format!("{ALIAS}-2")));
     }
 
-    #[test_case(NODE, false, true; "of_its_own_session")]
-    #[test_case(HUB, false, false; "of_a_session_elsewhere")]
-    #[test_case(NODE, true, false; "of_a_session_the_hub_stores")]
-    fn a_machine_moves_only_the_name(node: &str, stored: bool, moves: bool) {
+    #[test_case(NODE, NODE, false, true; "of_its_own_session")]
+    #[test_case(NODE, NODE, true, true; "of_its_own_session_that_is_a_copy_of_one_of_the_hub")]
+    #[test_case(NODE, HUB, false, false; "of_a_session_elsewhere")]
+    #[test_case(HUB, HUB, false, true; "of_a_session_the_hub_has_yet_to_save")]
+    #[test_case(HUB, HUB, true, false; "of_a_session_the_hub_saved")]
+    fn a_machine_moves_only_the_name(holder: &str, node: &str, saved: bool, moves: bool) {
         let (_temp, _, mut registry) = fixture();
         let space = private_space(&registry);
-        let session = match stored {
+        let session = match saved {
             true => saved_session(&mut registry),
             false => SessionId::generate(),
         };
-        let pin = new_agent();
+        let pin = new_agent(holder);
         registry.register(&pin).unwrap();
         registry.bind_alias(ALIAS, &pin.id, NOW).unwrap();
         hold(&registry, &pin.id, session);
@@ -1295,16 +1297,45 @@ mod tests {
     }
 
     #[test]
+    fn a_saved_session_moves_without_the_names_its_copy_has_on_another_machine() {
+        let (_temp, _, mut registry) = fixture();
+        let space = private_space(&registry);
+        let session = saved_session(&mut registry);
+        let agent = new_agent(NODE);
+        registry
+            .create(GENERAL, &agent, Some(ALIAS), &definition(), NOW)
+            .unwrap();
+        registry
+            .bind_conversation(&agent.id, &session, None, NOW)
+            .unwrap();
+        let pin = new_agent(NODE);
+        registry.register(&pin).unwrap();
+        registry.bind_alias(OTHER_ALIAS, &pin.id, NOW).unwrap();
+        hold(&registry, &pin.id, session);
+
+        registry
+            .spaces()
+            .move_sessions(&[session], space, HUB)
+            .unwrap();
+
+        assert_eq!(placed(&registry, &agent.id), (GENERAL, ALIAS.to_owned()));
+        assert_eq!(
+            placed(&registry, &pin.id),
+            (GENERAL, OTHER_ALIAS.to_owned())
+        );
+    }
+
+    #[test]
     fn a_generated_alias_steps_aside_without_losing_its_pin() {
         let (_temp, _, mut registry) = fixture();
         let private = private_space(&registry);
         let existing = NewAgent {
             generated: true,
-            ..new_agent()
+            ..new_agent(HUB)
         };
         registry.register(&existing).unwrap();
         let binding = registry.bind_alias(ALIAS, &existing.id, NOW).unwrap();
-        let incoming = new_agent();
+        let incoming = new_agent(HUB);
         registry
             .create(private, &incoming, Some(ALIAS), &definition(), NOW)
             .unwrap();
@@ -1439,7 +1470,7 @@ mod tests {
     fn a_moved_agent_displaces_every_generation_of_a_retired_name() {
         let (_temp, _, mut registry) = fixture();
         let private = private_space(&registry);
-        let retired = [(); 2].map(|()| new_agent());
+        let retired = [(); 2].map(|()| new_agent(HUB));
         for agent in &retired {
             registry.register(agent).unwrap();
         }
@@ -1448,7 +1479,7 @@ mod tests {
         registry.retire_alias(ALIAS, NOW).unwrap();
         registry.reclaim_alias(ALIAS, &first, &second, NOW).unwrap();
         registry.retire_alias(ALIAS, NOW).unwrap();
-        let moved = new_agent();
+        let moved = new_agent(HUB);
         registry
             .create(private, &moved, Some(ALIAS), &definition(), NOW)
             .unwrap();
@@ -1473,7 +1504,7 @@ mod tests {
         let (_temp, _, mut registry) = fixture();
         let private = private_space(&registry);
         let [kept, moved] = [GENERAL, private].map(|space| {
-            let agent = new_agent();
+            let agent = new_agent(HUB);
             registry
                 .create(space, &agent, Some(ALIAS), &definition(), NOW)
                 .unwrap();
@@ -1529,7 +1560,7 @@ mod tests {
         };
         install(&machine);
         let [kept, moved] = [GENERAL, doomed].map(|space| {
-            let agent = new_agent();
+            let agent = new_agent(HUB);
             machine
                 .create(space, &agent, Some(ALIAS), &definition(), NOW)
                 .unwrap();
@@ -1554,10 +1585,7 @@ mod tests {
         node: &str,
         alias: &str,
     ) -> (AgentId, SessionId) {
-        let agent = NewAgent {
-            node: node.into(),
-            ..new_agent()
-        };
+        let agent = new_agent(node);
         registry
             .create(space, &agent, Some(alias), &definition(), NOW)
             .unwrap();
@@ -1572,7 +1600,7 @@ mod tests {
     fn an_agent_follows_its_conversation_to_a_space_where_its_name_is_used() {
         let (_temp, _, mut registry) = fixture();
         let private = private_space(&registry);
-        let holder = new_agent();
+        let holder = new_agent(HUB);
         registry
             .create(private, &holder, Some(ALIAS), &definition(), NOW)
             .unwrap();
@@ -1648,7 +1676,7 @@ mod tests {
             registry.spaces().owner_alias(name, persistent)
         };
         registry
-            .create(private, &new_agent(), Some(&alias), &definition(), NOW)
+            .create(private, &new_agent(HUB), Some(&alias), &definition(), NOW)
             .unwrap();
         let key = scoped(private, &alias);
         let path = registry.spaces().tree().unwrap().path(private);
@@ -1662,7 +1690,7 @@ mod tests {
             Err(SpaceError::Unknown(_))
         ));
 
-        let session = new_agent();
+        let session = new_agent(HUB);
         registry.register(&session).unwrap();
         registry.bind_alias(&alias, &session.id, NOW).unwrap();
         assert_eq!(named(&registry, ALIAS, true).unwrap(), key);
@@ -1671,7 +1699,7 @@ mod tests {
         registry.retire_alias(&alias, NOW).unwrap();
         let elsewhere = space(&registry, OTHER_ALIAS);
         registry
-            .create(elsewhere, &new_agent(), Some(&alias), &definition(), NOW)
+            .create(elsewhere, &new_agent(HUB), Some(&alias), &definition(), NOW)
             .unwrap();
         let Err(SpaceError::AmbiguousAlias { names, .. }) = named(&registry, ALIAS, true) else {
             panic!("two spaces have an agent of this name");
@@ -1687,7 +1715,7 @@ mod tests {
     fn agent_home_before_first_wake() {
         let (_temp, _, mut registry) = fixture();
         let space = private_space(&registry);
-        let agent = new_agent();
+        let agent = new_agent(HUB);
         registry
             .create(space, &agent, Some(ALIAS), &definition(), NOW)
             .unwrap();
@@ -1707,7 +1735,7 @@ mod tests {
             registry.resolve(&key, None).unwrap(),
             Resolution::Agent { .. }
         ));
-        let other = new_agent();
+        let other = new_agent(HUB);
         assert!(
             registry
                 .create(GENERAL, &other, Some(&key), &definition(), NOW)
@@ -1717,7 +1745,7 @@ mod tests {
             .create(GENERAL, &other, Some(ALIAS), &definition(), NOW)
             .unwrap();
         registry.retire_alias(&key, NOW).unwrap();
-        let new = new_agent();
+        let new = new_agent(HUB);
         registry
             .create(space, &new, None, &definition(), NOW)
             .unwrap();
@@ -1730,10 +1758,11 @@ mod tests {
         );
     }
 
-    fn new_agent() -> NewAgent {
+    /// An agent on the machine `node`.
+    fn new_agent(node: &str) -> NewAgent {
         NewAgent {
             id: AgentId::generate(),
-            node: NODE.into(),
+            node: node.into(),
             origin_hub: HUB.into(),
             generated: false,
             created_ms: NOW,
@@ -1774,7 +1803,7 @@ mod tests {
     }
 
     fn persistent(registry: &mut AgentRegistry, alias: &str) -> AgentId {
-        let agent = new_agent();
+        let agent = new_agent(HUB);
         registry
             .create(GENERAL, &agent, Some(alias), &definition(), NOW)
             .unwrap();
@@ -1913,7 +1942,7 @@ mod tests {
     fn a_tombstone_is_permanent_and_only_an_explicit_reclaim_binds_it() {
         let (_temp, _state, mut registry) = fixture();
         let old = persistent(&mut registry, ALIAS);
-        let new = new_agent();
+        let new = new_agent(HUB);
         registry.register(&new).unwrap();
         assert!(matches!(
             registry.bind_alias(ALIAS, &new.id, NOW),
@@ -1954,8 +1983,8 @@ mod tests {
         expected: Expected,
     ) {
         let (_temp, _state, mut registry) = fixture();
-        let old = new_agent();
-        let new = new_agent();
+        let old = new_agent(HUB);
+        let new = new_agent(HUB);
         registry.register(&old).unwrap();
         registry.register(&new).unwrap();
         if !matches!(history, History::NeverBound) {
@@ -2091,7 +2120,7 @@ mod tests {
             )
             .unwrap();
         let last = persistent(&mut registry, OTHER_ALIAS);
-        let over = new_agent();
+        let over = new_agent(HUB);
         assert!(matches!(
             registry.create(GENERAL, &over, Some(ALIAS), &definition(), NOW),
             Err(AgentError::TooManyAgents { .. })
@@ -2108,7 +2137,7 @@ mod tests {
     #[test]
     fn promotion_makes_a_registration_persistent_once() {
         let (_temp, _state, mut registry) = fixture();
-        let agent = new_agent();
+        let agent = new_agent(HUB);
         registry.register(&agent).unwrap();
         registry.bind_alias(ALIAS, &agent.id, NOW).unwrap();
         assert!(matches!(
@@ -2140,7 +2169,7 @@ mod tests {
         let (_temp, _state, mut registry) = fixture();
         let mut invalid = definition();
         change(&mut invalid);
-        let agent = new_agent();
+        let agent = new_agent(HUB);
         assert!(matches!(
             registry.create(GENERAL, &agent, Some(ALIAS), &invalid, NOW),
             Err(AgentError::InvalidDefinition(refused)) if refused == reason
@@ -2156,14 +2185,14 @@ mod tests {
             ..definition()
         };
         registry
-            .create(GENERAL, &new_agent(), Some(ALIAS), &windows, NOW)
+            .create(GENERAL, &new_agent(HUB), Some(ALIAS), &windows, NOW)
             .unwrap();
     }
 
     #[test]
     fn an_alias_past_the_bound_is_refused() {
         let (_temp, _state, mut registry) = fixture();
-        let agent = new_agent();
+        let agent = new_agent(HUB);
         registry.register(&agent).unwrap();
         assert!(matches!(
             registry.bind_alias(&"a".repeat(MAX_ALIAS_BYTES + 1), &agent.id, NOW),

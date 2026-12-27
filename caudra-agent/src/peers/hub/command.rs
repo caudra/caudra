@@ -376,6 +376,7 @@ impl<S: MailStore> MailRouter<S> {
 
     async fn run(&self, node: SenderNode, command: MailCommand) -> Result<CommandAnswer, String> {
         self.refresh_detached();
+        let own = node.id == self.0.hub.id;
         let (tree, viewer, command) = {
             let mut state = lock(&self.0.state);
             let tree = state.tree()?;
@@ -389,7 +390,7 @@ impl<S: MailStore> MailRouter<S> {
                     request,
                 } => {
                     let space = state
-                        .assigned(&tree, session, space)?
+                        .assigned(&tree, own, session, space)?
                         .ok_or(SESSION_UNREACHABLE)?;
                     (Some(space), *request)
                 }
@@ -444,8 +445,12 @@ impl<S: MailStore> MailRouter<S> {
                 key,
                 quiet,
             } => {
-                let (target, live) =
-                    lock(&self.0.state).session_target(session, viewer, saved_name.as_deref())?;
+                let (target, live) = lock(&self.0.state).session_target(
+                    own,
+                    session,
+                    viewer,
+                    saved_name.as_deref(),
+                )?;
                 let id = session.to_string();
                 let bound = if live {
                     Bound::Live(&id)
@@ -714,6 +719,7 @@ impl<S: MailStore> RouterState<S> {
 
     fn session_target(
         &mut self,
+        own: bool,
         session: SessionId,
         viewer: Option<SpaceId>,
         saved: Option<&str>,
@@ -728,7 +734,7 @@ impl<S: MailStore> RouterState<S> {
         let (space, name) = match &live {
             Some(alias) => split_scoped(alias),
             None => (
-                self.closed_space(session, viewer)
+                self.closed_space(own, session, viewer)
                     .ok_or(SESSION_UNREACHABLE)?,
                 saved.ok_or(SESSION_UNREACHABLE)?,
             ),

@@ -711,19 +711,26 @@ impl<S> RouterState<S> {
 }
 
 impl<S: MailStore> RouterState<S> {
-    /// The space of the session `route` names: its roster's, else that of a
-    /// closed session.
-    fn space_at(&mut self, route: &Route, reported: Option<SpaceId>) -> Option<SpaceId> {
+    /// The space of the session `route` names on `endpoint`: its roster's, else
+    /// that of a closed session.
+    fn space_at(
+        &mut self,
+        endpoint: u64,
+        route: &Route,
+        reported: Option<SpaceId>,
+    ) -> Option<SpaceId> {
         match self.peer(&route.target()) {
             Some(peer) => Some(peer.space()),
-            None => self.closed_space(route.session, reported),
+            None => self.closed_space(self.is_own(endpoint), route.session, reported),
         }
     }
 
-    /// The space the hub's database keeps for `session`, else `reported`. One
-    /// that reports none is in General while there is no other space.
+    /// The space the hub's database keeps for `session` of its `own` machine,
+    /// else `reported`. One that reports none is in General while there is no
+    /// other space.
     pub(super) fn closed_space(
         &mut self,
+        own: bool,
         session: SessionId,
         reported: Option<SpaceId>,
     ) -> Option<SpaceId> {
@@ -732,7 +739,7 @@ impl<S: MailStore> RouterState<S> {
             true => ALL_SPACES,
             false => GENERAL,
         };
-        self.space_of(session, reported.unwrap_or(unknown))
+        self.space_of(own, session, reported.unwrap_or(unknown))
     }
 
     fn note_origin(
@@ -751,7 +758,7 @@ impl<S: MailStore> RouterState<S> {
         if !tree.is_divided() {
             return Some(NoteOrigin::Routed(GENERAL));
         }
-        let space = self.space_at(route, None).unwrap_or(ALL_SPACES);
+        let space = self.space_at(endpoint, route, None).unwrap_or(ALL_SPACES);
         let linked = match self.peer(&route.target()).cloned() {
             Some(peer) => self.link_to(endpoint, &peer, sender, message),
             None => self.link_to_closed(route.session, sender, message),
@@ -806,7 +813,7 @@ impl<S: MailStore> MailConnection<S> {
                 .attested_route(self.endpoint, route)
                 .and_then(|route| {
                     let space = state
-                        .space_at(&route, reported)
+                        .space_at(self.endpoint, &route, reported)
                         .or(leased.then_some(ALL_SPACES))
                         .ok_or_else(|| LedgerFailure::failed(NOT_ATTESTED))?;
                     Ok((route, space))
@@ -864,7 +871,7 @@ impl<S: MailStore> MailConnection<S> {
                     .and_then(|route| {
                         let tree = state.tree().map_err(LedgerFailure::failed)?;
                         let space = state
-                            .space_at(&route, None)
+                            .space_at(self.endpoint, &route, None)
                             .ok_or_else(|| LedgerFailure::failed(NOT_ATTESTED))?;
                         Ok((route, space, tree))
                     }),

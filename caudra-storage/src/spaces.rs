@@ -1387,7 +1387,8 @@ impl Spaces<'_> {
         })
     }
 
-    /// Only a session the hub does not store may supply its own space.
+    /// The space of a session of this machine: only one that is not saved may
+    /// supply its own.
     pub fn reported(
         &self,
         session: SessionId,
@@ -1421,9 +1422,11 @@ impl Spaces<'_> {
             let mut assign = connection.prepare_cached(
                 "UPDATE sessions SET space_id = ?2 WHERE id = ?1 AND space_id IS NOT ?2",
             )?;
+            // A machine set up from a copy of this one has sessions of the same ids.
             let mut holders = connection.prepare_cached(
-                "SELECT agent_id, persistent FROM agents WHERE holder_session = ?1 OR agent_id IN
-                 (SELECT agent_id FROM agent_conversations WHERE session_id = ?1)",
+                "SELECT agent_id, persistent FROM agents
+                 WHERE node = origin_hub AND (holder_session = ?1 OR agent_id IN
+                 (SELECT agent_id FROM agent_conversations WHERE session_id = ?1))",
             )?;
             let mut moved = BTreeMap::<_, Vec<SessionId>>::new();
             for session in sessions {
@@ -1638,9 +1641,9 @@ impl Spaces<'_> {
     }
 
     /// Moves the names that `session` holds on the machine `node` to `space`,
-    /// where that machine has it now. A session the hub stores takes them along
-    /// in [`Self::move_sessions`], and the name of a persistent agent follows in
-    /// [`Self::follow_sessions`].
+    /// where that machine has it now. A session of this machine that is saved
+    /// takes them along in [`Self::move_sessions`], and the name of a persistent
+    /// agent follows in [`Self::follow_sessions`].
     pub fn follow_session(
         &self,
         node: &str,
@@ -1649,14 +1652,13 @@ impl Spaces<'_> {
     ) -> Result<(), SpaceError> {
         self.write(|connection| {
             check_holder(connection, space)?;
-            if self.reported(session, space)? != Some(space) {
-                return Ok(());
-            }
+            let confirmed = self.reported(session, space)? == Some(space);
             let mut held = connection.prepare_cached(
                 "SELECT agent_id FROM agents
-                 WHERE node = ?1 AND holder_session = ?2 AND NOT persistent",
+                 WHERE node = ?1 AND holder_session = ?2 AND NOT persistent
+                 AND (?3 OR node != origin_hub)",
             )?;
-            let mut rows = held.query([node, &session.to_string()])?;
+            let mut rows = held.query(params![node, session.to_string(), confirmed])?;
             while let Some(row) = rows.next()? {
                 let agent: String = row.get(0)?;
                 move_alias(connection, &agent, space, NameClash::Number)?;

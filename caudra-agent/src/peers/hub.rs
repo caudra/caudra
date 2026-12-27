@@ -936,6 +936,8 @@ struct RouterState<S> {
 
 struct Endpoint {
     node: SenderNode,
+    /// Whether it runs on this machine, whose sessions the hub's database keeps.
+    own: bool,
     host: Option<String>,
     /// The roster as the instance told it.
     reported: Vec<PeerInfo>,
@@ -1239,6 +1241,7 @@ impl<S: MailStore> MailRouter<S> {
         state.endpoints.insert(
             endpoint,
             Endpoint {
+                own: node.id == self.0.hub.id,
                 node,
                 host: None,
                 reported: Vec::new(),
@@ -1293,8 +1296,9 @@ impl<S: MailStore> MailConnection<S> {
                 let (peers, asleep, host, outbound) = {
                     let mut state = lock(&router.state);
                     state.helloed(self.endpoint)?;
+                    let own = state.is_own(self.endpoint);
                     let viewer = match viewer {
-                        Some((session, reported)) => state.space_of(session, reported),
+                        Some((session, reported)) => state.space_of(own, session, reported),
                         None => Some(GENERAL),
                     };
                     let (peers, registered) = viewer
@@ -1431,11 +1435,12 @@ impl<S: MailStore> MailConnection<S> {
                 let tasks = self.router.refresh();
                 let mut state = lock(&router.state);
                 state.helloed(self.endpoint)?;
+                let own = state.is_own(self.endpoint);
                 let refusal = match parse_handle(&handle) {
                     Ok(handle) => {
                         let now = (router.options.clock)();
                         state
-                            .space_of(session, space.unwrap_or(GENERAL))
+                            .space_of(own, session, space.unwrap_or(GENERAL))
                             .ok_or_else(|| NOT_ATTESTED.to_owned())
                             .and_then(|space| {
                                 state.claim(
@@ -1815,18 +1820,28 @@ impl<S: MailStore> RouterState<S> {
         Ok(Arc::clone(&self.tree))
     }
 
-    fn space_of(&mut self, session: SessionId, reported: SpaceId) -> Option<SpaceId> {
-        let tree = self.tree().ok()?;
-        self.assigned(&tree, session, reported).ok()?
+    fn is_own(&self, endpoint: u64) -> bool {
+        self.endpoints
+            .get(&endpoint)
+            .is_some_and(|linked| linked.own)
     }
 
+    fn space_of(&mut self, own: bool, session: SessionId, reported: SpaceId) -> Option<SpaceId> {
+        let tree = self.tree().ok()?;
+        self.assigned(&tree, own, session, reported).ok()?
+    }
+
+    /// The space `session` works in. The hub's database decides for its `own`
+    /// machine alone: a linked one may have a session of the same id, moved or
+    /// copied from here, in a space of its own.
     fn assigned(
         &self,
         tree: &SpaceTree,
+        own: bool,
         session: SessionId,
         reported: SpaceId,
     ) -> Result<Option<SpaceId>, String> {
-        let space = match self.store.spaces() {
+        let space = match self.store.spaces().filter(|_| own) {
             Some(spaces) => spaces
                 .reported(session, reported)
                 .map_err(|error| error.to_string())?,
@@ -2398,6 +2413,7 @@ impl<S: MailStore> RouterState<S> {
     /// space without changing the tree.
     fn placed_peers(
         &mut self,
+        own: bool,
         host: &str,
         reported: &[PeerInfo],
     ) -> Result<(Vec<PeerInfo>, Option<u64>), String> {
@@ -2409,7 +2425,7 @@ impl<S: MailStore> RouterState<S> {
             .filter(|peer| rosterable(host, peer))
             .take(MAX_SESSIONS)
         {
-            match self.assigned(&tree, peer.session_id, peer.space())? {
+            match self.assigned(&tree, own, peer.session_id, peer.space())? {
                 Some(space) => peers.push(PeerInfo {
                     space: (space != GENERAL).then_some(space),
                     ..peer.clone()
@@ -2444,7 +2460,7 @@ impl<S: MailStore> RouterState<S> {
         if current.is_some() && current == linked.space_revision && reported == linked.reported {
             return Vec::new();
         }
-        let placed = self.placed_peers(&host, &reported);
+        let placed = self.placed_peers(linked.own, &host, &reported);
         let Some(linked) = self.endpoints.get_mut(&endpoint) else {
             return Vec::new();
         };
@@ -2616,12 +2632,13 @@ impl<S: MailStore> RouterState<S> {
         if endpoint.node.id != pin.node {
             return None;
         }
+        let own = endpoint.own;
         let peer = endpoint.roster.iter().find(|peer| {
             peer.session_id == owner.session && peer.alias_key().as_ref() == Some(&alias)
         })?;
-        let advertised = peer.agent;
+        let (advertised, reported) = (peer.agent, peer.space());
         let route = peer.target.clone();
-        if self.space_of(peer.session_id, peer.space())? != split_scoped(&alias).0 {
+        if self.space_of(own, owner.session, reported)? != split_scoped(&alias).0 {
             return None;
         }
         self.binding_allows(&pin.agent, owner.session, advertised)
@@ -4497,6 +4514,10 @@ mod tests {
 
     impl Divided {
         fn new() -> Self {
+            Self::with_caller_on(OTHER_NODE)
+        }
+
+        fn with_caller_on(caller: &str) -> Self {
             let directory = tempdir().unwrap();
             let state = StateDir::from_path(directory.path().to_owned());
             let mut registry = AgentRegistry::open(&state).unwrap();
@@ -4508,7 +4529,7 @@ mod tests {
                 Some(HubHistory::open(&state, &MessagingConfig::default()).unwrap()),
             );
             let owner = Node::link(&hub, NODE, None);
-            let caller = Node::link(&hub, OTHER_NODE, Some(WAKEABLE_ALIAS));
+            let caller = Node::link(&hub, caller, Some(WAKEABLE_ALIAS));
             let agent = create_agent(&mut registry, private, NODE, ALIAS);
             registry
                 .bind_conversation(&agent, &owner.route.session, None, wall_ms())
@@ -4820,7 +4841,7 @@ mod tests {
 
     #[test]
     fn the_saved_session_decides_before_the_roster_even_when_undecided() {
-        let fixture = Divided::new();
+        let fixture = Divided::with_caller_on(HUB);
         let session = fixture.caller.route.session;
         let database = fixture.save(session, None);
         let visible = || fixture.seen_by(session, fixture.private);
@@ -4837,6 +4858,25 @@ mod tests {
         let peers = visible();
         assert_eq!(peers.len(), 1);
         assert_eq!(peers[0].target, fixture.caller.route.target());
+    }
+
+    #[test]
+    fn a_linked_session_is_where_its_machine_says_though_the_hub_saved_one_of_its_id() {
+        let fixture = Divided::new();
+        let session = fixture.caller.route.session;
+        fixture.save(session, Some(GENERAL));
+
+        fixture.admit_caller(Some(WAKEABLE_ALIAS));
+
+        let listed_in = |space| {
+            let mut peers = fixture.seen_by(session, space);
+            peers.retain(|peer| peer.session_id == session);
+            peers.pop().and_then(|peer| peer.handle)
+        };
+        assert_eq!(listed_in(GENERAL), None);
+        assert_eq!(listed_in(fixture.private).as_deref(), Some(WAKEABLE_ALIAS));
+        let left = fixture.registry.resolve(WAKEABLE_ALIAS, None).unwrap();
+        assert_eq!(left, Resolution::Unknown);
     }
 
     #[test]
@@ -5242,21 +5282,28 @@ mod tests {
     }
 
     /// A linked machine reports its roster on its own time, so until then the
-    /// hub knows no space for a session of it.
-    #[test]
-    fn an_unlisted_session_works_only_in_the_space_it_is_saved_in() {
-        let mut fixture = Divided::new();
+    /// hub knows no space for a session of it, even one it saved the id of.
+    #[test_case(HUB, Ok(GROUP); "on_this_machine")]
+    #[test_case(OTHER_NODE, Err(NOT_ATTESTED); "but_not_on_a_linked_one")]
+    fn an_unlisted_session_works_only_in_the_space_it_is_saved_in(
+        machine: &str,
+        expected: Result<&str, &str>,
+    ) {
+        let mut fixture = Divided::with_caller_on(machine);
         fixture.queue_work();
         fixture.caller.receive(MailFrame::roster(Vec::new()));
         assert_eq!(fixture.work(WorkOp::Groups).unwrap_err(), NOT_ATTESTED);
 
         fixture.save(fixture.caller.route.session, Some(fixture.private));
 
-        let Ok(WorkAnswer::Groups { groups }) = fixture.work(WorkOp::Groups) else {
-            panic!("expected the groups of the private space");
-        };
-        assert_eq!(groups.len(), 1);
-        assert_eq!(groups[0].name, GROUP);
+        let names = fixture.work(WorkOp::Groups).map(|answer| {
+            let WorkAnswer::Groups { groups } = answer else {
+                panic!("expected the groups, got {answer:?}");
+            };
+            let names: Vec<_> = groups.into_iter().map(|group| group.name).collect();
+            names.join(",")
+        });
+        assert_eq!(names.as_deref().map_err(String::as_str), expected);
     }
 
     #[test]
@@ -5766,7 +5813,7 @@ mod tests {
     #[test_case(false; "that_left")]
     #[test_case(true; "that_is_live")]
     fn a_moved_session_takes_its_numbered_name_rather_than_that_of_another(live: bool) {
-        let fixture = Divided::new();
+        let fixture = Divided::with_caller_on(HUB);
         let moved = route(&fixture.caller.route.host);
         let derived = |route: &Route, space, handle: &str| PeerInfo {
             derived: true,
