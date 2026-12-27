@@ -573,7 +573,6 @@ impl Level {
         let sets = LimitPart::ALL
             .into_iter()
             .filter_map(|part| part.set(&limits).map(|set| (part, set)))
-            .filter(|(_, set)| !set.allows_all())
             .map(|(part, set)| {
                 let only = matches!(set, ItemSet::Only(_));
                 Ok(PartSet {

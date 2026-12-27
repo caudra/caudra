@@ -73,7 +73,7 @@ impl ItemSet {
     }
 
     /// Whether it leaves nothing out, which is no limit.
-    pub fn allows_all(&self) -> bool {
+    fn allows_all(&self) -> bool {
         matches!(self, Self::Except(items) if items.is_empty())
     }
 
@@ -272,7 +272,7 @@ impl Limits {
         self.effort.is_none()
             && self.budget.is_none()
             && self.blocked.is_empty()
-            && self.sets().all(|(_, set)| set.allows_all())
+            && self.sets().next().is_none()
     }
 
     pub fn validate(&self) -> Result<(), LimitsError> {
@@ -326,6 +326,7 @@ impl Limits {
         ]
         .into_iter()
         .filter_map(|(part, set)| Some((part, set.as_ref()?)))
+        .filter(|(_, set)| !set.allows_all())
     }
 
     /// Follows the provider `from`, which is called `to` now, and tells
@@ -466,6 +467,7 @@ mod tests {
     fn limits_are_empty_while_nothing_is_limited(text: &str, empty: bool) {
         let limits: Limits = serde_json::from_str(text).unwrap();
         assert_eq!(limits.is_empty(), empty);
+        assert_eq!(limits.parts().is_empty(), empty);
     }
 
     #[test_case(r#"{"unknown":1}"#; "part")]
