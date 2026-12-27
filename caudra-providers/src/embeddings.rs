@@ -220,10 +220,6 @@ async fn read_body(response: Response, timeout: Duration) -> Result<Vec<u8>, Emb
 
 #[cfg(test)]
 mod tests {
-    use std::io::{BufRead, BufReader, Read, Write};
-    use std::net::TcpListener;
-    use std::sync::mpsc::{self, Receiver};
-    use std::thread;
     use std::time::Duration;
 
     use caudra_config::embeddings::{EmbeddingEndpointDef, EmbeddingProtocol};
@@ -234,6 +230,7 @@ mod tests {
     use super::{
         EMPTY_VECTOR, EmbeddingClient, EmbeddingError, NOT_VECTORS, UNEVEN_WIDTHS, WRONG_COUNT,
     };
+    use crate::providers::test_support::serve;
 
     const MODEL: &str = "embed-small";
     const KEY: &str = "test-embedding-key-not-a-secret";
@@ -242,42 +239,9 @@ mod tests {
     const STATUS_UNAUTHORIZED: u16 = 401;
     const DIMENSIONS: u32 = 3;
     const REDACTED: &str = "[redacted]";
-
-    fn serve(status: u16, body: &str) -> (String, Receiver<String>) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
-        let reply = format!(
-            "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
-        let (sent, received) = mpsc::channel();
-        thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            stream.set_read_timeout(Some(WAIT)).unwrap();
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let mut request = String::new();
-            let mut length = 0;
-            loop {
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
-                if line == "\r\n" {
-                    break;
-                }
-                if let Some((name, value)) = line.split_once(':')
-                    && name.eq_ignore_ascii_case("content-length")
-                {
-                    length = value.trim().parse().unwrap();
-                }
-                request.push_str(&line);
-            }
-            let mut body = vec![0; length];
-            reader.read_exact(&mut body).unwrap();
-            request.push_str(&String::from_utf8(body).unwrap());
-            stream.write_all(reply.as_bytes()).unwrap();
-            sent.send(request).unwrap();
-        });
-        (base_url, received)
-    }
+    /// The discard port. No other test can be given it, unlike a port a
+    /// listener just released.
+    const CLOSED_BASE_URL: &str = "http://127.0.0.1:9/v1";
 
     fn client(base_url: &str, dimensions: Option<u32>) -> EmbeddingClient {
         let endpoint = EmbeddingEndpointDef {
@@ -421,10 +385,7 @@ mod tests {
 
     #[test]
     fn a_closed_port_is_unreachable() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
-        drop(listener);
-        let error = smol::block_on(client(&base_url, None).test(WAIT)).unwrap_err();
+        let error = smol::block_on(client(CLOSED_BASE_URL, None).test(WAIT)).unwrap_err();
         assert!(matches!(error, EmbeddingError::Unreachable(_)), "{error}");
     }
 }
