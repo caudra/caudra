@@ -6,7 +6,6 @@ import { ChatPane } from "#web/chat/chat-pane"
 import { MESSAGE_LIST, selectionMarkdown } from "#web/chat/selection-markdown"
 import { NoticeRow } from "#web/chat/timeline-row"
 import RefusalCard from "#web/spaces/refusal-card"
-import { SPACES_PAGE } from "#web/spaces/search"
 import { buttonNamed, changeElsewhere, click, flush, mount, pause, saveButton, shows, testId, testIds, toastsSaid, unmount } from "#web/test/spaces"
 import type { DeferredOutput, ToolOutput } from "@/acp/structured"
 import { ERROR_HEADING, sectionsMarkdown, USER_HEADING } from "@/chat/copy-markdown"
@@ -75,15 +74,15 @@ test.each<[SpaceRefusal, string, string, string | null]>([
   [SHELL, "shell", "Allow in Release", null],
   [PUSH, "shell git push *", "Allow in Release", null],
   [blocks("github", "connection"), "the connection github", "Allow in Release", null],
-  [{ refusal: "unnamed", part: "repository", by: BY }, REASON, "Open Release", "&edit=repositories"],
-  [{ refusal: "spent", budget: { usd: 5, per: "day" }, next: "2026-12-26", by: BY }, REASON, "Open Release", "&edit=budget"],
-  [{ refusal: "unpriced", model: "local/qwen", by: BY }, REASON, "Open Release", "&edit=budget"],
+  [{ refusal: "unnamed", part: "repository", by: BY }, REASON, "Open Release", "?edit=repositories"],
+  [{ refusal: "spent", budget: { usd: 5, per: "day" }, next: "2026-12-26", by: BY }, REASON, "Open Release", "?edit=budget"],
+  [{ refusal: "unpriced", model: "local/qwen", by: BY }, REASON, "Open Release", "?edit=budget"],
   [PAUSED, REASON, "Open Release", ""],
 ])("the card of a call that a space refused with %j says %p, by the name the space has now, and offers %p", async (refusal, told, action, search) => {
   await chat(spacesHub(), [refusedCall(refusal)])
 
   const offered = testId("refusal-card")!.querySelector("button, a")!
-  expect([cards(), offered.textContent, offered.getAttribute("title"), offered.getAttribute("href")]).toEqual([[["Blocked by Release", told]], action, action, search === null ? null : `${SPACES_PAGE}?space=${RELEASE}${search}`])
+  expect([cards(), offered.textContent, offered.getAttribute("title"), offered.getAttribute("href")]).toEqual([[["Blocked by Release", told]], action, action, search === null ? null : `/spaces/${RELEASE}/limits${search}`])
   expect(document.getElementById(offered.getAttribute("aria-describedby")!)?.textContent).toBe(`Blocked by Release${told}`)
   expect(testId("refusal-card")!.closest('[data-testid="tool-card"]') === null).toBe(true)
 })

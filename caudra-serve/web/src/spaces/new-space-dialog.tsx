@@ -7,7 +7,6 @@ import { BudgetFields } from "#web/spaces/budget-fields"
 import { ItemChecks, LoadFailed, Option, SpaceSelect } from "#web/spaces/parts"
 import { problemAt, ReviewedDialog, useReviewedEdit } from "#web/spaces/reviewed-edit"
 import { useSaidSaved } from "#web/spaces/saved"
-import type { Go } from "#web/spaces/search"
 import type { Limits, SpaceId, SpacesView } from "@/spaces/api"
 import { byName, tickOf } from "@/spaces/model"
 import type { Budget } from "@/spaces/refusal"
@@ -43,8 +42,8 @@ function Section({ title, hint, children }: { title: string; hint?: string; chil
   )
 }
 
-/** Makes a space inside `parent`, which the user can change, and shows it. */
-export function NewSpaceDialog({ view, parent, close, go }: { view: SpacesView; parent: SpaceId; close: () => void; go: Go }) {
+/** Makes a space inside `parent`, which the user can change. `made` is told of it once the dialog closed. */
+export function NewSpaceDialog({ view, parent, close, made }: { view: SpacesView; parent: SpaceId; close: () => void; made: (space: SpaceId) => void }) {
   const id = useId()
   const said = useSaidSaved()
   const client = useApp((state) => state.spacesClient)
@@ -83,7 +82,7 @@ export function NewSpaceDialog({ view, parent, close, go }: { view: SpacesView; 
     () => said(createdSpace(name), null),
     ({ space }) => {
       close()
-      go({ space: space ?? undefined, tab: undefined, edit: undefined })
+      if (space !== null) made(space)
     },
   )
   const nameProblem = problemAt(review, "name")

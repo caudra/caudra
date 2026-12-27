@@ -5,7 +5,7 @@ import { appSearch } from "#web/apps/manage/address"
 import { computersSearch } from "#web/computers/address"
 import { AppError } from "#web/components/app-error"
 import { NODE_SECTIONS, type NodeSection } from "@/nodes/fleet"
-import { panelSearch, readLayout, saveLayout, type PanelSearch, type PanelSelection } from "#web/lib/layout"
+import { fleetSearch, panelSearch, readLayout, saveLayout, type PanelSearch, type PanelSelection } from "#web/lib/layout"
 import { memorySearch } from "#web/memory/links"
 import { MESSAGING_PATH, messagingSearch } from "#web/messaging/search"
 import { randomId } from "@/lib/random-id"
@@ -14,13 +14,17 @@ import { currentSessionId } from "@/lib/typeid"
 import { NEW_SESSION_PATH, parsePromptLink } from "@/navigation/prompt-link"
 import { validateUsageSearch } from "@/usage/query"
 import { isSignedIn } from "#web/lib/server-status"
-import { SPACES_PAGE, spacesSearch } from "#web/spaces/search"
-import { OVERVIEW } from "#web/spaces/space-pages"
+import { spacesSearch } from "#web/spaces/search"
+import { OVERVIEW, pageAddress, pageNamed, type SpacePageId } from "#web/spaces/space-pages"
+import { ALL_SPACES } from "@/spaces/api"
 import { useApp, type AppStore, type SessionRoute, type TokenStorage } from "@/store"
 
 const HOME = "/"
 /** Where a node page's section sits in its path: `/nodes/<node>/<section>`. */
 const NODE_SECTION_SEGMENT = 3
+/** The page that shows what a tab of the old Spaces page did, which had every space at one address. The other tab, and an
+ * address without one, showed the limits. */
+const OLD_SPACES_TABS: Record<string, SpacePageId> = { contents: "memory", activity: "activity" }
 const rootRoute = createRootRoute({ component: App, errorComponent: AppError })
 const workspaceRoute = createRoute({ getParentRoute: () => rootRoute, id: "workspace", validateSearch: panelSearch })
 const homeRoute = createRoute({ getParentRoute: () => workspaceRoute, path: HOME })
@@ -74,22 +78,25 @@ const hubMemoryRoute = createRoute({ getParentRoute: () => spacePageRoute, path:
 const hubMemoryCollectionRoute = createRoute({ getParentRoute: () => spacePageRoute, path: "/hub/memory/$collection", component: lazyRouteComponent(() => import("#web/memory/collection-page"), "HubCollectionPage") })
 const hubMemoryNoteRoute = createRoute({ getParentRoute: () => spacePageRoute, path: "/hub/memory/$collection/notes/$name", component: lazyRouteComponent(() => import("#web/memory/note-page"), "HubNotePage") })
 const hubProjectsRoute = createRoute({ getParentRoute: () => fleetRoute, path: "/hub/projects", component: lazyRouteComponent(() => import("#web/hub-projects/projects-page"), "HubProjectsPage") })
-/** Leads the addresses the Spaces page had to the page that shows the same now, with its open dialog. */
-const spacesRoute = createRoute({
+/** Leads the addresses of the old Spaces page to the page that shows the same now, with the dialog and the docs that were
+ * open. */
+const oldSpacesRoute = createRoute({
   getParentRoute: () => rootRoute,
-  path: SPACES_PAGE,
-  validateSearch: spacesSearch,
-  beforeLoad: ({ search: { space, tab, edit, undo } }) => {
-    if (space === undefined) throw redirect({ to: OVERVIEW, search: { undo }, replace: true })
-    throw redirect({ to: tab === "activity" ? "/spaces/$space/activity" : "/spaces/$space/limits", params: { space }, search: { edit, undo }, replace: true })
+  path: "/hub/spaces",
+  beforeLoad: ({ location }) => {
+    const { space, tab, ...kept } = location.search as Record<string, unknown>
+    const isOverview = space === undefined && tab === undefined && kept.edit === undefined
+    const page = pageNamed(OLD_SPACES_TABS[String(tab)] ?? "limits")
+    throw redirect({ to: isOverview ? OVERVIEW : pageAddress(page, String(space ?? ALL_SPACES)), search: kept, replace: true })
   },
 })
 const spacesOverviewRoute = createRoute({ getParentRoute: () => spacePageRoute, path: OVERVIEW, validateSearch: spacesSearch, staticData: { wide: true }, component: lazyRouteComponent(() => import("#web/spaces/overview-page"), "SpacesOverviewPage") })
-const spaceIndexRoute = createRoute({
+/** A space at an address without a page, or with one there is not, shows its limits. */
+const spaceRoute = createRoute({
   getParentRoute: () => spacePageRoute,
-  path: "/spaces/$space",
-  beforeLoad: ({ params }) => {
-    throw redirect({ to: "/spaces/$space/limits", params, replace: true })
+  path: "/spaces/$space/$",
+  beforeLoad: ({ params: { space } }) => {
+    throw redirect({ to: "/spaces/$space/limits", params: { space }, replace: true })
   },
 })
 const spaceMemoryRoute = createRoute({ getParentRoute: () => spacePageRoute, path: "/spaces/$space/memory", validateSearch: memorySearch, component: lazyRouteComponent(() => import("#web/memory/collections-page"), "HubMemoryPage") })
@@ -121,10 +128,10 @@ const templateRoute = createRoute({ getParentRoute: () => spacePageRoute, path: 
 const appPageRoute = createRoute({ getParentRoute: () => rootRoute, path: "/app/$name", component: lazyRouteComponent(() => import("#web/apps/app-page"), "AppPage") })
 const routeTree = rootRoute.addChildren([
   appPageRoute,
-  spacesRoute,
+  oldSpacesRoute,
   spacePageRoute.addChildren([
     spacesOverviewRoute,
-    spaceIndexRoute,
+    spaceRoute,
     spaceMemoryRoute,
     spaceAgentsRoute,
     spaceComputersRoute,
@@ -189,13 +196,6 @@ const matches = (router: AppRouter, pathname: string, routes: { id: string }[]) 
 /** Whether `pathname` is a page of a space, of the nodes or the hub, or an app's, which the chats stay behind. */
 export function onFleetPage(router: AppRouter, pathname: string): boolean {
   return matches(router, pathname, [...FULL_PAGES, spacePageRoute])
-}
-
-/** What a fleet page's address keeps of the panel search: the Docs panel beside the page and the place it reads,
- * which stays when the panel closes, as the workspace's does. */
-function fleetSearch(search: Record<string, unknown>): PanelSearch {
-  const { panel, doc, section } = panelSearch(search)
-  return { ...(panel === "docs" && { panel }), doc, section }
 }
 
 /** Whether `location` is a fleet page with the Docs panel open beside it. */

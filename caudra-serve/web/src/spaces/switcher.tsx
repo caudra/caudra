@@ -187,7 +187,7 @@ export function SpaceSwitcher({ look }: { look: "sidebar" | "rail" | "page" }) {
           />
         </PopoverContent>
       </Popover>
-      {creating && <NewSpaceDialog view={view} parent={ALL_SPACES} close={() => setCreating(false)} go={({ space: made }) => { if (made) openSpace(made) }} />}
+      {creating && <NewSpaceDialog view={view} parent={ALL_SPACES} close={() => setCreating(false)} made={openSpace} />}
     </>
   )
 }
