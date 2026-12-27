@@ -15,12 +15,12 @@ import { activity } from "@/sessions/organization"
 import { ALL_SPACES, type SpaceId, type SpacesView, type SpaceView } from "@/spaces/api"
 import { divided, pausedBy, spaceOf, within } from "@/spaces/model"
 import { sessionSpace } from "@/spaces/scope"
-import { NEW_SPACE, PAUSED } from "@/spaces/text"
+import { NEW_SPACE, PAUSED, PICKED_SPACE } from "@/spaces/text"
 import { useApp } from "@/store"
 
-const SWITCH_SPACE = "Switch space"
+export const SWITCH_SPACE = "Switch space"
 const FIND_SPACE = "Find a space"
-const MANAGE_SPACES = "Manage spaces…"
+export const MANAGE_SPACES = "Manage spaces…"
 /** How far each space stands in from the one around it, in rem. */
 const INDENT = 1
 const ROW = "flex min-h-8 w-full items-center gap-2 rounded-md px-2 py-1 text-left text-sm aria-selected:bg-accent pointer-coarse:min-h-11 [&_svg]:size-4 [&_svg]:shrink-0"
@@ -33,6 +33,8 @@ function SpaceActivity({ view, space }: { view: SpacesView; space: SpaceView }) 
 interface Choice {
   key: string
   label: string
+  /** The spaces around it, which its place in the tree shows and only a screen reader says. */
+  around?: string
   indent?: number
   space?: SpaceView
   picked?: boolean
@@ -43,21 +45,24 @@ interface Choice {
 
 /** The spaces as a tree that what is typed filters, and below it what else to do with spaces. The arrow keys move over
  * all of them while the field keeps the focus. */
-function Choices({ view, picked, pick, manage, create }: { view: SpacesView; picked: SpaceId | null; pick: (space: SpaceId | null) => void; manage: () => void; create: () => void }) {
+function Choices({ view, picked, pick, manage, create }: { view: SpacesView | null; picked: SpaceId | null; pick: (space: SpaceId | null) => void; manage: () => void; create: () => void }) {
   const [query, setQuery] = useState("")
   const prefix = useId()
   const list = useRef<HTMLDivElement>(null)
   const words = query.trim().toLowerCase()
   const matches = (text: string) => text.toLowerCase().includes(words)
+  const tree = view === null ? [] : treeOrder(view).map((space) => ({ space, path: pathText(view, space) }))
   const spaces: Choice[] = [
     ...(matches(EVERY_SPACE) ? [{ key: ALL_SPACES, label: EVERY_SPACE, picked: picked === null, testId: "space-choice-all", pick: () => pick(null) }] : []),
-    ...treeOrder(view).filter((space) => matches(pathText(view, space))).map((space) => ({
-      key: space.id, label: words === "" ? space.name : pathText(view, space), indent: words === "" ? space.depth - 1 : 0, space, picked: picked === space.id, testId: "space-choice", pick: () => pick(space.id),
+    ...tree.filter(({ path }) => matches(path)).map(({ space, path }) => ({
+      key: space.id,
+      ...(words === "" ? { label: space.name, around: path.slice(0, -space.name.length), indent: space.depth - 1 } : { label: path }),
+      space, picked: picked === space.id, testId: "space-choice", pick: () => pick(space.id),
     })),
   ]
   const actions: Choice[] = [
     { key: "manage", label: MANAGE_SPACES, icon: <LayersIcon />, testId: "manage-spaces", pick: manage },
-    { key: "new", label: NEW_SPACE, icon: <PlusIcon />, testId: "switcher-new-space", pick: create },
+    ...(view?.managed_by === null ? [{ key: "new", label: NEW_SPACE, icon: <PlusIcon />, testId: "switcher-new-space", pick: create }] : []),
   ]
   const choices = [...spaces, ...actions]
   const [selected, setSelected] = useState(() => Math.max(0, choices.findIndex((choice) => choice.picked)))
@@ -65,7 +70,7 @@ function Choices({ view, picked, pick, manage, create }: { view: SpacesView; pic
   useEffect(() => {
     list.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: "nearest" })
   }, [at])
-  const row = ({ key, label, indent = 0, space, picked, icon, testId, pick }: Choice, index: number) => (
+  const row = ({ key, label, around, indent = 0, space, picked, icon, testId, pick }: Choice, index: number) => (
     <button
       key={key}
       type="button"
@@ -82,10 +87,10 @@ function Choices({ view, picked, pick, manage, create }: { view: SpacesView; pic
       data-space={space?.id}
     >
       {icon}
-      <span className={cn("min-w-0 truncate", picked && "font-medium")} title={label}>{label}</span>
+      <span className={cn("min-w-0 truncate", picked && "font-medium")} title={label}><span className="sr-only">{around}</span>{label}</span>
       {space?.paused && <span className="flex shrink-0 items-center gap-1 text-xs text-muted-foreground"><PauseIcon aria-hidden className="size-3!" />{PAUSED}</span>}
       <span className="ml-auto flex shrink-0 items-center gap-2">
-        {space && <SpaceActivity view={view} space={space} />}
+        {view && space && <SpaceActivity view={view} space={space} />}
         {picked && <CheckIcon aria-label="Picked" />}
       </span>
     </button>
@@ -134,7 +139,8 @@ function Choices({ view, picked, pick, manage, create }: { view: SpacesView; pic
 }
 
 /** Picks the space whose projects, sessions and pages show. It stands at the top of the sidebar, as a button of its rail,
- * or in the top row of a page on a phone. Nothing shows while there is only General. */
+ * or in the top row of a page on a phone. Nothing shows while there is only General. A picked space can always be left,
+ * also while the spaces are read or that fails. */
 export function SpaceSwitcher({ look }: { look: "sidebar" | "rail" | "page" }) {
   const view = useApp((state) => state.spaces)
   const picked = useApp((state) => state.space)
@@ -144,10 +150,10 @@ export function SpaceSwitcher({ look }: { look: "sidebar" | "rail" | "page" }) {
   const openSpace = useOpenSpace()
   const [open, setOpen] = useState(false)
   const [creating, setCreating] = useState(false)
-  if (view === null || !divided(view)) return null
-  const space = picked === null ? undefined : spaceOf(view, picked)
-  const label = space ? pathText(view, space) : EVERY_SPACE
-  const paused = space !== undefined && pausedBy(view, space.id) !== null
+  if (view === null ? picked === null : !divided(view)) return null
+  const space = view && picked !== null ? spaceOf(view, picked) : undefined
+  const label = picked === null ? EVERY_SPACE : view && space ? pathText(view, space) : PICKED_SPACE
+  const paused = view !== null && picked !== null && pausedBy(view, picked) !== null
   const said = `${SWITCH_SPACE}. ${label}${paused ? `, ${PAUSED}` : ""}`
   const mark = paused ? <PauseIcon aria-hidden /> : <LayersIcon aria-hidden />
   const then = (run: () => void) => () => {
@@ -177,7 +183,7 @@ export function SpaceSwitcher({ look }: { look: "sidebar" | "rail" | "page" }) {
         <PopoverContent align="start" side={look === "rail" ? "right" : "bottom"} collisionPadding={8} aria-label={SWITCH_SPACE} className="w-72 max-w-[calc(100vw-1rem)] gap-1.5 p-2" onCloseAutoFocus={(event) => { if (creating) event.preventDefault() }}>
           <Choices
             view={view}
-            picked={space?.id ?? null}
+            picked={picked}
             pick={(id) => then(() => switchTo(id))()}
             manage={then(() => {
               setOpenMobile(false)
@@ -187,7 +193,7 @@ export function SpaceSwitcher({ look }: { look: "sidebar" | "rail" | "page" }) {
           />
         </PopoverContent>
       </Popover>
-      {creating && <NewSpaceDialog view={view} parent={ALL_SPACES} close={() => setCreating(false)} made={openSpace} />}
+      {view && creating && <NewSpaceDialog view={view} parent={ALL_SPACES} close={() => setCreating(false)} made={openSpace} />}
     </>
   )
 }
