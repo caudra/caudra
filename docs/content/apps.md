@@ -434,10 +434,11 @@ The call takes the same options and gives the same answer as the `code` tool's [
 | Calls per run | At most 16. A 17th call stops the run. |
 | Calls at once | 8 in one Caudra process, shared with snippets. Further calls wait. |
 | The model or schema cannot do what the call asks | The call fails with `invalid_argument`, and nothing is sent. |
+| A [space](/docs/spaces/limits/) blocks the model, is paused, or has spent its budget | The call fails with `refused`, and nothing is sent. |
 | The provider gives no answer | The call fails with `unavailable`. |
 | The run's time runs out | The call fails with `timeout`. A run has 30 seconds by default, so raise [`wall_time_secs`](#limits) for a high effort level. |
 
-A tool can catch `invalid_argument`, `unavailable`, and `timeout`.
+A tool can catch `invalid_argument`, `refused`, `unavailable`, and `timeout`.
 
 ## Triggers
 

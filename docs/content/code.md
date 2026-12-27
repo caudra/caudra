@@ -443,7 +443,7 @@ return answer.structured_output?.label ?? answer.error;
 The answer has an `outcome` of `ok`, `schema_failure`, or `refusal`. It also has `structured_output`, `reasoning`, and the other fields of an [output row](/docs/headless/structured/#output-rows). For `schema_failure` and `refusal`, `structured_output` is `null` and `error` says why.
 
 - The model gets no tools, no conversation, and no instructions beyond `system`.
-- Calls need no approval and work in plan mode. Only models that [`allowed_models`](/docs/configuration/#provider) permits work.
+- Calls need no approval and work in plan mode. Only models that both [`allowed_models`](/docs/configuration/#provider) and the [space](/docs/spaces/limits/#limit-models-and-effort) of the session permit work.
 - Up to 8 calls run at once in one Caudra process, across all snippets and apps. Further calls wait for a free place.
 - A snippet stops at its `timeoutSec`, 120 by default. Raise it for a high effort level or many calls.
 - The spend counts toward the session and appears in [`/usage`](/docs/token-economy/#lifetime-spend) under `structured`.

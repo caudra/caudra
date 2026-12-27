@@ -349,8 +349,9 @@ interface ModelAnswer {
 /**
  * The models of the user's accounts. Needs `models: true` in `meta.uses`. At most 16 calls per
  * run. A call throws with `kind` `invalid_argument` when the model or schema cannot do what it
- * asks, `unavailable` when the provider gave no answer, and `timeout` when the run ran out of
- * time. Read-only tools may call it.
+ * asks, `refused` when a space blocks the model, is paused, or has spent its budget,
+ * `unavailable` when the provider gave no answer, and `timeout` when the run ran out of time.
+ * Read-only tools may call it.
  */
 interface AppModels {
   /** One request that holds only what you pass. The answer is checked against `schema`. */
