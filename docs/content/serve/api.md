@@ -588,6 +588,26 @@ The answer names the spaces that block an item:
 - `General` and the baseline of all spaces are in the answer as other spaces are.
 - A space that may use the item is left out, and so is an item that every space may use.
 
+### Create something in a space
+
+The requests in this table can name the space in which they create something, by its ID. Without a space, that is `General`.
+
+| To create | Request | Space |
+|---|---|---|
+| A [memory collection](/docs/serve/node-api/#create-a-memory-collection) | `POST /api/memory/collections` | `"space": "<space>"` |
+| A [saved secret](/docs/serve/node-settings/#node-env-and-secrets) | `POST /api/n/<node>/manage/env/secrets` | `"scope": {"space": "<space>"}` |
+| A [computer](/docs/computers/) from an image | `POST /api/n/<node>/computers` | `"space": "<space>"` |
+| A computer from a template | `POST /api/n/<node>/computers/_templates` with the `action` `link`, or `POST /api/n/<node>/computers/_launches` with `independent` | `"space": "<space>"` |
+| A [disposable](/docs/computers/#start-a-disposable) | `POST /api/n/<node>/computers/_launches` with the `action` `start` or `run`, or `POST /api/n/self/computers/_node` with `launch` | `"space": "<space>"`, inside `request` for `run` and `launch` |
+| A copy of a computer | `POST /api/n/<node>/computers/_launches` with the `action` `clone` | `"space": "<space>"` |
+| A [persistent agent](/docs/messaging/web/#agents-and-the-inbox-over-http) | `POST /api/agents` | `"space": "<space>"` |
+| A [topic](/docs/messaging/topics/#managed-topics) | `POST /api/messaging/topics` | Before the topic in `name`, as `<space>/ci.failures` |
+
+- A copy of a computer goes to the space of its original unless the request names another one.
+- An agent whose request names no space goes to the space of the project that its folder belongs to.
+- When the machine does not know the space, it creates nothing and answers `404 Not Found`. The answer has `unknown_space` as its `kind` for a memory collection or a secret, and as its `reason` for anything else. A linked machine knows the spaces of the hub that [manages](/docs/serve/nodes/#manage-a-node) it.
+- The baseline of all spaces only holds limits, so it gets the same answer.
+
 ## Browser
 
 These routes drive the [built-in browser](/docs/serve/browser/) of a project.
