@@ -290,8 +290,8 @@ impl Embedder {
             .collect())
     }
 
-    /// The vectors of every batch in order, a few requests at a time. One request without an
-    /// answer fails the call, after those that answered were booked.
+    /// The vectors of every batch in order, a few requests at a time. One that fails also fails
+    /// the call, once those sent beside it were answered and booked.
     async fn vectors(
         &self,
         batches: &[Batch<'_>],
@@ -302,24 +302,12 @@ impl Embedder {
         let mut vectors: Vec<Vec<f32>> = Vec::new();
         for window in batches.chunks(MAX_REQUESTS_INFLIGHT) {
             let answered = join_answered(window.iter().map(|batch| async move {
-                self.let_out().await?;
-                let options = EmbedOptions {
-                    role: batch.role,
-                    dimensions: limits.dimensions,
-                    timeout: limits.timeout,
-                };
-                let Embeddings { vectors, tokens } = cancel
-                    .race(self.client.embed(&batch.texts, options))
-                    .await
-                    .map_err(|_| CallError::Cancelled)??;
-                let spent = self.spent(tokens);
-                let spend = SpaceSpend::new(spent.cost.unwrap_or_default(), tokens);
-                book(spent);
-                spending::charge(&self.space, spend).settled().await;
-                Ok::<_, CallError>(vectors)
+                Ok::<_, CallError>(self.request(batch, limits, book, cancel).await)
             }))
             .await?;
-            vectors.extend(answered.into_iter().flatten());
+            for answer in answered {
+                vectors.extend(answer?);
+            }
         }
         if vectors
             .windows(2)
@@ -328,6 +316,30 @@ impl Embedder {
             return Err(EmbeddingError::Invalid(UNEVEN_WIDTHS).into());
         }
         Ok(vectors)
+    }
+
+    async fn request(
+        &self,
+        batch: &Batch<'_>,
+        limits: RequestLimits,
+        book: &(dyn Fn(Spent) + Send + Sync),
+        cancel: &CancelToken,
+    ) -> Result<Vec<Vec<f32>>, CallError> {
+        self.let_out().await?;
+        let options = EmbedOptions {
+            role: batch.role,
+            dimensions: limits.dimensions,
+            timeout: limits.timeout,
+        };
+        let Embeddings { vectors, tokens } = cancel
+            .race(self.client.embed(&batch.texts, options))
+            .await
+            .map_err(|_| CallError::Cancelled)??;
+        let spent = self.spent(tokens);
+        let spend = SpaceSpend::new(spent.cost.unwrap_or_default(), tokens);
+        book(spent);
+        spending::charge(&self.space, spend).settled().await;
+        Ok(vectors?)
     }
 
     /// Asks the space whether a request may be sent now.
@@ -476,6 +488,8 @@ fn value_error(message: &str) -> CallError {
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
+    use std::thread;
+    use std::time::Duration;
 
     use caudra_storage::sessions::SessionDatabase;
     use caudra_storage::spaces::GENERAL;
@@ -500,6 +514,9 @@ mod tests {
     use tempfile::TempDir;
 
     const QUERY: &str = "north";
+    /// The server takes [`LATE`] to answer it.
+    const LATE_TEXT: &str = "late";
+    const LATE: Duration = Duration::from_millis(200);
     const WIDTH: usize = 2;
     const SPACE: &str = "Release";
     /// Nobody answers there.
@@ -513,6 +530,10 @@ mod tests {
             "north" => vec![0.0, 2.0],
             "east" => vec![3.0, 0.0],
             "south" => vec![0.0, -1.0],
+            LATE_TEXT => {
+                thread::sleep(LATE);
+                vec![1.0, 1.0]
+            }
             text => vec![1.0, text.parse().unwrap_or(1.0)],
         }
     }
@@ -698,6 +719,55 @@ mod tests {
         assert!(booked.iter().all(|spent| spent.cost.is_none()
             && spent.model == MODEL
             && spent.provider == format!("embeddings:{ENDPOINT}")));
+    }
+
+    #[test]
+    fn a_request_still_on_its_way_when_another_fails_is_booked() {
+        let server = Server::start(compass);
+        let mut texts = vec![REFUSED_TEXT; MAX_REQUEST_TEXTS];
+        texts.push(LATE_TEXT);
+        let booked = Mutex::default();
+        let error = error_of(rank(
+            &server,
+            json!({"query": QUERY, "texts": texts}),
+            &booked,
+        ));
+        assert!(
+            matches!(error, CallError::Failed(EmbeddingError::Http { .. })),
+            "{error}"
+        );
+        let tokens: Vec<u64> = booked
+            .into_inner()
+            .unwrap()
+            .iter()
+            .map(|one| one.tokens)
+            .collect();
+        assert_eq!(tokens, [TOKENS_PER_TEXT; 2]);
+    }
+
+    #[test]
+    fn an_answer_whose_vectors_cannot_be_used_spends_the_budget() {
+        let server = Server::start(compass);
+        let (_dir, state, embedder) = in_general(&server);
+        limit(
+            &state,
+            GENERAL,
+            json!({"budget": {"tokens": 1, "per": "month"}}),
+        );
+        let texts = json!({"texts": [QUERY], "dimensions": WIDTH + 1});
+
+        let errors = [(); 2].map(|()| error_of(embed_with(&embedder, texts.clone())));
+
+        assert!(
+            matches!(
+                errors,
+                [
+                    CallError::Failed(EmbeddingError::Width { .. }),
+                    CallError::Refused(Refusal::Spent { .. })
+                ]
+            ),
+            "{errors:?}"
+        );
     }
 
     #[test_case(|state| Hold::Pause.begin(state, GENERAL) ; "a_paused_space")]

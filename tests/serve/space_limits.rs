@@ -337,10 +337,12 @@ fn a_session_pays_for_the_models_its_snippets_and_apps_ask() {
         ],
     );
     let asked = hub.model.requests().len();
+    assert_eq!(hub.model.embedded(), 2, "{answers:#?}");
     let apps = hub.browser.json(Method::GET, APPS_PATH, None);
     let call = json!({"revision": apps["apps"][0]["revision"], "tool": ASK});
     let page = format!("{APPS_PATH}/{APP}/call");
     hub.browser.json(Method::POST, &page, Some(call));
+    assert_eq!(hub.model.embedded(), 3);
 
     let [embedded, judged @ ..] = answers.as_slice() else {
         panic!("{answers:#?}");

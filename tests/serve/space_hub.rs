@@ -177,6 +177,12 @@ impl ScriptedModel {
         self.script.lock().expect("script").requests.clone()
     }
 
+    /// How many of the requests asked for a vector.
+    pub(super) fn embedded(&self) -> usize {
+        let requests = self.requests();
+        requests.iter().filter(|one| one.contains(EMBEDDED)).count()
+    }
+
     /// What the calls in the conversation of the last request were answered, in order.
     pub(super) fn answers(&self) -> Vec<String> {
         let requests = self.requests();
