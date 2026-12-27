@@ -1078,6 +1078,9 @@ async fn stream_with_retry_inner(
     root: Option<&Path>,
 ) -> Result<StreamResponse, StreamError> {
     let opts = opts.clamped(model);
+    if let Some(message) = provider.refuses(model, &opts) {
+        return Err(AgentError::Config { message }.into());
+    }
     let root: Option<Arc<Path>> = root.map(Arc::from);
     let messages = caudra_providers::adapt_attachments_for_model(model, messages);
     let messages = &*messages;
@@ -1387,7 +1390,9 @@ mod tests {
     use crate::types::TodoStatus;
     use caudra_providers::Role;
     use caudra_providers::provider::BoxFuture;
-    use caudra_providers::{InvalidToolInput, ModelInfo, ThinkingConfig, invalid_tool_input};
+    use caudra_providers::{
+        InvalidToolInput, ModelInfo, OutputControls, ThinkingConfig, invalid_tool_input,
+    };
     use futures_lite::future::poll_once;
     use serde_json::json;
     use std::collections::VecDeque;
@@ -1552,6 +1557,44 @@ mod tests {
                 assert!(rx.is_empty());
             }
         });
+    }
+
+    #[test]
+    fn a_control_the_provider_lacks_stops_the_request_before_it_is_sent() {
+        let provider = RetryProvider {
+            calls: AtomicUsize::new(0),
+            failures: 0,
+            delay: Duration::ZERO,
+        };
+        let model = Model::from_spec(RETRY_MODEL).unwrap();
+        let opts = RequestOptions {
+            output: Some(Arc::new(OutputControls {
+                seed: Some(PREFILL_RUN),
+                ..OutputControls::default()
+            })),
+            ..RequestOptions::default()
+        };
+        let refusal = provider.refuses(&model, &opts).unwrap();
+
+        let error = smol::block_on(stream_silent_with_retry(
+            &provider,
+            &model,
+            &[],
+            "",
+            &json!([]),
+            None,
+            &CancelToken::none(),
+            None,
+            opts,
+            None,
+        ))
+        .unwrap_err();
+
+        assert!(matches!(
+            error,
+            StreamError::Other(AgentError::Config { message }) if message == refusal
+        ));
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
     }
 
     /// What the provider streams for one request, and how the request ends.

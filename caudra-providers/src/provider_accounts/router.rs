@@ -901,6 +901,14 @@ impl Provider for RoutedProvider {
         })
     }
 
+    /// Without an account to ask, the send fails with what to sign in to.
+    fn refuses(&self, model: &Model, opts: &RequestOptions) -> Option<String> {
+        opts.output.as_ref()?;
+        self.preferred_instance(&model.id)
+            .ok()?
+            .refuses(model, opts)
+    }
+
     fn wire_request(
         &self,
         model: &Model,

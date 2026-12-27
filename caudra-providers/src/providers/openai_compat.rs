@@ -448,6 +448,8 @@ struct ChunkDelta {
     /// sends both, so a serde alias would fail on the duplicate field.
     reasoning: Option<String>,
     tool_calls: Option<Vec<ToolCallDelta>>,
+    /// How a request with a schema refuses, in place of `content`.
+    refusal: Option<String>,
 }
 
 #[derive(Deserialize, Debug)]
@@ -569,6 +571,7 @@ pub async fn parse_sse(
     let mut tool_accumulators: Vec<ToolAccumulator> = Vec::new();
     let mut usage = TokenUsage::default();
     let mut stop_reason: Option<StopReason> = None;
+    let mut refused = false;
     let mut is_first_content = true;
     let mut deadline = Instant::now() + stream_timeout;
 
@@ -660,7 +663,9 @@ pub async fn parse_sse(
                 .await?;
         }
 
-        match delta.content {
+        let refusal = delta.refusal.filter(|text| !text.is_empty());
+        refused |= refusal.is_some();
+        match refusal.map(ContentDelta::String).or(delta.content) {
             Some(ContentDelta::String(content_str)) if !content_str.is_empty() => {
                 let content = if is_first_content {
                     is_first_content = false;
@@ -790,6 +795,10 @@ pub async fn parse_sse(
             )
             .await?;
         }
+    }
+
+    if refused {
+        stop_reason = Some(StopReason::Refusal);
     }
 
     let mut content_blocks: Vec<ContentBlock> = Vec::new();
@@ -1139,6 +1148,24 @@ mod tests {
     fn default_model_parser_vision_flag(m: Value, expected: Option<bool>) {
         let info = OpenAiCompatProvider::default_model_parser(&m).unwrap();
         assert_eq!(info.supports_vision, expected);
+    }
+
+    #[test]
+    fn a_refusal_is_the_text_and_the_stop_reason() {
+        let sse = "\
+data: {\"choices\":[{\"delta\":{\"content\":null,\"refusal\":\"I cannot\"}}]}\n\
+\n\
+data: {\"choices\":[{\"finish_reason\":\"stop\",\"delta\":{}}]}\n";
+        let (tx, _rx) = flume::unbounded();
+        let resp = smol::block_on(parse_sse(
+            Cursor::new(sse.as_bytes()),
+            &tx,
+            TEST_STREAM_TIMEOUT,
+        ))
+        .unwrap();
+
+        assert_eq!(resp.stop_reason, Some(StopReason::Refusal));
+        assert_eq!(resp.message.first_text_content(), Some("I cannot"));
     }
 
     #[test]

@@ -1637,6 +1637,7 @@ impl<'h> Agent<'h> {
             )
             .map(Arc::new),
             purpose: self.opts.purpose,
+            output: self.opts.output.clone(),
         };
 
         // One budget for every attachment the turn carries, spent in the order
@@ -5358,6 +5359,7 @@ impl<'h> Agent<'h> {
             options: RequestOptions {
                 purpose: Some(LedgerPurpose::Compaction.storage_name()),
                 cross: None,
+                output: None,
                 ..self.opts.clone()
             },
             cache_key: self.cache_key.as_ref(),
@@ -6867,9 +6869,9 @@ mod tests {
     use caudra_providers::provider::{BoxFuture, Provider};
     use caudra_providers::{
         AutopilotMessageKind, AutopilotOrigin, ContentBlock, HookEventOrigin, ImageMediaType,
-        ImageSource, InvalidToolInput, Message, Model, ModelInfo, ModelPricing, ProviderEvent,
-        RequestOptions, Role, StandingReminderKind, SteeringKind, StopReason, StreamResponse,
-        TaskEventOrigin, TokenUsage, invalid_tool_input, project_messages,
+        ImageSource, InvalidToolInput, Message, Model, ModelInfo, ModelPricing, OutputControls,
+        ProviderEvent, RequestOptions, Role, StandingReminderKind, SteeringKind, StopReason,
+        StreamResponse, TaskEventOrigin, TokenUsage, invalid_tool_input, project_messages,
     };
     use caudra_storage::StateDir;
     use caudra_storage::decision_log::{DecisionFilter, DecisionLog, StatsThresholds};
@@ -10003,6 +10005,10 @@ mod tests {
                 assert!(!responses.is_empty(), "MockProvider: no more responses");
                 responses.remove(0)
             })
+        }
+
+        fn refuses(&self, _: &Model, _: &RequestOptions) -> Option<String> {
+            None
         }
 
         fn list_models(
@@ -14039,6 +14045,33 @@ mod tests {
             let keys = keys.lock().unwrap();
             assert_eq!(keys[1], Some(CacheKey::task(None, COMPACTION_CACHE_TASK)));
             assert_eq!(keys[1], keys[0]);
+        });
+    }
+
+    #[test]
+    fn a_compaction_summary_is_not_held_to_the_answers_schema() {
+        smol::block_on(async {
+            let provider = compacting_provider(vec![Ok(summary_response())]);
+            let options = Arc::clone(&provider.captured_options);
+            let mut history = History::new(vec![Message::user(GO.into()); PRIOR_TURNS]);
+            let (mut agent, _events) = make_agent(provider, &mut history);
+            arm_compaction(&mut agent);
+            let output = Some(Arc::new(OutputControls {
+                schema: Some(json!({"type": "object"})),
+                ..OutputControls::default()
+            }));
+            agent.opts.output = output.clone();
+            agent.run(compacting_input()).await.unwrap();
+            drop(agent);
+            assert_summarized(&history);
+
+            let sent: Vec<_> = options
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|options| options.output.clone())
+                .collect();
+            assert_eq!(sent, [output.clone(), None, output]);
         });
     }
 

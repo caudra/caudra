@@ -58,6 +58,10 @@ const UNREADABLE_API_KEY_WARNING: &str =
     "the provider's api_key cannot be read, so it sends neither that key nor its fallback variable";
 const NO_FALLBACK_NOTE: &str = "no models listed";
 const NO_WIRE_BODY: &str = "this provider does not describe its wire body";
+pub(crate) const CONTROL_SCHEMA: &str = "a JSON schema";
+pub(crate) const CONTROL_TEMPERATURE: &str = "a temperature";
+pub(crate) const CONTROL_SEED: &str = "a seed";
+const SUPPORTED_PROVIDERS: &str = "Caudra sends these only to Anthropic and OpenAI models";
 const POST: &str = "POST";
 const SETUP_THINKING_EFFORT: &str = "medium";
 /// What usage views call the row of endpoints that count under no provider.
@@ -548,6 +552,11 @@ pub trait CacheWarm: Send + Sync {
     fn warm(&self) -> BoxFuture<'_, Result<TokenUsage, AgentError>>;
 }
 
+/// The words of a [`Provider::refuses`] answer: the model, the control, and why.
+pub(crate) fn refusal(model: &Model, control: &str, reason: &str) -> String {
+    format!("{} does not take {control}: {reason}", model.spec())
+}
+
 pub trait Provider: Send + Sync {
     fn same_model_route(&self, _model: &Model, _data: &Current) -> bool {
         true
@@ -582,6 +591,22 @@ pub trait Provider: Send + Sync {
         Err(AgentError::Config {
             message: NO_WIRE_BODY.into(),
         })
+    }
+
+    /// Why this provider cannot honor the [`crate::OutputControls`] in `opts`,
+    /// asked before every send so none is dropped on the way to the wire. A
+    /// provider that puts them there says so by overriding this.
+    fn refuses(&self, model: &Model, opts: &RequestOptions) -> Option<String> {
+        let control = if opts.schema().is_some() {
+            CONTROL_SCHEMA
+        } else if opts.temperature().is_some() {
+            CONTROL_TEMPERATURE
+        } else if opts.seed().is_some() {
+            CONTROL_SEED
+        } else {
+            return None;
+        };
+        Some(refusal(model, control, SUPPORTED_PROVIDERS))
     }
 
     /// The request [`Self::stream_message`] just sent for the same inputs,
@@ -1175,6 +1200,7 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+    use crate::OutputControls;
     use crate::model::ModelPricing;
     use crate::model_registry::Binding;
 
@@ -1382,6 +1408,22 @@ mod tests {
             )
             .unwrap_err();
         assert!(matches!(error, AgentError::Config { message } if message == expected));
+    }
+
+    #[test_case(OutputControls { schema: Some(Value::Null), ..OutputControls::default() }, CONTROL_SCHEMA ; "schema")]
+    #[test_case(OutputControls { temperature: Some(1.into()), ..OutputControls::default() }, CONTROL_TEMPERATURE ; "temperature")]
+    #[test_case(OutputControls { seed: Some(1), ..OutputControls::default() }, CONTROL_SEED ; "seed")]
+    fn a_provider_refuses_controls_it_never_learned(controls: OutputControls, control: &str) {
+        let model = Model::from_spec(TEST_MODEL).unwrap();
+        let opts = RequestOptions {
+            output: Some(Arc::new(controls)),
+            ..RequestOptions::default()
+        };
+        assert_eq!(
+            SendOnly.refuses(&model, &opts),
+            Some(refusal(&model, control, SUPPORTED_PROVIDERS))
+        );
+        assert_eq!(SendOnly.refuses(&model, &RequestOptions::default()), None);
     }
 
     /// A `providers.toml` entry and the `/models` response that also lists it
