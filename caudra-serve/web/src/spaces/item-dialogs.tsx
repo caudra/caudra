@@ -86,7 +86,12 @@ export function ShareItemDialog({ view, item, close }: ItemDialogProps) {
 
 export function StopSharingDialog({ space, item, close }: Omit<ItemDialogProps, "view"> & { space: SpaceView }) {
   const said = useSaidSaved()
-  const review = useReviewedEdit({ kind: "hold", id: space.id, items: [refOf(item)], access: null }, (written) => said(stoppedSharing(item.name, space.name), undoable([item], written)), close)
+  const review = useReviewedEdit(
+    { kind: "hold", id: space.id, items: [refOf(item)], access: null },
+    (written) => said(stoppedSharing(item.name, space.name), undoable([item], written)),
+    close,
+    [space.name, item.shared],
+  )
   return <ReviewedDialog title={stopSharingTitle(item.name, space.name)} action={STOP_SHARING} icon={UnlinkIcon} review={review} close={close} testId="space-item-stop" />
 }
 
@@ -108,6 +113,7 @@ export function AddItemsDialog({ view, space, items, close }: { view: SpacesView
       said(way === "move" ? movedItems(names, space.name) : sharedItems(names, space.name), undoable(chosen, written))
     },
     close,
+    space.name,
   )
   return (
     <ReviewedDialog title={addTitle(space.name)} action={ADD} icon={PlusIcon} review={review} fill close={close} testId="space-add">

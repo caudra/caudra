@@ -41,7 +41,7 @@ interface DialogProps {
 
 function PauseDialog({ space, close }: DialogProps) {
   const said = useSaidSaved()
-  const review = useReviewedEdit({ kind: "change", id: space.id, patch: { paused: true } }, ({ change }) => said(pausedSpace(space.name), change), close)
+  const review = useReviewedEdit({ kind: "change", id: space.id, patch: { paused: true } }, ({ change }) => said(pausedSpace(space.name), change), close, space.name)
   return <ReviewedDialog title={pauseTitle(space.name)} detail={PAUSE_DETAIL} action={PAUSE} icon={PauseIcon} review={review} close={close} testId="space-pause" />
 }
 

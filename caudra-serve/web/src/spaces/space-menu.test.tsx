@@ -16,6 +16,7 @@ import {
   PAUSE_DETAIL,
   pausedByText,
   pausedSpace,
+  pauseTitle,
   RENAME,
   renamedSpace,
   resumedSpace,
@@ -161,6 +162,14 @@ test.each([
   await pick(DELETE)
   expect(testId("space-delete-into")?.textContent).toBe(into)
   expect(await offeredBy(testId("space-delete-into"))).toEqual(heirs)
+})
+
+test("the dialog that pauses a space goes by the name that it has now, and says that it changed", async () => {
+  const hub = spacesHub()
+  const { store } = await openSpaces(hub, { space: RELEASE })
+  await click(testId("space-pause-start"))
+  await changeElsewhere(hub, store, withSpace(TEST_SPACES, RELEASE, { name: "Launch", path: "Caudra/Launch" }))
+  expect([testId("space-pause")?.querySelector("h2")?.textContent, shows("space-changed")]).toEqual([pauseTitle("Launch"), true])
 })
 
 test("the dialog that deletes a space goes by the name that has now, and says that it changed", async () => {

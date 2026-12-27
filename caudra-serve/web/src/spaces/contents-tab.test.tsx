@@ -6,6 +6,7 @@ import { computersPath, type Computer } from "@/computers/api"
 import { GENERAL, SPACE_ITEMS_PATH, SPACES_PATH, STALE, type SpaceItem } from "@/spaces/api"
 import { itemKey } from "@/spaces/model"
 import {
+  addTitle,
   belongsTo,
   CANCEL,
   COMPUTERS_AWAY,
@@ -23,11 +24,12 @@ import {
   SPACE_GONE,
   STOP_SHARING,
   stoppedSharing,
+  stopSharingTitle,
   TRY_AGAIN,
 } from "@/spaces/text"
 import { NO_COMPUTERS } from "@/store/computers"
 import { testNodeId } from "@/test/ids"
-import { CAUDRA, CLIENT, refused, RELEASE, saves, spacesHub, TEST_SPACES, testItem, testMachine, unknownSpace, WITHOUT_CLIENT, type SpacesHub } from "@/test/spaces"
+import { CAUDRA, CLIENT, refused, RELEASE, saves, spacesHub, TEST_SPACES, testItem, testMachine, unknownSpace, WITHOUT_CLIENT, withSpace, type SpacesHub } from "@/test/spaces"
 
 const READ_HERE = `${belongsTo("Caudra")} · read only`
 
@@ -155,6 +157,17 @@ test.each<[string, Partial<SpaceItem>]>([
   hub.items = { revision: 13, items: [{ ...CAUDRA_PROJECT, ...same }] }
   await changeElsewhere(hub, store, { ...TEST_SPACES, revision: 13 })
   expect(shows("space-changed")).toBe(true)
+})
+
+test.each<[string, () => Promise<unknown>]>([
+  [stopSharingTitle("Team notes", "Launch"), () => pick(NOTES, STOP_SHARING)],
+  [addTitle("Launch"), () => click(testId("space-add-start"))],
+])("the dialog that asks %j says that the space changed when it got that name elsewhere", async (title, open) => {
+  const hub = holding(ITEMS)
+  const { store } = await openContents(hub)
+  await open()
+  await changeElsewhere(hub, store, withSpace(TEST_SPACES, RELEASE, { name: "Launch", path: "Caudra/Launch" }))
+  expect([document.querySelector("[role=dialog] h2")?.textContent, shows("space-changed")]).toEqual([title, true])
 })
 
 test.each([SPACES_PATH, SPACE_ITEMS_PATH])("an item moves only as the user saw it while %j fails, and both lists are read again when that is too old", async (path) => {
