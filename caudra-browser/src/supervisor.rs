@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use caudra_config::WebUserAgent;
+use caudra_config::browser::BrowserWebgl;
 use futures_util::future::BoxFuture;
 use tokio::sync::{broadcast, watch};
 use tokio::task;
@@ -56,6 +57,8 @@ pub struct Launch {
     pub names: TabNames,
     /// What the browser tells sites it is.
     pub user_agent: WebUserAgent,
+    /// What renders WebGL.
+    pub webgl: BrowserWebgl,
 }
 
 pub struct Supervisor {
@@ -290,6 +293,7 @@ impl Supervisor {
             &setup.sandbox,
             &extensions,
             &setup.user_agent,
+            setup.webgl,
         )
         .await?;
         let browser = Browser::start(
@@ -402,6 +406,7 @@ mod tests {
     use std::sync::Arc;
 
     use caudra_config::WebUserAgent;
+    use caudra_config::browser::BrowserWebgl;
     use tempfile::TempDir;
 
     use super::{Launch, Supervisor, TabNames};
@@ -440,6 +445,7 @@ mod tests {
             sandbox: Sandbox::of_this_machine(true),
             names: TabNames::default(),
             user_agent: WebUserAgent::Auto,
+            webgl: BrowserWebgl::Auto,
         });
 
         let started = supervisor.browser().await.map(drop);

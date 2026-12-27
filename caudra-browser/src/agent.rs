@@ -28,9 +28,9 @@ use crate::render::{self, Frame};
 use crate::routes::{Effect, Fulfill, Removal, Route};
 use crate::supervisor::Supervisor;
 use crate::tabs::{Browser, CAPTURE_DEADLINE, Naming, Settled, normalize_url};
-use crate::upload;
 use crate::wire::{Dialog, Download, Owner, TabSummary, UploadFile};
 use crate::{BrowserError, CdpError, Flavor};
+use crate::{upload, webgl};
 
 pub const DIALOG_OPEN: &str =
     "a JavaScript dialog is open and pauses the page; answer it with browser.dialog(accept)";
@@ -698,7 +698,7 @@ pub async fn run(
         names::parse(tab)?;
     }
     match &request {
-        AgentRequest::Status => return Ok(status(supervisor, project)),
+        AgentRequest::Status => return Ok(status(supervisor, project).await),
         AgentRequest::AwaitHandBack { tab, .. }
             if !supervisor
                 .current()
@@ -757,7 +757,7 @@ async fn dispatch(
     request: AgentRequest,
 ) -> Result<Value, BrowserError> {
     match request {
-        AgentRequest::Status => Ok(status(supervisor, project)),
+        AgentRequest::Status => Ok(status(supervisor, project).await),
         AgentRequest::ForgetWait { tab, .. } => Ok(json!({ "tab": tab })),
         AgentRequest::AwaitHandBack { tab, hold } => Ok(json!(
             browser
@@ -1225,12 +1225,17 @@ impl Drop for Recording<'_> {
     }
 }
 
-fn status(supervisor: &Supervisor, project: &str) -> Value {
+async fn status(supervisor: &Supervisor, project: &str) -> Value {
     let browser = supervisor.current();
+    let webgl = match &browser {
+        Some(browser) => webgl::rendering(&browser.cdp).await,
+        None => None,
+    };
     json!({
         "running": browser.is_some(),
         "executable": supervisor.executable(),
         "devtools": supervisor.executable().flavor == Flavor::Full,
+        "webgl": webgl,
         "profile": supervisor.profile().name,
         "tabs": browser.as_ref().map(|browser| listed(&browser.summaries(project))).unwrap_or_default(),
         "active": browser.as_ref().and_then(|browser| browser.active(project)),

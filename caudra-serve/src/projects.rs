@@ -1440,8 +1440,9 @@ impl Projects {
     }
 
     /// Runs each project's browser as `[browser]` says: its executable in place of the one
-    /// discovery finds, without Chromium's sandbox where it cannot run when it allows that, and
-    /// with its filter lists and extensions. Keeps the browser the user downloads under `cache`.
+    /// discovery finds, without Chromium's sandbox where it cannot run when it allows that, with
+    /// its filter lists and extensions, and rendering WebGL as it says. Keeps the browser the user
+    /// downloads under `cache`.
     pub fn browsing(mut self, config: BrowserConfig, cache: PathBuf) -> Self {
         self.browsers = Arc::new(
             Browsers::new(&self.storage)
@@ -1449,6 +1450,7 @@ impl Projects {
                 .filtering(config.filter_lists.unwrap_or_default())
                 .extending(config.extensions)
                 .identifying(config.user_agent.unwrap_or_default())
+                .rendering(config.webgl.unwrap_or_default())
                 .telling(self.changes.clone()),
         );
         self

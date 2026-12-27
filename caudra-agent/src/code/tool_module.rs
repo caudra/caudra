@@ -2304,7 +2304,7 @@ Example: `const page = await browser.open(\"http://localhost:5173\")`, `const se
             returns: Type::Dict,
             replay_safe: true,
             read_first: false,
-            page: "Returns `{ running, executable, devtools, profile, profiles, tabs, active, downloads, captures }`: `profile` is the one the project uses, `profiles` the named ones, `downloads` the project's downloads with their `guid`, and `captures` the project's captures, each with its `capture` id, `kind`, `tab`, `state`, `bytes` and `created` time. A tab the user holds is marked `held_by_user`, and one waiting for their approval `awaiting_approval`, without its URL, title or approval. Starts nothing.",
+            page: "Returns `{ running, executable, devtools, webgl, profile, profiles, tabs, active, downloads, captures }`: `webgl` is `{ mode, renderer }`, where `mode` is `hardware`, `software` (slow, on the CPU) or `off` (pages get no WebGL), and null while the browser is stopped or does not say, `profile` is the one the project uses, `profiles` the named ones, `downloads` the project's downloads with their `guid`, and `captures` the project's captures, each with its `capture` id, `kind`, `tab`, `state`, `bytes` and `created` time. A tab the user holds is marked `held_by_user`, and one waiting for their approval `awaiting_approval`, without its URL, title or approval. Starts nothing.",
         },
         MemberDoc {
             name: "open",

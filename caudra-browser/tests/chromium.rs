@@ -57,7 +57,7 @@ use caudra_browser::routes::{
     Fulfill, MAX_DELAY_MS, ROUTE_BLOCKED, ROUTE_FULFILLED, RouteAction, RouteSummary,
 };
 use caudra_browser::supervisor::{ProfileCheck, RELOADED, RETIRED};
-use caudra_browser::tabs::{CAPTURE_DEADLINE, Files, Naming};
+use caudra_browser::tabs::{CAPTURE_DEADLINE, Files, Naming, ViewerSession};
 use caudra_browser::upload::{
     Attached, NO_FILE_CHOOSER, ONE_FILE_ONLY, SELECTOR_NOT_A_FILE_INPUT, Uploaded,
 };
@@ -69,10 +69,11 @@ use caudra_browser::wire::{
     ViewerKind, decode_frame,
 };
 use caudra_browser::{
-    Browser, BrowserError, CdpError, Launch, Profile, Sandbox, Supervisor, TabNames,
+    Browser, BrowserError, CdpError, Launch, Profile, Sandbox, Supervisor, TabNames, Webgl,
+    WebglMode,
 };
 use caudra_config::WebUserAgent;
-use caudra_config::browser::FilterList;
+use caudra_config::browser::{BrowserWebgl, FilterList};
 use image::{Rgba, RgbaImage};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -591,6 +592,15 @@ const MARKED: &str = "loaded";
 const UNMARKED: &str = "none";
 const LOADED: &str = "document.readyState";
 const COMPLETE: &str = "complete";
+const PAINTED: &str = "performance.getEntriesByName('first-contentful-paint').length > 0";
+const WEBGL: &str = "/webgl";
+/// Red where WebGL draws nothing, green where it does.
+const WEBGL_PAGE: &str = r#"<!doctype html><title>WebGL</title><body style="margin:0;background:#f00"><canvas width="64" height="64"></canvas><p>Painted</p><script>const gl = document.querySelector('canvas').getContext('webgl', { preserveDrawingBuffer: true }); if (gl) { gl.clearColor(0, 1, 0, 1); gl.clear(gl.COLOR_BUFFER_BIT) }</script>"#;
+/// A point inside the canvas of [`WEBGL_PAGE`], across and down.
+const CANVAS_MIDDLE: u32 = 32;
+const HAS_WEBGL: &str = "!!gl";
+const DRAWN: Rgba<u8> = Rgba([0, 255, 0, 255]);
+const NOT_DRAWN: Rgba<u8> = Rgba([255, 0, 0, 255]);
 const HOT: &str = "/hot";
 const HOT_SCRIPT_PATH: &str = "/hot.js";
 const HOT_SCRIPT_MAP_PATH: &str = "/hot.js.map";
@@ -850,6 +860,25 @@ fn supervisor_loading(
     extensions: ProfileCheck,
     user_agent: WebUserAgent,
 ) -> Arc<Supervisor> {
+    supervisor_rendering(
+        executable,
+        state,
+        name,
+        extensions,
+        user_agent,
+        BrowserWebgl::Auto,
+    )
+}
+
+/// [`supervisor_loading`] whose browser renders WebGL as `webgl` says.
+fn supervisor_rendering(
+    executable: Found,
+    state: &Path,
+    name: &str,
+    extensions: ProfileCheck,
+    user_agent: WebUserAgent,
+    webgl: BrowserWebgl,
+) -> Arc<Supervisor> {
     let files = state.join(FILES).join(name);
     Supervisor::new(Launch {
         executable,
@@ -870,6 +899,7 @@ fn supervisor_loading(
         sandbox: Sandbox::of_this_machine(ALLOW_UNSANDBOXED),
         names: TabNames::default(),
         user_agent,
+        webgl,
     })
 }
 
@@ -882,6 +912,24 @@ fn lab() -> Option<Lab> {
 /// tells sites it is what `user_agent` says, `None` with the reason printed where the browser
 /// found runs none.
 fn lab_loading(extensions: ProfileCheck, user_agent: WebUserAgent) -> Option<Lab> {
+    lab_launching(|found, state| supervisor_loading(found, state, PROFILE, extensions, user_agent))
+}
+
+/// [`lab`] whose browser renders WebGL as `webgl` says.
+fn lab_rendering(webgl: BrowserWebgl) -> Option<Lab> {
+    lab_launching(|found, state| {
+        supervisor_rendering(
+            found,
+            state,
+            PROFILE,
+            no_extensions(),
+            WebUserAgent::Auto,
+            webgl,
+        )
+    })
+}
+
+fn lab_launching(supervised: impl FnOnce(Found, &Path) -> Arc<Supervisor>) -> Option<Lab> {
     let state = TempDir::new().unwrap();
     let found = match discover(&Places::of_this_machine(None, state.path().join("cache"))) {
         Ok(found) => found,
@@ -895,7 +943,7 @@ fn lab_loading(extensions: ProfileCheck, user_agent: WebUserAgent) -> Option<Lab
         return None;
     }
     Some(Lab {
-        supervisor: supervisor_loading(found, state.path(), PROFILE, extensions, user_agent),
+        supervisor: supervised(found, state.path()),
         profile: state.path().join(PROFILES).join(PROFILE),
         site: serve_site(),
         state,
@@ -974,6 +1022,7 @@ fn page(request: &str) -> (&'static str, &'static str) {
         RELOADING => (HTML, RELOADING_PAGE),
         WRAPPED => (HTML, WRAPPED_PAGE),
         BUSY => (HTML, BUSY_PAGE),
+        WEBGL => (HTML, WEBGL_PAGE),
         HIDDEN_FIELD => (HTML, HIDDEN_FIELD_PAGE),
         CROWDED => (HTML, CROWDED_PAGE),
         STACKED => (HTML, STACKED_PAGE),
@@ -1073,6 +1122,18 @@ async fn open(lab: &Lab, path: &str) -> String {
     .await
     .unwrap();
     opened["tab"].as_str().unwrap().to_owned()
+}
+
+/// Opens `path`, shows it for as long as the session lives, and waits until it paints. The first
+/// paint in a browser waits for its GPU process to start, which takes seconds while many browsers
+/// start at once.
+async fn open_painted(lab: &Lab, path: &str) -> (String, ViewerSession) {
+    let tab = open(lab, path).await;
+    let browser = lab.supervisor.current().unwrap();
+    let shown = browser.attach(&tab).await.unwrap();
+    eventually(|| async { (evaluate(lab, &tab, PAINTED).await == json!(true)).then_some(()) })
+        .await;
+    (tab, shown)
 }
 
 async fn open_incognito(lab: &Lab, path: &str) -> String {
@@ -5752,6 +5813,44 @@ async fn a_custom_user_agent_reaches_pages_workers_and_renders_as_written() {
     assert_eq!(introduced.sent, [CUSTOM_AGENT; 2]);
 }
 
+/// Pages get WebGL exactly when `status` says something renders it, and a screenshot shows what it
+/// drew. What `auto` finds depends on this machine's GPU.
+#[test_case(BrowserWebgl::Auto, None ; "auto")]
+#[cfg_attr(target_os = "linux", test_case(BrowserWebgl::Software, Some(WebglMode::Software) ; "software"))]
+#[test_case(BrowserWebgl::Off, Some(WebglMode::Off) ; "off")]
+#[tokio::test(flavor = "multi_thread")]
+async fn status_says_what_renders_the_webgl_pages_get(
+    setting: BrowserWebgl,
+    expected: Option<WebglMode>,
+) {
+    let Some(lab) = lab_rendering(setting) else {
+        return;
+    };
+    let stopped = run(&lab, AgentRequest::Status).await.unwrap();
+    let (tab, _shown) = open_painted(&lab, WEBGL).await;
+
+    let drawn = evaluate(&lab, &tab, HAS_WEBGL).await;
+    let status = run(&lab, AgentRequest::Status).await.unwrap();
+    let shot = run(&lab, AgentRequest::Screenshot { tab: Some(tab) })
+        .await
+        .unwrap();
+
+    assert_eq!(stopped["webgl"], Value::Null, "{stopped}");
+    let webgl: Webgl = serde_json::from_value(status["webgl"].clone()).unwrap();
+    assert_eq!(drawn, json!(webgl.mode != WebglMode::Off), "{webgl:?}");
+    assert_eq!(webgl.mode, expected.unwrap_or(webgl.mode), "{webgl:?}");
+    let png = STANDARD.decode(shot["png"].as_str().unwrap()).unwrap();
+    let shown = image::load_from_memory(&png).unwrap().to_rgba8();
+    assert_eq!(
+        *shown.get_pixel(CANVAS_MIDDLE, CANVAS_MIDDLE),
+        if drawn == json!(true) {
+            DRAWN
+        } else {
+            NOT_DRAWN
+        }
+    );
+}
+
 /// A print page that draws the `sizes` the drawing it reads lists as its pages, each on a CSS page of its own size, or,
 /// when the drawing it reads asks it to, throws or loads a file the build lacks.
 const PRINT_PAGE: &str = r#"<!doctype html><html><head><script src="/assets/print.js"></script></head><body></body></html>"#;
@@ -6435,7 +6534,7 @@ async fn a_cpu_capture_and_devtools_profile_the_same_page_side_by_side() {
 #[tokio::test(flavor = "multi_thread")]
 async fn measuring_a_reload_answers_its_profile_metrics_and_requests() {
     let Some(lab) = lab() else { return };
-    let tab = open(&lab, HOT).await;
+    let (tab, _shown) = open_painted(&lab, HOT).await;
 
     let measured = run(
         &lab,
@@ -6792,7 +6891,7 @@ async fn a_trace_waits_for_the_devtools_one_and_a_cancelled_trace_frees_the_brow
 #[tokio::test(flavor = "multi_thread")]
 async fn measuring_a_reload_with_a_trace_answers_its_vitals() {
     let Some(lab) = lab() else { return };
-    let tab = open(&lab, HOT).await;
+    let (tab, _shown) = open_painted(&lab, HOT).await;
 
     let measured = run(
         &lab,
