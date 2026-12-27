@@ -161,7 +161,9 @@ The provider's `protocol` decides which fields Caudra sends:
 | `anthropic` | `output_config.format` | only with thinking off | no |
 | `google` | `generationConfig.responseJsonSchema` | yes | yes |
 
-Not every server enforces a schema, and some ignore it without an error. Caudra checks every answer, so one that does not match is reported as a schema failure. Some servers take a schema only [without tools](#answers-from-the-full-agent).
+Caudra sends no `seed` with `openai-responses`, because OpenAI's Responses API has no such field. If your server also has Chat Completions, set `protocol = "openai"` to send one.
+
+Not every server enforces a schema, and some ignore it without an error. Caudra checks every answer, so one that does not match is reported as a schema failure.
 
 ## Answers from the full agent
 
@@ -173,7 +175,7 @@ caudra -p --json-schema schema.json --output-format json \
 ```
 
 - The JSON result has `structured_output` beside the [other fields](/docs/headless/#output-formats). It is `null` when the final answer does not match, and the run then ends with `is_error: true` and exit code `1`.
-- Some servers and models refuse a schema in a request that also offers tools. The run then fails with the server's message. Use [`--bare`](#bare-mode) or [`caudra batch`](#caudra-batch) with them.
+- Google refuses a schema together with tools on Gemini models before Gemini 3. Use [`--bare`](#bare-mode) or [`caudra batch`](#caudra-batch) with them.
 - Subagents and compaction summaries do not get the schema.
 - The run saves a session unless you pass `--ephemeral`.
 
