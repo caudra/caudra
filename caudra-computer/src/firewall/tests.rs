@@ -471,7 +471,7 @@ fn denied_hosts_are_kept_once_in_order() {
 fn a_denied_host_that_would_not_hold_is_refused(host: &str) {
     assert!(matches!(
         Policy::internet().denying([host]).compile(None),
-        Err(FirewallError::DeniedHost(refused)) if refused == host
+        Err(FirewallError::Hostname(refused)) if refused == host
     ));
 }
 

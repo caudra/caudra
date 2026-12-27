@@ -120,8 +120,8 @@ pub enum FirewallError {
     TooManyRules,
     #[error("Deny at most {MAX_DENIED_HOSTS} hosts.")]
     TooManyDeniedHosts,
-    #[error("A firewall denies public hostnames such as example.com, not {0:?}.")]
-    DeniedHost(String),
+    #[error("{0:?} is not a public hostname such as example.com.")]
+    Hostname(String),
     #[error("The firewall policy exceeds {MAX_POLICY_BYTES} bytes.")]
     TooLarge,
     #[error("Enter a hostname or IP address without a URL, wildcard or port.")]
@@ -259,7 +259,7 @@ impl Policy {
         let mut denied: Vec<Target> = Vec::new();
         for host in &self.denied_hosts {
             let Ok(target @ Target::Name(_)) = Target::parse(host) else {
-                return Err(FirewallError::DeniedHost(host.clone()));
+                return Err(FirewallError::Hostname(host.clone()));
             };
             if !denied.iter().any(|held| held.covers(&target, true)) {
                 denied.retain(|held| !target.covers(held, true));

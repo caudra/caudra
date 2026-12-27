@@ -1,6 +1,6 @@
 //! The firewall that keeps a computer to the websites its agents may open.
 
-use caudra_computer::firewall::{Policy, Protocol, Rule, is_host_name};
+use caudra_computer::firewall::{FirewallError, Policy, Protocol, Rule, is_host_name};
 use caudra_config::limits::{EffectiveLimits, LimitPart};
 use http::StatusCode;
 
@@ -16,30 +16,36 @@ pub(super) fn firewall(limits: &EffectiveLimits) -> Result<Option<Policy>, Compu
     if !limits.limits_part(LimitPart::Website) {
         return Ok(None);
     }
-    let (allowed, blocked) = limits.websites();
-    let allowed: Option<Vec<Rule>> =
-        allowed.map(|hosts| hosts.into_iter().flat_map(rules).collect());
-    let allowing = match allowed {
-        None => Policy::internet(),
-        Some(rules) if rules.is_empty() => Policy::offline(),
-        Some(rules) => Policy::restricted(rules),
-    };
-    let review = allowing
-        .denying(blocked.into_iter().filter(|host| reachable(host)))
-        .normalize()
+    policy(limits)
+        .map(Some)
         .map_err(|error| ComputerRefusal::Request {
             status: StatusCode::UNPROCESSABLE_ENTITY,
             message: format!(
-                "A computer's firewall cannot hold the websites this space allows: {error} Create the computer without a network (`network: \"none\"`)."
+                "A computer's firewall cannot follow the website limits of this space: {error} Create the computer without a network (`network: \"none\"`)."
             ),
-        })?;
-    Ok(Some(review.policy))
+        })
+}
+
+fn policy(limits: &EffectiveLimits) -> Result<Policy, FirewallError> {
+    let (allowed, blocked) = limits.websites();
+    let allowing = match allowed {
+        None => Policy::internet(),
+        Some(hosts) => {
+            let rules: Vec<_> = hosts.into_iter().map(rules).collect::<Result<_, _>>()?;
+            match rules.concat() {
+                rules if rules.is_empty() => Policy::offline(),
+                rules => Policy::restricted(rules),
+            }
+        }
+    };
+    let blocked = blocked.into_iter().filter(|host| reachable(host));
+    Ok(allowing.denying(blocked).normalize()?.policy)
 }
 
 /// What lets a computer load `host` and every host below it, nothing for a host no computer
-/// reaches. The rules for a top-level domain stay, though no firewall takes them, so that a
-/// computer is refused instead of started without the websites below it.
-fn rules(host: &str) -> Vec<Rule> {
+/// reaches. No firewall takes a top-level domain, so one is refused instead of left out, or a
+/// computer would start without the websites below it.
+fn rules(host: &str) -> Result<Vec<Rule>, FirewallError> {
     let destination = destination(host);
     let rules = WEB_PORTS.map(|port| Rule {
         destination: destination.to_owned(),
@@ -48,10 +54,12 @@ fn rules(host: &str) -> Vec<Rule> {
         end_port: None,
         subdomains: is_host_name(destination),
     });
-    match Policy::restricted(rules.to_vec()).normalize() {
-        Ok(review) => review.policy.rules,
-        Err(_) if is_host_name(&format!("www.{destination}")) => rules.to_vec(),
-        Err(_) => Vec::new(),
+    match Policy::restricted(rules.into()).normalize() {
+        Ok(review) => Ok(review.policy.rules),
+        Err(_) if is_host_name(&format!("www.{destination}")) => {
+            Err(FirewallError::Hostname(host.to_owned()))
+        }
+        Err(_) => Ok(Vec::new()),
     }
 }
 
@@ -70,6 +78,8 @@ fn destination(host: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
+    use std::fmt::Debug;
+
     use caudra_computer::firewall::{MAX_DENIED_HOSTS, MAX_RULES, Policy, Protocol, Rule};
     use caudra_config::spaces::SpaceContext;
     use serde_json::{Value, json};
@@ -129,16 +139,16 @@ mod tests {
         assert_eq!(held_to(lists).unwrap(), Some(Policy::offline()));
     }
 
-    #[test_case(json!({"only": ["org"]}) ; "allowed_top_level_domain")]
-    #[test_case(json!({"only": ["example.com", "org"]}) ; "allowed_top_level_domain_beside_a_host")]
-    #[test_case(json!({"except": ["com"]}) ; "top_level_domain")]
-    #[test_case(json!({"except": ["1.1.1.1"]}) ; "public_address")]
-    #[test_case(json!({"only": hosts(MAX_RULES / WEB_PORTS.len() + 1)}) ; "too_many_allowed")]
-    #[test_case(json!({"except": hosts(MAX_DENIED_HOSTS + 1)}) ; "too_many_blocked")]
-    fn invalid_or_oversize_fails_closed(websites: Value) {
-        assert!(matches!(
-            held_to(&[websites]),
-            Err(ComputerRefusal::Request { .. })
-        ));
+    #[test_case(json!({"only": ["org"]}), "org" ; "allowed_top_level_domain")]
+    #[test_case(json!({"only": ["example.com", "org"]}), "org" ; "allowed_top_level_domain_beside_a_host")]
+    #[test_case(json!({"except": ["com"]}), "com" ; "top_level_domain")]
+    #[test_case(json!({"except": ["1.1.1.1"]}), "1.1.1.1" ; "public_address")]
+    #[test_case(json!({"only": hosts(MAX_RULES / WEB_PORTS.len() + 1)}), MAX_RULES ; "too_many_allowed")]
+    #[test_case(json!({"except": hosts(MAX_DENIED_HOSTS + 1)}), MAX_DENIED_HOSTS ; "too_many_blocked")]
+    fn invalid_or_oversize_fails_closed(websites: Value, named: impl Debug) {
+        let Err(ComputerRefusal::Request { message, .. }) = held_to(&[websites]) else {
+            panic!("a firewall takes the websites");
+        };
+        assert!(message.contains(&format!("{named:?}")), "{message}");
     }
 }
