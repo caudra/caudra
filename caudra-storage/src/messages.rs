@@ -1713,6 +1713,21 @@ mod tests {
     }
 
     #[test]
+    fn a_topic_cannot_take_the_name_of_one_shared_with_its_space() {
+        let (_root, _state, mut log) = fixture();
+        let spaces = log.database.spaces();
+        let shared = scoped(spaces.made(PRIVATE_NAME), TOPIC);
+        spaces
+            .share(ItemKind::Topic, &shared, GENERAL, Some(Access::Use), ACTOR)
+            .unwrap();
+        assert!(matches!(
+            log.save_topic(TOPIC, "", false, 0, NOW_MS),
+            Err(MessageLogError::TopicConflict)
+        ));
+        log.save_topic(&shared, "", false, 0, NOW_MS).unwrap();
+    }
+
+    #[test]
     fn archive_rejects_new_posts_and_replies_but_not_accepted_retries_or_work() {
         let (_root, state, mut log) = fixture();
         let mut admin = MessageLog::open_existing(&state).unwrap();

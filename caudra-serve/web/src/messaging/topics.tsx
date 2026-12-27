@@ -56,11 +56,11 @@ export function TopicEditor(props: MessagingProps & { close: () => void; edit?: 
   const [description, setDescription] = useState(original?.description ?? "")
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState("")
-  const current = data.topics.find(t => t.name === name)
+  const current = data.topics.find(t => namesOf(t).includes(name))
   const archived = edit?.toggle ? !original?.archived : !!original?.archived
   const action = edit?.toggle ? (archived ? "Archive topic" : "Restore topic") : original?.revision ? "Save description" : current ? "Adopt topic" : "Create topic"
   const issue = original && original.revision !== current?.revision ? "This topic changed. Close and review its latest settings."
-    : !original && current?.revision ? "This name is already managed. Edit the existing topic instead."
+    : !original && current && (current.revision || current.name !== name) ? "This name is already taken. Edit the existing topic instead."
     : name && !validTopic(name) ? "Use 1 to 8 lowercase segments separated by dots. Each must start with a letter or digit. Wildcards are only for subscriptions." : ""
 
   async function submit(event: SubmitEvent<HTMLFormElement>) {
