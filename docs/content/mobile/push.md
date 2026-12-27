@@ -22,7 +22,7 @@ After you pair a hub, the app can ask `Get session alerts?`. Choose a push servi
 
 On Android 8 or later, allow notifications, then tap the hub name and open `Settings` > `Notifications`. Under `Notification categories`, expand a group and tap a category to change its sound or vibration, or turn it off. Your choices apply to all hubs on this phone.
 
-- `Chats` separates questions, permissions, secret requests, plans, browser and computer handoffs, finished turns, failed turns, summaries, quiet updates and live progress.
+- `Chats` separates questions, permissions, secret requests, plans, model provider problems, browser and computer handoffs, finished turns, failed turns, summaries, quiet updates and live progress.
 - `Other` covers inbox reviews, app alerts, quiet app alerts and test notifications.
 
 For example, silence `Finished turns` but leave `Permission requests` and `Failed turns` on. If you turned off `Sessions` before upgrading, its new categories stay off until you enable them.
@@ -35,6 +35,8 @@ Session alerts cover the server and its [linked processes](/docs/serve/nodes/). 
 - `Asks for a secret`, such as an API token
 - `Waits for your answer`
 - `Plan ready for review`
+- `No quota left`, once for each time the session's [model provider](/docs/serve/chat/#model-provider-problems) runs out
+- `The model provider is not answering`, after it has failed for two minutes
 - `Waits for you in the browser`, from the [built-in browser](/docs/serve/browser/#co-drive-a-run)
 - `Waits for you on a computer`, from a [computer](/docs/computers/#agents) run or handoff on the server's own machine
 - `Finished its turn`
@@ -65,7 +67,7 @@ The server limits alerts per device and retries when the push service is busy or
 
 | Limit | Value |
 | --- | --- |
-| Permission and secret requests, questions, plans, inbox reviews, and browser waits | At most 6 a minute |
+| Permission and secret requests, questions, plans, model provider problems, inbox reviews, and browser waits | At most 6 a minute |
 | Finished turns, errors, app alerts, and summaries | At most 4 a minute |
 | How long the push service keeps an undelivered alert | 1 day |
 
@@ -112,7 +114,7 @@ flowchart TD
   Pick -->|In one summary| Digest[One summary 15 minutes after the first]
 ```
 
-Permission and secret requests, questions, plans ready for review, and waits in the built-in browser come through at any hour unless you snooze or mute the session.
+Permission and secret requests, questions, plans ready for review, model provider problems, and waits in the built-in browser come through at any hour unless you snooze or mute the session.
 
 To silence one session, tap `Controls` in its chat's header, then `Notifications`. Each change offers `Undo`.
 

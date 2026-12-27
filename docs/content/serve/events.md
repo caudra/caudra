@@ -76,6 +76,7 @@ A sidebar row shows the first applicable status in this order, including for TUI
 | `Secret` | The agent requests a secret such as an API token. |
 | `Input` | A question or form needs an answer, or the TUI awaits provider sign-in. |
 | `Plan` | A finished plan in Plan mode awaits implementation or refinement. |
+| `Provider` | The model provider of the session or one of its subagents has no quota left, or has failed for two minutes. See [model provider problems](/docs/serve/chat/#model-provider-problems). |
 | `Working` | A turn, subagent, or shell command runs, or the agent works without a prompt, for example on a completed background task. The spinner is violet during builds. Plan mode shows `Planning` with a pink spinner. The status lasts two seconds after work stops to keep the row in place across short pauses. |
 | `Failed` | Nobody has viewed the failed last turn. |
 | `Done` | A turn finished while you viewed another session and you have not reopened it. This browser remembers across reloads. `Mark all as read` under `Done` clears the status. |
@@ -113,11 +114,12 @@ After `snapshot`, each changed session gets a `status` event such as `{"session"
 | --- | --- |
 | `node` | Node ID or `"self"` for the server |
 | `state` | `"working"`, `"idle"`, `"done"`, `"error"`, a blocked state, or `null` when unreported. `"working"` covers a running turn and any subagents or shell commands still running afterward, including background work. |
-| Blocked `state` | `{"blocked": "permission"}`, `{"blocked": "secret"}`, `{"blocked": "question"}`, `{"blocked": "auth"}`, or `{"blocked": "plan"}` |
+| Blocked `state` | `{"blocked": "permission"}`, `{"blocked": "secret"}`, `{"blocked": "question"}`, `{"blocked": "auth"}`, `{"blocked": "plan"}`, or `{"blocked": "provider"}` |
 | `holder` | `"terminal"` for a TUI, `"server"` otherwise, or `null` when closed everywhere. `"stopping": true` marks a server-closed session still stopping. |
 | `held_by` | For a [linked process](/docs/serve/nodes/), `{"node": "…", "instance": "…", "kind": "tui", "pid": …, "tenure": …}`. `kind` is `"tui"`, `"headless"`, or `"server"`. `tenure` increases on takeover by another process behind the same instance, such as another TUI of a `caudra node`. |
 | `"offline": true` | The process disconnected. Sessions stay listed because they can still run there. |
 | `subagents` | Each has `{"id": "…", "name": "…", "started_at_ms": …}` plus `"background"` when the holder reports whether it runs in the background. |
+| `stall` | Why a model provider does not answer, such as `{"provider": "OpenAI", "cause": "spent", "until_ms": …, "subagent": {"id": "…", "name": "…"}, "more": 0}`. `cause` is `"spent"` or `"failing"`. `until_ms` is when the quota resets, if the provider said so. `subagent` is absent when the main agent waits, and `more` counts the other subagents that wait. Omitted when nothing stalls and for TUI sessions. |
 | `shells` | Running command count including background commands. Omitted when unreported, for example by an older process. |
 | `running_shells` | Newest 8 running commands, oldest first. Omitted when none listed. Each has `{"call_id": "…", "started_at_ms": …}` for the starting tool call and Unix time in milliseconds. Unknown time is `0` or absent. `"subagent"` identifies a subagent call and `"task"` a background task. |
 
