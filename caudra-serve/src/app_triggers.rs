@@ -69,8 +69,8 @@ use caudra_apps::webhook::{Delivery, MAX_BODY_BYTES, has_envelope};
 use caudra_apps::{
     AppHost, Apps, CommissionFailure, CommissionOutcome, CommissionRequest, ConnectionAnswer,
     ConnectionCall, DecisionCall, DecisionFailure, FailureKind, Fired, HostFailure, HttpAnswer,
-    McpAnswer, McpCall, McpFailure, MessageRequest, NotifyRequest, OutboundRequest, Received,
-    Reply, Revision, Secret, ToolSpec, TriggerPolicy, Unreceived,
+    McpAnswer, McpCall, McpFailure, MessageRequest, ModelCall, NotifyRequest, OutboundRequest,
+    Received, Reply, Revision, Secret, ToolSpec, TriggerPolicy, Unreceived,
 };
 use caudra_config::load_global_permissions;
 use caudra_config::spaces::{SpaceContext, SpaceView};
@@ -749,6 +749,10 @@ impl AppHost for TriggerHost<'_> {
         self.host.decide(call)
     }
 
+    fn structured(&self, call: ModelCall) -> Result<Value, HostFailure> {
+        self.host.structured(call)
+    }
+
     fn mcp(&self, call: McpCall) -> Result<McpAnswer, McpFailure> {
         self.host.mcp(call)
     }
@@ -1274,6 +1278,7 @@ mod tests {
     use std::thread;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+    use axum::Router;
     use axum::response::IntoResponse;
     use caudra_agent::apps::mcp::{DISCOVERY_TIMEOUT, install, stub_pool};
     use caudra_agent::apps::{home_host, shared};
@@ -1297,6 +1302,7 @@ mod tests {
     };
     use caudra_config::InboundPolicy;
     use caudra_config::global_config_dir;
+    use caudra_config::providers::ProvidersFile;
     use caudra_config::spaces::SpaceContext;
     use caudra_storage::StateDir;
     use caudra_storage::apps::{OccurrenceKind, OccurrenceStatus, Principal, RunRecord, RunStatus};
@@ -1315,6 +1321,7 @@ mod tests {
     use serde_json::{Value, json};
     use tempfile::TempDir;
     use test_case::test_case;
+    use tokio::net::TcpListener;
     use tokio::runtime::Runtime;
     use tokio::time;
 
@@ -1403,6 +1410,8 @@ mod tests {
     const LINEAR: &str = "linear";
     const LIST_ISSUES: &str = "list_issues";
     const ISSUE: &str = "PROJ-1 Fix reconnect";
+    const JUDGE: &str = "judge";
+    const LOOPBACK: &str = "127.0.0.1:0";
     const READER_SOURCE: &str = r#"export const meta = {
   name: "reader",
   description: "Reads the issues every hour.",
@@ -1484,6 +1493,41 @@ export async function on_hub(event: WebhookEvent, ctx: AppContext) {
   await ctx.state.put("hub", event.body);
 }
 "#;
+    const JUDGE_SOURCE: &str = r#"export const meta = {
+  name: "ticker",
+  description: "Has a model judge main every hour.",
+  tools: {
+    noop: { description: "Does nothing.", input: { type: "object" }, read_only: true },
+  },
+  triggers: { hourly: { schedule: { cron: "0 * * * *", timezone: "UTC" } } },
+  uses: { models: true },
+};
+
+export async function noop(_input: {}, _ctx: AppContext) {}
+
+export async function on_hourly(_event: ScheduleEvent, ctx: AppContext) {
+  await ctx.models.structured({ model: "judge/judge", input: "main", schema: { type: "object" } });
+}
+"#;
+    /// What an Anthropic model streams that answers with an empty object.
+    const VERDICT: &str = r#"event: message_start
+data: {"message": {"usage": {"input_tokens": 90}}}
+
+event: content_block_start
+data: {"index": 0, "content_block": {"type": "text"}}
+
+event: content_block_delta
+data: {"index": 0, "delta": {"type": "text_delta", "text": "{}"}}
+
+event: message_delta
+data: {"delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 10}}
+
+event: message_stop
+data: {}
+
+"#;
+    const VERDICT_TOKENS: u64 = 100;
+
     /// The app a fake commissioner opens sessions for, installed so its commissions record.
     const COMMISSIONER_SOURCE: &str = r#"export const meta = {
   name: "ticker",
@@ -2638,6 +2682,47 @@ export async function on_commission_finished(event: CommissionFinishedEvent, ctx
 
         let [paused, running] = [APP, BELL].map(|app| trigger_runs(&apps, app).len());
         assert_eq!([paused, running], [0, 1]);
+    }
+
+    #[test]
+    fn the_space_of_an_app_pays_for_the_model_its_trigger_asks() {
+        if env::var_os(OWN_CONFIG_ENV).is_none() {
+            return in_own_config(thread::current().name().unwrap(), &[]);
+        }
+        let runtime = Runtime::new().unwrap();
+        let listener = runtime.block_on(TcpListener::bind(LOOPBACK)).unwrap();
+        let definition = json!({
+            "protocol": "anthropic",
+            "base_url": format!("http://{}", listener.local_addr().unwrap()),
+            "api_key": "",
+            "discover_models": false,
+        });
+        let definition = serde_json::from_value(definition).unwrap();
+        let mut providers = ProvidersFile::load().unwrap();
+        providers.upsert(JUDGE.to_owned(), definition).unwrap();
+        providers.save().unwrap();
+        let model = Router::new().fallback(|| async { VERDICT });
+        runtime.spawn(async { axum::serve(listener, model).await });
+        let (_state, triggers) = triggers_without_apps(&runtime);
+        let apps = shared(&triggers.state_dir).unwrap();
+        apps.publish(&bundle(JUDGE_SOURCE), None, &[]).unwrap();
+        let home = move_out(&triggers.state_dir);
+
+        triggers.pass(mid_hour(), &CancelToken::none());
+
+        let runs = trigger_runs(&apps, APP);
+        let [run] = &runs[..] else {
+            panic!("{RUN_AS_TRIGGER}: {runs:?}");
+        };
+        assert_eq!(run.status, RunStatus::Completed, "{:?}", run.outcome);
+        let database = SessionDatabase::open_state(&triggers.state_dir).unwrap();
+        let spent = |space| {
+            let every_day = 0..u32::MAX.into();
+            let spend = database.spaces().spend(&[space].into(), every_day);
+            spend.unwrap().tokens
+        };
+        assert_eq!([home, GENERAL].map(spent), [VERDICT_TOKENS, 0]);
+        println!("{OWN_CONFIG_DONE}");
     }
 
     fn signed_headers() -> Vec<(String, String)> {
