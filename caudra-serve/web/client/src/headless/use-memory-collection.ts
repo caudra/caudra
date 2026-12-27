@@ -19,6 +19,7 @@ import {
   visibleEverywhere,
   visibleTo,
 } from "@/memory/text"
+import type { ItemRef } from "@/spaces/api"
 import { useApp } from "@/store"
 
 /** One target row while it is edited, its folder empty for the whole project. */
@@ -112,6 +113,15 @@ export interface MemoryProjects {
 /** What a page shows for project `id`: its name, a placeholder while the list loads, that the list could not be read,
  * or that it lacks the project. */
 export const projectLabel = (projects: MemoryProjects, id: string) => projects.name(id) ?? (projects.failed ? PROJECT_NAME_UNAVAILABLE : projects.projects === null ? LOADING_PROJECT : UNKNOWN_PROJECT)
+
+/** What the spaces of the hub list `collection` as. A project's own notes are where the project is that has their folder on
+ * the hub, and in General when none has it, which the empty ID stands for. Null while the projects are not read. */
+export function collectionItem({ kind, id, project }: Pick<MemoryCollection, "kind" | "id" | "project">, { projects }: Pick<MemoryProjects, "projects">): ItemRef | null {
+  if (kind === "shared") return { kind: "memory", item: id }
+  if (projects === null) return null
+  const holder = projects.find(({ folders = [] }) => folders.some(({ node, local_id }) => node === null && local_id === project))
+  return { kind: "project", item: holder?.id ?? "" }
+}
 
 /** Reads `owner`'s projects once, from the same machine that checks the targets on save. */
 export function useMemoryProjects(owner: MemoryOwner): MemoryProjects {

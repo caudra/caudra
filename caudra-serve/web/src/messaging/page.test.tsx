@@ -3,6 +3,7 @@ import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-rout
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
+import { ShellContext, type Shell } from "#web/components/shell"
 import { TooltipProvider } from "#web/components/ui/tooltip"
 import { MESSAGING_UNAVAILABLE, MessagingPage, NOT_CURRENT, NEW_TOPIC, THIS_HUB, UNLISTED_DETAIL, updatedText, VIEW_LABELS } from "#web/messaging/page"
 import { appRouter, type AppRouter } from "#web/router"
@@ -89,9 +90,11 @@ async function mount(address: string, answers: Answers = HUB_ANSWERS): Promise<{
   await act(async () => root.render(
     <RouterContextProvider router={router}>
       <StoreContext.Provider value={store}>
-        <TooltipProvider>
-          <MessagingPage />
-        </TooltipProvider>
+        <ShellContext.Provider value={{} as Shell}>
+          <TooltipProvider>
+            <MessagingPage />
+          </TooltipProvider>
+        </ShellContext.Provider>
       </StoreContext.Provider>
     </RouterContextProvider>,
   ))

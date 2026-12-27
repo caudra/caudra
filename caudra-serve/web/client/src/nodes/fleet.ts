@@ -1,7 +1,7 @@
 import type { ProviderAccount } from "@/provider-accounts/api"
 import { MANAGEMENT_OFF, NOT_MANAGED, type NodeProviderAccounts } from "@/provider-accounts/fleet"
 import { lowestLeft } from "@/provider-accounts/usage"
-import { ENV_TITLE } from "@/env/text"
+import { NODE_ENV_TITLE } from "@/env/text"
 import { LIBRARY_TITLE } from "@/library/text"
 import { MEMORY_TITLE } from "@/memory/text"
 import type { LinkedNode } from "@/nodes/api"
@@ -12,7 +12,7 @@ const PERCENT = new Intl.NumberFormat("en", { maximumFractionDigits: 0 })
 /** The pages each node has, in the order its tabs show them. */
 export const NODE_SECTIONS = ["overview", "usage", "providers", "models", "mcp", "env", "library", "memory", "settings"] as const
 export type NodeSection = (typeof NODE_SECTIONS)[number]
-export const NODE_SECTION_LABELS: Record<NodeSection, string> = { overview: "Overview", usage: "Usage", models: "Models", providers: PROVIDERS, mcp: "MCP", env: ENV_TITLE, library: LIBRARY_TITLE, memory: MEMORY_TITLE, settings: "Settings" }
+export const NODE_SECTION_LABELS: Record<NodeSection, string> = { overview: "Overview", usage: "Usage", models: "Models", providers: PROVIDERS, mcp: "MCP", env: NODE_ENV_TITLE, library: LIBRARY_TITLE, memory: MEMORY_TITLE, settings: "Settings" }
 
 /** What a hub may do on a paired node: change its settings and read its accounts, or only work with its sessions. */
 export type Management = "managed" | "operational" | "opted_out"

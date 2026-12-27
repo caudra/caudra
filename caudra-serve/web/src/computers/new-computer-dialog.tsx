@@ -17,9 +17,9 @@ const FROM_IMAGE_VALUE = " image"
  * machine answered templates, linked to one of its published templates. */
 export function CreateComputerDialog({ machines, on, close }: { machines: NodeId[]; on?: NodeId; close: () => void }) {
   const id = useId()
-  const home = useNewHome()
   const [picked, setPicked] = useState<NodeId | null>(on ?? null)
   const node = picked !== null && machines.includes(picked) ? picked : machines[0]!
+  const home = useNewHome({ node })
   useWatchTemplates(node)
   const catalog = useApp((state) => nodeComputers(state, node).templates)
   const listing = useApp((state) => nodeComputers(state, node).listing)
@@ -60,8 +60,8 @@ export function CreateComputerDialog({ machines, on, close }: { machines: NodeId
           <DialogDescription>{template ? NEW_LINKED_DETAIL : NEW_COMPUTER_DETAIL}</DialogDescription>
         </DialogHeader>
         {template
-          ? <LinkedForm key={`${node}/${template.id}`} node={node} template={template} draft={listing ? computersOf(template, listing).draft : undefined} name={name} setName={setName} before={before} leave={close} testId="computer-create-linked" />
-          : <ImageForm key={node} node={node} name={name} setName={setName} busy={creating} setBusy={setCreating} before={before} into={home.into} leave={close} />}
+          ? <LinkedForm key={`${node}/${template.id}`} node={node} template={template} draft={listing ? computersOf(template, listing).draft : undefined} name={name} setName={setName} before={before} space={home.space} leave={close} testId="computer-create-linked" />
+          : <ImageForm key={node} node={node} name={name} setName={setName} busy={creating} setBusy={setCreating} before={before} space={home.space} leave={close} />}
       </DialogContent>
     </Dialog>
   )

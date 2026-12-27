@@ -176,6 +176,17 @@ export const sharedItems = (items: string[], space: string) => `Shared ${listTex
 export const STOP_SHARING = "Stop sharing"
 export const stopSharingTitle = (item: string, space: string) => `${STOP_SHARING} ${item} with ${space}?`
 export const stoppedSharing = (item: string, space: string) => `Stopped sharing ${item} with ${space}.`
+export const stopSharingWith = (space: string) => `${STOP_SHARING} with ${space}`
+
+/** The field that asks for the space of a new thing. */
+export const SPACE = "Space"
+const ACCESS_SAID: Record<Access, string> = { use: "can use", read: "read only" }
+/** Where a thing in a list is from: the space that shares it, or its own space and those it is shared with. */
+export const fromSpace = (space: string, access: Access) => `From ${space}, ${ACCESS_SAID[access]}`
+export const inAndSharedWith = (space: string, others: string[]) => (others.length === 0 ? space : `${space}, shared with ${listText(others)}`)
+export const alsoInside = (space: string) => `Also inside ${space}:`
+export const countIn = (count: number, space: string) => `${countText(count)} in ${space}`
+export const moreElsewhere = (count: number) => `${countText(count)} more in other spaces`
 
 export const USED_SO_FAR = "Used so far"
 export const NOTHING_USED_YET = "No session has used anything here yet."

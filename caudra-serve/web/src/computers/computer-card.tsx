@@ -10,9 +10,9 @@ import { creatorText, imageText, resourcesText } from "@/computers/text"
 import type { NodeId } from "@/lib/node"
 import { nodeUpdate, useApp } from "@/store"
 import { When } from "#web/apps/manage/parts"
-import { ListCard } from "#web/components/surfaces/list-card"
+import { ListCard, type RowAction } from "#web/components/surfaces/list-card"
 import { StatusPill } from "#web/components/surfaces/status-pill"
-import { ItemPlace, useHeld, useItemMenu } from "#web/spaces/page-scope"
+import { ItemPlace, useHeld } from "#web/spaces/page-scope"
 import { AdminDialog } from "./admin-dialog"
 import { SelectBox } from "./computer-selection"
 import { PendingCopyNotice } from "./copy-dialog"
@@ -26,9 +26,6 @@ export const DESKTOP = "Desktop"
 export const OFFLINE = "Offline"
 export const OFFLINE_LISTED = "This machine is offline. Its computers show as last listed, and you can use them once it reconnects."
 export const OFFLINE_UNLISTED = "This machine is offline. Its computers show here once it reconnects."
-
-/** The ID a computer has among the things of the spaces. */
-export const computerItem = (node: NodeId, name: string) => `${node}/${name}`
 
 function usedText(computer: Computer) {
   return computer.used_ms > 0 ? <span>Used <When at={computer.used_ms} /></span> : null
@@ -47,10 +44,10 @@ export interface RowDrag {
   end: () => void
 }
 
-/** A computer's row, which opens it and offers its actions only while its machine is `reachable`. With `selection`, a box
- * chooses it, and with `drag` it can be dropped on another machine's heading. While a transfer holds it, it says so and
- * offers no action. */
-export function ComputerCard({ node, computer, images, reachable, selection, drag }: { node: NodeId; computer: Computer; images: ComputerImage[] | null; reachable: boolean; selection?: RowSelection; drag?: RowDrag }) {
+/** A computer's row, which opens it and offers its actions only while its machine is `reachable`, with those of `inSpaces` in
+ * its menu. With `selection`, a box chooses it, and with `drag` it can be dropped on another machine's heading. While a
+ * transfer holds it, it says so and offers no action. */
+export function ComputerCard({ node, computer, images, reachable, inSpaces, selection, drag }: { node: NodeId; computer: Computer; images: ComputerImage[] | null; reachable: boolean; inSpaces: RowAction[]; selection?: RowSelection; drag?: RowDrag }) {
   const navigate = useNavigate()
   const [sizing, setSizing] = useState(false)
   const [admin, setAdmin] = useState(false)
@@ -60,9 +57,7 @@ export function ComputerCard({ node, computer, images, reachable, selection, dra
   const copying = useApp((state) => (state.copyingComputers[node] ?? []).includes(computer.id))
   const updating = useApp((state) => isUpdating(nodeUpdate(state, node)?.job, computer.id))
   const held = useTransferHold(node, computer)
-  const item = computerItem(node, computer.name)
   const { sharedIn } = useHeld()
-  const inSpaces = useItemMenu()
   const stuck = held?.mark.kind === "outgoing" && held.mark.mode === null
   return (
     <ListCard
@@ -74,7 +69,7 @@ export function ComputerCard({ node, computer, images, reachable, selection, dra
       pills={
         <>
           <ComputerStatePill computer={computer} />
-          <ItemPlace kind="computer" id={item} />
+          <ItemPlace kind="computer" id={computer.id} />
           {computer.capabilities.desktop && <StatusPill size="sm" label={DESKTOP} />}
           <NextStartPill computer={computer} />
           <KindPills node={node} computer={computer} />
@@ -82,7 +77,7 @@ export function ComputerCard({ node, computer, images, reachable, selection, dra
           {copying && <StatusPill size="sm" tone="busy" icon={LoaderCircleIcon} spin label={COPYING} data-testid="computer-copying" />}
           {updating && <StatusPill size="sm" tone="busy" icon={LoaderCircleIcon} spin label={UPDATING} data-testid="computer-updating" />}
           {held && <StatusPill size="sm" tone={stuck ? "warn" : "busy"} icon={stuck ? ArrowRightLeftIcon : LoaderCircleIcon} spin={!stuck} label={held.label} data-testid="computer-transfer" data-kind={held.mark.kind} />}
-          {reachable && <ComputerActions node={node} computer={computer} layout="row" changeSize={() => setSizing(true)} changeAdmin={() => setAdmin(true)} inSpaces={inSpaces.actions("computer", item)} sharedIn={sharedIn("computer", item)} locked={held?.detail} />}
+          {reachable && <ComputerActions node={node} computer={computer} layout="row" changeSize={() => setSizing(true)} changeAdmin={() => setAdmin(true)} inSpaces={inSpaces} sharedIn={sharedIn("computer", computer.id)} locked={held?.detail} />}
         </>
       }
       meta={
@@ -101,7 +96,6 @@ export function ComputerCard({ node, computer, images, reachable, selection, dra
       onDragStart={drag?.start}
       onDragEnd={drag?.end}
     >
-      {inSpaces.dialogs}
       {reachable && <CreationProgress computer={computer} image={imageText(computer, images)} className="mt-2" />}
       {reachable && <PendingCopyNotice node={node} computer={computer} className="mt-2" />}
       {sizing && <ChangeSizeDialog node={node} name={computer.name} close={() => setSizing(false)} />}

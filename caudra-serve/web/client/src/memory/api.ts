@@ -3,6 +3,7 @@ import { z } from "zod"
 import { HUB_PROJECTS_PATH } from "@/hub-projects/api"
 import { signedIn } from "@/lib/api"
 import { nodePrefix, type NodeId } from "@/lib/node"
+import type { SpaceId } from "@/spaces/api"
 import type { Fetch, TokenStorage } from "@/store/shell"
 
 const JSON_TYPE = "application/json"
@@ -36,7 +37,15 @@ export type MemoryNode = z.infer<typeof memberSchema>
 const targetSchema = z.object({ project: z.string(), subpath: z.string().optional() })
 export type MemoryTarget = z.infer<typeof targetSchema>
 
-const targetProjectSchema = z.object({ id: z.string(), name: z.string(), description: z.string().optional(), aliases: z.array(z.string()) })
+const targetProjectSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  description: z.string().optional(),
+  aliases: z.array(z.string()),
+  /** The folders bound to it on each machine, which only the hub tells. `node` is null for the hub itself, and `local_id`
+   * the name of the folder's state directory there. */
+  folders: z.array(z.object({ node: z.string().nullable(), local_id: z.string() })).optional(),
+})
 const targetProjectsSchema = z.object({ projects: z.array(targetProjectSchema) })
 export type TargetProject = z.infer<typeof targetProjectSchema>
 
@@ -119,8 +128,8 @@ export interface CollectionFields {
   targets: MemoryTarget[]
 }
 
-/** `space` is where the collection goes, which the server does not take yet. */
-export type CollectionDraft = CollectionFields & { name: string; space?: string }
+/** `space` is where the collection goes, General when left out. */
+export type CollectionDraft = CollectionFields & { name: string; space?: SpaceId }
 export type CollectionPatch = Partial<CollectionFields>
 
 const placementSchema = z.object({

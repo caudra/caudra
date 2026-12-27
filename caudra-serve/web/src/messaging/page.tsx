@@ -13,6 +13,7 @@ import { useNow } from "#web/hooks/use-now"
 import { InboxReview, useFollowedInbox } from "#web/inbox/inbox-panel"
 import { Activity } from "#web/messaging/activity"
 import { Compose } from "#web/messaging/compose"
+import { recipients, type Recipient } from "#web/messaging/memberships"
 import { Messages } from "#web/messaging/messages"
 import { useMessaging, type Audience, type MessagingProps, type MessagingSearch } from "#web/messaging/model"
 import { actionTally, countText, inboxCounts, Overview, tallyText } from "#web/messaging/overview"
@@ -21,11 +22,10 @@ import { DEFAULT_BOX, INBOX_BOXES, MESSAGING, MESSAGING_PATH, MESSAGING_VIEWS, m
 import { TopicEditor, Topics } from "#web/messaging/topics"
 import { Work } from "#web/messaging/work"
 import { MachineMark } from "#web/nodes/machine-mark"
-import { PageFoot, useHeld } from "#web/spaces/page-scope"
+import { PageFoot, ScopedPage, useHeld, useSpacesOf } from "#web/spaces/page-scope"
 import { relativeTime } from "@/apps/text"
 import { SELF_NODE } from "@/lib/node"
-import { GENERAL, type ItemKind } from "@/spaces/api"
-import { within } from "@/spaces/model"
+import { ancestors, within } from "@/spaces/model"
 import { splitName } from "@/spaces/names"
 import { useApp } from "@/store"
 import type { Snapshot } from "@/store/messaging"
@@ -69,8 +69,6 @@ const VIEW_ICONS: Record<MessagingView, LucideIcon> = {
   activity: ActivityIcon,
   map: WaypointsIcon,
 }
-/** The things a view lists, which its foot counts in the other spaces. */
-const LISTED: Partial<Record<MessagingView, ItemKind>> = { participants: "agent", topics: "topic" }
 /** The scope picker's value for every machine, which no node id takes. */
 const ALL = "*"
 const TAB_LINK =
@@ -200,13 +198,29 @@ function useListed(data: Snapshot | null): Snapshot | null {
   if (data === null || view === null || space === null) return data
   const inside = within(view, space.id)
   const agents = pick("agent", data.agents, ({ agent }) => agent.id)
-  const topics = pick("topic", data.topics, ({ name }) => name)
+  const isListed = ({ agent, space }: Recipient) => (agent ? agents.includes(agent) : inside.has(space))
   return {
-    ...data, agents, topics,
-    participants: data.participants.filter((peer) => (peer.agent ? agents.some(({ agent }) => agent.id === peer.agent) : inside.has(peer.space ?? GENERAL))),
+    ...data, agents,
+    participants: recipients(data).filter(isListed).flatMap(({ live }) => live ?? []),
+    topics: pick("topic", data.topics, ({ name }) => name),
     groups: data.groups.filter(({ name }) => splitName(name).space === space.id),
   }
 }
+
+/** Counts the agents and sessions of the other spaces. A session is on the page of its space and of those around it. */
+function ParticipantsFoot({ data }: { data: Snapshot }) {
+  const { view } = useHeld()
+  const people = recipients(data)
+  const agents = useSpacesOf("agent", people.flatMap(({ agent }) => (agent ? [agent.agent.id] : [])))
+  const sessions = people.flatMap(({ agent, space }) => (agent || view === null ? [] : [[space, ...ancestors(view, space).map(({ id }) => id)]]))
+  return <PageFoot rows={[...agents, ...sessions]} view="participants" />
+}
+
+function TopicsFoot({ data }: { data: Snapshot }) {
+  return <PageFoot rows={useSpacesOf("topic", data.topics.map(({ name }) => name))} view="topics" />
+}
+
+const FEET: Partial<Record<MessagingView, ComponentType<{ data: Snapshot }>>> = { participants: ParticipantsFoot, topics: TopicsFoot }
 
 /**
  * The hub's messaging in one place: an overview of what needs the owner, the inbox, who takes part, topics, group work,
@@ -220,10 +234,10 @@ export function MessagingPage() {
   const data = useListed(all)
   const { space } = useHeld()
   const { openWebhooks } = useShell()
-  const search = resolvedSearch(address, data)
+  // No picker shows or clears a machine filter on the page of one space.
+  const search = space === null ? resolvedSearch(address, data) : { ...address, node: undefined }
   const views = space === null ? MESSAGING_VIEWS : SPACE_VIEWS
   const view = views.find((known) => known === viewOf(search)) ?? "participants"
-  const listed = LISTED[view]
   const waiting = tallyText(actionTally(inboxCounts(useApp((state) => state.inboxListing), useApp((state) => state.inboxSummary))))
   const [composing, setComposing] = useState<{ kind: Audience; target: string } | null>(null)
   const [editingTopic, setEditingTopic] = useState(false)
@@ -256,40 +270,43 @@ export function MessagingPage() {
     </>
   )
   const Shown = SHOWN[view]
+  const Foot = FEET[view]
   return (
     <div ref={root} className="flex flex-col gap-4" data-testid="messaging" data-view={view}>
-      <PageHeader title={MESSAGING} topic="messaging" description={space === null ? MESSAGING_DETAIL : SPACE_DETAIL} actions={actions} />
-      {unavailable ? (
-        <EmptyState icon={MessagesSquareIcon} data-testid="messaging-unavailable">{MESSAGING_UNAVAILABLE}</EmptyState>
-      ) : props === null ? (
-        error ? (
-          <Notice tone="danger" role="alert" action={<Button size="sm" variant="outline" onClick={refresh} data-testid="messaging-retry">{RETRY}</Button>} data-testid="messaging-error">{error}</Notice>
+      <ScopedPage id="agents">
+        <PageHeader title={MESSAGING} topic="messaging" description={space === null ? MESSAGING_DETAIL : SPACE_DETAIL} actions={actions} />
+        {unavailable ? (
+          <EmptyState icon={MessagesSquareIcon} data-testid="messaging-unavailable">{MESSAGING_UNAVAILABLE}</EmptyState>
+        ) : props === null ? (
+          error ? (
+            <Notice tone="danger" role="alert" action={<Button size="sm" variant="outline" onClick={refresh} data-testid="messaging-retry">{RETRY}</Button>} data-testid="messaging-error">{error}</Notice>
+          ) : (
+            <p role="status" className="text-sm text-muted-foreground" data-testid="messaging-loading">{READING}</p>
+          )
         ) : (
-          <p role="status" className="text-sm text-muted-foreground" data-testid="messaging-loading">{READING}</p>
-        )
-      ) : (
-        <>
-          {space === null && (
-            <div className="flex flex-wrap items-center gap-2">
-              <ScopePicker data={props.data} node={search.node} go={go} />
-              <Freshness updated={updated} error={error} refresh={refresh} />
-            </div>
-          )}
-          <ViewTabs views={views} current={view} badges={{ inbox: waiting ?? undefined }} />
-          {error && <Notice tone="warning" role="alert" data-testid="messaging-stale">{`${STALE} ${error}`}</Notice>}
-          {search.node !== undefined && !props.data.machines.some((machine) => machine.node === search.node) && (
-            <Notice tone="warning" action={<Button size="sm" variant="outline" onClick={() => go({ node: undefined })} data-testid="messaging-all-machines">{ALL_MACHINES}</Button>} data-testid="messaging-unlisted">
-              {UNLISTED_DETAIL}
-            </Notice>
-          )}
-          <Suspense fallback={<p role="status" className="text-sm text-muted-foreground">{LOADING_VIEW}</p>}>
-            <Shown key={view} {...props} />
-          </Suspense>
-          {listed && <PageFoot kinds={[listed]} />}
-          {composing && <Compose {...props} kind={composing.kind} target={composing.target} close={() => setComposing(null)} />}
-          {editingTopic && <TopicEditor {...props} close={() => setEditingTopic(false)} />}
-        </>
-      )}
+          <>
+            {space === null && (
+              <div className="flex flex-wrap items-center gap-2">
+                <ScopePicker data={props.data} node={search.node} go={go} />
+                <Freshness updated={updated} error={error} refresh={refresh} />
+              </div>
+            )}
+            <ViewTabs views={views} current={view} badges={{ inbox: waiting ?? undefined }} />
+            {error && <Notice tone="warning" role="alert" data-testid="messaging-stale">{`${STALE} ${error}`}</Notice>}
+            {search.node !== undefined && !props.data.machines.some((machine) => machine.node === search.node) && (
+              <Notice tone="warning" action={<Button size="sm" variant="outline" onClick={() => go({ node: undefined })} data-testid="messaging-all-machines">{ALL_MACHINES}</Button>} data-testid="messaging-unlisted">
+                {UNLISTED_DETAIL}
+              </Notice>
+            )}
+            <Suspense fallback={<p role="status" className="text-sm text-muted-foreground">{LOADING_VIEW}</p>}>
+              <Shown key={view} {...props} />
+            </Suspense>
+            {all && Foot && <Foot data={all} />}
+            {composing && <Compose {...props} kind={composing.kind} target={composing.target} close={() => setComposing(null)} />}
+            {editingTopic && <TopicEditor {...props} close={() => setEditingTopic(false)} />}
+          </>
+        )}
+      </ScopedPage>
     </div>
   )
 }

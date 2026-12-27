@@ -16,7 +16,7 @@ import topics from "#web/docs/topics.json"
 import { docsAddress } from "@/docs/address"
 import { PageHeader } from "#web/fleet/layout"
 import { useLeaveFleet } from "#web/router"
-import { ItemPlace, PageFoot, useHeld, useItemMenu } from "#web/spaces/page-scope"
+import { ItemPlace, PageFoot, ScopedPage, useHeld, useItemMenu, useSpacesOf } from "#web/spaces/page-scope"
 import { HealthPill, When } from "./parts"
 
 export const APPS_TITLE = "Apps"
@@ -26,6 +26,8 @@ export const HOW_APPS_WORK = "How apps are made"
 export const OPEN_APP = "Open"
 export const HAS_UI = "UI"
 export const LOADING_APPS = "Loading apps…"
+const NONE: AppSummary[] = []
+const nameOf = ({ name }: AppSummary) => name
 
 export function pausedText(count: number): string {
   return count === 1 ? "1 trigger paused" : `${count} triggers paused`
@@ -106,25 +108,29 @@ function AppCard({ app, inSpaces }: { app: AppSummary; inSpaces: RowAction[] }) 
 export function AppsPage() {
   const { listing: every, error } = useAppsListing(!useAttention().connected)
   const { pick } = useHeld()
-  const inSpaces = useItemMenu()
-  const listing = every && pick("app", every, ({ name }) => name)
+  const { actions, dialogs, keepFocus } = useItemMenu()
+  const rows = useSpacesOf("app", (every ?? NONE).map(nameOf))
+  const listing = every && pick("app", every, nameOf)
   return (
-    <>
+    <ScopedPage id="apps">
       <PageHeader title={APPS_TITLE} topic="apps-page" description={APPS_DETAIL} />
       {error && <Notice tone="danger" role="alert">{error}</Notice>}
       {listing === null && !error && <p role="status" className="text-sm text-muted-foreground">{LOADING_APPS}</p>}
-      {listing?.length === 0 && (
-        <EmptyState icon={BlocksIcon} action={<HowAppsWork />} data-testid="apps-empty">
-          {NO_APPS}
-        </EmptyState>
+      {listing && (
+        <section aria-label={APPS_TITLE} tabIndex={-1} onFocus={keepFocus} className="outline-none">
+          {listing.length === 0 ? (
+            <EmptyState icon={BlocksIcon} action={<HowAppsWork />} data-testid="apps-empty">
+              {NO_APPS}
+            </EmptyState>
+          ) : (
+            <ul className="flex flex-col gap-2" data-testid="apps">
+              {listing.map((app) => <AppCard key={app.name} app={app} inSpaces={actions("app", app.name)} />)}
+            </ul>
+          )}
+        </section>
       )}
-      {listing && listing.length > 0 && (
-        <ul className="flex flex-col gap-2" data-testid="apps">
-          {listing.map((app) => <AppCard key={app.name} app={app} inSpaces={inSpaces.actions("app", app.name)} />)}
-        </ul>
-      )}
-      {listing && <PageFoot kinds={["app"]} />}
-      {inSpaces.dialogs}
-    </>
+      <PageFoot rows={rows} />
+      {dialogs}
+    </ScopedPage>
   )
 }

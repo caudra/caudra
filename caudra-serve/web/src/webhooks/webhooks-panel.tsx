@@ -28,11 +28,11 @@ import { Sheet, SheetBody, SheetContent, SheetFooter } from "#web/components/ui/
 import type { PanelSheet } from "#web/devices/devices-panel"
 import { formatTime } from "@/devices/text"
 import { useFocusReturn } from "#web/hooks/use-focus-return"
-import { SPACE, SpaceField, TOKEN_SPACE } from "#web/messaging/space-field"
-import { LINK, useHeld } from "#web/spaces/page-scope"
+import { TOKEN_SPACE } from "#web/messaging/space-field"
+import { LINK, useHeld, useNewHome } from "#web/spaces/page-scope"
 import { GENERAL } from "@/spaces/api"
 import { spaceOf } from "@/spaces/model"
-import { countText, placeInSpace } from "@/spaces/text"
+import { moreElsewhere, placeInSpace, SPACE } from "@/spaces/text"
 import { failureText, useApp, webhooksOn } from "@/store"
 import type { CreatedMailToken, MailToken, NewMailToken, TokenPolicy } from "@/webhooks/api"
 import { changeOf, formOf, limitsText, parseForm, type TokenForm } from "#web/webhooks/model"
@@ -115,6 +115,7 @@ function TokenEditor({
   title,
   initial,
   creating,
+  space,
   action,
   busy,
   submit,
@@ -122,6 +123,7 @@ function TokenEditor({
   title: string
   initial: TokenForm
   creating: boolean
+  space?: ReactNode
   action: string
   busy: boolean
   submit: (token: NewMailToken) => Promise<void>
@@ -156,7 +158,7 @@ function TokenEditor({
             <Field label="Label" note="Recipients see this as the sender name." problem={problems.label}>
               <Input value={form.label} onChange={(event) => edit({ label: event.target.value })} aria-invalid={problems.label !== undefined} />
             </Field>
-            {creating && <SpaceField value={form.space} onChange={(space) => edit({ space })} hint={TOKEN_SPACE} testId="webhook-space" />}
+            {space}
             <Field label="Messaging names" note={SCOPES_HINT}>
               <Input value={form.aliases} placeholder="@ci-watcher" onChange={(event) => edit({ aliases: event.target.value })} aria-invalid={problems.scopes !== undefined} />
             </Field>
@@ -209,12 +211,17 @@ function TokenEditor({
   )
 }
 
+function NewToken({ busy, submit }: { busy: boolean; submit: (token: NewMailToken) => Promise<void> }) {
+  const home = useNewHome({ hint: TOKEN_SPACE })
+  const create = (token: NewMailToken) => submit({ ...token, scopes: { ...token.scopes, space: home.space } })
+  return <TokenEditor title={home.title("New token")} initial={formOf()} creating space={home.field} action="Create" busy={busy} submit={create} />
+}
+
 /** Creates a token, then shows its secret until the dialog closes. Nothing
  * else holds the secret, and the dialog stays open while the hub answers so
  * the answer has somewhere to show. */
 export function CreateWebhook() {
   const create = useApp((state) => state.createWebhook)
-  const { space } = useHeld()
   const [open, setOpen] = useState(false)
   const [busy, setBusy] = useState(false)
   const [created, setCreated] = useState<CreatedMailToken | null>(null)
@@ -240,7 +247,7 @@ export function CreateWebhook() {
         </Button>
       </DialogTrigger>
       <DialogContent className="sm:max-w-md" showCloseButton={!busy} onInteractOutside={(event) => created !== null && event.preventDefault()}>
-        {created ? <Created created={created} /> : <TokenEditor title="New token" initial={{ ...formOf(), space: space?.id ?? GENERAL }} creating action="Create" busy={busy} submit={submit} />}
+        {created ? <Created created={created} /> : <NewToken busy={busy} submit={submit} />}
       </DialogContent>
     </Dialog>
   )
@@ -304,7 +311,7 @@ function TokenCard({ token, onDetails }: { token: MailToken; onDetails: () => vo
               <LockIcon aria-hidden className="size-3" />
             </span>
           )}
-          <span data-testid="webhook-used">{used}</span>
+          <span className="min-w-0 flex-1" data-testid="webhook-used">{used}</span>
         </>
       }
       menu={<RowMenu label={`Actions for ${token.label}`} actions={actions} />}
@@ -413,7 +420,7 @@ export function WebhookList() {
           </CollapsibleContent>
         </Collapsible>
       )}
-      {space && elsewhere > 0 && <button type="button" className={cn(LINK, "self-start text-sm pointer-coarse:min-h-11")} onClick={() => setEverywhere(!everywhere)} data-testid="webhooks-elsewhere">{everywhere ? `Only those of ${space.name}` : `${countText(elsewhere)} more in other spaces`}</button>}
+      {space && elsewhere > 0 && <button type="button" className={cn(LINK, "self-start text-sm pointer-coarse:min-h-11")} onClick={() => setEverywhere(!everywhere)} data-testid="webhooks-elsewhere">{everywhere ? `Only those of ${space.name}` : moreElsewhere(elsewhere)}</button>}
       <TokenDetails token={tokens.find((token) => token.id === shown)} onOpenChange={(open) => { if (!open) setShown(null) }} />
     </SheetBody>
   )

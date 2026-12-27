@@ -3,6 +3,7 @@ import { z } from "zod"
 import type { FirewallPolicy } from "@/computers/firewall"
 import { Refused, signedIn } from "@/lib/api"
 import { nodePrefix, SELF_NODE, type NodeId } from "@/lib/node"
+import type { SpaceId } from "@/spaces/api"
 import type { Fetch, TokenStorage } from "@/store/shell"
 import type { TerminalInfo } from "@/terminal/api"
 
@@ -329,6 +330,11 @@ export interface Fence {
   boot: number
 }
 
+/** The space a new computer goes to: General when left out, and for a copy the space of its original. */
+interface Homed {
+  space?: SpaceId
+}
+
 /** A template's size and its `/home` disk, which the draft or the linked computer gets. */
 export interface TemplateSize {
   size: ComputerSize
@@ -340,7 +346,7 @@ export interface TemplateSize {
  * computer while it is stopped. */
 export type TemplateAction =
   | ({ action: "draft"; name: string; image: string; digest: string } & TemplateSize)
-  | ({ action: "link"; name: string; template: string; version: number; follow: boolean; firewall?: FirewallPolicy } & TemplateSize)
+  | ({ action: "link"; name: string; template: string; version: number; follow: boolean; firewall?: FirewallPolicy } & TemplateSize & Homed)
   | { action: "seal"; template: string; revision: number }
   | { action: "preview"; template: string; revision: number; system: number }
   | { action: "publish"; template: string; revision: number; system: number; notes: string }
@@ -354,7 +360,7 @@ export type TemplateAction =
 export type DisposableSource = { kind: "template"; template: string; version: number } | { kind: "image"; image: string; digest: string; admin?: AdminAccess }
 
 /** A disposable computer's source, size, lifetime in minutes, and the firewall it starts with, offline when left out. */
-export type DisposableRequest = { source: DisposableSource; minutes: number; firewall?: FirewallPolicy } & TemplateSize
+export type DisposableRequest = { source: DisposableSource; minutes: number; firewall?: FirewallPolicy } & TemplateSize & Homed
 
 /** A launch on a node: a disposable computer, one that runs `command` and ends with it, a computer that starts once from a
  * template version and keeps its whole disk, or a copy of computer `source` made at its `boot` and lifecycle `revision`.
@@ -362,8 +368,8 @@ export type DisposableRequest = { source: DisposableSource; minutes: number; fir
 export type LaunchAction =
   | ({ action: "start" } & DisposableRequest)
   | { action: "run"; request: DisposableRequest; command: string[] }
-  | ({ action: "independent"; name: string; template: string; version: number; firewall?: FirewallPolicy } & TemplateSize)
-  | { action: "clone"; source: string; boot: number; revision: number; name: string; stop: boolean }
+  | ({ action: "independent"; name: string; template: string; version: number; firewall?: FirewallPolicy } & TemplateSize & Homed)
+  | ({ action: "clone"; source: string; boot: number; revision: number; name: string; stop: boolean } & Homed)
   | { action: "retry_clone"; source: string; revision: number }
   | { action: "discard_clone"; source: string; revision: number }
 
@@ -382,7 +388,7 @@ export interface Resize {
 }
 
 /** What a new computer starts from and with. Resources left out take the server's defaults. */
-export interface CreateComputer {
+export interface CreateComputer extends Homed {
   name: string
   /** A catalog id or an OCI reference. */
   image: string

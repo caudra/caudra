@@ -237,14 +237,12 @@ export function useNewTabItems(group: GroupId, opened: () => void = () => undefi
 function useComputerItems(group: GroupId, opened: () => void, shown: boolean): NewTabItem[] | null {
   useWatchComputers(SELF_NODE, shown)
   const listed = useApp((state) => nodeComputers(state, SELF_NODE).listing !== null)
-  const running = useApp(useKept((state) => (nodeComputers(state, SELF_NODE).listing ?? []).filter(isRunning).map((computer) => computer.name)))
-  const desktops = useApp(useKept((state) => (nodeComputers(state, SELF_NODE).listing ?? []).filter((computer) => isRunning(computer) && computer.capabilities.desktop).map((computer) => computer.name)))
+  const inPicked = useInPicked("computer")
+  const running = useApp(useKept((state) => (nodeComputers(state, SELF_NODE).listing ?? []).filter((computer) => isRunning(computer) && inPicked(computer.id))))
   const openTab = useApp((state) => state.openCenterTab)
   const online = useApp((state) => state.connection === "online")
   const newComputer = useNewComputer()
   const startDisposable = useStartDisposable()
-  const inPicked = useInPicked("computer")
-  const here = (names: readonly string[]) => names.filter((name) => inPicked(`${SELF_NODE}/${name}`))
   const openTerminal = useOpenComputerTerminal()
   if (!listed) return null
   return [
@@ -280,7 +278,7 @@ function useComputerItems(group: GroupId, opened: () => void, shown: boolean): N
       disabled: !online,
       note: null,
       empty: NO_RUNNING_DESKTOPS,
-      places: here(desktops).map((name) => ({
+      places: running.filter(({ capabilities }) => capabilities.desktop).map(({ name }) => ({
         key: name,
         label: name,
         node: SELF_NODE,
@@ -298,7 +296,7 @@ function useComputerItems(group: GroupId, opened: () => void, shown: boolean): N
       disabled: !online,
       note: null,
       empty: NO_RUNNING_COMPUTERS,
-      places: here(running).map((name) => ({
+      places: running.map(({ name }) => ({
         key: name,
         label: name,
         node: SELF_NODE,

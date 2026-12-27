@@ -12,7 +12,7 @@ import { Textarea } from "#web/components/ui/textarea"
 import { ItemPlace, useHeld, useItemMenu, useNewHome } from "#web/spaces/page-scope"
 import { matchingGroups, matchingPatterns, MembershipEditor, namesOf, placeOf, reaches, recipients, SELECT, validTopic, type Selection } from "./memberships"
 import { useMailRequest, useReadNames, type MessagingProps } from "./model"
-import { Directory, Recent, ROW, stateOf } from "./participants"
+import { Directory, Recent, ROW, ROW_TEXT, stateOf } from "./participants"
 
 function category(topic: Topic) {
   return topic.archived ? "Archived" : topic.revision ? "Managed" : "Observed"
@@ -71,7 +71,7 @@ export function TopicEditor(props: MessagingProps & { close: () => void; edit?: 
     setBusy(true)
     setError("")
     try {
-      await request("/api/messaging/topics", { name: bare || name, ...(!original && { space: home.into }), description: description.trim(), archived, revision: original?.revision ?? 0 })
+      await request("/api/messaging/topics", { name, description: description.trim(), archived, revision: original?.revision ?? 0 })
       refresh()
       close()
       go({ view: "topics", topic: name, status: undefined })
@@ -207,20 +207,22 @@ export function Topics(props: MessagingProps) {
         </select>
       </div>
       {search.node && <p className="text-xs text-muted-foreground">Topics belong to the hub. The machine filter applies to subscribers.</p>}
-      <div className="divide-y rounded-xl border">
+      <section aria-label="Topics" tabIndex={-1} onFocus={inSpaces.keepFocus} className="divide-y rounded-xl border outline-none">
         {shown.map(topic => {
           const { name } = splitName(topic.name)
           return <div key={topic.name} className="flex items-center pr-2" data-testid="topic-row" data-topic={name}><button aria-current={topic === selected} className={ROW} onClick={() => go({ topic: topic.name })}>
             <HashIcon className="size-4 shrink-0 text-muted-foreground" />
-            <span className="grid min-w-0 flex-1"><span className="truncate font-medium">{name}</span>
-              <span className="truncate text-xs text-muted-foreground">{category(topic)}{topic.description && ` · ${topic.description}`}</span>
+            <span className={ROW_TEXT}>
+              <span className="grid min-w-0 flex-1 basis-48"><span className="truncate font-medium">{name}</span>
+                <span className="truncate text-xs text-muted-foreground">{category(topic)}{topic.description && ` · ${topic.description}`}</span>
+              </span>
+              <ItemPlace kind="topic" id={topic.name} />
             </span>
-            <span className="flex shrink-0 max-sm:hidden"><ItemPlace kind="topic" id={topic.name} /></span>
             <span className="shrink-0 text-right text-xs text-muted-foreground">{topic.count} messages{topic.latest_ms !== null && <span className="block">{new Date(topic.latest_ms).toLocaleDateString()}</span>}</span>
           </button><RowMenu label={`Actions for ${name}`} actions={actionsOf(topic)} testId="topic-menu" /></div>
         })}
         {!shown.length && <div className="space-y-2 p-4 text-center text-muted-foreground"><p>{data.topics.length ? "No matching topics." : "No topics yet."}</p><Button variant="outline" onClick={newTopic}>New topic</Button></div>}
-      </div>
+      </section>
       {(held.space === null || held.space.id === GENERAL) && <Button variant="ghost" onClick={() => compose("broadcast")}><RadioIcon /> Compose a broadcast</Button>}
     </Directory>
     {inSpaces.dialogs}

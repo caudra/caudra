@@ -33,7 +33,6 @@ import { ItemPlace } from "#web/spaces/page-scope"
 import { usePageAddress } from "#web/spaces/space-pages"
 import { useOpenComputerTerminal, useShowCenterTab } from "./address"
 import { AdminDialog } from "./admin-dialog"
-import { computerItem } from "./computer-card"
 import { PendingCopyNotice } from "./copy-dialog"
 import { KeptSessions, SessionsSection } from "./sessions-section"
 import { FirewallButton, useFirewallOf } from "./firewall-sheet"
@@ -242,7 +241,7 @@ export function ComputerDetailPage({ node, name }: { node: NodeId; name: string 
           />
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground" data-testid="computer-meta">
             <ComputerStatePill computer={computer} />
-            <ItemPlace kind="computer" id={computerItem(node, computer.name)} />
+            <ItemPlace kind="computer" id={computer.id} />
             <NextStartPill computer={computer} />
             <KindPills node={node} computer={computer} />
             {computer.state !== "creating" && <FirewallButton node={node} computer={computer} reachable />}

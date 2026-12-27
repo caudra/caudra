@@ -4,8 +4,8 @@ import { useState, type ReactNode } from "react"
 import { Notice } from "#web/components/surfaces/notice"
 import { RefreshButton, ResourceHeader } from "#web/components/surfaces/panel-header"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "#web/components/ui/select"
-import { EnvNotices, EnvSections, Section } from "#web/env/env-sections"
-import { EMPTY_LENDING_LIST, ENV_UNSUPPORTED, FROM_LENDING_LIST, LOADING_ENV, NODE_ENV_DETAIL, NO_ENTRY, STALE_HUB_ENV, VIEW_ON_HUB } from "@/env/text"
+import { EnvSections, EnvState, Section } from "#web/env/env-sections"
+import { EMPTY_LENDING_LIST, FROM_LENDING_LIST, LOADING_ENV, NODE_ENV_DETAIL, NO_ENTRY, SELF_ENV_DETAIL, STALE_HUB_ENV, VIEW_ON_HUB } from "@/env/text"
 import { entryGroups, inUse, useHubEnv, type HubEnv } from "@/headless/use-hub-env"
 import { useNodeEnv, type NodeEnv } from "@/headless/use-node-env"
 import { SELF_NODE, type NodeId } from "@/lib/node"
@@ -46,15 +46,9 @@ function HubUse({ hub, env }: { hub: HubEnv; env: NodeEnv }) {
 
 /** `env` as the page shows it while it loads, once a node turned it down, and once read. */
 export function NodeEnvBody({ env, node, children }: { env: NodeEnv; node: NodeId; children?: ReactNode }) {
-  const { view } = env
   return (
     <div className="flex flex-col gap-3" data-testid="node-env">
-      <EnvNotices env={env} />
-      {view.state === "loading" && <p role="status" className="text-muted-foreground">{LOADING_ENV}</p>}
-      {view.state === "unsupported" && <Notice tone="info" data-testid="env-unsupported">{ENV_UNSUPPORTED}</Notice>}
-      {view.state === "failed" && <Notice tone="danger" role="alert" data-testid="env-unreadable">{view.message}</Notice>}
-      {view.state === "ready" && children}
-      {view.state === "ready" && <EnvSections env={env} node={node} report={view.reply} />}
+      <EnvState env={env}>{(report) => <>{children}<EnvSections env={env} node={node} report={report} /></>}</EnvState>
     </div>
   )
 }
@@ -63,7 +57,7 @@ function NodePage({ node, hub }: { node: NodeId; hub?: HubEnv }) {
   const env = useNodeEnv(node, hub?.reload)
   return (
     <div className="flex flex-col gap-3">
-      <ResourceHeader description={NODE_ENV_DETAIL}>
+      <ResourceHeader description={node === SELF_NODE ? SELF_ENV_DETAIL : NODE_ENV_DETAIL}>
         <RefreshButton refresh={() => { void hub?.reload(); env.reread() }} busy={env.busy || env.view.state === "loading"} testId="env-refresh" />
       </ResourceHeader>
       <NodeEnvBody env={env} node={node}>{hub && <HubUse hub={hub} env={env} />}</NodeEnvBody>
