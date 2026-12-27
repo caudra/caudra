@@ -87,7 +87,7 @@ impl RootMcps {
         space: &SpaceContext,
         start: impl FnOnce(&Path, &SpaceContext) -> RootMcp,
     ) -> Arc<RootMcp> {
-        let place = (root.to_path_buf(), space.held().space());
+        let place = (root.to_path_buf(), space.shown().space());
         let mut roots = self.0.lock().unwrap_or_else(|error| error.into_inner());
         roots.retain(|_, held| held.strong_count() > 0);
         if let Some(held) = roots.get(&place).and_then(Weak::upgrade) {

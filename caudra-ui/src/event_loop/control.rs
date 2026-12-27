@@ -1563,20 +1563,9 @@ impl SessionRuntime {
                 let opened = self.handles.ask_host(on_host, &self.app)?;
                 self.app.install_working_directory(&cwd, permissions);
                 self.app.checkpoint_now();
-                let mcp = ctx.mcp_for(&cwd, &self.mcp.space);
-                self.handles.mcp_handle.clone_from(&mcp.handle);
-                self.handles.mcp_config_errors = mcp.errors();
-                self.app.adopt_mcp_reader(self.handles.mcp_reader());
-                self.app.set_mcp_config_errors(mcp.errors());
-                let receipt = self.take_transition(
-                    opened,
-                    Swap::Local {
-                        cwd,
-                        mcp: Some(mcp.handle.clone()),
-                    },
-                );
-                self.mcp = mcp;
-                receipt
+                let _until_moved = self.take_servers(ctx.mcp_for(&cwd, &self.space()));
+                let mcp = Some(self.mcp.handle.clone());
+                self.take_transition(opened, Swap::Local { cwd, mcp })
             }
         }
     }

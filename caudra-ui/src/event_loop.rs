@@ -147,7 +147,7 @@ use caudra_storage::StorageError;
 use caudra_storage::active_endpoint::EndpointSelection;
 use caudra_storage::checkout;
 use caudra_storage::history_search::HistoryRef;
-use caudra_storage::id::{IdParseError, SessionId};
+use caudra_storage::id::{IdParseError, SessionId, SpaceId};
 use caudra_storage::provider_accounts::ProviderAccountName;
 use caudra_storage::sessions::change_stores::{registered_change_stores, store_summaries};
 use caudra_storage::sessions::{
@@ -876,6 +876,10 @@ impl SessionRuntime {
         commit: impl FnOnce(&mut App, Prepared) -> Result<T, String>,
     ) -> Result<T, String> {
         let prepared = prepare(&self.app)?;
+        if let Some(space) = self.app.permissions.space() {
+            // An empty session is deleted as it leaves, and then nothing says where it moved.
+            space.shown();
+        }
         self.close_peer();
         self.handles.quiesce();
         self.take_published();
@@ -894,8 +898,30 @@ impl SessionRuntime {
         let permissions = &self.app.permissions;
         if let Some(space) = permissions.space() {
             permissions.set_seed_mode(ctx.starting_mode(&space));
+            if self.mcp.space.held().space() != space.shown().space() {
+                let mcp = ctx.mcp_for(Path::new(&self.app.state.session.cwd), &space);
+                self.take_servers(mcp);
+            }
         }
         Ok(committed)
+    }
+
+    /// Runs the tab on `mcp` from now on, and hands back the servers it ran on.
+    fn take_servers(&mut self, mcp: Arc<RootMcp>) -> Arc<RootMcp> {
+        self.handles.mcp_handle.clone_from(&mcp.handle);
+        self.handles.mcp_config_errors = mcp.errors();
+        self.app.adopt_mcp_reader(self.handles.mcp_reader());
+        self.app.set_mcp_config_errors(mcp.errors());
+        mem::replace(&mut self.mcp, mcp)
+    }
+
+    /// The space the tab's session works in now. The permissions of a remote tab name the
+    /// wrong one.
+    fn space(&self) -> SpaceContext {
+        let entered = self.app.permissions.space();
+        entered
+            .filter(|_| self.remote.is_none())
+            .unwrap_or_else(|| self.mcp.space.clone())
     }
 
     /// Hands the app what the session's runtime already published, so the
@@ -923,6 +949,14 @@ impl SessionRuntime {
     /// after an agent error.
     fn quiescent(&self) -> bool {
         SessionStatus::of(&self.app) == SessionStatus::Idle && self.work_quiescent()
+    }
+
+    /// Whether both the servers and the permissions of the tab are those of `space`. They differ
+    /// once its session moved, because the tab keeps its servers.
+    fn works_in(&self, space: SpaceId) -> bool {
+        let entered = self.app.permissions.space();
+        self.mcp.space.held().space() == space
+            && entered.is_some_and(|entered| entered.shown().space() == space)
     }
 
     fn work_quiescent(&self) -> bool {
@@ -1819,7 +1853,7 @@ impl SpawnCtx {
                     handle: mcp.handle.clone(),
                     hold: Arc::new(()),
                 },
-                start: self.mcp_start(&mcp.space),
+                start: self.mcp_start(app, mcp),
             }),
             hook_frontend: Some(Frontend::Tui),
             resolver: Some(self.resolver(
@@ -1831,13 +1865,15 @@ impl SpawnCtx {
         }
     }
 
-    /// Hands over the servers of the root a local cd moves the tab's session to, which works
-    /// in `space`.
-    fn mcp_start(&self, space: &SpaceContext) -> SharedMcpStart {
+    /// Hands over the servers of the root a local cd moves the session of `app` to, for the
+    /// space it works in by then. `mcp` are the ones it runs on until then.
+    fn mcp_start(&self, app: &App, mcp: &RootMcp) -> SharedMcpStart {
         let root_mcps = Arc::clone(&self.root_mcps);
         let start = self.start_mcp;
-        let space = space.clone();
+        let permissions = Arc::clone(&app.permissions);
+        let opened_in = mcp.space.clone();
         Arc::new(move |cwd: PathBuf| {
+            let space = permissions.space().unwrap_or_else(|| opened_in.clone());
             let servers = root_mcps.acquire(&cwd, &space, start);
             Box::pin(future::ready(SharedMcp {
                 handle: servers.handle.clone(),
@@ -4531,7 +4567,7 @@ impl<'t> EventLoop<'t> {
         let focused = &mut self.sessions[self.focused];
         let reuses_tab = focused.quiescent()
             && !focused.app.has_content()
-            && focused.mcp.space.held().space() == space.space()
+            && focused.works_in(space.space())
             && same_directory(
                 Path::new(&focused.app.state.session.cwd),
                 Path::new(&session.cwd),
@@ -5367,7 +5403,7 @@ impl<'t> EventLoop<'t> {
             self.sessions[idx].app.flash(format!("cd: {error}"));
             return false;
         }
-        self.ctx.mcp = self.ctx.mcp_for(&cwd, &self.sessions[idx].mcp.space);
+        self.ctx.mcp = self.ctx.mcp_for(&cwd, &self.sessions[idx].space());
         let permissions = self
             .checked_permissions(&cwd)
             .unwrap_or_else(|_| fail_closed_permissions());
@@ -8258,6 +8294,80 @@ mod tests {
         }
     }
 
+    fn start_new(runtime: &mut SessionRuntime, ctx: &SpawnCtx) {
+        let mut actions = runtime
+            .replace_session(ctx, App::prepare_session_reset, App::commit_session_reset)
+            .unwrap();
+        let Some(Action::NewSession(lease)) = actions.pop() else {
+            panic!("expected a new session");
+        };
+        runtime.start_new_session(lease, ctx);
+        runtime.finish_step(ctx).unwrap();
+    }
+
+    /// `/new` starts in the space that the session before it moved to.
+    #[test]
+    fn a_session_starts_in_the_mode_of_its_space_beside_an_empty_tab_that_left_it() {
+        let (mut runtime, ctx) = stored_runtime_prepared(|_, ctx| ctx.root_mcps = Arc::default());
+        let database = SessionDatabase::open_state(&ctx.storage).unwrap();
+        let spaces = database.spaces();
+        let other = spaces.made(OTHER_SPACE);
+        spaces.changed(other, |space| {
+            space.default_mode = Some(PermissionMode::Yolo);
+        });
+        spaces.move_sessions(&[runtime.id()], other, MOVER).unwrap();
+        start_new(&mut runtime, &ctx);
+        assert_eq!(runtime.app.permissions.mode(), PermissionMode::Yolo);
+        let cwd = runtime.app.state.session.cwd.clone();
+        let stored = stored_to_name(&ctx, &cwd);
+        let reload = config_reload::tests::tab_roots_only(Path::new(&cwd));
+        let mut terminal = undrawn_terminal();
+        let mut event_loop = quiet_event_loop(&mut terminal, vec![runtime], ctx, reload);
+
+        event_loop.focus_session(stored, Asker::Tab(None), None);
+
+        let opened = &event_loop.sessions[event_loop.focused].app;
+        assert_eq!(opened.state.session.id, stored);
+        assert_eq!(opened.permissions.mode(), PermissionMode::Ask);
+        for runtime in event_loop.sessions.drain(..) {
+            runtime.handles.cancel();
+        }
+    }
+
+    fn change_directory(runtime: &mut SessionRuntime, ctx: &SpawnCtx) {
+        let folder = tempfile::tempdir().unwrap();
+        let target = WorkspaceRebindTarget::Local {
+            cwd: canonical_cwd(folder.path()).unwrap(),
+            permissions: PermissionsConfig::default(),
+        };
+        let transition = Transition::Rebind(Box::new(target));
+        runtime
+            .own(
+                |reply| SessionCommand::Transition { transition, reply },
+                ctx,
+            )
+            .unwrap();
+    }
+
+    #[test_case(start_new; "after_new")]
+    #[test_case(change_directory; "after_cd")]
+    fn a_tab_runs_on_the_servers_of_the_space_its_session_moved_to(
+        go_on: fn(&mut SessionRuntime, &SpawnCtx),
+    ) {
+        let (mut runtime, ctx) = stored_runtime_prepared(|_, ctx| ctx.root_mcps = Arc::default());
+        let database = SessionDatabase::open_state(&ctx.storage).unwrap();
+        let other = database.spaces().made(OTHER_SPACE);
+        database
+            .spaces()
+            .move_sessions(&[runtime.id()], other, MOVER)
+            .unwrap();
+
+        go_on(&mut runtime, &ctx);
+
+        assert_eq!(runtime.mcp.space.held().space(), other);
+        runtime.handles.cancel();
+    }
+
     fn block_model(storage: &StateDir, model: &str) {
         change_general(storage, |general| {
             general.limits.models.chat = Some(ItemSet::Except([model.to_owned()].into()));
@@ -8271,14 +8381,7 @@ mod tests {
     fn a_tab_offers_models_by_the_limits_its_runtime_reads(after_new: bool) {
         let (mut runtime, ctx) = idle_runtime_with_context();
         if after_new {
-            let mut actions = runtime
-                .replace_session(&ctx, App::prepare_session_reset, App::commit_session_reset)
-                .unwrap();
-            let Some(Action::NewSession(lease)) = actions.pop() else {
-                panic!("expected a new session");
-            };
-            runtime.start_new_session(lease, &ctx);
-            runtime.finish_step(&ctx).unwrap();
+            start_new(&mut runtime, &ctx);
         }
         let blocked = test_model().spec();
         assert!(runtime.app.model_policy.allows(&blocked));
