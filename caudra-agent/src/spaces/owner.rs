@@ -1065,6 +1065,43 @@ pub fn spent(spaces: &Spaces<'_>, tree: &SpaceTree, space: SpaceId) -> Result<Sp
     Ok(Spent { amount, per })
 }
 
+/// What a space spent, with everything inside it, in each period of a budget.
+#[derive(Debug, Serialize)]
+pub struct SpentIn {
+    pub day: Amount,
+    pub week: Amount,
+    pub month: Amount,
+}
+
+/// [`SpaceSpend`] as clients read it.
+#[derive(Debug, Serialize)]
+pub struct Amount {
+    pub usd: f64,
+    pub tokens: u64,
+}
+
+/// What `space` spent today, this week and this month.
+pub fn spent_in(
+    spaces: &Spaces<'_>,
+    tree: &SpaceTree,
+    space: SpaceId,
+) -> Result<SpentIn, OwnerError> {
+    let today = day_of(now_millis());
+    let within = tree.within(space);
+    let spent = |per: BudgetPeriod| {
+        let spent = spaces.spend(&within, per.around(today));
+        spent.map(|amount| Amount {
+            usd: amount.usd(),
+            tokens: amount.tokens,
+        })
+    };
+    Ok(SpentIn {
+        day: spent(BudgetPeriod::Day)?,
+        week: spent(BudgetPeriod::Week)?,
+        month: spent(BudgetPeriod::Month)?,
+    })
+}
+
 /// The command that lifts what `refusal` names, `None` unless the limits of a
 /// space block it. A budget or a pause is not lifted by allowing an item.
 pub fn allow_command(refusal: &Refusal) -> Option<String> {
@@ -1370,6 +1407,7 @@ mod tests {
     /// A change of [`Fixture`], and one a machine made before a hub managed it.
     const SECOND_CHANGE: u64 = 2;
     const DAYS_A_WEEK: u64 = 7;
+    const LONGEST_MONTH: u64 = 31;
 
     fn config(state: &StateDir) -> PathBuf {
         state.path().with_file_name(CONFIG_FILE)
@@ -2499,5 +2537,34 @@ mod tests {
                 (1.5, 10, BudgetPeriod::Month)
             ]
         );
+    }
+
+    #[test]
+    fn spending_counts_inner_spaces_in_every_period() {
+        let fixture = Fixture::new(DecidedBy::Operator);
+        let database = open(&fixture.state).unwrap();
+        let spaces = database.spaces();
+        spaces.changed(fixture.other, |space| space.parent = Some(fixture.home));
+        let today = day_of(now_millis());
+        let every_day: Vec<DaySpend> = (today - LONGEST_MONTH..=today + LONGEST_MONTH)
+            .flat_map(|day| {
+                [(fixture.home, 1), (fixture.other, 10)].map(|(space, tokens)| DaySpend {
+                    space,
+                    day,
+                    micros: 0,
+                    tokens,
+                })
+            })
+            .collect();
+        spaces.take_spend(MACHINE, &every_day).unwrap();
+
+        let tree = spaces.tree().unwrap();
+        let spent = [fixture.home, fixture.other].map(|space| {
+            let SpentIn { day, week, month } = spent_in(&spaces, &tree, space).unwrap();
+            [day, week, month].map(|amount| amount.tokens)
+        });
+        let month = BudgetPeriod::Month.around(today);
+        let days = [1, DAYS_A_WEEK, month.end - month.start];
+        assert_eq!(spent, [11, 10].map(|a_day| days.map(|days| days * a_day)));
     }
 }

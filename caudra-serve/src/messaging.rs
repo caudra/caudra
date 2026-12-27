@@ -22,6 +22,7 @@ use serde_json::{Value, json};
 
 use crate::{
     access::Scope,
+    agents::space_refusal,
     auth::{Principal, unauthorized},
     lifetime::Lifetime,
     link::now_ms,
@@ -70,6 +71,7 @@ fn history_error(error: MessageLogError) -> MailError {
         MessageLogError::TopicArchived => MailError::new(StatusCode::CONFLICT, TOPIC_ARCHIVED),
         MessageLogError::TopicConflict => MailError::new(StatusCode::CONFLICT, REVISION_CONFLICT),
         MessageLogError::Invalid(reason) => MailError::bad(reason),
+        MessageLogError::Space(error) => space_refusal(error),
         _ => MailError::internal(error),
     }
 }
@@ -280,13 +282,18 @@ async fn events(
 
 #[cfg(test)]
 mod tests {
+    use caudra_storage::id::SpaceId;
+    use caudra_storage::sessions::SessionDatabase;
+    use caudra_storage::spaces::{GENERAL, ItemKind, scoped};
     use http::{Method, StatusCode};
     use serde_json::{Value, json};
     use test_case::test_case;
 
     use super::{ACTIVITY, EVENTS, MESSAGING, PREVIEW, REVISION_CONFLICT, SEND, TOPICS};
+    use crate::spaces::UNKNOWN_SPACE_KIND;
     use crate::test_server::{Reply, TestServer};
 
+    const SPACE: &str = "Release";
     const TOPIC: &str = "ci.failures";
     const DESCRIPTION: &str = "Failed builds";
     const TEXT: &str = "Check the latest build";
@@ -331,6 +338,63 @@ mod tests {
             serde_json::from_str::<Value>(&stale.body).unwrap()["reason"],
             REVISION_CONFLICT
         );
+    }
+
+    #[test]
+    fn a_new_topic_belongs_to_the_space_in_its_name_which_has_to_exist() {
+        let server = TestServer::start();
+        let database = SessionDatabase::open_state(&server.state_dir).unwrap();
+        let spaces = database.spaces();
+        let save = |space| {
+            let name = scoped(space, TOPIC);
+            let edit =
+                json!({"name":name, "description":DESCRIPTION, "revision":0, "archived":false});
+            post(&server, TOPICS, &edit)
+        };
+        let homes = [GENERAL, spaces.made(SPACE)];
+
+        for space in homes {
+            ok(save(space));
+        }
+        let refused = save(SpaceId::generate());
+
+        assert_eq!(refused.status, StatusCode::NOT_FOUND, "{}", refused.body);
+        assert_eq!(
+            serde_json::from_str::<Value>(&refused.body).unwrap()["reason"],
+            UNKNOWN_SPACE_KIND
+        );
+        let snapshot = ok(server.send(Method::GET, MESSAGING, |request| {
+            request.bearer_auth(server.device_token())
+        }));
+        let tree = spaces.tree().unwrap();
+        let topics = snapshot["topics"].as_array().unwrap().iter();
+        let held_by: Vec<_> = topics
+            .map(|topic| tree.home(ItemKind::Topic, topic["name"].as_str().unwrap()))
+            .collect();
+        assert_eq!(held_by, homes);
+    }
+
+    #[test]
+    fn activity_narrows_to_the_space_whose_id_it_is_given() {
+        let server = TestServer::start();
+        let mut post_body = json!({"kind":"topic", "target":TOPIC, "key":KEY, "text":TEXT});
+        let preview = ok(post(&server, PREVIEW, &post_body));
+        post_body["confirmation"] = preview["confirmation"].clone();
+        ok(post(&server, SEND, &post_body));
+        let activity = |space: &str| {
+            let path = format!("{ACTIVITY}?space={space}");
+            server.send(Method::GET, &path, |request| {
+                request.bearer_auth(server.device_token())
+            })
+        };
+
+        let shown = [GENERAL, SpaceId::generate()].map(|space| {
+            let page = ok(activity(&space.to_string()));
+            page["items"].as_array().unwrap().len()
+        });
+
+        assert_eq!(shown, [1, 0]);
+        assert_eq!(activity(SPACE).status, StatusCode::BAD_REQUEST);
     }
 
     #[test]

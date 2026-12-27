@@ -14,6 +14,7 @@ use caudra_agent::memory::sync::{NodeSync, SharedMeta};
 use caudra_agent::memory::visibility;
 use caudra_config::spaces::SpaceContext;
 use caudra_providers::tokens::estimate_tokens;
+use caudra_storage::id::SpaceId;
 use caudra_storage::learning::{DREAM, LearningStore};
 use caudra_storage::memory_collections::{
     CollectionDraft, CollectionStoreError, CreatedBy, DEFAULT_COLLECTION, LOCAL_COLLECTION,
@@ -24,7 +25,7 @@ use caudra_storage::memory_placement::UNATTENDED_POLICY;
 use caudra_storage::project_identity::{ProjectId, Target};
 use caudra_storage::project_registry::{DecidedBy, LOCAL_NODE, ProjectEdit, ProjectKind};
 use caudra_storage::sessions::{SESSIONS_DB_FILE, SessionDatabase};
-use caudra_storage::spaces::GENERAL;
+use caudra_storage::spaces::{ALL_SPACES, GENERAL, ItemKind};
 use caudra_storage::{StateClass, StateDir};
 use http::header::{ETAG, IF_NONE_MATCH};
 use http::{Method, StatusCode};
@@ -54,6 +55,7 @@ use crate::memory_admin::{
 };
 use crate::node::SELF_NODE;
 use crate::precondition::{REVISION_REQUIRED_KIND, STALE_KIND};
+use crate::spaces::UNKNOWN_SPACE_KIND;
 use crate::test_logs::capture_logs;
 use crate::test_server::Reply;
 
@@ -62,6 +64,7 @@ const ERROR_FIELD: &str = "error";
 const SENSITIVE_FIELD: &str = "sensitive";
 const EVERYWHERE_FIELD: &str = "everywhere";
 const PROJECT_FIELD: &str = "project";
+const SPACE_FIELD: &str = "space";
 const SCOPES_FIELD: &str = "scopes";
 const BODY_FIELD: &str = "body";
 const FIELD_FIELD: &str = "field";
@@ -97,6 +100,8 @@ const PROJECT: &str = "billing-0123456789abcdef";
 const PROJECTS_DIR: &str = "projects";
 const ALIASES_FIELD: &str = "aliases";
 const PROJECT_NAME: &str = "billing";
+const SPACE: &str = "Caudra";
+const GENERAL_NAME: &str = "General";
 const MEMORIES_DIR: &str = "memories";
 /// The hub a managed node mirrors a collection from, other than the hub
 /// that manages it.
@@ -879,6 +884,38 @@ fn an_invalid_collection_is_refused_naming_its_field(field: &str) {
 
     let refusal = refused(&reply, StatusCode::UNPROCESSABLE_ENTITY, INVALID_KIND);
     assert_eq!(refusal[FIELD_FIELD], field);
+    assert!(hub_row(&rig, FRESH).is_none());
+}
+
+#[test_case(Some(SPACE), SPACE ; "the_space_it_names")]
+#[test_case(Some(GENERAL_NAME), GENERAL_NAME ; "general_by_its_id")]
+#[test_case(None, GENERAL_NAME ; "general_when_it_names_none")]
+fn a_new_collection_belongs_to(named: Option<&str>, home: &str) {
+    let rig = sharing_hub();
+    let database = registry_database(&rig);
+    let spaces = database.spaces();
+    spaces.made(SPACE);
+    let id = |name| spaces.tree().unwrap().find(name).unwrap();
+    let mut draft = json!({ NAME_FIELD: FRESH });
+    if let Some(space) = named {
+        draft[SPACE_FIELD] = json!(id(space));
+    }
+
+    let created = create(&rig, draft);
+
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let held_by = spaces.tree().unwrap().home(ItemKind::Memory, FRESH);
+    assert_eq!(held_by, id(home));
+}
+
+#[test_case(SpaceId::generate() ; "nobody_knows")]
+#[test_case(ALL_SPACES ; "that_only_holds_limits")]
+fn no_collection_is_created_in_a_space(space: SpaceId) {
+    let rig = sharing_hub();
+
+    let reply = create(&rig, json!({ NAME_FIELD: FRESH, SPACE_FIELD: space }));
+
+    refused(&reply, StatusCode::NOT_FOUND, UNKNOWN_SPACE_KIND);
     assert!(hub_row(&rig, FRESH).is_none());
 }
 
