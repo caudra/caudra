@@ -8,8 +8,8 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use caudra_apps::host::{NO_CONNECTIONS, NO_MCP, Operation};
 use caudra_apps::{
-    AppHost, ConnectionAnswer, ConnectionCall, DecisionCall, DecisionFailure, FailureKind,
-    HostFailure, HttpAnswer, McpAnswer, McpCall, McpFailure, OutboundRequest, Secret,
+    AppHost, ConnectionAnswer, ConnectionCall, DecisionCall, EmbeddingCall, EndpointFailure,
+    FailureKind, HostFailure, HttpAnswer, McpAnswer, McpCall, McpFailure, OutboundRequest, Secret,
 };
 use caudra_config::global_env_value;
 use caudra_config::shell_env::ShellEnvConfig;
@@ -22,7 +22,7 @@ use smol::{Task, Timer};
 use workcell_js_runtime::StopHandle;
 
 use super::mcp::{self, McpPool};
-use super::{AppTransport, Connections, decisions, settings};
+use super::{AppTransport, Connections, decisions, embeddings, settings};
 use crate::cancel::CancelToken;
 use crate::secrets::SessionSecrets;
 
@@ -162,9 +162,15 @@ impl AppHost for AgentAppHost {
     }
 
     /// Asks no permission: the app declared `decisions`, and the user approved that at publish.
-    fn decide(&self, call: DecisionCall) -> Result<Value, DecisionFailure> {
+    fn decide(&self, call: DecisionCall) -> Result<Value, EndpointFailure> {
         let state = self.state.as_ref().ok_or_else(decisions::stateless)?;
         decisions::decide(state, call, &self.cancel)
+    }
+
+    /// Asks no permission: the app declared `embeddings`, and the user approved that at publish.
+    fn embed(&self, call: EmbeddingCall) -> Result<Value, EndpointFailure> {
+        let state = self.state.as_ref().ok_or_else(embeddings::stateless)?;
+        embeddings::embed(state, call, &self.cancel)
     }
 
     /// Asks no permission: the user granted the tools at publish or bind.

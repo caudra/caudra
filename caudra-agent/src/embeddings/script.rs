@@ -4,6 +4,7 @@
 
 use std::time::Duration;
 
+use caudra_apps::embeddings::{MAX_EMBED_TEXTS, MAX_RANK_TEXTS};
 use caudra_config::embeddings::{EmbeddingEndpoint, EmbeddingRole, MAX_DIMENSIONS};
 use caudra_config::named_endpoint::ApiKey;
 use caudra_config::providers::ProvidersConfig;
@@ -38,9 +39,6 @@ const RANK_CALL: &str = "embeddings.rank";
 const QUERY_ROLE: &str = "query";
 const DOCUMENT_ROLE: &str = "document";
 
-/// The vectors of one call must fit the result a snippet can receive.
-const MAX_EMBED_TEXTS: usize = 256;
-const MAX_RANK_TEXTS: usize = 2_048;
 const MAX_TEXT_BYTES: usize = 32 * 1024;
 /// Also what bounds one call's spend.
 const MAX_CALL_BYTES: usize = 2 * 1024 * 1024;

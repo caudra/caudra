@@ -6,6 +6,8 @@ pub mod bindings;
 pub mod bundle;
 pub mod connections;
 pub mod decisions;
+pub mod embeddings;
+pub mod endpoints;
 pub mod engine;
 pub mod health;
 pub mod host;
@@ -26,13 +28,15 @@ pub mod validate;
 pub mod webhook;
 
 pub use bundle::{Bundle, BundleError};
-pub use decisions::{DecisionCall, DecisionCause, DecisionFailure, DecisionKind, Origin};
+pub use decisions::{DecisionCall, DecisionKind};
+pub use embeddings::{EmbeddingCall, EmbeddingKind};
+pub use endpoints::{EndpointCause, EndpointFailure, Origin};
 pub use engine::{AppLimits, DECLARATIONS, Effect, EngineError, ErrorKind, Program, ToolError};
 pub use host::{
     AppHost, CommissionFailure, CommissionRequest, ConnectionAnswer, ConnectionCall,
     ConnectionReply, FailureKind, HostFailure, HttpAnswer, MessageRequest, Method, NotifyRequest,
-    Operation, OutboundRequest, Redactor, Secret, TRIAL_CONNECTION, TRIAL_DECISIONS, TRIAL_MCP,
-    TRIAL_SECRET,
+    Operation, OutboundRequest, Redactor, Secret, TRIAL_CONNECTION, TRIAL_DECISIONS,
+    TRIAL_EMBEDDINGS, TRIAL_MCP, TRIAL_SECRET,
 };
 pub use invoke::{
     AppClock, Apps, Caller, Installed, Invocation, InvokeError, MAX_RUNS_PAGE, Trial, TrialState,

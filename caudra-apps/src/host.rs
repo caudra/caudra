@@ -14,7 +14,9 @@ use serde_json::{Map, Value};
 use url::Url;
 pub use workcell_js_runtime::StopHandle;
 
-use crate::decisions::{DecisionCall, DecisionFailure};
+use crate::decisions::DecisionCall;
+use crate::embeddings::EmbeddingCall;
+use crate::endpoints::EndpointFailure;
 use crate::mcp::{McpAnswer, McpCall, McpFailure};
 
 /// The longest a request may take, and the default.
@@ -70,8 +72,13 @@ pub trait AppHost: Send + Sync {
 
     /// Asks the user's decision engine `call`, whose arguments the host reads, within its
     /// timeout, and answers what the engine judged in the `code` tool's `decisions` shape.
-    fn decide(&self, _call: DecisionCall) -> Result<Value, DecisionFailure> {
+    fn decide(&self, _call: DecisionCall) -> Result<Value, EndpointFailure> {
         Err(HostFailure::new(FailureKind::Unavailable, NO_DECISIONS).into())
+    }
+    /// Asks the user's embedding endpoint `call`, whose arguments the host reads, within its
+    /// timeout, and answers in the `code` tool's `embeddings` shape.
+    fn embed(&self, _call: EmbeddingCall) -> Result<Value, EndpointFailure> {
+        Err(HostFailure::new(FailureKind::Unavailable, NO_EMBEDDINGS).into())
     }
 
     /// Calls `call.tool` on the user's MCP server `call.server` within `call.timeout`, once the
@@ -315,6 +322,10 @@ pub const TRIAL_SECRET: &str =
 
 /// What a host without a decision engine answers a decision call.
 pub const NO_DECISIONS: &str = "decisions are unavailable in this process";
+/// What a host without an embedding endpoint answers an embedding call.
+pub const NO_EMBEDDINGS: &str = "embeddings are unavailable in this process";
+/// What a draft's host answers for any embedding call, for the reason decisions have.
+pub const TRIAL_EMBEDDINGS: &str = "embeddings are not available to apps.try; test with scripted embeddings in tests/*.json or publish the app";
 /// What a draft's host answers for any decision call: a trial spends nothing on the user's engine.
 pub const TRIAL_DECISIONS: &str = "decisions are not available to apps.try; test with scripted decisions in tests/*.json or publish the app";
 
@@ -349,8 +360,12 @@ impl AppHost for WithoutSecrets<'_> {
         ConnectionAnswer::failed(HostFailure::new(FailureKind::Refused, TRIAL_CONNECTION))
     }
 
-    fn decide(&self, _call: DecisionCall) -> Result<Value, DecisionFailure> {
+    fn decide(&self, _call: DecisionCall) -> Result<Value, EndpointFailure> {
         Err(HostFailure::new(FailureKind::Refused, TRIAL_DECISIONS).into())
+    }
+
+    fn embed(&self, _call: EmbeddingCall) -> Result<Value, EndpointFailure> {
+        Err(HostFailure::new(FailureKind::Refused, TRIAL_EMBEDDINGS).into())
     }
 
     fn mcp(&self, _call: McpCall) -> Result<McpAnswer, McpFailure> {
@@ -483,7 +498,9 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::decisions::{DecisionKind, Origin};
+    use crate::decisions::DecisionKind;
+    use crate::embeddings::EmbeddingKind;
+    use crate::endpoints::Origin;
 
     const NAME: &str = "API_TOKEN";
     const VALUE: &str = "s3cr3t";
@@ -555,6 +572,22 @@ mod tests {
         assert_eq!(
             (failure.kind, failure.message.as_str()),
             (FailureKind::Refused, TRIAL_SECRET)
+        );
+    }
+
+    #[test]
+    fn a_trial_host_refuses_every_embedding() {
+        let call = EmbeddingCall {
+            kind: EmbeddingKind::Embed,
+            arguments: Map::new(),
+            timeout: MAX_HTTP_TIMEOUT,
+        };
+
+        let refused = WithoutSecrets(&NoHost).embed(call).unwrap_err();
+
+        assert_eq!(
+            (refused.failure.kind, refused.failure.message.as_str()),
+            (FailureKind::Refused, TRIAL_EMBEDDINGS)
         );
     }
 

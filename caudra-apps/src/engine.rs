@@ -22,7 +22,9 @@ use workcell_js_runtime::{
 };
 
 use crate::connections;
-use crate::decisions::{self, DecisionCause, DecisionKind, Origin};
+use crate::decisions::{self, DecisionKind};
+use crate::embeddings::{self, EmbeddingKind};
+use crate::endpoints::{EndpointCause, Origin};
 use crate::host::{
     AppHost, CommissionRequest, FailureKind, MessageRequest, Method, NotifyRequest, Redactor,
 };
@@ -68,6 +70,8 @@ const SYNC_MESSAGE: &str = "message";
 const SYNC_NOTIFY: &str = "notify";
 const SYNC_DECIDE: &str = "decide";
 const SYNC_RERANK: &str = "rerank";
+const SYNC_EMBED: &str = "embed";
+const SYNC_RANK: &str = "rank";
 const SYNC_MCP_ROLES: &str = "mcp_roles";
 const SYNC_MCP: &str = "mcp";
 
@@ -178,7 +182,17 @@ pub enum Effect {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<FailureKind>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        cause: Option<DecisionCause>,
+        cause: Option<EndpointCause>,
+    },
+    /// Texts sent to the embedding endpoint. Never holds the texts or the answer.
+    Embedding {
+        call: EmbeddingKind,
+        /// Texts, without a `rank`'s query.
+        items: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<FailureKind>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cause: Option<EndpointCause>,
     },
     /// A tool called on an MCP server a role is bound to. Never holds the arguments or the
     /// result.
@@ -289,6 +303,7 @@ enum Outbound {
     Message(MessageRequest),
     Notify(NotifyRequest),
     Decision(decisions::Pending),
+    Embedding(embeddings::Pending),
     Mcp(mcp::Pending),
 }
 
@@ -312,6 +327,7 @@ struct Shared {
     messages: u32,
     notifications: u32,
     decisions: u32,
+    embeddings: u32,
     mcp_calls: u32,
     limits: AppLimits,
     calls: u32,
@@ -553,6 +569,7 @@ pub(crate) fn execute(call: Call<'_>) -> Execution {
         messages: 0,
         notifications: 0,
         decisions: 0,
+        embeddings: 0,
         mcp_calls: 0,
         limits: limits.clone(),
         calls: 0,
@@ -654,6 +671,7 @@ pub(crate) fn execute(call: Call<'_>) -> Execution {
                 unredacted @ (Effect::Message { .. }
                 | Effect::Notify { .. }
                 | Effect::Decision { .. }
+                | Effect::Embedding { .. }
                 | Effect::Mcp { .. }) => unredacted,
             })
             .collect(),
@@ -720,6 +738,7 @@ fn drive(
                 };
                 decisions::perform(pending, host, origin, time_left, redactor)
             }
+            Outbound::Embedding(pending) => embeddings::perform(pending, host, time_left, redactor),
             Outbound::Mcp(pending) => mcp::perform(pending, host, time_left, redactor),
         };
         effects.push(performed.effect);
@@ -927,6 +946,18 @@ impl Shared {
                     .map_err(refused)?;
                 self.decisions += 1;
                 self.pending.push_back(Outbound::Decision(pending));
+                Ok(Value::Null)
+            }
+            SYNC_EMBED | SYNC_RANK => {
+                let kind = match name {
+                    SYNC_EMBED => EmbeddingKind::Embed,
+                    _ => EmbeddingKind::Rank,
+                };
+                let pending =
+                    embeddings::check(kind, take(0), self.uses.embeddings, self.embeddings)
+                        .map_err(refused)?;
+                self.embeddings += 1;
+                self.pending.push_back(Outbound::Embedding(pending));
                 Ok(Value::Null)
             }
             SYNC_MCP_ROLES => Ok(self
@@ -1165,7 +1196,7 @@ mod tests {
     }
 
     #[test_case(false, "await ctx.decisions.rerank(\"crash\", [\"a\"]);", ErrorKind::Capability, decisions::UNDECLARED_DECISIONS ; "undeclared")]
-    #[test_case(true, "for (let call = 0; call < 17; call++) { try { await ctx.decisions.decide({}, [question]); } catch {} }", ErrorKind::Limit, decisions::TOO_MANY_DECISIONS ; "past_the_limit")]
+    #[test_case(true, "for (let call = 0; call < 17; call++) { try { await ctx.decisions.decide({}, [question]); } catch {} }", ErrorKind::Limit, "a run makes at most 16 decision calls" ; "past_the_limit")]
     fn a_decision_the_run_may_not_make_stops_it(
         declared: bool,
         body: &str,
@@ -1176,6 +1207,38 @@ mod tests {
 
         assert_eq!(error.kind, kind);
         assert!(error.message.starts_with(wanted), "{}", error.message);
+    }
+
+    #[test]
+    fn an_embedding_without_an_endpoint_fails_catchably_and_keeps_no_text() {
+        let source = deciding(
+            false,
+            "try { await ctx.embeddings.rank(\"crash\", [\"secret report\"], { top_k: 1 }); } catch (error) { return error.kind; }",
+        )
+        .replace("decisions: false", "embeddings: true");
+        let execution = run(&source);
+
+        assert_eq!(execution.end.unwrap(), json!("unavailable"));
+        assert_eq!(
+            execution.effects,
+            vec![Effect::Embedding {
+                call: EmbeddingKind::Rank,
+                items: 1,
+                error: Some(FailureKind::Unavailable),
+                cause: None,
+            }]
+        );
+    }
+
+    #[test]
+    fn an_undeclared_embedding_stops_the_run() {
+        let error = error(run(&deciding(
+            true,
+            "try { await ctx.embeddings.embed([\"a\"]); } catch {}",
+        )));
+
+        assert_eq!(error.kind, ErrorKind::Capability);
+        assert_eq!(error.message, embeddings::UNDECLARED_EMBEDDINGS);
     }
 
     fn error(execution: Execution) -> ToolError {

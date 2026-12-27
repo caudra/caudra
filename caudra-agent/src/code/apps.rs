@@ -47,7 +47,7 @@ use super::types::{Fallback, Param, Type};
 use crate::apps::health::{Dependencies, assessments};
 use crate::apps::host::{AgentAppHost, SecretSources};
 use crate::apps::mcp::{self, DISCOVERY_TIMEOUT, McpPool};
-use crate::apps::{Connections, connections, decisions_target, shared};
+use crate::apps::{Connections, connections, decisions_target, embeddings_target, shared};
 use crate::cancel::CancelToken;
 use crate::mcp::code::signature::{namespace_declaration, signature};
 use crate::mcp::code::view::ToolView;
@@ -101,6 +101,7 @@ const FINISHED_HANDLER: &str =
     "handler on_commission_finished (runs when a commissioned session ends its first turn)";
 const NOTIFY: &str = "notifications to your devices";
 const DECISIONS: &str = "decisions";
+const EMBEDDINGS: &str = "embeddings";
 const SYSTEM_ZONE: &str = "the system time zone";
 
 const LIST: &str = "list";
@@ -1397,7 +1398,7 @@ async fn holders(peer: Option<PeerSession>) -> Result<Vec<Holder>, String> {
 /// did not have, a tool that writes or destroys where it did not, a trigger that fires
 /// differently, sessions it could not open or message, a handler for the end of a
 /// commissioned session's first turn, notifications to the user's devices, or the user's
-/// decision engine.
+/// decision engine or embedding endpoint.
 fn widens(before: &AppMeta, next: &AppMeta) -> bool {
     let gains = |old: &[String], new: &[String]| new.iter().any(|item| !old.contains(item));
     gains(&before.uses.http, &next.uses.http)
@@ -1416,6 +1417,7 @@ fn widens(before: &AppMeta, next: &AppMeta) -> bool {
         || (next.commission_finished && !before.commission_finished)
         || (next.uses.notify && !before.uses.notify)
         || (next.uses.decisions && !before.uses.decisions)
+        || (next.uses.embeddings && !before.uses.embeddings)
 }
 
 /// The directories `meta`'s trigger handlers may open sessions under.
@@ -1546,6 +1548,14 @@ fn reach(lines: &mut Vec<String>, before: Option<&AppMeta>, next: &AppMeta) {
     ) {
         (false, true) => lines.push(format!("+ {DECISIONS} {}", decisions_target())),
         (true, false) => lines.push(format!("- {DECISIONS}")),
+        _ => {}
+    }
+    match (
+        before.is_some_and(|meta| meta.uses.embeddings),
+        next.uses.embeddings,
+    ) {
+        (false, true) => lines.push(format!("+ {EMBEDDINGS} {}", embeddings_target())),
+        (true, false) => lines.push(format!("- {EMBEDDINGS}")),
         _ => {}
     }
     for tool in &next.tools {
@@ -2555,6 +2565,7 @@ mod tests {
                 sessions: None,
                 notify: false,
                 decisions: false,
+                embeddings: false,
                 mcp: Vec::new(),
             },
             state_version: 0,
@@ -2658,6 +2669,26 @@ mod tests {
         assert_eq!(widens(&before, &next), shown == Some('+'));
         if let Some(mark) = shown {
             assert!(context.contains(&format!("{mark} {NOTIFY}")), "{context}");
+        }
+    }
+
+    #[test_case(false, true, Some('+') ; "embedding_now")]
+    #[test_case(true, true, None ; "embedding_still")]
+    #[test_case(true, false, Some('-') ; "embedding_no_more")]
+    fn embeddings_widen_a_revision(before_embeds: bool, next_embeds: bool, shown: Option<char>) {
+        let mut before = meta(APP, &[], &[], vec![spec(TOOL, false)]);
+        before.uses.embeddings = before_embeds;
+        let mut next = before.clone();
+        next.uses.embeddings = next_embeds;
+
+        let context = publish_context(&next, NEXT_DIGEST, Some((DIGEST, &before)), &[]);
+
+        assert_eq!(widens(&before, &next), shown == Some('+'));
+        if let Some(mark) = shown {
+            assert!(
+                context.contains(&format!("{mark} {EMBEDDINGS}")),
+                "{context}"
+            );
         }
     }
 

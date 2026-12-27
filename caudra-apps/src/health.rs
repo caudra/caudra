@@ -1,7 +1,7 @@
 //! How an installed app is doing, read from its ledger, its bindings and what it depends on now:
-//! the connections saved, the user's MCP servers and the decision engine. One [`Health`] for the
-//! apps page's badge, and every [`Reason`] behind it. [`preflight`] checks the same dependencies
-//! before a trigger occurrence runs.
+//! the connections saved, the user's MCP servers, the decision engine and the embedding endpoint.
+//! One [`Health`] for the apps page's badge, and every [`Reason`] behind it. [`preflight`] checks
+//! the same dependencies before a trigger occurrence runs.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -52,7 +52,7 @@ pub enum Health {
     /// have reached the service, or a run that never finished.
     Unknown,
     /// Something it declares is not usable: a role or messaging name without a binding that
-    /// holds, an MCP server gone or failing, or the decision engine.
+    /// holds, an MCP server gone or failing, or the decision engine or embedding endpoint.
     NeedsSetup,
     /// A trigger spent its runs within [`LIMITED_WINDOW`].
     Limited,
@@ -129,7 +129,11 @@ pub enum Reason {
     },
     /// The app asks the decision engine, which cannot answer.
     DecisionsUnavailable {
-        cause: DecisionsCause,
+        cause: EndpointProblem,
+    },
+    /// The app asks the embedding endpoint, which cannot answer.
+    EmbeddingsUnavailable {
+        cause: EndpointProblem,
     },
 }
 
@@ -161,10 +165,10 @@ pub enum McpUnusableCause {
     ConfigUnreadable,
 }
 
-/// Why the decision engine cannot answer.
+/// Why the decision engine or the embedding endpoint cannot answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum DecisionsCause {
+pub enum EndpointProblem {
     NotConfigured,
     /// It needs a key and none is saved.
     Credential,
@@ -172,11 +176,22 @@ pub enum DecisionsCause {
     Refused,
 }
 
-/// Whether the decision engine can answer, as far as the process knows without asking it.
+impl EndpointProblem {
+    fn describe(self, endpoint: &str) -> String {
+        match self {
+            Self::NotConfigured => "not configured".to_owned(),
+            Self::Credential => "no key saved".to_owned(),
+            Self::Refused => format!("{endpoint} refused its key"),
+        }
+    }
+}
+
+/// Whether the decision engine or the embedding endpoint can answer, as far as the process knows
+/// without asking it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DecisionsReadiness {
+pub enum EndpointReadiness {
     Ready,
-    Unavailable(DecisionsCause),
+    Unavailable(EndpointProblem),
 }
 
 /// The user's MCP servers as one read found them.
@@ -218,10 +233,12 @@ impl Reason {
                 cause,
                 McpUnusableCause::ToolGone | McpUnusableCause::GrantChanged
             ),
-            Self::DecisionsUnavailable { cause } => matches!(
-                cause,
-                DecisionsCause::NotConfigured | DecisionsCause::Credential
-            ),
+            Self::DecisionsUnavailable { cause } | Self::EmbeddingsUnavailable { cause } => {
+                matches!(
+                    cause,
+                    EndpointProblem::NotConfigured | EndpointProblem::Credential
+                )
+            }
             _ => false,
         }
     }
@@ -234,7 +251,8 @@ impl Reason {
             | Self::ConnectionGone { .. }
             | Self::McpServerGone { .. }
             | Self::McpUnusable { .. }
-            | Self::DecisionsUnavailable { .. } => Health::NeedsSetup,
+            | Self::DecisionsUnavailable { .. }
+            | Self::EmbeddingsUnavailable { .. } => Health::NeedsSetup,
             Self::TriggerLimited { .. } => Health::Limited,
             Self::TriggerPaused { .. } => Health::Paused,
         }
@@ -302,12 +320,10 @@ impl fmt::Display for Reason {
                 write!(f, "mcp role {role}: server {server} {unusable}")
             }
             Self::DecisionsUnavailable { cause } => {
-                let unavailable = match cause {
-                    DecisionsCause::NotConfigured => "not configured",
-                    DecisionsCause::Credential => "no key saved",
-                    DecisionsCause::Refused => "the engine refused its key",
-                };
-                write!(f, "decisions: {unavailable}")
+                write!(f, "decisions: {}", cause.describe("the engine"))
+            }
+            Self::EmbeddingsUnavailable { cause } => {
+                write!(f, "embeddings: {}", cause.describe("the endpoint"))
             }
         }
     }
@@ -330,7 +346,8 @@ pub struct Context<'a> {
     pub available: Option<&'a [Available]>,
     /// The user's MCP servers now.
     pub mcp: Option<&'a McpServers>,
-    pub decisions: Option<DecisionsReadiness>,
+    pub decisions: Option<EndpointReadiness>,
+    pub embeddings: Option<EndpointReadiness>,
     pub now_ms: u64,
     /// How long a run may stay started: the wall-time limit and [`STALL_GRACE`].
     pub stalled_after: Duration,
@@ -399,6 +416,7 @@ impl Apps {
             available: None,
             mcp: None,
             decisions: None,
+            embeddings: None,
             now_ms,
             stalled_after: self.stalled_after(),
         };
@@ -569,7 +587,8 @@ pub fn preflight(
 }
 
 /// What the app lacks of what it declares: roles and messaging names without a binding that
-/// holds, connections, MCP servers and the decision engine as `context` reads them.
+/// holds, connections, MCP servers, the decision engine and the embedding endpoint as `context`
+/// reads them.
 fn dependencies(
     meta: &AppMeta,
     revision: &Revision,
@@ -608,9 +627,14 @@ fn dependencies(
         );
     }
     if meta.uses.decisions
-        && let Some(DecisionsReadiness::Unavailable(cause)) = context.decisions
+        && let Some(EndpointReadiness::Unavailable(cause)) = context.decisions
     {
         reasons.push(Reason::DecisionsUnavailable { cause });
+    }
+    if meta.uses.embeddings
+        && let Some(EndpointReadiness::Unavailable(cause)) = context.embeddings
+    {
+        reasons.push(Reason::EmbeddingsUnavailable { cause });
     }
     reasons
 }
@@ -880,6 +904,7 @@ export async function on_hourly(_event: ScheduleEvent, _ctx: AppContext) {}
                 available,
                 mcp: None,
                 decisions: None,
+                embeddings: None,
                 now_ms: NOW,
                 stalled_after: STALLED_AFTER,
             },
@@ -976,6 +1001,7 @@ export async function on_hourly(_event: ScheduleEvent, _ctx: AppContext) {}
             available: Some(&saved),
             mcp: None,
             decisions: None,
+            embeddings: None,
             now_ms: NOW,
             stalled_after: STALLED_AFTER,
         };
@@ -1146,12 +1172,13 @@ export async function on_hourly(_event: ScheduleEvent, _ctx: AppContext) {}
 
     fn dependent_context<'a>(
         mcp: Option<&'a McpServers>,
-        decisions: Option<DecisionsReadiness>,
+        decisions: Option<EndpointReadiness>,
     ) -> Context<'a> {
         Context {
             available: Some(&[]),
             mcp,
             decisions,
+            embeddings: None,
             now_ms: NOW,
             stalled_after: STALLED_AFTER,
         }
@@ -1175,7 +1202,7 @@ export async function on_hourly(_event: ScheduleEvent, _ctx: AppContext) {}
         expected: Option<Reason>,
     ) {
         let servers = servers(server);
-        let context = dependent_context(Some(&servers), Some(DecisionsReadiness::Ready));
+        let context = dependent_context(Some(&servers), Some(EndpointReadiness::Ready));
 
         let assessment = assess(
             &dependent(),
@@ -1192,13 +1219,13 @@ export async function on_hourly(_event: ScheduleEvent, _ctx: AppContext) {}
         assert_eq!(assessment.health, health);
     }
 
-    #[test_case(DecisionsReadiness::Ready, None ; "ready")]
-    #[test_case(DecisionsReadiness::Unavailable(DecisionsCause::NotConfigured), Some(DecisionsCause::NotConfigured) ; "not_configured")]
-    #[test_case(DecisionsReadiness::Unavailable(DecisionsCause::Credential), Some(DecisionsCause::Credential) ; "credential")]
-    #[test_case(DecisionsReadiness::Unavailable(DecisionsCause::Refused), Some(DecisionsCause::Refused) ; "refused")]
+    #[test_case(EndpointReadiness::Ready, None ; "ready")]
+    #[test_case(EndpointReadiness::Unavailable(EndpointProblem::NotConfigured), Some(EndpointProblem::NotConfigured) ; "not_configured")]
+    #[test_case(EndpointReadiness::Unavailable(EndpointProblem::Credential), Some(EndpointProblem::Credential) ; "credential")]
+    #[test_case(EndpointReadiness::Unavailable(EndpointProblem::Refused), Some(EndpointProblem::Refused) ; "refused")]
     fn an_unavailable_decision_engine_needs_setup(
-        readiness: DecisionsReadiness,
-        expected: Option<DecisionsCause>,
+        readiness: EndpointReadiness,
+        expected: Option<EndpointProblem>,
     ) {
         let servers = servers(Server::Unobserved);
         let context = dependent_context(Some(&servers), Some(readiness));
@@ -1217,6 +1244,37 @@ export async function on_hourly(_event: ScheduleEvent, _ctx: AppContext) {}
         assert_eq!(assessment.reasons, expected);
     }
 
+    #[test_case(EndpointReadiness::Ready, None ; "ready")]
+    #[test_case(EndpointReadiness::Unavailable(EndpointProblem::NotConfigured), Some("embeddings: not configured") ; "not_configured")]
+    #[test_case(EndpointReadiness::Unavailable(EndpointProblem::Credential), Some("embeddings: no key saved") ; "credential")]
+    #[test_case(EndpointReadiness::Unavailable(EndpointProblem::Refused), Some("embeddings: the endpoint refused its key") ; "refused")]
+    fn an_unavailable_embedding_endpoint_needs_setup(
+        readiness: EndpointReadiness,
+        expected: Option<&str>,
+    ) {
+        let servers = servers(Server::Unobserved);
+        let mut embedding = dependent();
+        embedding.uses.embeddings = true;
+        let context = Context {
+            embeddings: Some(readiness),
+            ..dependent_context(Some(&servers), None)
+        };
+
+        let assessment = assess(
+            &embedding,
+            &revision(),
+            &dependent_activity(&[LIST, CREATE_WRITE]),
+            &context,
+        );
+
+        let reasons: Vec<String> = assessment.reasons.iter().map(Reason::to_string).collect();
+        assert_eq!(reasons, Vec::from_iter(expected));
+        assert_eq!(
+            assessment.health,
+            expected.map_or(Health::Ok, |_| Health::NeedsSetup)
+        );
+    }
+
     #[test]
     fn an_app_that_declares_no_dependency_is_not_checked_for_it() {
         let saved = saved();
@@ -1224,8 +1282,11 @@ export async function on_hourly(_event: ScheduleEvent, _ctx: AppContext) {}
         let context = Context {
             available: Some(&saved),
             mcp: Some(&servers),
-            decisions: Some(DecisionsReadiness::Unavailable(
-                DecisionsCause::NotConfigured,
+            decisions: Some(EndpointReadiness::Unavailable(
+                EndpointProblem::NotConfigured,
+            )),
+            embeddings: Some(EndpointReadiness::Unavailable(
+                EndpointProblem::NotConfigured,
             )),
             now_ms: NOW,
             stalled_after: STALLED_AFTER,
@@ -1253,7 +1314,7 @@ export async function on_hourly(_event: ScheduleEvent, _ctx: AppContext) {}
     #[test]
     fn failing_outweighs_a_dependency() {
         let servers = servers(Server::Disabled);
-        let context = dependent_context(Some(&servers), Some(DecisionsReadiness::Ready));
+        let context = dependent_context(Some(&servers), Some(EndpointReadiness::Ready));
         let activity = AppActivity {
             latest: BTreeMap::from([(TRIGGER.to_owned(), occurrence(OccurrenceStatus::Failed))]),
             ..dependent_activity(&[LIST, CREATE_WRITE])
@@ -1270,7 +1331,7 @@ export async function on_hourly(_event: ScheduleEvent, _ctx: AppContext) {}
     #[test_case(Server::Unobserved, Health::Ok ; "once_restored")]
     fn an_occurrence_preflight_refused_is_not_a_failure(server: Server, expected: Health) {
         let servers = servers(server);
-        let context = dependent_context(Some(&servers), Some(DecisionsReadiness::Ready));
+        let context = dependent_context(Some(&servers), Some(EndpointReadiness::Ready));
         let mut refused = occurrence(OccurrenceStatus::Refused);
         refused.detail = Some(format!("{NEEDS_SETUP}{SETUP_DETAIL}"));
         let activity = AppActivity {
@@ -1283,16 +1344,16 @@ export async function on_hourly(_event: ScheduleEvent, _ctx: AppContext) {}
         assert_eq!(assessment.health, expected);
     }
 
-    #[test_case(Server::Disabled, DecisionsReadiness::Ready, &[SETUP_DETAIL] ; "a_disabled_server")]
-    #[test_case(Server::Unobserved, DecisionsReadiness::Unavailable(DecisionsCause::NotConfigured), &[NO_ENGINE_DETAIL] ; "no_decision_engine")]
-    #[test_case(Server::Unobserved, DecisionsReadiness::Ready, &[] ; "ready")]
-    #[test_case(Server::Failed(McpUnusableCause::SignIn), DecisionsReadiness::Ready, &[] ; "a_server_that_needs_a_sign_in")]
-    #[test_case(Server::Failed(McpUnusableCause::StartFailed), DecisionsReadiness::Ready, &[] ; "a_server_that_did_not_start")]
-    #[test_case(Server::Unobserved, DecisionsReadiness::Unavailable(DecisionsCause::Refused), &[] ; "a_refused_key")]
-    #[test_case(Server::Lists(&[(CREATE, false)]), DecisionsReadiness::Ready, &[TOOL_GONE_DETAIL] ; "a_tool_gone")]
+    #[test_case(Server::Disabled, EndpointReadiness::Ready, &[SETUP_DETAIL] ; "a_disabled_server")]
+    #[test_case(Server::Unobserved, EndpointReadiness::Unavailable(EndpointProblem::NotConfigured), &[NO_ENGINE_DETAIL] ; "no_decision_engine")]
+    #[test_case(Server::Unobserved, EndpointReadiness::Ready, &[] ; "ready")]
+    #[test_case(Server::Failed(McpUnusableCause::SignIn), EndpointReadiness::Ready, &[] ; "a_server_that_needs_a_sign_in")]
+    #[test_case(Server::Failed(McpUnusableCause::StartFailed), EndpointReadiness::Ready, &[] ; "a_server_that_did_not_start")]
+    #[test_case(Server::Unobserved, EndpointReadiness::Unavailable(EndpointProblem::Refused), &[] ; "a_refused_key")]
+    #[test_case(Server::Lists(&[(CREATE, false)]), EndpointReadiness::Ready, &[TOOL_GONE_DETAIL] ; "a_tool_gone")]
     fn preflight_names_each_dependency_that_does_not_hold(
         server: Server,
-        decisions: DecisionsReadiness,
+        decisions: EndpointReadiness,
         expected: &[&str],
     ) {
         let servers = servers(server);
@@ -1321,7 +1382,7 @@ export async function on_hourly(_event: ScheduleEvent, _ctx: AppContext) {}
             complete: false,
             ..servers(server)
         };
-        let context = dependent_context(Some(&servers), Some(DecisionsReadiness::Ready));
+        let context = dependent_context(Some(&servers), Some(EndpointReadiness::Ready));
         let bindings = [mcp_bound(&[LIST, CREATE_WRITE])];
 
         let assessment = assess(

@@ -8,8 +8,8 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use caudra_apps::testing::{
-    TEST_NOW_MS, UNASKED_DECISIONS, UNKNOWN_OUTCOME, UNMADE_MCP, UNSCRIPTED_DECISION,
-    UNSCRIPTED_MCP,
+    TEST_NOW_MS, UNASKED_DECISIONS, UNASKED_EMBEDDINGS, UNKNOWN_OUTCOME, UNMADE_MCP,
+    UNSCRIPTED_DECISION, UNSCRIPTED_EMBEDDING, UNSCRIPTED_MCP,
 };
 use caudra_apps::ui::{self, UI_ENTRY_MODULE, UiModules};
 use caudra_apps::{
@@ -1000,6 +1000,58 @@ fn a_fixture_test_fails_on_decisions_it_does_not_script(decisions: Value, wanted
         failures.iter().any(|failure| failure.starts_with(wanted)),
         "{failures:?}"
     );
+}
+
+const SHORTLIST_SOURCE: &str = r#"export const meta = {
+  name: "shortlist",
+  description: "Finds the closest text.",
+  tools: { closest: { description: "Finds it.", input: { type: "object" }, read_only: true } },
+  uses: { embeddings: true },
+};
+
+export async function closest(_input: {}, ctx: AppContext) {
+  const { vectors } = await ctx.embeddings.embed(["a"], { role: "document", dimensions: 2 });
+  const ranked = await ctx.embeddings.rank("crashes", ["a", "b"], { top_k: 1 });
+  return { width: vectors[0].length, best: ranked[0].index };
+}
+"#;
+const EMBEDDED: &str =
+    r#"{ "answer": { "vectors": [[0.6, 0.8]], "model": "m", "dimensions": 2 } }"#;
+const RANKED: &str = r#"{ "answer": [{ "index": 1, "score": 0.5 }] }"#;
+
+#[test_case(&[EMBEDDED, RANKED], None ; "scripted")]
+#[test_case(&[EMBEDDED], Some(UNSCRIPTED_EMBEDDING) ; "a_call_past_the_script")]
+#[test_case(&[EMBEDDED, RANKED, RANKED], Some(UNASKED_EMBEDDINGS) ; "an_answer_never_asked_for")]
+fn a_fixture_test_scripts_the_embedding_answers(embeddings: &[&str], failure: Option<&str>) {
+    let embeddings: Vec<Value> = embeddings
+        .iter()
+        .map(|answer| serde_json::from_str(answer).unwrap())
+        .collect();
+    let mut case = json!({ "tool": "closest", "embeddings": embeddings });
+    if failure.is_none() {
+        case["expect"] = json!({
+            "result": { "width": 2, "best": 1 },
+            "effects": [
+                { "kind": "embedding", "call": "embed", "items": 1 },
+                { "kind": "embedding", "call": "rank", "items": 2 },
+            ],
+        });
+    }
+    let bundle = Bundle::new(vec![
+        (APP_SOURCE.to_owned(), SHORTLIST_SOURCE.as_bytes().to_vec()),
+        ("tests/case.json".to_owned(), case.to_string().into_bytes()),
+    ])
+    .unwrap();
+
+    let failures = run_tests(&bundle).unwrap().remove(0).failures;
+
+    match failure {
+        None => assert!(failures.is_empty(), "{failures:?}"),
+        Some(wanted) => assert!(
+            failures.iter().any(|failure| failure.starts_with(wanted)),
+            "{failures:?}"
+        ),
+    }
 }
 
 const ISSUES_SOURCE: &str = r#"export const meta = {

@@ -13,6 +13,8 @@
 //! session together may send up to twice a service's in-flight cap.
 
 pub mod decisions;
+pub mod embeddings;
+pub mod endpoints;
 pub mod health;
 pub mod host;
 pub mod mcp;
@@ -43,6 +45,7 @@ use caudra_storage::sessions::{SessionDatabase, SessionError};
 use thiserror::Error;
 
 pub use self::decisions::decisions_target;
+pub use self::embeddings::embeddings_target;
 use self::host::SecretSources;
 
 /// A request on its way. Dropping it cancels the request.
