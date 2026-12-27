@@ -73,6 +73,7 @@ use caudra_config::config_file::{
 use caudra_config::providers::slugify;
 use caudra_config::{Config, Feature, FeatureFlags, RawConfig};
 use caudra_lua::{PluginHost, ProjectInit, ProjectInitRun, UntrustedInit};
+use caudra_providers::Timeouts;
 use caudra_providers::provider_accounts::{
     parse_provider_account_overrides, set_process_selection,
 };
@@ -546,6 +547,13 @@ fn configure_native_tools(config: &Config) {
         agent.shell_env.clone(),
         caudra_workcell::app_transport(),
         config.decisions.clone(),
+        caudra_agent::apps::ModelAccess {
+            policy: config.provider.model_policy.clone(),
+            timeouts: Timeouts {
+                connect: config.provider.connect_timeout,
+                stream: config.provider.stream_timeout,
+            },
+        },
         caudra_agent::apps::ToolLists {
             disabled: agent.disabled_tools.clone(),
             allowed: agent.allowed_tools.clone(),
@@ -746,6 +754,7 @@ pub fn dispatch(
             }
         }
         Some(Command::Open { files }) => return open::run(&files).map(Finish::Exit),
+        Some(Command::Batch(args)) => return batch::run(args, &cli).map(Finish::Exit),
         Some(Command::Index { path }) => {
             subcmd::index(&cli, &path)?;
         }
@@ -754,7 +763,6 @@ pub fn dispatch(
             Some(ModelsAction::Refresh) => subcmd::refresh_models(&cli)?,
             Some(ModelsAction::Speed { json, action }) => speed::run(&cli.startup, json, action)?,
         },
-        Some(Command::Batch(args)) => return batch::run(args, &cli).map(Finish::Exit),
         Some(Command::Mcp { action }) => {
             let storage = StateDir::resolve().context("resolve data directory")?;
             match action {

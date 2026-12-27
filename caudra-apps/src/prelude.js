@@ -113,6 +113,8 @@
     rerank: (query, candidates, options) => outbound("rerank", { ...options, query, candidates }),
   });
 
+  const models = freeze({ structured: (question) => outbound("structured", question) });
+
   const server = (role) =>
     freeze({
       call: (tool, args, options) =>
@@ -129,7 +131,7 @@
     value: async (tool) => {
       const connections = freeze(Object.fromEntries(host("roles").map((role) => [role, connection(role)])));
       const mcp = freeze(Object.fromEntries(host("mcp_roles").map((role) => [role, server(role)])));
-      const ctx = freeze({ state, http, connections, sessions, notify, decisions, mcp, log, now });
+      const ctx = freeze({ state, http, connections, sessions, notify, decisions, models, mcp, log, now });
       const result = await tool(host("input"), ctx);
       return result === undefined ? null : result;
     },

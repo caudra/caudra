@@ -9,7 +9,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use caudra_apps::host::{NO_CONNECTIONS, NO_MCP, Operation};
 use caudra_apps::{
     AppHost, ConnectionAnswer, ConnectionCall, DecisionCall, DecisionFailure, FailureKind,
-    HostFailure, HttpAnswer, McpAnswer, McpCall, McpFailure, OutboundRequest, Secret,
+    HostFailure, HttpAnswer, McpAnswer, McpCall, McpFailure, ModelCall, OutboundRequest, Secret,
 };
 use caudra_config::global_env_value;
 use caudra_config::shell_env::ShellEnvConfig;
@@ -22,7 +22,7 @@ use smol::{Task, Timer};
 use workcell_js_runtime::StopHandle;
 
 use super::mcp::{self, McpPool};
-use super::{AppTransport, Connections, decisions, settings};
+use super::{AppTransport, Connections, decisions, models, settings};
 use crate::cancel::CancelToken;
 use crate::secrets::SessionSecrets;
 
@@ -72,8 +72,9 @@ impl AgentAppHost {
         }
     }
 
-    /// Answers `ctx.decisions` from the engine active for `state` and `ctx.mcp` from its pool of
-    /// the user's MCP servers; without it, every such call fails.
+    /// Answers `ctx.decisions` from the engine active for `state`, files the spend of `ctx.models`
+    /// there, and answers `ctx.mcp` from its pool of the user's MCP servers; without it, every such
+    /// call fails.
     pub fn serving_in(self, state: Option<StateDir>) -> Self {
         Self {
             mcp: state.as_ref().map(mcp::pool),
@@ -165,6 +166,15 @@ impl AppHost for AgentAppHost {
     fn decide(&self, call: DecisionCall) -> Result<Value, DecisionFailure> {
         let state = self.state.as_ref().ok_or_else(decisions::stateless)?;
         decisions::decide(state, call, &self.cancel)
+    }
+
+    /// Asks no permission: the app declared `models`, and the user approved that at publish.
+    fn structured(&self, call: ModelCall) -> Result<Value, HostFailure> {
+        let state = self
+            .state
+            .as_ref()
+            .ok_or_else(|| HostFailure::new(FailureKind::Unavailable, models::NO_STATE))?;
+        models::structured(state, call, &self.cancel)
     }
 
     /// Asks no permission: the user granted the tools at publish or bind.

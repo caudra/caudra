@@ -8,8 +8,8 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use caudra_apps::testing::{
-    TEST_NOW_MS, UNASKED_DECISIONS, UNKNOWN_OUTCOME, UNMADE_MCP, UNSCRIPTED_DECISION,
-    UNSCRIPTED_MCP,
+    TEST_NOW_MS, UNASKED_DECISIONS, UNASKED_MODELS, UNKNOWN_OUTCOME, UNMADE_MCP,
+    UNSCRIPTED_DECISION, UNSCRIPTED_MCP, UNSCRIPTED_MODEL_CALL,
 };
 use caudra_apps::ui::{self, UI_ENTRY_MODULE, UiModules};
 use caudra_apps::{
@@ -996,6 +996,54 @@ fn a_fixture_test_scripts_the_engine_answers() {
 fn a_fixture_test_fails_on_decisions_it_does_not_script(decisions: Value, wanted: &str) {
     let failures = judge_failures(json!({ "tool": "rank", "decisions": decisions }));
 
+    assert!(
+        failures.iter().any(|failure| failure.starts_with(wanted)),
+        "{failures:?}"
+    );
+}
+
+const LABEL_SOURCE: &str = r#"export const meta = {
+  name: "label",
+  description: "Labels a report.",
+  tools: { label: { description: "Labels a report.", input: { type: "object" }, read_only: true } },
+  uses: { models: true },
+};
+
+export async function label(_input: {}, ctx: AppContext) {
+  const schema = { type: "object", properties: { label: { type: "string" } }, required: ["label"] };
+  const answer = await ctx.models.structured({ model: "anthropic/claude-haiku-5-5", input: "crash", schema, effort: "low" });
+  return answer.structured_output;
+}
+"#;
+
+fn label_failures(models: Value) -> Vec<String> {
+    let test = json!({
+        "tool": "label",
+        "models": models,
+        "expect": {
+            "result": { "label": "bug" },
+            "effects": [{ "kind": "model", "model": "anthropic/claude-haiku-5-5" }],
+        },
+    });
+    let bundle = Bundle::new(vec![
+        (APP_SOURCE.to_owned(), LABEL_SOURCE.as_bytes().to_vec()),
+        ("tests/case.json".to_owned(), test.to_string().into_bytes()),
+    ])
+    .unwrap();
+    run_tests(&bundle).unwrap().remove(0).failures
+}
+
+#[test]
+fn a_fixture_test_scripts_the_models_answers() {
+    let answer = json!({ "outcome": "ok", "structured_output": { "label": "bug" } });
+    let failures = label_failures(json!([{ "answer": answer }]));
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[test_case(json!([]), UNSCRIPTED_MODEL_CALL ; "a_call_past_the_script")]
+#[test_case(json!([{ "answer": {} }, { "answer": {} }]), UNASKED_MODELS ; "an_answer_never_asked_for")]
+fn a_fixture_test_fails_on_model_calls_it_does_not_script(models: Value, wanted: &str) {
+    let failures = label_failures(models);
     assert!(
         failures.iter().any(|failure| failure.starts_with(wanted)),
         "{failures:?}"

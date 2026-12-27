@@ -33,6 +33,9 @@
 //! `{ "error": "unavailable" }`, the kind it fails with. A call past the list fails the test, and
 //! so does a scripted answer the call never asked for.
 //!
+//! `ctx.models` asks no model: each call takes the next of the test's `models`, in order, in the
+//! same form as `decisions`.
+//!
 //! `ctx.mcp` reaches no server: each call takes the next of the test's `mcp`, in order, which
 //! names its `role` and `tool`, optionally the `arguments` it must send, and answers
 //! `{ "text": ..., "structured": ..., "is_error": false }`, each optional, or fails with
@@ -65,6 +68,7 @@ use crate::host::{
 };
 use crate::mcp::{McpAnswer, McpCall, McpFailure};
 use crate::meta::{AppMeta, COMMISSION_FINISHED, ToolSpec, TriggerKind, commission_tool};
+use crate::models::ModelCall;
 use crate::notify;
 use crate::state::Memory;
 use crate::triggers::{CommissionOutcome, Reply, commission_event, schedule_event};
@@ -105,6 +109,9 @@ pub const UNSENT_CONNECTION: &str = "the test scripts a connection call the call
 pub const UNSCRIPTED_DECISION: &str = "the call asked a decision the test does not script:";
 pub const UNASKED_DECISIONS: &str = "the test scripts decisions the call never asked for:";
 pub const SCRIPTED_DECISION_FAILURE: &str = "the test fails this decision";
+pub const UNSCRIPTED_MODEL_CALL: &str = "the call asked a model the test does not script:";
+pub const UNASKED_MODELS: &str = "the test scripts model answers the call never asked for:";
+pub const SCRIPTED_MODEL_FAILURE: &str = "the test fails this model call";
 pub const UNSCRIPTED_MCP: &str = "the call made an MCP call the test does not script:";
 pub const UNMADE_MCP: &str = "the test scripts an MCP call the call never made:";
 pub const SCRIPTED_MCP_FAILURE: &str = "the test fails this MCP call";
@@ -148,7 +155,10 @@ pub struct TestCase {
     pub messages: Vec<ScriptedMessage>,
     /// How the engine answers the call's `ctx.decisions` calls, in order.
     #[serde(default)]
-    pub decisions: Vec<ScriptedDecision>,
+    pub decisions: Vec<ScriptedAnswer>,
+    /// How the models answer the call's `ctx.models` calls, in order.
+    #[serde(default)]
+    pub models: Vec<ScriptedAnswer>,
     /// The call's `ctx.mcp` calls, in order, with their answers.
     #[serde(default)]
     pub mcp: Vec<ScriptedMcp>,
@@ -172,10 +182,10 @@ pub struct ScriptedMcp {
     pub error: Option<FailureKind>,
 }
 
-/// One decision call's answer, or a failure of `error`'s kind.
+/// One decision or model call's answer, or a failure of `error`'s kind.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ScriptedDecision {
+pub struct ScriptedAnswer {
     #[serde(default, deserialize_with = "present")]
     pub answer: Option<Value>,
     pub error: Option<FailureKind>,
@@ -287,7 +297,8 @@ struct ScriptedHost {
     problems: Mutex<Vec<String>>,
     commissions: Mutex<VecDeque<ScriptedCommission>>,
     messages: Mutex<VecDeque<ScriptedMessage>>,
-    decisions: Mutex<VecDeque<ScriptedDecision>>,
+    decisions: Mutex<VecDeque<ScriptedAnswer>>,
+    models: Mutex<VecDeque<ScriptedAnswer>>,
     mcp: Mutex<VecDeque<ScriptedMcp>>,
     notifications: Mutex<Vec<Value>>,
     commissioned: Mutex<Vec<Value>>,
@@ -419,6 +430,7 @@ fn run_case(program: &Program, case: TestCase, limits: &AppLimits) -> Vec<String
         commissions: Mutex::new(case.commissions.into()),
         messages: Mutex::new(case.messages.into()),
         decisions: Mutex::new(case.decisions.into()),
+        models: Mutex::new(case.models.into()),
         mcp: Mutex::new(case.mcp.into()),
         notifications: Mutex::default(),
         commissioned: Mutex::default(),
@@ -483,13 +495,17 @@ fn run_case(program: &Program, case: TestCase, limits: &AppLimits) -> Vec<String
                 )
             }),
     );
-    let unasked = host
-        .decisions
-        .into_inner()
-        .unwrap_or_else(PoisonError::into_inner)
-        .len();
-    if unasked > 0 {
-        failures.push(format!("{UNASKED_DECISIONS} {unasked}"));
+    for (script, problem) in [
+        (host.decisions, UNASKED_DECISIONS),
+        (host.models, UNASKED_MODELS),
+    ] {
+        let unasked = script
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len();
+        if unasked > 0 {
+            failures.push(format!("{problem} {unasked}"));
+        }
     }
     failures.extend(
         host.mcp
@@ -746,6 +762,18 @@ impl AppHost for ScriptedHost {
         };
         match (scripted.error, scripted.answer) {
             (Some(kind), _) => Err(HostFailure::new(kind, SCRIPTED_DECISION_FAILURE).into()),
+            (None, answer) => Ok(answer.unwrap_or(Value::Null)),
+        }
+    }
+
+    fn structured(&self, call: ModelCall) -> Result<Value, HostFailure> {
+        let Some(scripted) = lock(&self.models).pop_front() else {
+            let problem = format!("{UNSCRIPTED_MODEL_CALL} {}", call.model);
+            lock(&self.problems).push(problem.clone());
+            return Err(HostFailure::new(FailureKind::Refused, problem));
+        };
+        match (scripted.error, scripted.answer) {
+            (Some(kind), _) => Err(HostFailure::new(kind, SCRIPTED_MODEL_FAILURE)),
             (None, answer) => Ok(answer.unwrap_or(Value::Null)),
         }
     }

@@ -30,6 +30,7 @@ use super::declarations::declarations;
 use super::history::HistoryModule;
 use super::hosted::{HostedCall, HostedRun};
 use super::messaging::MessagingModule;
+use super::models::ModelsModule;
 use super::module::{
     AbsentModule, CallFailure, DurablePlan, HostCallPlan, HostModule, MODULE_INTERFACE, MemberDoc,
     ModuleDoc, Prepared, ToolCallPlan,
@@ -333,6 +334,7 @@ pub(crate) fn builtin_modules(ctx: &ToolContext) -> Vec<Arc<dyn HostModule>> {
         Arc::new(BoardModule::for_session(ctx)),
         Arc::new(MessagingModule::for_session(ctx)),
         Arc::new(DecisionsModule::new(ctx.permissions.decisions())),
+        Arc::new(ModelsModule),
         Arc::new(ToolModule::image(ctx)),
         Arc::new(ToolModule::render(ctx)),
         Arc::new(ToolModule::sheet(ctx)),

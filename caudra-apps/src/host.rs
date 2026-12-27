@@ -16,6 +16,7 @@ pub use workcell_js_runtime::StopHandle;
 
 use crate::decisions::{DecisionCall, DecisionFailure};
 use crate::mcp::{McpAnswer, McpCall, McpFailure};
+use crate::models::ModelCall;
 
 /// The longest a request may take, and the default.
 pub const MAX_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -72,6 +73,12 @@ pub trait AppHost: Send + Sync {
     /// timeout, and answers what the engine judged in the `code` tool's `decisions` shape.
     fn decide(&self, _call: DecisionCall) -> Result<Value, DecisionFailure> {
         Err(HostFailure::new(FailureKind::Unavailable, NO_DECISIONS).into())
+    }
+
+    /// Asks `call.model` of the user's accounts within `call.timeout`, and answers what the `code`
+    /// tool's `models.structured` does.
+    fn structured(&self, _call: ModelCall) -> Result<Value, HostFailure> {
+        Err(HostFailure::new(FailureKind::Unavailable, NO_MODELS))
     }
 
     /// Calls `call.tool` on the user's MCP server `call.server` within `call.timeout`, once the
@@ -318,6 +325,11 @@ pub const NO_DECISIONS: &str = "decisions are unavailable in this process";
 /// What a draft's host answers for any decision call: a trial spends nothing on the user's engine.
 pub const TRIAL_DECISIONS: &str = "decisions are not available to apps.try; test with scripted decisions in tests/*.json or publish the app";
 
+/// What a host without the user's accounts answers a model call.
+pub const NO_MODELS: &str = "models are unavailable in this process";
+/// What a draft's host answers for any model call: a trial spends nothing on the user's accounts.
+pub const TRIAL_MODELS: &str = "models are not available to apps.try; test with scripted models in tests/*.json or publish the app";
+
 /// What a host without MCP servers answers an MCP call.
 pub const NO_MCP: &str = "MCP servers are unavailable in this process";
 /// What a draft's host answers for any MCP call: no one granted unpublished code a server.
@@ -351,6 +363,10 @@ impl AppHost for WithoutSecrets<'_> {
 
     fn decide(&self, _call: DecisionCall) -> Result<Value, DecisionFailure> {
         Err(HostFailure::new(FailureKind::Refused, TRIAL_DECISIONS).into())
+    }
+
+    fn structured(&self, _call: ModelCall) -> Result<Value, HostFailure> {
+        Err(HostFailure::new(FailureKind::Refused, TRIAL_MODELS))
     }
 
     fn mcp(&self, _call: McpCall) -> Result<McpAnswer, McpFailure> {
@@ -574,6 +590,20 @@ mod tests {
         assert_eq!(
             (failure.kind, failure.message.as_str()),
             (FailureKind::Refused, TRIAL_DECISIONS)
+        );
+    }
+
+    #[test]
+    fn a_trial_host_refuses_every_model_call() {
+        let call = ModelCall {
+            model: NAME.to_owned(),
+            arguments: Map::new(),
+            timeout: MAX_HTTP_TIMEOUT,
+        };
+        let failure = WithoutSecrets(&NoHost).structured(call).unwrap_err();
+        assert_eq!(
+            (failure.kind, failure.message.as_str()),
+            (FailureKind::Refused, TRIAL_MODELS)
         );
     }
 

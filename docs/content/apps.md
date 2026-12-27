@@ -15,6 +15,7 @@ Each tool takes one input object and returns JSON. An app can do the following:
 - Call the web services its header names, with [secrets](#secrets-and-the-network) that Caudra adds for it.
 - Call services you connected on the [`Integrations`](/docs/integrations/) page, with tokens it never sees.
 - Call tools of your [MCP servers](#mcp-servers) and ask your [decision engine](#decisions).
+- Ask a [model](#models) of your provider accounts for an answer that matches a schema.
 
 Pick the tool that fits the job:
 
@@ -32,14 +33,14 @@ You describe the app, and the agent builds, checks, and publishes it in a `code`
 
 1. The agent writes a draft: a directory with `app.ts`, optional test cases in `tests/*.json`, and an optional [web UI](#app-uis) under `ui/`. To change a published app, `apps.checkout(name)` copies the active version into a scratch directory and returns the directory and the revision it copied. It copies a [bundled app](#bundled-apps) the same way.
 2. `apps.validate(dir)` type-checks the draft and reports each problem with its file, line, and column.
-3. `apps.test(dir)` runs the test cases offline, with a fixed clock and scripted answers for HTTP requests, connection and MCP calls, and decisions.
+3. `apps.test(dir)` runs the test cases offline, with a fixed clock and scripted answers for HTTP requests, connection and MCP calls, decisions, and model calls.
 4. `apps.try(dir, tool, input)` runs one read-only tool of the draft for real and records nothing.
 5. `apps.publish(dir, { expected: revision })` makes the draft the active version if `revision` is still the active one. It also binds the [connections](#connections) and [MCP servers](#mcp-servers) the app asks for.
 
 `apps.try` has these limits:
 
 - It reads the installed app's state only when the draft has the installed app's name and could be published under it. Otherwise it starts from an empty state.
-- It never gets secret values or reaches a connection, an MCP server, or the decision engine, so a call that needs one fails.
+- It never gets secret values or reaches a connection, an MCP server, the decision engine, or a model, so a call that needs one fails.
 
 ### Approve a publish
 
@@ -50,6 +51,7 @@ Caudra checks permission before publishing an app. The prompt shows the app's na
 - a connection it did not have, or may now write to
 - an MCP server or tool it did not have, or a tool that may now write
 - the [decision engine](#decisions)
+- the [models](#models) of your provider accounts
 - a new or changed [trigger](/docs/apps/triggers/)
 - a new or wider directory its sessions may open in
 - a session it may now message
@@ -392,6 +394,35 @@ const ranked = await ctx.decisions.rerank("reports of a crash at startup", title
 | The run's time runs out while a call waits | The call fails with `timeout`. |
 | The engine refuses its key | Caudra remembers the refusal for 10 minutes, and the app's [health](/docs/apps/page/#health) shows `Needs setup`. |
 
+## Models
+
+An app can ask a model of your provider accounts one question and get an object that matches a schema, once its header sets `models: true` under `uses`:
+
+```ts
+const answer = await ctx.models.structured({
+  model: "anthropic/claude-haiku-5-5",
+  system: "Label the issue.",
+  input: issue.body,
+  schema: LABEL_SCHEMA,
+});
+```
+
+The call takes the same options and gives the same answer as the `code` tool's [`models.structured`](/docs/code/#structured-model-calls), except that `model` is required. Tools, `read_only` ones included, and handlers may call it, and it never asks you.
+
+- The publish prompt shows `+ models of your accounts` for a revision that adds the declaration.
+- [`/usage`](/docs/token-economy/#lifetime-spend) lists the spend under the `app` purpose.
+- The run log records the model and any error, never the question or the answer.
+
+| Limit or error | What happens |
+| --- | --- |
+| Calls per run | At most 16. A 17th call stops the run. |
+| Calls at once | 8 in one Caudra process, shared with snippets. Further calls wait. |
+| The model or schema cannot do what the call asks | The call fails with `invalid_argument`, and nothing is sent. |
+| The provider gives no answer | The call fails with `unavailable`. |
+| The run's time runs out | The call fails with `timeout`. A run has 30 seconds by default, so raise [`wall_time_secs`](#limits) for a high effort level. |
+
+A tool can catch `invalid_argument`, `unavailable`, and `timeout`.
+
 ## Triggers
 
 A trigger runs one of the app's handlers without a chat, on a schedule or when a web service sends a webhook, while `caudra serve` runs. See [App triggers](/docs/apps/triggers/).
@@ -418,7 +449,7 @@ state_mb = 64
 
 ## Run log
 
-Caudra records every tool call in the app's run log: the tool, the revision, who called it, the outcome, and the HTTP requests, connection and MCP calls, and decisions it made. Ask the agent to read it with `apps.logs(name)`, or open the `Runs` tab of the [Apps page](/docs/apps/page/).
+Caudra records every tool call in the app's run log: the tool, the revision, who called it, the outcome, and the HTTP requests, connection and MCP calls, decisions, and model calls it made. Ask the agent to read it with `apps.logs(name)`, or open the `Runs` tab of the [Apps page](/docs/apps/page/).
 
 A run still marked `started` is either still running or stopped before it finished. Its state writes did not apply, but the HTTP requests it sent may already have changed something upstream. Check the upstream service before you call the tool again. After that, `Dismiss run` on the [Apps page](/docs/apps/page/#health) records the run as failed.
 

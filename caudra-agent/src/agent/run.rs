@@ -68,7 +68,7 @@ use crate::background::{BackgroundTasks, JobScope, JobView, SessionWork};
 use crate::cancel::{CancelMap, CancelToken};
 use crate::code::gateway::builtin_modules;
 use crate::code::module::{MemberDoc, ModuleDoc};
-use crate::code::names::{DECISIONS_MODULE, MCP_MODULE, MESSAGING_MODULE};
+use crate::code::names::{DECISIONS_MODULE, MCP_MODULE, MESSAGING_MODULE, MODELS_MODULE};
 use crate::code::{CodeSession, MODULE_DOCS, pstack};
 use crate::context::{
     BuiltinToolsInput, ContextCapture, ContextInventory, ContextPublisher, ContextReadiness,
@@ -5931,7 +5931,7 @@ pub(crate) fn module_shortlist<M: IntoIterator<Item = &'static MemberDoc>>(
     });
     let matches = modules.into_iter().filter_map(|(doc, members)| {
         let ns = doc.namespace;
-        if matches!(ns, MCP_MODULE | DECISIONS_MODULE) {
+        if matches!(ns, MCP_MODULE | DECISIONS_MODULE | MODELS_MODULE) {
             return None;
         }
         let members: Vec<_> = members.into_iter().collect();
@@ -8540,7 +8540,7 @@ mod tests {
     fn available_module_names() -> BTreeSet<String> {
         all_module_docs()
             .map(|doc| doc.namespace)
-            .filter(|ns| !matches!(*ns, MCP_MODULE | DECISIONS_MODULE))
+            .filter(|ns| !matches!(*ns, MCP_MODULE | DECISIONS_MODULE | MODELS_MODULE))
             .map(str::to_owned)
             .collect()
     }
