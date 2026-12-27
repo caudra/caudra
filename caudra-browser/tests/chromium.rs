@@ -467,6 +467,7 @@ const LATE_PAGE: &str = r#"<!doctype html><title>Late</title><script>addEventLis
 const LATE_TEXT: &str = "Rendered late";
 /// How long a wait for what never shows waits.
 const BRIEF_WAIT_MS: u64 = 200;
+const RESTED: &str = "Rested";
 const INVALID_SELECTOR: &str = "main[";
 const SYNTAX_ERROR: &str = "SyntaxError";
 const NEVER_SHOWN_SELECTOR: &str = "#never-shown";
@@ -1918,6 +1919,16 @@ fn waiting_for(selector: Option<&str>, url: Option<&str>) -> AgentRequest {
     }
 }
 
+fn waiting_for_text(text: &str, within: Duration) -> AgentRequest {
+    AgentRequest::WaitFor {
+        tab: None,
+        text: Some(text.to_owned()),
+        selector: None,
+        url: None,
+        timeout_ms: Some(within.as_millis() as u64),
+    }
+}
+
 /// A selector the page cannot parse and a wait for two things end the wait at once with why,
 /// rather than as a wait whose time ran out.
 #[test_case(Some(INVALID_SELECTOR), None, SYNTAX_ERROR ; "a_selector_that_is_not_one")]
@@ -1944,13 +1955,7 @@ async fn a_wait_that_cannot_be_met_is_refused(
 async fn a_wait_ends_on_time_while_the_page_does_not_answer() {
     let Some(lab) = lab() else { return };
     open(&lab, BUSY).await;
-    let brief = AgentRequest::WaitFor {
-        tab: None,
-        text: Some(NEVER_SHOWN.to_owned()),
-        selector: None,
-        url: None,
-        timeout_ms: Some(BRIEF_WAIT_MS),
-    };
+    let brief = waiting_for_text(NEVER_SHOWN, Duration::from_millis(BRIEF_WAIT_MS));
 
     let missed = run(&lab, brief).await.unwrap();
 
@@ -6713,17 +6718,47 @@ async fn a_debugger_statement_never_pauses_a_tab() {
 async fn a_long_wait_on_a_page_that_answers_is_not_busy() {
     let Some(lab) = lab() else { return };
     open(&lab, LAB).await;
-    let long = AgentRequest::WaitFor {
-        tab: None,
-        text: Some(NEVER_SHOWN.to_owned()),
-        selector: None,
-        url: None,
-        timeout_ms: Some((BUSY_AFTER * 2).as_millis() as u64),
-    };
+    let long = waiting_for_text(NEVER_SHOWN, BUSY_AFTER * 2);
 
     let missed = run(&lab, long).await.unwrap();
 
     assert_eq!(missed["met"], false, "{missed}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wait_outlasts_a_page_busy_for_longer_than_other_calls_wait() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, HOT).await;
+    let busy_ms = stuck_within().as_millis() as u64;
+    let rest = format!(
+        "void setTimeout(() => {{ burnFor({busy_ms}); document.body.append('{RESTED}') }}, 50)"
+    );
+    evaluate(&lab, &tab, &rest).await;
+
+    let waited = run(&lab, waiting_for_text(RESTED, DEADLINE)).await.unwrap();
+
+    assert_eq!(waited["met"], true, "{waited}");
+    assert_eq!(waited["busy"], Value::Null, "{waited}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wait_that_runs_out_on_a_stuck_page_names_the_function_it_runs() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, HOT).await;
+    get_stuck(&lab, &tab, SPIN).await;
+
+    let brief = Duration::from_millis(BRIEF_WAIT_MS);
+    let missed = run(&lab, waiting_for_text(NEVER_SHOWN, brief))
+        .await
+        .unwrap();
+
+    assert_eq!(missed["met"], false, "{missed}");
+    assert_eq!(
+        missed["busy"]["frames"][0]["function"],
+        json!(HOT_FUNCTION),
+        "{missed}"
+    );
+    assert_eq!(stop_script(&lab, &tab).await["answers"], json!(true));
 }
 
 #[tokio::test(flavor = "multi_thread")]

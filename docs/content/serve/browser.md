@@ -282,6 +282,7 @@ Once the page settles, `perform` reports navigation, dialogs, new tabs, download
 
 - A wait takes one of `text`, `selector`, and `url`.
 - A selector the page cannot parse fails the call.
+- `browser.wait_for` keeps waiting while the page is too busy to answer. If its time runs out on such a page, it also returns `busy: { error, frames }`, where `frames` lists the functions the page is in.
 - A dialog ends the wait with the dialog. When the page asks before it unloads, or opens another dialog, `navigate` returns the dialog at once. The agent then answers it or leaves it to you.
 
 ### Read a page or a download
@@ -517,8 +518,9 @@ Open the toolbar badge to clear emulation or routes without taking control.
 
 #### Stuck pages
 
-A page whose script never returns answers nothing else. A browser call that waits on such a page fails after about 6 seconds, and the error names the functions the script is in, mapped through source maps. When layout, garbage collection, or a native call blocks the page instead, the error says that and names no functions.
+A page whose script never returns answers nothing else. Most browser calls that wait on such a page fail after about 6 seconds, and the error names the functions the script is in, mapped through source maps. When layout, garbage collection, or a native call blocks the page instead, the error says that and names no functions.
 
+- `browser.wait_for` keeps waiting, for up to 60 seconds, so use it when a heavy page needs time to load.
 - A `cpu` capture and `measure` still record a stuck page. Caudra pauses the page in the debugger while the profiler starts and stops. `measure` then returns its captures with a `busy` field instead of an error.
 - `browser.stop_script({ tab })` ends the script the page runs and returns whether the page answers again. The page stays loaded.
 - Caudra does not pause a page for a `trace` capture, so a trace may hold nothing from a stuck main thread.

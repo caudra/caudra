@@ -649,8 +649,8 @@ impl AgentRequest {
     }
 
     /// Whether the call waits for the tab's page to answer, so that a page stuck meanwhile ends
-    /// it with why. A heap snapshot and a collection stop the page themselves, and
-    /// `capture_start` and `measure` hold a stuck page paused to record it.
+    /// it with why. `wait_for` waits such a page out, a heap snapshot and a collection stop the
+    /// page themselves, and `capture_start` and `measure` hold a stuck page paused to record it.
     fn waits_on_the_page(&self) -> bool {
         matches!(
             self,
@@ -662,7 +662,6 @@ impl AgentRequest {
                 | Self::Upload { .. }
                 | Self::Drive { .. }
                 | Self::Evaluate { .. }
-                | Self::WaitFor { .. }
                 | Self::Metrics { .. }
                 | Self::Memory { gc: false, .. }
                 | Self::Emulate { .. }
@@ -948,9 +947,15 @@ async fn dispatch(
                 .await?
             {
                 Settled::Dialog(dialog) => admitted.kept(Ok(paused(&admitted.tab, &dialog))),
-                Settled::Done(waited) => Ok(
-                    json!({ "tab": admitted.tab, "met": waited.met, "waited_ms": waited.waited_ms }),
-                ),
+                Settled::Done(waited) => {
+                    let mut answer = json!({ "tab": admitted.tab, "met": waited.met, "waited_ms": waited.waited_ms });
+                    if !waited.met
+                        && let Some((busy, _)) = browser.diagnose(&admitted.tab).await
+                    {
+                        answer["busy"] = busy.described();
+                    }
+                    Ok(answer)
+                }
             }
         }
         AgentRequest::Dialog { tab, accept, text } => {
@@ -1799,7 +1804,7 @@ mod tests {
     }
 
     #[test_case(AgentRequest::Evaluate { tab: None, expression: "1".to_owned() }, true ; "evaluate_is_watched")]
-    #[test_case(AgentRequest::WaitFor { tab: None, text: None, selector: None, url: None, timeout_ms: None }, true ; "wait_for_is_watched")]
+    #[test_case(AgentRequest::WaitFor { tab: None, text: None, selector: None, url: None, timeout_ms: None }, false ; "wait_for_is_not")]
     #[test_case(AgentRequest::Memory { tab: None, gc: false }, true ; "memory_is_watched")]
     #[test_case(AgentRequest::Memory { tab: None, gc: true }, false ; "memory_after_a_gc_is_not")]
     #[test_case(AgentRequest::HeapSnapshot { tab: None, gc: false }, false ; "heap_snapshot_is_not")]
