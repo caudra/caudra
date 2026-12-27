@@ -46,6 +46,7 @@ import { DRAFT_HOME_EXCLUDED, INITIAL_HOME, INITIAL_HOME_PUBLISH, INITIAL_HOME_S
 import { INDEPENDENT, INDEPENDENT_DETAIL, launchesOf } from "@/computers/launches"
 import { GIB_NUMBER, sizeValue } from "@/computers/size"
 import type { NodeId } from "@/lib/node"
+import type { SpaceId } from "@/spaces/api"
 import { isComputerRefusal, nodeComputers, useApp } from "@/store"
 import { ServerText } from "#web/components/server-text"
 import { DetailList, DetailRow } from "#web/components/surfaces/details"
@@ -58,6 +59,7 @@ import { Textarea } from "#web/components/ui/textarea"
 import { Field } from "#web/env/env-sections"
 import { useFocusReturn } from "#web/hooks/use-focus-return"
 import { When } from "#web/apps/manage/parts"
+import { useNewHome } from "#web/spaces/page-scope"
 import { useNewComputer } from "./address"
 import { CANCEL, CPUS, DISK, MachineSelect, MEMORY, NAME, NAME_HINT, NEW_COMPUTER, ON_THIS_MACHINE } from "./create-dialog"
 import { FailedRead, MemoryNotice, sentence } from "./parts"
@@ -294,15 +296,17 @@ export function NewTemplateDialog({ machines, on, close, created }: { machines: 
 
 /** The fields and buttons that start a computer linked to `template` on `node`: its name, which the caller keeps, the
  * published version, following the template or staying on that version, and its size, the draft's unless the person types
- * another. `before` renders above them, such as where it runs, told whether the computer is starting. */
-export function LinkedForm({ node, template, draft, version: initial, name, setName, before, leave, testId }: {
+ * another. `before` renders above them, such as where it runs, told whether the computer is starting. It goes to `space`,
+ * or to General without one. */
+export function LinkedForm({ node, template, draft, version: initial, name, setName, before, space, leave, testId }: {
   node: NodeId
   template: Template
   draft: Computer | undefined
   version?: number
   name: string
   setName: (name: string) => void
-  before?: (busy: boolean) => ReactNode
+  before: (busy: boolean) => ReactNode
+  space: SpaceId | undefined
   leave: () => void
   testId: string
 }) {
@@ -324,7 +328,7 @@ export function LinkedForm({ node, template, draft, version: initial, name, setN
   const submit = (event: FormEvent) => {
     event.preventDefault()
     if (!ready) return
-    const request = { name: name.trim(), template: template.id, version, ...asked, ...(network.firewall && { firewall: network.firewall }) }
+    const request = { name: name.trim(), template: template.id, version, space, ...asked, ...(network.firewall && { firewall: network.firewall }) }
     if (follow === "independent") {
       void run(async () => {
         const answer = await launch(node, { action: "independent", ...request })
@@ -337,7 +341,7 @@ export function LinkedForm({ node, template, draft, version: initial, name, setN
   return (
     <DialogForm onSubmit={submit} noValidate>
       <DialogBody className="flex flex-col gap-3">
-        {before?.(busy)}
+        {before(busy)}
         <div className="flex flex-col gap-1 text-sm">
           <span id={`${id}-version`} className="font-medium">{VERSION}</span>
           <Select value={version === null ? "" : String(version)} disabled={busy} onValueChange={(value) => setVersion(Number(value))}>
@@ -385,6 +389,7 @@ export function LinkedForm({ node, template, draft, version: initial, name, setN
 /** Starts a computer linked to `template` on `node`, on `version` when given. */
 export function LinkedComputerDialog({ node, template, draft, version, close }: { node: NodeId; template: Template; draft: Computer | undefined; version?: number; close: () => void }) {
   const returnFocus = useFocusReturn(true)
+  const home = useNewHome({ node })
   const [name, setName] = useState("")
   return (
     <Dialog open onOpenChange={(open) => { if (!open) close() }}>
@@ -393,7 +398,7 @@ export function LinkedComputerDialog({ node, template, draft, version, close }: 
           <DialogTitle>{`${NEW_LINKED} from ${template.name}`}</DialogTitle>
           <DialogDescription>{NEW_LINKED_DETAIL}</DialogDescription>
         </DialogHeader>
-        <LinkedForm node={node} template={template} draft={draft} version={version} name={name} setName={setName} leave={close} testId="template-link" />
+        <LinkedForm node={node} template={template} draft={draft} version={version} name={name} setName={setName} before={() => home.field} space={home.space} leave={close} testId="template-link" />
       </DialogContent>
     </Dialog>
   )

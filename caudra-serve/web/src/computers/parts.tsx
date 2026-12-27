@@ -272,7 +272,7 @@ export function ComputerActions({ node, computer: listed, layout, removed, chang
       {desktopOpens(computer) && <ActionButton action="desktop" busy={busy} icon={MonitorIcon} label={OPEN_DESKTOP} variant="outline" onClick={() => openDesktop(node, computer.name)} />}
       {terminal("outline")}
       {power}
-      <RowMenu label={actionsFor(computer.name)} testId="computer-menu" actions={sharedIn ? inSpaces : [
+      {(!sharedIn || inSpaces.length > 0) && <RowMenu label={actionsFor(computer.name)} testId="computer-menu" actions={sharedIn ? inSpaces : [
         ...(template ? [{ label: kind === "draft" ? EDIT_TEMPLATE : OPEN_TEMPLATE, icon: kind === "draft" ? PencilRulerIcon : LayersIcon, onSelect: () => openTemplate(node, template.id), testId: "computer-open-template" }] : []),
         ...(kind === "draft" && adminReady && isRunning(computer)
           ? [{ label: ADMIN_TERMINAL, icon: ShieldIcon, disabled: busy !== null, onSelect: () => void run("terminal", () => openAdminTerminal(node, computer.name)), testId: "computer-admin-terminal" }]
@@ -288,7 +288,7 @@ export function ComputerActions({ node, computer: listed, layout, removed, chang
         ...(changeAdmin && adminEditable(computer) ? [{ label: CHANGE_ADMIN, icon: ShieldIcon, movesFocus: true, onSelect: changeAdmin, testId: "computer-change-admin" }] : []),
         ...inSpaces,
         { label: removeLabel, icon: Trash2Icon, destructive: true, movesFocus: true, disabled: busy !== null, onSelect: () => ask("remove"), testId: "computer-remove" },
-      ]} />
+      ]} />}
       {confirm()}
       {reset}
       {keepDialogs}

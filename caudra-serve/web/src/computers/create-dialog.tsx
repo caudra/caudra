@@ -150,15 +150,15 @@ export function MachineSelect({ machines, node, pick, disabled, testId }: { mach
 /** Creates a computer on `node` from a catalog image, an image archive on that machine, or any OCI reference, with
  * `before` above its fields. Leaves once the machine accepts the create, which goes on in the list, and stays on why the
  * machine refused it. */
-export function ImageForm({ node, name, setName, busy, setBusy, before, into, leave }: {
+export function ImageForm({ node, name, setName, busy, setBusy, before, space, leave }: {
   node: NodeId
   name: string
   setName: (name: string) => void
   busy: boolean
   setBusy: (busy: boolean) => void
   before: (busy: boolean) => ReactNode
-  /** The space it goes to, which the server does not take yet. */
-  into: SpaceId
+  /** The space it goes to, undefined for General. */
+  space: SpaceId | undefined
   leave: () => void
 }) {
   const id = useId()
@@ -192,10 +192,10 @@ export function ImageForm({ node, name, setName, busy, setBusy, before, into, le
   const submit = async (event: FormEvent) => {
     event.preventDefault()
     if (!ready) return
-    const request: CreateComputer & { space: SpaceId } = {
-      space: into,
+    const request: CreateComputer = {
       name: name.trim(),
       image: source,
+      space,
       ...(network && { network: firewall ?? network }),
       ...(fromArchive && { archive: archivePath.trim() }),
       ...(sizes.cpus && { cpus: sizes.cpus }),
