@@ -43,6 +43,9 @@ const GATEWAY_401: &str = "authentication failed: request was blocked by a gatew
 const GATEWAY_403: &str = "forbidden: request was blocked by a gateway or proxy, check your account and provider settings";
 /// Every credential failure names this command, whichever provider raised it.
 const AUTH_LOGIN_COMMAND: &str = "caudra auth login";
+/// What OpenAI calls a subscription window that ran out. It names the reset in
+/// the body and sends no `Retry-After`.
+const USAGE_LIMIT_REACHED: &str = "usage_limit_reached";
 const FREE_USAGE_EXHAUSTED_CODE: &str = "subscription:free-usage-exhausted";
 
 /// Auth and billing never become healthy by waiting, whatever the body says.
@@ -361,6 +364,7 @@ impl AgentError {
         let status = response.status().as_u16();
         let retry_after = parse_retry_after(response.headers());
         let message = read_error_body(response.into_body()).await;
+        let retry_after = retry_after.or_else(|| usage_limit_reset(&message));
         Self::Api {
             status,
             message,
@@ -545,6 +549,19 @@ fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
         .or_else(|| parse_http_date(value))
 }
 
+/// When the usage limit `body` reports lifts, from now.
+fn usage_limit_reset(body: &str) -> Option<Duration> {
+    let body: Value = serde_json::from_str(body).ok()?;
+    let error = body.get("error")?;
+    if error.get("type")?.as_str()? != USAGE_LIMIT_REACHED {
+        return None;
+    }
+    let secs = |field: &str| error.get(field).and_then(Value::as_f64);
+    secs("resets_in_seconds")
+        .and_then(positive_secs)
+        .or_else(|| positive_secs(secs("resets_at")? - jiff::Timestamp::now().as_second() as f64))
+}
+
 fn parse_http_date(value: &str) -> Option<Duration> {
     let target = jiff::fmt::rfc2822::parse(value).ok()?.timestamp();
     let delta = target.as_millisecond() - jiff::Timestamp::now().as_millisecond();
@@ -598,6 +615,7 @@ mod tests {
     use crate::retry::{DelaySource, RetryDecision, RetryState};
     use caudra_config::client::{Body, TransportErrorKind};
     use http::{HeaderName, HeaderValue, Response};
+    use serde_json::json;
     use test_case::test_case;
 
     const BODY: &str = "bad input";
@@ -962,6 +980,39 @@ mod tests {
                 }
             );
         });
+    }
+
+    #[test_case(USAGE_LIMIT_REACHED, json!({"resets_in_seconds": 46_800}), None, Some(QUOTA_RESET) ; "seconds_left")]
+    #[test_case(USAGE_LIMIT_REACHED, json!({"resets_at": reset_at(QUOTA_RESET)}), None, Some(QUOTA_RESET) ; "reset_time")]
+    #[test_case(USAGE_LIMIT_REACHED, json!({"resets_in_seconds": 46_800}), Some("60"), Some(Duration::from_secs(60)) ; "a_header_wins")]
+    #[test_case(USAGE_LIMIT_REACHED, json!({"resets_at": 1}), None, None ; "a_past_reset")]
+    #[test_case(USAGE_LIMIT_REACHED, json!({}), None, None ; "no_reset")]
+    #[test_case("rate_limit_exceeded", json!({"resets_in_seconds": 46_800}), None, None ; "another_limit")]
+    fn a_usage_limit_waits_for_the_reset_in_its_body(
+        kind: &str,
+        mut error: Value,
+        header: Option<&str>,
+        expected: Option<Duration>,
+    ) {
+        error["type"] = kind.into();
+        let mut response = Response::builder().status(429);
+        if let Some(header) = header {
+            response = response.header(HEADER_RETRY_AFTER, header);
+        }
+        let body = Body::from_bytes(json!({ "error": error }).to_string());
+        let error = smol::block_on(AgentError::from_response(response.body(body).unwrap()));
+        let after = error.retry_after();
+        assert_eq!(after.is_some(), expected.is_some());
+        if let (Some(after), Some(expected)) = (after, expected) {
+            assert!(
+                after.abs_diff(expected) < Duration::from_secs(HTTP_DATE_TOLERANCE_SECS),
+                "{after:?}"
+            );
+        }
+    }
+
+    fn reset_at(after: Duration) -> i64 {
+        jiff::Timestamp::now().as_second() + after.as_secs() as i64
     }
 
     #[test]
