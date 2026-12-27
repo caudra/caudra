@@ -4,7 +4,7 @@ import { ArrowLeftIcon, FolderInputIcon, LoaderCircleIcon, PencilIcon, PlusIcon,
 
 import { ConfirmAction } from "#web/components/surfaces/confirm-action"
 import { EmptyState } from "#web/components/surfaces/empty-state"
-import { RowMenu } from "#web/components/surfaces/list-card"
+import { RowMenu, type RowAction } from "#web/components/surfaces/list-card"
 import { Notice } from "#web/components/surfaces/notice"
 import { StatusPill } from "#web/components/surfaces/status-pill"
 import { Button } from "#web/components/ui/button"
@@ -345,6 +345,10 @@ export function CollectionView({ owner, id }: { owner: MemoryOwner; id: string }
   const { view, detail, catalog } = page
   const title = detail === null ? collectionLabel(id, catalog?.collections ?? []) : collectionTitle(detail, catalog?.collections)
   const shareable = owner === HUB_MEMORY && page.canWrite && detail?.kind === "shared" && detail.mirrored_from === undefined
+  const menu: RowAction[] = shareable ? [
+    ...inSpaces.actions("memory", detail.id),
+    ...(detail.id === DEFAULT_COLLECTION ? [] : [{ label: DELETE, icon: Trash2Icon, destructive: true, movesFocus: true, onSelect: () => { setDeleteError(""); setDeleting(true) }, testId: "memory-delete-collection" }]),
+  ] : []
   const actions = detail !== null && page.canWrite && (
     <>
       <Button size="sm" variant="outline" disabled={placement.starting || placement.active} onClick={() => void placement.start()} className="pointer-coarse:min-h-11" data-testid="memory-review-placement">
@@ -355,17 +359,12 @@ export function CollectionView({ owner, id }: { owner: MemoryOwner; id: string }
           <UsersIcon />{MANAGE_NODES}
         </Button>
       )}
-      {shareable && detail.id !== DEFAULT_COLLECTION && (
-        <RowMenu
-          label={actionsFor(detail.id)}
-          actions={[...inSpaces.actions("memory", detail.id), { label: DELETE, icon: Trash2Icon, destructive: true, movesFocus: true, onSelect: () => { setDeleteError(""); setDeleting(true) }, testId: "memory-delete-collection" }]}
-        />
-      )}
+      {menu.length > 0 && <RowMenu label={actionsFor(detail.id)} actions={menu} />}
     </>
   )
   return (
     <div className="flex flex-col gap-4" data-testid="memory-collection-page" data-collection={id}>
-      <MemoryTopBar owner={owner} collections={catalog?.collections ?? []}>
+      <MemoryTopBar owner={owner} collections={catalog?.collections ?? []} projects={projects}>
         <Button size="sm" variant="ghost" className="pointer-coarse:min-h-11" onClick={() => navigate.list(tab)} data-testid="memory-back">
           <ArrowLeftIcon />{BACK_TO_MEMORY}
         </Button>

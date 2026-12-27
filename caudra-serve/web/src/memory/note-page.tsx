@@ -14,6 +14,7 @@ import { useMemoryMachine, useMemoryNavigate } from "#web/memory/links"
 import { MoveDialog } from "#web/memory/move-dialog"
 import { MemoryTopBar } from "#web/memory/quick-search"
 import { useMemoryMove } from "@/headless/use-memory-bulk"
+import { useMemoryProjects } from "@/headless/use-memory-collection"
 import { useMemoryCollections } from "@/headless/use-memory-collections"
 import { useMemoryNote } from "@/headless/use-memory-note"
 import { HUB_MEMORY, type MemoryNoteText, type MemoryOwner } from "@/memory/api"
@@ -28,6 +29,7 @@ export function NoteView({ owner, collection, name }: { owner: MemoryOwner; coll
   const machine = useMemoryMachine(owner)
   const navigate = useMemoryNavigate(owner)
   const memory = useMemoryCollections(owner)
+  const projects = useMemoryProjects(owner)
   const catalog = memory.view.state === "ready" ? memory.view.read : null
   const [deleting, setDeleting] = useState(false)
   const [moveFailure, setMoveFailure] = useState<string | null>(null)
@@ -45,7 +47,7 @@ export function NoteView({ owner, collection, name }: { owner: MemoryOwner; coll
   const { view, note } = editor
   return (
     <div className="flex flex-col gap-4" data-testid="memory-note-page" data-name={name}>
-      <MemoryTopBar owner={owner} collections={memory.collections}>
+      <MemoryTopBar owner={owner} collections={memory.collections} projects={projects}>
         <Button size="sm" variant="ghost" className="max-w-full pointer-coarse:min-h-11" onClick={() => navigate.collection(collection)} data-testid="memory-note-back">
           <ArrowLeftIcon /><span className="truncate">{collectionLabel(collection, memory.collections)}</span>
         </Button>

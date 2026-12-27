@@ -1,11 +1,11 @@
 import { expect, test } from "bun:test"
 
 import { accessChange, collisionsOf } from "@/headless/use-memory-bulk"
-import { addedTargets, draftOf, matchingNotes, patchOf, projectChoices, projectNames, saveImpact, targetProblems, targetsOf } from "@/headless/use-memory-collection"
-import { localGroups, refusedOutcome } from "@/headless/use-memory-collections"
+import { addedTargets, collectionItem, draftOf, matchingNotes, patchOf, projectChoices, projectNames, saveImpact, targetProblems, targetsOf } from "@/headless/use-memory-collection"
+import { localCollections, refusedOutcome } from "@/headless/use-memory-collections"
 import { memberPlan, memberRows } from "@/headless/use-memory-assignments"
 import { Refused } from "@/lib/api"
-import { activityPath, HUB_MEMORY, type CollectionPatch, memoryClient, type MemoryCollection, type MemoryNode, type MemoryNote, type MemorySearchReply, type NoteHit, searchPath } from "@/memory/api"
+import { activityPath, HUB_MEMORY, type CollectionPatch, memoryClient, type MemoryCollection, type MemoryNode, type MemoryNote, type MemorySearchReply, type NoteHit, searchPath, type TargetProject } from "@/memory/api"
 import { highlightParts, movedActive } from "@/memory/search"
 import {
   activityActor,
@@ -33,6 +33,7 @@ import {
   visibleTo,
   whereShown,
 } from "@/memory/text"
+import type { ItemRef } from "@/spaces/api"
 import { testNodeId } from "@/test/ids"
 
 const GPU = testNodeId("gpu")
@@ -130,6 +131,18 @@ test("project choices list the hub's projects by name, number a shared name, and
   expect(projectNames(projects).get("prj_merged")).toBe("api")
 })
 
+const NOTES_OF_WEB = collection("local:web", { kind: "local", project: "web-0123456789abcdef" })
+const folderOn = (node: string | null) => ({ node, local_id: "web-0123456789abcdef" })
+
+test.each<[string, MemoryCollection, TargetProject[] | null, ItemRef | null]>([
+  ["a shared collection by its name", collection("work"), null, { kind: "memory", item: "work" }],
+  ["the notes of a project by the project that has their folder on the hub", NOTES_OF_WEB, [project("prj_api", "api"), { ...project("prj_web", "web"), folders: [folderOn(GPU), folderOn(null)] }], { kind: "project", item: "prj_web" }],
+  ["notes by no project while only another machine has a folder of that name", NOTES_OF_WEB, [{ ...project("prj_web", "web"), folders: [folderOn(GPU)] }], { kind: "project", item: "" }],
+  ["no notes until the projects are read", NOTES_OF_WEB, null, null],
+])("the spaces know %s", (_, listed, projects, item) => {
+  expect(collectionItem(listed, { projects })).toEqual(item)
+})
+
 test.each([
   ["their descriptions' first lines when each differs", ["Shop front\nmore", "Admin"], ["web (Shop front)", "web (Admin)"]],
   ["numbers when one lacks a description", ["Shop front", ""], ["web (1)", "web (2)"]],
@@ -163,9 +176,9 @@ test("members are by label, and a change names only nodes whose membership it fl
   expect([plan.add.map((row) => row.id), plan.remove.map((row) => row.id)]).toEqual([[], [NAS]])
 })
 
-test("local collections group by project name, and where a collection shows reads plainly", () => {
-  const groups = localGroups([collection("work"), collection("local:b", { kind: "local", project: "zeta-0123456789abcdef" }), collection("local:a", { kind: "local", project: "alpha-0123456789abcdef" })])
-  expect(groups.map((group) => [group.project, group.collections.map((listed) => listed.id)])).toEqual([["alpha", ["local:a"]], ["zeta", ["local:b"]]])
+test("local collections are by project name, and where a collection shows reads plainly", () => {
+  const local = localCollections([collection("work"), collection("local:b", { kind: "local", project: "zeta-0123456789abcdef" }), collection("local:a", { kind: "local", project: "alpha-0123456789abcdef" })])
+  expect(local.map(({ id }) => id)).toEqual(["local:a", "local:b"])
   expect(projectName("caudra")).toBe("caudra")
   const names: Record<string, string> = { prj_1: "caudra", prj_2: "web" }
   expect(whereShown({ everywhere: false, targets: [{ project: "prj_1", subpath: "api/" }, { project: "prj_2" }] }, (id) => names[id]!)).toBe("caudra · api/, web")

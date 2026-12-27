@@ -1,6 +1,7 @@
 import type { ReactNode } from "react"
 import { Link, useRouter, useRouterState } from "@tanstack/react-router"
 
+import { usePickedSpace } from "#web/spaces/space-pages"
 import { SELF_NODE } from "@/lib/node"
 import { THIS_HUB } from "@/library/text"
 import { HUB_MEMORY, LOCAL_PREFIX, type MemoryCollection, type MemoryOwner } from "@/memory/api"
@@ -64,7 +65,7 @@ export function MemoryLink({ owner, collection, note, children, testId }: { owne
 export function useMemoryNavigate(owner: MemoryOwner) {
   const router = useRouter()
   const from = router.state.location.pathname
-  const space = useApp((state) => state.space)
+  const space = usePickedSpace()
   const navigate: typeof router.navigate = (options) => router.state.location.pathname === from ? router.navigate(options) : Promise.resolve()
   return {
     list: (tab: MemoryTab, notice?: string) => {

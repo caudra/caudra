@@ -8,6 +8,8 @@ import { useApp } from "@/store"
 export const SEARCH_DEBOUNCE_MS = 150
 /** The most notes one collection's search returns, the most the server allows. */
 export const COLLECTION_SEARCH_LIMIT = 200
+/** The same for a search of every collection. */
+export const MEMORY_SEARCH_LIMIT = 50
 
 /** A search as a page shows it: nothing typed, not served by the node, on its way with the reply before it, answered,
  * or refused. Each names the query it is for. */

@@ -148,7 +148,7 @@ export function NewCollectionDialog({ memory, projects, onClose }: { memory: Mem
     if (form.rowProblems.some((row) => row !== null)) return
     setSaving(true)
     setRefusal(null)
-    const outcome = await memory.create({ name: name.trim(), ...fieldsOf(form.draft), space: home.into })
+    const outcome = await memory.create({ name: name.trim(), ...fieldsOf(form.draft), space: home.space })
     setSaving(false)
     if (outcome.done) return onClose()
     if (outcome.field !== undefined) form.setProblems({ [outcome.field]: outcome.message })
