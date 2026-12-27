@@ -5,7 +5,9 @@ description: "Manage agents and subscriptions across machines, send messages, an
 
 ## Agents and topics in the web UI {#the-messaging-page}
 
-Open `Agents and topics` in the [web UI](/docs/serve/web-ui/) sidebar. In one [space](/docs/spaces/web/), the page opens on `Agents` and also shows `Topics`, `Work` and `Activity`. Choose `All spaces` for `Overview`, `Inbox` and `Map` at `/hub/messaging`.
+Open `Agents and topics` in the [web UI](/docs/serve/web-ui/) sidebar. With only `General`, the page opens on `Overview` at `/hub/messaging`.
+
+If you use [spaces](/docs/spaces/web/), choose `All spaces` for `Overview`, `Inbox` and `Map`. If you choose a space by name, the page opens on `Agents` and also shows `Topics`, `Work` and `Activity`.
 
 The header offers `Compose`, `New topic` and [Webhooks](/docs/messaging/programs/#webhooks-and-machine-senders). Across spaces, check when the page last updated and filter by `All machines`, `This hub` or one node. Links from `Nodes` and sessions filter by machine or session. These filters do not change who receives what you send.
 
@@ -79,7 +81,7 @@ Check the preview for:
 Once you have a second [space](/docs/messaging/#messaging-and-spaces), these rules apply:
 
 - A broadcast from this page reaches only sessions in `General`.
-- New agents and topics belong to the open space. Under `All spaces`, the form asks for `Space` and the lists name each space.
+- New agents and topics belong to the open space. If you chose `All spaces`, the form asks for `Space` and the lists name each space.
 - The page lists a new session in a terminal only after you have typed something in it.
 
 Delivery still depends on inbound policy, [screening](/docs/permissions/#screening-received-messages), budgets, and wake limits. Normal queues, rate limits, and [chain rules](/docs/messaging/#chains-and-budgets) apply. A timeout never resends your message as a new one.
@@ -114,7 +116,7 @@ The hub collects items that need attention across all linked machines in one inb
 
 ### The inbox in the web UI
 
-Open `Settings` > `Inbox…`, or choose `All spaces` and open [`Agents and topics`](#the-messaging-page) > `Inbox` > `Needs review`. Both show the same items. `Inbox` tells you if hub mail is unavailable.
+Open `Settings` > `Inbox…`. You can see the same items under [`Agents and topics`](#the-messaging-page) > `Inbox` > `Needs review`. If you use spaces, choose `All spaces` first for that view. `Inbox` tells you if hub mail is unavailable.
 
 Each entry shows recipient, age, sender, and reason. Labels after the sender identify webhooks, scripts, and other machines.
 

@@ -162,7 +162,7 @@ async function type(text: string, id = "login-secret") {
 
 const nodeReadingTexts = () => [...document.querySelectorAll('[data-testid="hub-provider-account-reading"]')].map((reading) => reading.textContent)
 
-async function providers(access: () => Response = () => Response.json({ blocked: { [MODEL.id]: { [RELEASE]: RELEASE } } })) {
+async function providers(access: () => Response | Promise<Response> = () => Response.json({ blocked: { [MODEL.id]: { [RELEASE]: RELEASE } } })) {
   const { sent, store } = await mount(<><HubProvidersPage /><LimitQuestion /></>, ({ path }) => {
     if (path === FLEET_HUB_PROVIDER_ACCOUNTS_PATH) return Response.json(fleetReply([...FLEET, { ...FLEET[0]!, provider_account: "home" }]))
     if (path === SPACE_ACCESS_PATH) return access()
@@ -195,16 +195,28 @@ test("Providers asks only for accounts until a model list opens and searches nam
   expect(saveButton().disabled).toBe(false)
 })
 
-test("the open providers share a single model access read, including a provider with no account", async () => {
-  const { store, requests } = await providers()
+test("another provider reads only its own models and leaves the first access tree open", async () => {
+  const slow = Promise.withResolvers<Response>()
+  let waiting = false
+  const { store, requests } = await providers(() => waiting ? slow.promise : Response.json({ blocked: {} }))
   await act(async () => store.setState({ spaces: TEST_SPACES, modelCatalog: CATALOG }))
   const [accounts, local] = testIds("chat-models-fold")
   await clickButton(accounts!)
+  const tree = testId("chat-model")!.querySelector<HTMLButtonElement>('[data-testid="item-access-fold"]')!
+  await clickButton(tree)
+  waiting = true
   await clickButton(local!)
-  expect(requests()).toEqual([ACCOUNT_ACCESS, CHAT_ACCESS, { part: CHAT_ACCESS.part, items: CATALOG.models.map(({ id }) => id) }])
-  await clickButton(accounts!)
-  expect(requests().at(-1)).toEqual({ part: CHAT_ACCESS.part, items: ["local/dev"] })
-  expect(testId("chat-model")?.textContent).toContain("Local Model")
+  const [first, second] = testIds("chat-models")
+  expect(second!.textContent).toContain("Local Model")
+  expect(second!.querySelector('[role="status"]')).not.toBeNull()
+  expect(first!.querySelector('[role="status"]')).toBeNull()
+  expect(tree.getAttribute("aria-expanded")).toBe("true")
+  await act(async () => slow.resolve(new Response(null, { status: SERVER_ERROR })))
+  expect(second!.textContent).toContain(ACCESS_FAILED)
+  expect(first!.textContent).not.toContain(ACCESS_FAILED)
+  await clickButton(local!)
+  expect(tree.isConnected && tree.getAttribute("aria-expanded")).toBe("true")
+  expect(requests()).toEqual([ACCOUNT_ACCESS, CHAT_ACCESS, { part: CHAT_ACCESS.part, items: ["local/dev"] }])
 })
 
 test("a failed model access read retries without reloading accounts and a closed fold stops following space changes", async () => {
@@ -213,7 +225,7 @@ test("a failed model access read retries without reloading accounts and a closed
   await act(async () => store.setState({ spaces: TEST_SPACES, modelCatalog: CATALOG }))
   down = true
   await click("chat-models-fold")
-  expect(document.body.textContent).toContain(ACCESS_FAILED)
+  expect(testId("chat-models")?.textContent).toContain(ACCESS_FAILED)
   down = false
   await clickButton(buttonNamed(TRY_AGAIN))
   expect(testId("chat-model")?.textContent).toContain(allowedIn(5, 5))
@@ -222,14 +234,18 @@ test("a failed model access read retries without reloading accounts and a closed
   expect(requests()).toEqual([ACCOUNT_ACCESS, CHAT_ACCESS, CHAT_ACCESS, ACCOUNT_ACCESS])
 })
 
-test("when the model catalog has not arrived the fold offers a retry only after it opens", async () => {
+test("when the model catalog has not arrived the fold waits for the socket before it can fail", async () => {
   const { store, requests } = await providers()
   let calls = 0
   const refreshModels = async () => { if (++calls > 1) store.setState({ modelCatalog: CATALOG }) }
   await act(async () => store.setState({ spaces: TEST_SPACES, refreshModels }))
   expect(calls).toBe(0)
   await click("chat-models-fold")
-  expect(document.body.textContent).toContain(CHAT_MODELS_FAILED)
+  expect(calls).toBe(0)
+  expect(testId("chat-models")!.querySelector('[role="status"]')).not.toBeNull()
+  expect(document.body.textContent).not.toContain(CHAT_MODELS_FAILED)
+  await act(async () => store.setState({ chatConnection: "open" }))
+  expect(testId("chat-models")?.textContent).toContain(CHAT_MODELS_FAILED)
   await clickButton(buttonNamed(TRY_AGAIN))
   expect(testId("chat-model")?.textContent).toContain(MODEL.name)
   expect(requests()).toEqual([ACCOUNT_ACCESS, CHAT_ACCESS])
@@ -287,6 +303,8 @@ test("the vault lists the hub's models with the nodes each is lent to, and why i
   const endpoints: FleetHubEndpoint[] = [
     { class: "decisions", name: "judge", protocol: "openai", model: "gpt-judge", base_url: "https://judge.example/v1", keyed: true, lendable: true, nodes: [GPU] },
     { class: "embeddings", name: "secret-embed", protocol: "openai", model: "embed", keyed: false, lendable: false, unlendable: "reference", reason, nodes: [] },
+    { class: "embeddings", name: "env", protocol: "openai", model: "{env:MODEL}", keyed: false, lendable: false, unlendable: "reference", reason, nodes: [] },
+    { class: "decisions", name: "file", protocol: "openai", model: "{file:judge.txt}", keyed: false, lendable: false, unlendable: "reference", reason, nodes: [] },
   ]
   const { sent, store } = await mount(<HubProvidersPage />, ({ path }) => {
     if (path === FLEET_HUB_MODELS_PATH) return Response.json({ endpoints })
@@ -299,6 +317,8 @@ test("the vault lists the hub's models with the nodes each is lent to, and why i
   ])
 
   const card = (endpoint: string) => document.querySelector<HTMLElement>(`[data-testid="hub-model"][data-endpoint="${endpoint}"]`)!
+  for (const endpoint of ["embeddings/env", "decisions/file"]) expect(card(endpoint).querySelector('[data-testid="item-access"]')).toBeNull()
+  expect(card("embeddings/secret-embed").querySelector('[data-testid="item-access"]')).not.toBeNull()
   expect(card("decisions/judge").textContent).toContain(usedBy(false, ["gpu"]))
   expect(card("decisions/judge").querySelector('[data-testid="manage-nodes"]')!.parentElement!.parentElement!.textContent).toContain("judge")
   expect(testId("hub-model-base-url")?.textContent).toContain(sendsTo("https://judge.example/v1"))

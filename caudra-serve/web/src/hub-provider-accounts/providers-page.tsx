@@ -29,6 +29,7 @@ import { COPILOT_REVOKE_NOTE, ENDPOINT_CLASS_LABELS, freshestReading, HUB_PROVID
 import { SELF_NODE, shortNodeId } from "@/lib/node"
 import type { ModelClass } from "@/models/api"
 import { KEY_LABELS } from "@/models/form"
+import { isWholeReference } from "@/providers/form"
 import { PROVIDERS } from "@/providers/text"
 import { CHAT_MODELS_FAILED, partTitle } from "@/spaces/text"
 import { listedNodes, useApp } from "@/store"
@@ -49,7 +50,7 @@ const ManageNodesDialog = lazy(() => import("#web/hub-provider-accounts/manage-n
 const HubCustomProviders = lazy(() => import("#web/providers/providers-page").then((module) => ({ default: module.HubCustomProviders })))
 const ENDPOINT_ICONS: Record<ModelClass, LucideIcon> = { decisions: ScaleIcon, embeddings: BinaryIcon }
 const accountItem = ({ provider, provider_account }: FleetHubProviderAccount) => `${provider}:${provider_account}`
-const endpointItem = ({ name, model }: FleetHubEndpoint) => `${name}/${model}`
+const endpointItem = ({ name, model }: FleetHubEndpoint) => isWholeReference(model) ? null : `${name}/${model}`
 
 /** A node's label, or the start of its id once it is no longer paired. Lists the nodes as the page opens. */
 export function useNodeLabel() {
@@ -189,6 +190,7 @@ function FleetProviderAccountCard({ providerAccount, access, label, hubSide, own
 }
 
 function FleetEndpointCard({ endpoint, access, label, hubSide, onChanged }: { endpoint: FleetHubEndpoint; access: AccessList; label: (node: string) => string; hubSide?: HubSide & { current: string | null }; onChanged: () => void }) {
+  const item = endpointItem(endpoint)
   const pills = (
     <>
       <StatusPill size="sm" label={ENDPOINT_CLASS_LABELS[endpoint.class]} />
@@ -218,7 +220,7 @@ function FleetEndpointCard({ endpoint, access, label, hubSide, onChanged }: { en
   )
   return (
     <ListCard icon={ENDPOINT_ICONS[endpoint.class]} title={endpoint.name} pills={<>{pills}<ResourceActions>{manage}</ResourceActions></>} meta={meta} data-testid="hub-model" data-endpoint={`${endpoint.class}/${endpoint.name}`}>
-      <ItemAccess access={access} item={endpointItem(endpoint)} />
+      {item && <ItemAccess access={access} item={item} />}
     </ListCard>
   )
 }
@@ -248,21 +250,43 @@ function FleetModels({ models, access, label }: { models: ReturnType<typeof useF
   )
 }
 
-function ChatModels({ provider, models, open, toggle, access }: { provider: string; models: ModelCatalog["models"] | undefined; open: boolean; toggle: () => void; access: AccessList }) {
+/** A catalog from the socket replaces this component. If the read finishes without one, offer another try. */
+function ReadChatModels() {
+  const connected = useApp((state) => state.chatConnection === "open")
+  const refreshModels = useApp((state) => state.refreshModels)
+  const [finished, setFinished] = useState(false)
+  useEffect(() => {
+    if (!connected || finished) return
+    let current = true
+    void refreshModels().then(() => { if (current) setFinished(true) })
+    return () => { current = false }
+  }, [connected, finished, refreshModels])
+  return connected && finished
+    ? <LoadFailed retry={() => setFinished(false)}>{CHAT_MODELS_FAILED}</LoadFailed>
+    : <p role="status" className="text-sm text-muted-foreground">{LOADING_HUB_MODELS}</p>
+}
+
+function ChatModels({ provider, models }: { provider: string; models: ModelCatalog["models"] | undefined }) {
   const id = useId()
+  const [open, setOpen] = useState(false)
   const [query, setQuery] = useState("")
+  const access = useItemAccess({ model: "chat" }, open && models ? models.map(({ id }) => id) : [])
   const search = query.trim().toLowerCase()
   const listed = open && models?.filter((model) => `${model.name} ${model.id}`.toLowerCase().includes(search))
   const label = models ? `${CHAT_MODELS} · ${models.length}` : CHAT_MODELS
   return (
     <div className="min-w-0">
-      <Button size="sm" variant="ghost" className="-ml-2 font-normal text-muted-foreground pointer-coarse:min-h-11" aria-label={`${label}: ${provider}`} aria-expanded={open} aria-controls={listed ? id : undefined} onClick={toggle} data-testid="chat-models-fold">
+      <Button size="sm" variant="ghost" className="-ml-2 font-normal text-muted-foreground pointer-coarse:min-h-11" aria-label={`${label}: ${provider}`} aria-expanded={open} aria-controls={open ? id : undefined} onClick={() => setOpen(!open)} data-testid="chat-models-fold">
         <ChevronDownIcon aria-hidden className={cn(!open && "-rotate-90")} />{label}
       </Button>
+      {open && !models && <div id={id} className="mt-2" data-testid="chat-models"><ReadChatModels /></div>}
       {listed && (
         <div id={id} className="mt-2" data-testid="chat-models">
+          <AccessFailure lists={[access]} />
           <div className="relative">
-            <SearchIcon aria-hidden className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
+            <span className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-muted-foreground">
+              {access.pending ? <LoaderCircleIcon role="status" aria-label={LOADING_HUB_MODELS} className="size-4 animate-spin" /> : <SearchIcon aria-hidden className="size-4" />}
+            </span>
             <Input type="search" aria-label={`${SEARCH_MODELS}: ${provider}`} placeholder={SEARCH_MODELS} value={query} onChange={(event) => setQuery(event.target.value)} className="pl-8 pointer-coarse:min-h-11" data-testid="chat-models-search" />
           </div>
           {listed.length === 0 && <p role="status" className="p-3 text-sm text-muted-foreground">{NO_MATCHING_MODELS}</p>}
@@ -287,9 +311,10 @@ export function HubProvidersPage() {
   const [added, setAdded] = useState<string | null>(null)
   const { providerAccounts, failure, refreshFailure, refresh, reload, busy } = useFleetHubProviderAccounts()
   const models = useFleetHubModels()
+  const endpointItems = (kind: ModelClass) => models.endpoints?.filter((entry) => entry.class === kind).map(endpointItem).filter((item) => item !== null) ?? []
   const accounts = useItemAccess("provider_account", providerAccounts?.map(accountItem) ?? [])
-  const decisions = useItemAccess({ model: "decision" }, models.endpoints?.filter((entry) => entry.class === "decisions").map(endpointItem) ?? [])
-  const embeddings = useItemAccess({ model: "embedding" }, models.endpoints?.filter((entry) => entry.class === "embeddings").map(endpointItem) ?? [])
+  const decisions = useItemAccess({ model: "decision" }, endpointItems("decisions"))
+  const embeddings = useItemAccess({ model: "embedding" }, endpointItems("embeddings"))
   const own = useHubOwnProviderAccounts(reload)
   const { reload: reloadOwn } = own
   const reloadBoth = useCallback(() => {
@@ -302,14 +327,7 @@ export function HubProvidersPage() {
   }, [refresh, reloadOwn])
   const label = useNodeLabel()
   const providers = new Map(providerAccounts?.map((providerAccount) => [providerAccount.provider, providerAccount.provider_name]))
-  const [opened, setOpened] = useState<string[]>([])
   const catalog = useApp((state) => state.modelCatalog)
-  const refreshModels = useApp((state) => state.refreshModels)
-  const [reading, setReading] = useState(false)
-  const readModels = () => {
-    setReading(true)
-    void refreshModels().finally(() => setReading(false))
-  }
   const byProvider = new Map<string, ModelCatalog["models"]>()
   if (accounts.view && catalog) {
     for (const model of catalog.models) {
@@ -319,7 +337,6 @@ export function HubProvidersPage() {
       byProvider.set(model.provider, group)
     }
   }
-  const chats = useItemAccess({ model: "chat" }, opened.flatMap((provider) => byProvider.get(provider)?.map(({ id }) => id) ?? []))
   const find = (provider: string, account: string): QuotaFound | null => {
     if (providerAccounts === null) return failure ? "unread" : null
     if (!providerAccounts.some((listed) => listed.provider === provider)) return "missing"
@@ -340,10 +357,7 @@ export function HubProvidersPage() {
         }
       />
       <QuotaFocusScope scope={HUB_PAGE} find={find} refresh={refreshBoth}>
-        <AccessFailure lists={[accounts, decisions, embeddings, chats]} />
-        {accounts.view && !catalog && opened.length > 0 && (reading
-          ? <p role="status" className="text-sm text-muted-foreground">{LOADING_HUB_MODELS}</p>
-          : <LoadFailed retry={readModels}>{CHAT_MODELS_FAILED}</LoadFailed>)}
+        <AccessFailure lists={[accounts, decisions, embeddings]} />
         {refreshFailure && <Notice tone="danger" role="alert" data-testid="hub-provider-accounts-refresh-failed">{refreshFailure}</Notice>}
         {failure && <Notice tone="danger" role="alert" data-testid="hub-provider-accounts-failed">{failure}</Notice>}
         {own.failure && <Notice tone="danger" role="alert" data-testid="hub-own-provider-accounts-failed">{hubOwnProviderAccountsFailed(own.failure)}</Notice>}
@@ -351,21 +365,15 @@ export function HubProvidersPage() {
         {providerAccounts?.length === 0 && <EmptyState icon={KeyRoundIcon}>{NO_HUB_PROVIDER_ACCOUNTS}</EmptyState>}
         {[...providers].map(([provider, name]) => {
           const listed = providerAccounts?.filter((entry) => entry.provider === provider) ?? []
-          const open = opened.includes(provider)
-          const toggle = () => {
-            setOpened(open ? opened.filter((id) => id !== provider) : [...opened, provider])
-            if (!open && !catalog && !reading) readModels()
-          }
           return (
-            <HubProviderGroup key={provider} provider={provider} name={name}>
-              {listed.length > 0 && <>
-                <h3 className="text-sm text-muted-foreground">{ACCOUNTS}</h3>
+            <HubProviderGroup key={provider} provider={provider} name={name} hasAccounts={listed.length > 0}>
+              {listed.length > 0 && (
                 <ul className="flex flex-col gap-2">
                   {listed.map((providerAccount) => <FleetProviderAccountCard key={`${providerAccount.kind}:${providerAccount.provider_account}`} providerAccount={providerAccount} access={accounts} label={label} ownKnown={own.own !== null} hubSide={providerAccount.kind === "keyless" ? undefined : own.hubSide(providerAccount.provider, providerAccount.provider_account)} onChanged={reload} onSigned={refreshBoth} />)}
                 </ul>
-              </>}
+              )}
               {accounts.view && (catalog === null || byProvider.has(provider)) && (
-                <ChatModels provider={name} models={byProvider.get(provider)} open={open} toggle={toggle} access={chats} />
+                <ChatModels provider={name} models={byProvider.get(provider)} />
               )}
             </HubProviderGroup>
           )
@@ -380,11 +388,12 @@ export function HubProvidersPage() {
 }
 
 /** One provider's accounts and chat models on the hub's Providers page. */
-function HubProviderGroup({ provider, name, children }: { provider: string; name: string; children: ReactNode }) {
+function HubProviderGroup({ provider, name, hasAccounts, children }: { provider: string; name: string; hasAccounts: boolean; children: ReactNode }) {
   const focus = useQuotaFocusPool(provider)
   return (
     <section aria-label={name} className={cn("flex flex-col gap-2 rounded-lg", focus.focused && FOCUSED_RING)} {...focus.attributes}>
       <h2 className="flex flex-wrap items-center gap-2 font-medium wrap-anywhere">{name}<AttentionMark path={`pool:${HUB_PAGE}:${provider}`} /></h2>
+      {hasAccounts && <h3 className="text-sm text-muted-foreground">{ACCOUNTS}</h3>}
       {focus.note}
       {children}
     </section>

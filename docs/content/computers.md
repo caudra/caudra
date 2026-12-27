@@ -12,9 +12,9 @@ Choose a host that supports hardware virtualization:
 
 ## Set up
 
-Open `Computers` in the sidebar. If you use [spaces](/docs/spaces/web/), the page lists computers in or shared with the open space. Choose `All spaces` for the full list at `/hub/computers` and the `Templates` and `Firewalls` tabs.
+Open `Computers` in the sidebar. The full list at `/hub/computers` includes the `Templates` and `Firewalls` tabs. If you use [spaces](/docs/spaces/web/), choose `All spaces` for the full list or one space for computers in or shared with it.
 
-A new computer belongs to the open space. Under `All spaces`, choose `Space` in the form. A copy stays in the space of the original unless you choose another. `Move to another space…` in the row menu changes the space. `Move to…` in the selection bar changes the machine.
+A new computer belongs to the open space in the web UI or to `General` from the command line. If you chose `All spaces`, the form asks for `Space`. A copy stays in the space of the original unless you choose another. `Move to another space…` in the row menu changes the space. `Move to…` in the selection bar changes the machine.
 
 The first time, the page asks to download the Linux kernel that computers boot. The kernel is microsandbox's `libkrunfw` build under GPL-2.0, which Caudra does not ship. Caudra downloads it once, checks it against the digest its publisher released, and keeps it for every later computer. `caudra computer install-kernel` does the same from a shell.
 
@@ -210,7 +210,7 @@ To share rules, open `Firewalls` and choose `New profile` on the machine. Editin
 
 A hub profile is a firewall profile that the hub keeps and gives to the machines you choose. Each machine keeps a copy, and its computers use the copy like any other profile. You edit a hub profile only on the hub. `caudra serve firewall` does the same from a shell, as [`caudra serve`](/docs/cli/subcommands/#caudra-serve-firewall) describes.
 
-1. On the hub, open `Computers` > `Firewalls` under `All spaces` and choose `New hub profile`. The option appears once the hub links a machine or keeps a hub profile. Only machines whose computers use the profile need the kernel.
+1. On the hub, choose `All spaces` first if you use spaces. Open `Computers` > `Firewalls` and choose `New hub profile`. The option appears once the hub links a machine or keeps a hub profile. Only machines whose computers use the profile need the kernel.
 2. Name the profile, add its rules, and check the machines under `Machines`. `All machines` gives it to the hub and every machine the hub [manages](/docs/serve/nodes/#manage-a-node), including ones it manages later.
 3. Choose `Create profile`. `Status on each machine` shows `Applied`, `Updating`, `Pending (offline)`, `Needs review`, or `Failed` with the reason, and lists the computers each machine changed. A machine retries a failure it can recover from every minute while linked.
 

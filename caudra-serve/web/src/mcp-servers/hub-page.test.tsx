@@ -16,7 +16,9 @@ import { HUB_MCP_WORDS, NODES_ONLY, REFUSED_DETAIL, SHARED_IDENTITY, SIGN_IN_AGA
 import { NODES_PATH } from "@/nodes/api"
 import { appRouter } from "#web/router"
 import { capabilitiesPath } from "@/settings/api"
+import { SPACE_ACCESS_PATH } from "@/spaces/api"
 import { createAppStore, StoreContext } from "@/store"
+import { TEST_SPACES } from "@/test/spaces"
 
 const GPU = testNodeId("gpu")
 const NAS = testNodeId("nas")
@@ -95,6 +97,7 @@ async function mount(own: () => McpReply = () => OWN, fleet: () => FleetMcpServe
       if (path === NODES_PATH) return Response.json([linked(GPU, "gpu"), linked(NAS, "nas")])
       if (path === capabilitiesPath(SELF_NODE)) return Response.json({ version: 1, operations: [MCP_READ_OPERATION, MCP_WRITE_OPERATION, MCP_AUTH_OPERATION] })
       if (path === mcpPath(SELF_NODE)) return Response.json(own())
+      if (path === SPACE_ACCESS_PATH) return Response.json({ blocked: {} })
       if (path === HUB_ASSIGNMENTS_PATH) return Response.json(ASSIGNMENTS)
       if (path === serverPath(SELF_NODE, "manuals") && method === "PATCH") return toggled()
       return new Promise<Response>(() => undefined)
@@ -118,13 +121,21 @@ async function mount(own: () => McpReply = () => OWN, fleet: () => FleetMcpServe
     </RouterContextProvider>,
   ))
   await settled()
-  return sent
+  return { sent, store }
 }
 
 async function click(element: HTMLElement | null) {
   await act(async () => element!.click())
   await settled()
 }
+
+test("the hub checks access by server name, including servers it only lends", async () => {
+  const { sent, store } = await mount()
+  await act(async () => store.setState({ spaces: TEST_SPACES }))
+  expect(sent.filter(({ path }) => path === SPACE_ACCESS_PATH).map(({ body }) => body)).toEqual([
+    { part: "mcp_server", items: ["manuals", "shell", "tickets", "keyed", "tokened"] },
+  ])
+})
 
 test("a server lent to two nodes on one sign-in warns that every node signs in as this server", async () => {
   await mount()
@@ -173,7 +184,7 @@ test("a hub server of its own carries its switch and menu beside what the hub le
 })
 
 test("turning off a server lent to nodes turns it off for this hub at once, and nodes keep it", async () => {
-  const sent = await mount()
+  const { sent } = await mount()
 
   await click(testId("mcp-switch", card("manuals")))
 
@@ -193,7 +204,7 @@ const nodeBox = (node: string) => document.querySelector<HTMLButtonElement>(`[da
 
 test("Manage nodes lists this hub first, and clearing it turns the server off for this hub alone", async () => {
   let own = OWN
-  const sent = await mount(() => own)
+  const { sent } = await mount(() => own)
   await click(testId("manage-nodes", card("manuals")))
 
   expect(hubBox().getAttribute("aria-checked")).toBe("true")
@@ -219,7 +230,7 @@ test("select none clears this hub with the nodes", async () => {
 
 test("this hub's change refused as stale reads the servers again and asks again, naming this hub", async () => {
   let toggles = 0
-  const sent = await mount(() => OWN, () => SERVERS, () => {
+  const { sent } = await mount(() => OWN, () => SERVERS, () => {
     toggles += 1
     return toggles === 1 ? Response.json({ error: "stale", kind: "stale_revision" }, { status: STALE_STATUS }) : TOGGLED()
   })
