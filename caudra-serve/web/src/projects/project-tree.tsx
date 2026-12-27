@@ -120,7 +120,7 @@ function usePicked(row: SessionGroup): boolean {
   return useProjectRow((state) => state.group !== null && scopeKey(state.group) === scopeKey(row))
 }
 
-/** Picks a project or worktree row, or every project, and leaves the picked space as it is. */
+/** Picks a project or worktree row, or every project. The picked space stays while it has the row. */
 export function usePick(): (group: SessionGroup | null) => void {
   const store = useContext(StoreContext)!
   const picked = useContext(ScopePickedContext)

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react"
+import { useContext, useEffect, useState } from "react"
 import { Outlet, useRouter, useRouterState } from "@tanstack/react-router"
 import { cn } from "cn"
 
@@ -9,23 +9,25 @@ import { AskToDelete, DeleteSpaceDialog } from "#web/spaces/delete-space-dialog"
 import { nextSearch, spacesSearch } from "#web/spaces/search"
 import { usePageSpace, useSpaceAddress } from "#web/spaces/space-pages"
 import { UnknownSpace } from "#web/spaces/space-shown"
-import { useOpenSpace } from "#web/spaces/switch"
+import { useOpenSpace, useSwitchSpace } from "#web/spaces/switch"
 import { SpaceSwitcher } from "#web/spaces/switcher"
 import { UndoDialog } from "#web/spaces/undo-dialog"
 import type { SpaceView } from "@/spaces/api"
 import { spaceOf } from "@/spaces/model"
-import { useApp } from "@/store"
+import { StoreContext, useApp } from "@/store"
 
 /** A page of a space in the place of the chat, with the sidebar beside it. A page that lists things picks the space its
  * address names, so the sidebar follows a link. While that space is not known, this says so in place of the page. */
 export function SpacePageLayout() {
   const router = useRouter()
+  const store = useContext(StoreContext)!
   const { isMobile, setOpenMobile } = useSidebar()
   const pathname = useRouterState({ select: (state) => state.location.pathname })
   const undo = useRouterState({ select: (state) => spacesSearch(state.location.search).undo })
   const wide = useRouterState({ select: (state) => state.matches.some((match) => match.staticData.wide === true) })
   const address = useSpaceAddress()
   const pickSpace = useApp((state) => state.pickSpace)
+  const switchTo = useSwitchSpace()
   const openSpace = useOpenSpace()
   const view = useApp((state) => state.spaces)
   const [deleting, setDeleting] = useState<SpaceView | null>(null)
@@ -35,6 +37,10 @@ export function SpacePageLayout() {
   const follows = known && address !== null && address.page !== null && address.list
   const shown = usePageSpace()?.id ?? null
   useEffect(() => { if (follows) pickSpace(shown) }, [follows, shown, pickSpace])
+  // Picking a project outside the picked space lets go of the space, and so does the page.
+  useEffect(() => (follows ? store.subscribe(({ group, space }, before) => {
+    if (group !== null && group !== before.group && space !== before.space) switchTo(space)
+  }) : undefined), [follows, store, switchTo])
   useEffect(() => setOpenMobile(false), [pathname, setOpenMobile])
   const closeUndo = () => void router.navigate({ to: ".", search: (previous: Record<string, unknown>) => nextSearch(previous, { undo: undefined }), replace: true })
   return (
