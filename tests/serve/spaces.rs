@@ -16,6 +16,7 @@ use caudra_agent::code::MODULE_DOCS;
 use caudra_agent::code::pstack;
 use caudra_agent::memory::store::collection_dir;
 use caudra_agent::origin_capture::SESSION_VARIABLE;
+use caudra_agent::peers::NO_HUB;
 use caudra_agent::peers::hub::OWNER_ONLY;
 use caudra_agent::projects::MARKER_PATH;
 use caudra_config::{CODE_TOOL_NAME, all_builtin_tool_names};
@@ -29,6 +30,7 @@ use caudra_storage::id::{AgentId, SessionId};
 use caudra_storage::memory_collections::{Collection, CollectionDraft, CreatedBy};
 use caudra_storage::memory_journal::MemoryJournal;
 use caudra_storage::secrets::save_remembered_secret;
+use caudra_storage::sessions::SessionDatabase;
 use caudra_storage::spaces;
 use http::Method;
 use serde_json::{Deserializer, Value, json};
@@ -109,7 +111,6 @@ const TESTED_SOURCES: [&str; 2] = ["caudra-agent/src", "caudra-serve/src"];
 /// How far rustfmt indents what a module holds.
 const INDENT: usize = 4;
 const TEST_ATTRIBUTE: &str = "#[test";
-const NO_SUCH_SESSION: &str = "unknown session";
 const NO_KERNEL: &str = "computers need their Linux kernel first";
 const CODE_FIELD: &str = "code";
 /// Comes before what a snippet returned.
@@ -1076,7 +1077,8 @@ fn every_tool_and_every_module_call_says_what_it_reaches() {
     assert_eq!(told, exist);
 }
 
-/// Asserts that `command` in the shell of a session succeeds, or prints only the `error`.
+/// Asserts that `command` in the shell of a session succeeds, or fails and prints `error`. One that
+/// is left to the owner prints nothing else.
 fn answers_a_session(home: &Home, command: &[&str], error: Option<&str>) {
     let mut command = home.caudra(command);
     let session = SessionId::generate().to_string();
@@ -1084,14 +1086,17 @@ fn answers_a_session(home: &Home, command: &[&str], error: Option<&str>) {
     let output = output.expect("caudra runs");
     assert_eq!(output.status.success(), error.is_none(), "{output:?}");
     if let Some(error) = error {
-        let told = String::from_utf8_lossy(&output.stderr);
-        assert!(told.contains(error), "{told}");
-        assert!(output.stdout.is_empty(), "{output:?}");
+        let told = [output.stdout.as_slice(), &output.stderr].concat();
+        assert!(String::from_utf8_lossy(&told).contains(error), "{output:?}");
+        assert!(
+            error != OWNER_ONLY || output.stdout.is_empty(),
+            "{output:?}"
+        );
     }
 }
 
-#[test_case(&["message", "log"], Some(NO_SUCH_SESSION); "message_log")]
-#[test_case(&["message", "check"], Some(NO_SUCH_SESSION); "message_check")]
+#[test_case(&["message", "log"], Some(NO_HUB); "message_log")]
+#[test_case(&["message", "check"], Some(NO_HUB); "message_check")]
 #[test_case(&["agents", "list"], Some(NO_AGENT_HUB); "agents_list")]
 #[test_case(&["commissions", "list"], Some(NO_COMMISSION_HUB); "commissions_list")]
 #[test_case(&["project", "list"], None; "project_list")]
@@ -1108,7 +1113,8 @@ fn a_session_sees_what_every_space_has_only_while_general_is_the_only_one(
     command: &[&str],
     alone: Option<&str>,
 ) {
-    let home = Home::new();
+    let home = Home::in_short_dir();
+    SessionDatabase::open_state(&StateDir::from_path(home.state())).expect("database");
 
     answers_a_session(&home, command, alone);
     run(&mut home.caudra(&["space", "new", OWNER]));
