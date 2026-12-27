@@ -168,7 +168,7 @@ export function createProjectsSlice(
       set({ refusals, refusalBlockers })
     }
 
-    /** Picking `group` lets go of the picked space, so `space`, which the chat asks for, is worked out before. */
+    /** Picking `group` can let go of the picked space, so `space`, which the chat asks for, is worked out before. */
     async function chatIn(group: SessionGroup, space = askedSpace(get(), nodeOf(group), group.root)) {
       get().pickProject(group)
       await get().newSession(group.root, undefined, nodeOf(group), undefined, undefined, space)

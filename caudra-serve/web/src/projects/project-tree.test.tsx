@@ -438,7 +438,7 @@ test("a new worktree is created on its branch, picked, and opens a chat there", 
   expect(newSession.mock.calls).toEqual([[CREATED, undefined, SELF_NODE, undefined, undefined, null]])
 })
 
-test("a new chat and a new worktree of a row ask for the space that was picked until then, as picking the row lets go of it", async () => {
+test("a new chat and a new worktree of a row ask for the space that is picked then, which stays picked", async () => {
   const created = Promise.withResolvers<Response>()
   const { store, container, newSession } = await shown([{ ...APP, spaces: [CLIENT, RELEASE] }], () => created.promise)
   const pick = (space: SpaceId) => act(() => store.getState().pickSpace(space))
@@ -446,9 +446,8 @@ test("a new chat and a new worktree of a row ask for the space that was picked u
   pick(RELEASE)
   click(container, `[data-testid="project-new-chat"]`)
   await settle()
-  expect(store.getState().space).toBeNull()
+  expect(store.getState().space).toBe(RELEASE)
 
-  pick(RELEASE)
   await choose(container, PROJECT_MENU, "new-worktree")
   type(container, '[data-testid="new-worktree-form"]', NEW_BRANCH)
   pick(CLIENT)

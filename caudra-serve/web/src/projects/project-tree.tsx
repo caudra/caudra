@@ -60,6 +60,7 @@ import { worktreeRefOf } from "#web/workbench/use-worktree"
 import { maxStickyRows } from "#web/workbench/sticky-rows"
 import { useHeld, useItemMenu } from "#web/spaces/page-scope"
 import { useSwitchSpace } from "#web/spaces/switch"
+import { useKeptFocus } from "#web/spaces/use-kept-focus"
 import { projectInPickedSpace } from "@/spaces/scope"
 import { countText, spaceLabel } from "@/spaces/text"
 import {
@@ -119,7 +120,7 @@ function usePicked(row: SessionGroup): boolean {
   return useProjectRow((state) => state.group !== null && scopeKey(state.group) === scopeKey(row))
 }
 
-/** Picks a project or worktree row, or every project, and leaves the picked space as it is. */
+/** Picks a project or worktree row, or every project. The picked space stays while it has the row. */
 export function usePick(): (group: SessionGroup | null) => void {
   const store = useContext(StoreContext)!
   const picked = useContext(ScopePickedContext)
@@ -418,7 +419,17 @@ function WorktreeRow({ node, reachable }: { node: WorktreeNode; reachable: boole
   )
 }
 
-function ProjectRow({ project, reachable, duplicate }: { project: Project; reachable: boolean; duplicate: boolean }) {
+interface ProjectRowProps {
+  project: Project
+  reachable: boolean
+  duplicate: boolean
+  /** The space it belongs to, where that is not the picked one. */
+  home: string | undefined
+  /** What can be done with the space it belongs to. */
+  inSpaces: RowAction[]
+}
+
+function ProjectRow({ project, reachable, duplicate, home, inSpaces }: ProjectRowProps) {
   const store = useContext(StoreContext)!
   const current = useProjectRow((state) => state.group?.sessions)
   const pick = usePick()
@@ -446,10 +457,6 @@ function ProjectRow({ project, reachable, duplicate }: { project: Project; reach
   const expanded = foldable && !folded
   const other = checkoutPicked ? whole : checkout
   const newChat = () => void chatIn(whole)
-  const { view, space, itemOf } = useHeld("sidebar")
-  const inSpaces = useItemMenu("sidebar")
-  const home = itemOf("project", project.id)?.home
-  const elsewhere = view !== null && home !== undefined && home !== space?.id ? spaceLabel(view, home) : undefined
   const actions: RowAction[] = [
     ...(project.worktrees === null
       ? []
@@ -459,7 +466,7 @@ function ProjectRow({ project, reachable, duplicate }: { project: Project; reach
       : []),
     ...(main ? [{ label: OPEN_BOARD, icon: KanbanIcon, disabled: !reachable, onSelect: () => openBoard(main) }] : []),
     { label: COPY_PATH, icon: CopyIcon, onSelect: () => copy(project.root, PATH) },
-    ...inSpaces.actions("project", project.id),
+    ...inSpaces,
     ...destinations.map((destination) => ({
       label: publishLabel(destination, destinations),
       icon: UploadIcon,
@@ -507,7 +514,7 @@ function ProjectRow({ project, reachable, duplicate }: { project: Project; reach
               <span className="sr-only"> {WORKTREES}</span>
             </span>
           )}
-          {elsewhere && <span className="ml-auto shrink-0 text-xs font-normal text-muted-foreground" data-testid="project-space">{elsewhere}</span>}
+          {home && <span className="ml-auto shrink-0 text-xs font-normal text-muted-foreground" data-testid="project-space">{home}</span>}
           <ActivityMark activity={activity} />
         </SidebarMenuButton>
         <RowButton label={`${NEW_CHAT} in ${project.name}`} testId="project-new-chat" disabled={!reachable} onClick={newChat}>
@@ -537,7 +544,6 @@ function ProjectRow({ project, reachable, duplicate }: { project: Project; reach
         </SidebarMenuSub>
       )}
       <Refusal row={refusalRow(project.id, nodeOf(project))} at={{ node: nodeOf(project), root: project.root }} />
-      {inSpaces.dialogs}
       {publishable && publishing && <PublishForm tree={publishable} destination={publishing} close={() => setPublishing(null)} />}
     </SidebarMenuItem>
   )
@@ -579,6 +585,13 @@ function MachineProjects({ node, alone, all }: { node: NodeId; alone: boolean; a
   const projects = useApp(useShallow((state) => projectsOf(state, node)?.filter((project) => projectInPickedSpace(state, project)) ?? null))
   const others = useApp((state) => (projectsOf(state, node)?.length ?? 0) - (projects?.length ?? 0))
   const switchTo = useSwitchSpace()
+  const { view, space, itemOf } = useHeld("sidebar")
+  const inSpaces = useItemMenu("sidebar")
+  const keepFocus = useKeptFocus(Boolean(inSpaces.dialogs))
+  const homeOf = ({ id }: Project) => {
+    const home = itemOf("project", id)?.home
+    return view !== null && home !== undefined && home !== space?.id ? spaceLabel(view, home) : undefined
+  }
   const projectsError = useApp((state) => (node === SELF_NODE ? state.projectsError : null))
   const reachable = useApp((state) => machineReachable(state, node))
   const allPicked = useApp((state) => state.group === null)
@@ -606,7 +619,7 @@ function MachineProjects({ node, alone, all }: { node: NodeId; alone: boolean; a
           </SidebarGroupAction>
         )}
       </div>
-      <SidebarGroupContent data-project-level={1}>
+      <SidebarGroupContent data-project-level={1} tabIndex={-1} className="outline-none" onFocus={keepFocus}>
         {adding && reachable && (
           <AddProjectPicker
             node={node}
@@ -643,13 +656,21 @@ function MachineProjects({ node, alone, all }: { node: NodeId; alone: boolean; a
         ) : (
           <SidebarMenu data-testid="projects" className="gap-0">
             {projects.map((project) => (
-              <ProjectRow key={project.id} project={project} reachable={reachable} duplicate={projects.some(other => other !== project && other.name === project.name)} />
+              <ProjectRow
+                key={project.id}
+                project={project}
+                reachable={reachable}
+                duplicate={projects.some(other => other !== project && other.name === project.name)}
+                home={homeOf(project)}
+                inSpaces={inSpaces.actions("project", project.id)}
+              />
             ))}
           </SidebarMenu>
         )}
         {projects !== null && others > 0 && (
           <SidebarMenuButton size="sm" className="text-muted-foreground pointer-coarse:h-10" onClick={() => switchTo(null)} data-testid="projects-elsewhere">{`${countText(others)} ${IN_OTHER_SPACES}`}</SidebarMenuButton>
         )}
+        {inSpaces.dialogs}
       </SidebarGroupContent>
     </SidebarGroup>
   )

@@ -34,7 +34,7 @@ test("a prompt of a chat that asks before each tool tells of the offer of its sp
   await chat([PROMPT])
   const hint = testId("permission-card")!.nextElementSibling!
   expect(hint.textContent).toBe(noNewTool("Client") + REVIEW_LIMITS + NOT_NOW)
-  expect(hint.querySelector("a")?.getAttribute("href")).toBe(`/hub/spaces?space=${CLIENT}&tab=activity`)
+  expect(hint.querySelector("a")?.getAttribute("href")).toBe(`/spaces/${CLIENT}/activity`)
   await click(buttonNamed(NOT_NOW))
   expect(shows("limits-hint")).toBe(false)
 })

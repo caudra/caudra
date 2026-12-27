@@ -20,8 +20,9 @@ import { OverviewButton } from "#web/attention/sidebar"
 import { MachineMark } from "#web/nodes/machine-mark"
 import { SELF_NODE } from "@/lib/node"
 import { useCloseFleetDocs, useFleetDocs, useLeaveFleet, useSpacePageShown } from "#web/router"
-import { OVERVIEW, spaceAddress } from "#web/spaces/space-pages"
+import { OVERVIEW, useSpaceAddress } from "#web/spaces/space-pages"
 import { EVERY_SPACE, pathText } from "#web/spaces/switch"
+import type { SpaceId } from "@/spaces/api"
 import { divided, spaceOf } from "@/spaces/model"
 
 const DocsPanel = lazy(() => import("#web/docs/panel"))
@@ -137,9 +138,15 @@ export function FleetLayout() {
   )
 }
 
-/** Which space a page of the sidebar shows, as its switcher can be folded away. A phone has the switcher above the page. */
-function ShownSpace() {
-  const name = useApp(({ spaces, space }) => (spaces === null || !divided(spaces) ? null : space === null ? EVERY_SPACE : ((found) => found && pathText(spaces, found))(spaceOf(spaces, space))))
+/** Which space a page of the sidebar shows, as its switcher can be folded away, null for every space. A phone has the
+ * switcher above the page. */
+function ShownSpace({ space }: { space: SpaceId | null }) {
+  const name = useApp(({ spaces }) => {
+    if (spaces === null || !divided(spaces)) return null
+    if (space === null) return EVERY_SPACE
+    const shown = spaceOf(spaces, space)
+    return shown ? pathText(spaces, shown) : null
+  })
   return name && <span className="min-w-0 truncate text-sm text-muted-foreground max-md:hidden" data-testid="shown-space">{name}</span>
 }
 
@@ -160,7 +167,7 @@ export function PageHeader({ title, topic, description, actions }: { title: Reac
   const pathname = useRouterState({ select: (state) => state.location.pathname })
   const heading = useRef<HTMLHeadingElement>(null)
   const spacePage = useSpacePageShown()
-  const address = spaceAddress(pathname)
+  const address = useSpaceAddress()
   const Icon = pathname === OVERVIEW ? LayersIcon : (address?.page ?? pageAt(pathname))?.icon
   useEffect(() => {
     heading.current?.focus({ preventScroll: true })
@@ -171,7 +178,7 @@ export function PageHeader({ title, topic, description, actions }: { title: Reac
         {Icon && <Icon aria-hidden className="mr-1 size-5 shrink-0 text-muted-foreground" />}
         <h1 ref={heading} tabIndex={-1} className="min-w-0 text-lg font-semibold wrap-anywhere outline-none">{title}</h1>
         {topic && typeof title === "string" && <HelpButton topic={topic} label={title} />}
-        {spacePage && address?.page && address.list && <ShownSpace />}
+        {spacePage && address?.page && address.list && <ShownSpace space={address.space} />}
         {(actions || spacePage) && <div className="ml-auto flex min-w-0 max-w-full flex-wrap items-center gap-2">{actions}{spacePage && <ClosePage />}</div>}
       </div>
       {description && <p className="text-sm text-muted-foreground">{description}</p>}

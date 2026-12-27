@@ -13,6 +13,6 @@ export function useKeptFocus(dialogOpen = false): (event: FocusEvent<HTMLElement
   })
   return ({ currentTarget, target }) => {
     // React also tells of the focus in a dialog that a row opened.
-    if (currentTarget.contains(target)) held.current = { element: target, around: currentTarget.closest<HTMLElement>('[role="tabpanel"]') ?? currentTarget }
+    if (currentTarget.contains(target)) held.current = { element: target, around: currentTarget.closest<HTMLElement>('[role="tabpanel"], [tabindex="-1"]') ?? currentTarget }
   }
 }

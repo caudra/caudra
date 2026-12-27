@@ -1,54 +1,90 @@
-import { useContext, useEffect, useState } from "react"
+import { useContext, useEffect, useMemo, useState } from "react"
 
-import type { Entry, EntryList, Lists } from "#web/spaces/entry-field"
-import type { SetPart, SpaceActivity, SpaceId, SpacesView } from "@/spaces/api"
+import type { Entry, EntryList } from "#web/spaces/entry-field"
+import { SELF_NODE, type NodeId } from "@/lib/node"
+import type { Blockers, SetPart, SpaceActivity, SpaceId } from "@/spaces/api"
 import { choicesFor, type ChoiceGroup } from "@/spaces/choices"
-import { ancestors, partOf, spaceOf, type Part } from "@/spaces/model"
-import { sessionsText } from "@/spaces/text"
-import { StoreContext, type AppState } from "@/store"
+import { ACCESS_PARTS } from "@/spaces/model"
+import { sessionsText, spaceLabel } from "@/spaces/text"
+import { StoreContext, useApp } from "@/store"
 
 export const USED_HERE = "Used here"
-const NO_ACTIVITY: SpaceActivity = { used: [], blocked: [], commands: [], nodes: [], offer: null }
+const NO_CHOICES: ChoiceGroup[] = []
 
-/** What people call the thing `id` of `part`, where the limits write something else. */
-function nameOf(part: Part, id: string, { modelCatalog }: AppState): string | undefined {
-  if (part === "models.chat") return modelCatalog?.models.find((model) => model.id === id)?.name
-  if (part === "provider_accounts") return id.slice(id.indexOf(":") + 1)
-}
+type Activity = SpaceActivity | null | undefined
 
-/** What was used in a space first, then what else there is, without the things that stand above already. */
-function listsOf(part: Part, groups: ChoiceGroup[], { used, commands }: SpaceActivity, state: AppState): EntryList[] {
-  const entry = (id: string, note?: string): Entry => ({ id, name: nameOf(part, id, state), note })
-  const usedHere = part === "blocked" ? commands.map((command) => ({ id: command })) : used.filter((thing) => thing.part === part).map(({ item, sessions }) => entry(item, sessionsText(sessions)))
-  const known = new Set(usedHere.map(({ id }) => id))
-  const others = part === "blocked" ? [] : groups.map(({ group, names }) => ({ title: group || (usedHere.length > 0 ? "Others" : ""), entries: names.filter((name) => !known.has(name)).map((name) => entry(name)) }))
-  return [{ title: USED_HERE, entries: usedHere }, ...others].filter(({ entries }) => entries.length > 0)
-}
-
-/** What a field for `part` lists in `space`. */
-export function useLists(part: Part, space: SpaceId): Lists {
-  const store = useContext(StoreContext)!
-  const [lists, setLists] = useState<Lists>("reading")
+/** The activity of the open space, shared by the fields of a form. */
+export function useActivity(space: SpaceId): Activity {
+  const client = useApp((state) => state.spacesClient)
+  const [read, setRead] = useState<{ space: SpaceId; activity: Activity }>()
   useEffect(() => {
     let current = true
-    const { spacesClient } = store.getState()
-    Promise.all([choicesFor(part, store.getState), spacesClient.activity(space).catch(() => NO_ACTIVITY)]).then(
-      ([groups, activity]) => { if (current) setLists(listsOf(part, groups, activity, store.getState())) },
-      () => { if (current) setLists("failed") },
-    )
+    void client.activity(space).catch(() => null).then((activity) => { if (current) setRead({ space, activity }) })
     return () => { current = false }
-  }, [store, part, space])
-  return lists
+  }, [client, space])
+  return read?.space === space ? read.activity : undefined
 }
 
-/** Finds the space whose limits keep a thing of `part` from the work in `space`, by the exact names in them. The server
- * decides that by its own rules. */
-export function blockersOf(view: SpacesView | null, space: SpaceId, part: SetPart): (id: string) => string | undefined {
-  const levels = view ? [...ancestors(view, space), ...[spaceOf(view, space)].filter((own) => own !== undefined)] : []
-  return (id) => levels.find(({ limits }) => {
-    const set = partOf(limits, part)
-    return set !== undefined && ("only" in set ? !set.only.includes(id) : set.except.includes(id))
-  })?.name
+/** A limit can name anything used here. An agent's list only offers choices its machine has. */
+function listsOf(part: SetPart | "blocked", groups: ChoiceGroup[], activity: Activity, forAgent: boolean): EntryList[] {
+  const labels = new Map(groups.flatMap(({ labels }) => Object.entries(labels ?? {})))
+  const entry = (id: string, note?: string): Entry => {
+    const label = labels.get(id)
+    if (part === "profiles" || part === "skills") return { id, detail: label, note }
+    return { id, name: part === "provider_accounts" ? id.slice(id.indexOf(":") + 1) : label, note }
+  }
+  const available = forAgent ? new Set(groups.flatMap(({ names }) => names)) : null
+  const used = part === "blocked" ? (activity?.commands ?? []).map((id) => entry(id))
+    : (activity?.used ?? []).filter((thing) => thing.part === part && (!available || available.has(thing.item))).map(({ item, sessions }) => entry(item, sessionsText(sessions)))
+  const seen = new Set(used.map(({ id }) => id))
+  const lists = [{ title: USED_HERE, entries: used }]
+  for (const { group, names } of groups) {
+    const entries = []
+    for (const id of names) {
+      if (seen.has(id)) continue
+      seen.add(id)
+      entries.push(entry(id))
+    }
+    lists.push({ title: group || (used.length ? "Others" : ""), entries })
+  }
+  return lists.filter(({ entries }) => entries.length)
 }
 
-export const entriesIn = (lists: Lists): Entry[] => (Array.isArray(lists) ? lists.flatMap(({ entries }) => entries) : [])
+/** Neither a slow catalog nor a slow activity read holds up the other list. */
+export function useLists(part: SetPart | "blocked", activity: Activity, node?: NodeId | null) {
+  const store = useContext(StoreContext)!
+  const [read, setRead] = useState<{ part: SetPart; node?: NodeId; groups: ChoiceGroup[] | null }>()
+  useEffect(() => {
+    if (part === "blocked" || node === null) return
+    let current = true
+    void choicesFor(part, store.getState, node ?? SELF_NODE).catch(() => null).then((groups) => { if (current) setRead({ part, node, groups }) })
+    return () => { current = false }
+  }, [store, part, node])
+  const groups = part === "blocked" ? NO_CHOICES : node === null ? null : read?.part === part && read.node === node ? read.groups : undefined
+  const lists = useMemo(() => listsOf(part, groups ?? [], activity, node !== undefined), [part, groups, activity, node])
+  const status = groups === null || activity === null ? "failed" : groups === undefined || activity === undefined ? "reading" : undefined
+  return { lists, status } as const
+}
+
+/** The server checks every level. An old answer never marks the choices of a new request. */
+export function useBlockers(part: SetPart, space: SpaceId | null, items: string[]) {
+  const client = useApp((state) => state.spacesClient)
+  const view = useApp((state) => state.spaces)
+  const revision = view?.revision
+  const [read, setRead] = useState<{ items: string[]; space: SpaceId; revision?: number; blocked: Blockers }>()
+  useEffect(() => {
+    if (space === null || items.length === 0) return
+    let current = true
+    client.blockers(ACCESS_PARTS[part]!, items).then((blocked) => {
+      if (current) setRead({ items, space, revision, blocked })
+    }, () => {})
+    return () => { current = false }
+  }, [client, part, space, items, revision])
+  return (id: string) => {
+    if (space === null || !view || read?.items !== items || read.space !== space || read.revision !== revision) return
+    const blocker = read.blocked[id]?.[space]
+    return blocker && spaceLabel(view, blocker)
+  }
+}
+
+export const entriesIn = (lists: EntryList[]) => lists.flatMap(({ entries }) => entries)

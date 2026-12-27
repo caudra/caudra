@@ -1,0 +1,163 @@
+import { act } from "react"
+import { afterEach, expect, test } from "bun:test"
+
+import { LimitsPage } from "#web/spaces/limits-page"
+import { choose, click, mount, pause, press, saveButton, shows, testId, testIds, toastsSaid, type, unmount } from "#web/test/spaces"
+import { SELF_NODE } from "@/lib/node"
+import { imageModelsPath } from "@/models/api"
+import { ALL_SPACES, SPACE_ACCESS_PATH, SPACE_CHOICES_PATH } from "@/spaces/api"
+import type { Part } from "@/spaces/model"
+import { blockedBy, LIST_FAILED, READING_LIST, sessionsText } from "@/spaces/text"
+import { activityPath, CLIENT, NOTHING_DONE, ONLY_GENERAL, saves, spacesHub, TEST_SPACES, withSpace, type SpacesHub } from "@/test/spaces"
+
+const CHOICES = { tools: [{ group: "", names: ["file_read", "file_write", "shell"] }], efforts: [], computers_only: null }
+const IMAGE = { model: "local/draw", label: "Studio Pencil", backend: "Local", login_hint: null, price: null }
+const FIRST = { id: "s", title: "Drawing", at: 1 }
+const USED = { ...NOTHING_DONE, used: [{ part: "models.images" as const, item: IMAGE.model, sessions: 2, first: FIRST }] }
+const field = (id: string) => testId(id) as HTMLInputElement
+const filter = () => field("set-filter")
+const actual = (hub: SpacesHub) => hub.sent.filter(({ preview }) => !preview).map(({ body }) => body)
+
+afterEach(unmount)
+
+async function open(edit: Part, start: Partial<SpacesHub> = {}) {
+  const hub = spacesHub({ choices: CHOICES, write: saves(CLIENT), ...start })
+  await mount(hub, <LimitsPage />, { at: `/spaces/${CLIENT}/limits?edit=${edit}` })
+  return hub
+}
+
+async function paste(text: string) {
+  const clipboardData = new DataTransfer()
+  clipboardData.setData("text/plain", text)
+  await act(async () => void filter().dispatchEvent(new ClipboardEvent("paste", { clipboardData, bubbles: true, cancelable: true })))
+}
+
+test("the filter finds a used image model by its label among hundreds and saves its ID once", async () => {
+  const choices = [IMAGE, ...Array.from({ length: 300 }, (_, i) => ({ ...IMAGE, label: `Camera ${i}`, model: `local/camera-${i}` }))]
+  const hub = await open("models.images", { answers: { [imageModelsPath(SELF_NODE)]: { choices, picked: null, in_use: null } }, activity: USED })
+  await click(testId("set-form-only"))
+  expect(testIds("set-filter-option")[0]?.textContent).toBe(`${IMAGE.label}${IMAGE.model}${sessionsText(2)}`)
+  await type(filter(), "pencil")
+  expect(testIds("set-filter-option")).toHaveLength(1)
+  await press(filter(), "ArrowDown")
+  await press(filter(), "Enter")
+  await pause()
+  await click(saveButton())
+  expect(actual(hub)).toEqual([{ limits: { models: { images: { only: [IMAGE.model] } } } }])
+})
+
+test.each(["slow", "failed"])("a %s list leaves the used options and hand-written entries available", async (state) => {
+  const hub = await open("models.images", { activity: USED, down: state === "slow" ? [] : [imageModelsPath(SELF_NODE)] })
+  await click(testId("set-form-except"))
+  expect(testId("set-filter-list")?.textContent).toContain(state === "slow" ? READING_LIST : LIST_FAILED)
+  await click(testId("set-filter-option"))
+  await type(filter(), "  preview/paint ")
+  await pause()
+  expect(saveButton().disabled).toBe(true)
+  await act(async () => saveButton().form!.requestSubmit())
+  expect(actual(hub)).toEqual([])
+  await press(filter(), "Enter")
+  await type(filter(), "preview/paint")
+  expect(field("set-filter-add").disabled).toBe(true)
+  await pause()
+  await click(saveButton())
+  expect(actual(hub)).toEqual([{ limits: { models: { images: { except: [IMAGE.model, "preview/paint"] } } } }])
+})
+
+test("a failed activity read still leaves choices and picked names visible", async () => {
+  await open("tools", { down: [activityPath(CLIENT)], view: withSpace(TEST_SPACES, CLIENT, { limits: { tools: { only: ["removed"] } } }) })
+  expect(testIds("set-filter-option").map(({ dataset }) => dataset.id)).toEqual(["removed", "file_read", "file_write", "shell"])
+  expect(testId("set-filter-list")?.textContent).toContain(LIST_FAILED)
+})
+
+test("paste takes the host alone, not several lines, and the server identifies the space blocking it", async () => {
+  const host = "api.ads.example.com"
+  const hub = await open("websites", { answers: { [SPACE_ACCESS_PATH]: { blocked: { [host]: { [ALL_SPACES]: ALL_SPACES } } } } })
+  await click(testId("set-form-only"))
+  await paste("one.test\ntwo.test")
+  expect([filter().value, filter().getAttribute("aria-invalid")]).toEqual(["", "true"])
+  await paste(` http://user:password@${host}:8443/path?x=1\n`)
+  expect(filter().value).toBe(host)
+  await pause()
+  expect(testId("set-filter-said")?.textContent).toContain(blockedBy("All spaces"))
+  await press(filter(), "Enter")
+  await pause()
+  expect(testId("set-filter-option")?.textContent).toContain(blockedBy("All spaces"))
+  await click(saveButton())
+  expect(actual(hub)).toEqual([{ limits: { websites: { only: [host] } } }])
+})
+
+test("a command and its reach only fill the field until Add, then Save also keeps a non-shell block", async () => {
+  const command = "git push origin main"
+  const hub = await open("blocked", { activity: { ...NOTHING_DONE, commands: [command] } })
+  await click(testId("blocked-command-option"))
+  expect([field("blocked-command").value, saveButton().disabled]).toEqual([command, true])
+  await click(testIds("blocked-reach-choice")[1]!)
+  await pause()
+  expect([field("blocked-command").value, hub.sent, shows("blocked-row")]).toEqual(["git push *", [], false])
+  await click(testId("blocked-command-add"))
+  await type(field("blocked-command"), "git push *")
+  expect(field("blocked-command-add").disabled).toBe(true)
+  await choose(testId("blocked-tool"), "file_write")
+  expect(field("blocked-command").placeholder).toBe("src/**")
+  expect(testId("blocked-command-said")?.textContent).toContain("src/**")
+  await type(field("blocked-command"), "https://example.com/src/*")
+  expect(field("blocked-command-add").disabled).toBe(false)
+  await type(field("blocked-command"), "  src/* ")
+  await pause()
+  expect([saveButton().disabled, field("blocked-command-add").disabled]).toEqual([true, true])
+  await click(testId("blocked-command-fix"))
+  expect([field("blocked-command").value, testIds("blocked-row").length]).toEqual(["src/**", 1])
+  await press(field("blocked-command"), "Enter")
+  await pause()
+  await click(saveButton())
+  expect(actual(hub)).toEqual([{ limits: { blocked: [{ tool: "shell", scope: "git push *" }, { tool: "file_write", scope: "src/**" }] } }])
+})
+
+test("without a tool list, the keyboard can still pick and then add a command from activity", async () => {
+  const hub = await open("blocked", { down: [SPACE_CHOICES_PATH], activity: { ...NOTHING_DONE, commands: ["bun test"] } })
+  expect(testId("blocked-command-option")?.textContent).toBe("bun test")
+  await press(field("blocked-command"), "ArrowDown")
+  await press(field("blocked-command"), "Enter")
+  expect([field("blocked-command").value, shows("blocked-row"), hub.sent]).toEqual(["bun test", false, []])
+  await press(field("blocked-command"), "Enter")
+  expect([testId("blocked-pattern")?.textContent, actual(hub)]).toEqual(["bun test", []])
+})
+
+test.each(["budget", "websites"])("with only General the %s dialog names no space", async (part) => {
+  const said = toastsSaid()
+  await mount(spacesHub({ view: ONLY_GENERAL, write: saves(ALL_SPACES) }), <LimitsPage />, { at: `/spaces/${ALL_SPACES}/limits?edit=${part}` })
+  if (part === "budget") await type(field("budget-usd"), "20")
+  else await click(testId("set-form-only"))
+  await pause()
+  expect(testId("space-limit")!.textContent).not.toMatch(/space/i)
+  await click(saveButton())
+  expect(said()).toEqual([["Saved the limits.", true]])
+})
+
+test("changing the budget period keeps the saved fraction of a cent", async () => {
+  const hub = await open("budget", { view: withSpace(TEST_SPACES, CLIENT, { limits: { budget: { usd: 0.125, per: "day" } } }) })
+  expect([field("budget-usd").value, shows("budget-fix")]).toEqual(["0.125", false])
+  await choose(testId("budget-per"), "Week")
+  await pause()
+  await click(saveButton())
+  expect(actual(hub)).toEqual([{ limits: { budget: { usd: 0.125, per: "week" } } }])
+})
+
+test("budget corrections and spending suggestions fill the fields, and only Save sends both caps", async () => {
+  const spent_in = { day: { usd: 0, tokens: 0 }, week: { usd: 46.2, tokens: 120 }, month: { usd: 184.6, tokens: 300 } }
+  const hub = await open("budget", { view: withSpace(TEST_SPACES, CLIENT, { spent_in, limits: { effort: "low" } }) })
+  expect(testId("budget-spent")?.textContent).toContain("UTC")
+  await type(field("budget-usd"), "1.000")
+  await pause()
+  expect([saveButton().disabled, hub.sent]).toEqual([true, []])
+  await click(testIds("budget-fix")[1]!)
+  expect([field("budget-usd").value, testId("budget-said")?.textContent]).toEqual(["1.00", expect.stringContaining("stop now")])
+  await type(field("budget-tokens"), "200k")
+  await click(testId("budget-fix"))
+  await click(testId("budget-near"))
+  await pause()
+  expect([field("budget-usd").value, field("budget-tokens").value, actual(hub)]).toEqual(["50", "200,000", []])
+  await click(saveButton())
+  expect(actual(hub)).toEqual([{ limits: { effort: "low", budget: { per: "week", usd: 50, tokens: 200000 } } }])
+})

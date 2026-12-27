@@ -20,8 +20,7 @@ import {
 import { pinOrder } from "@/sessions/organization"
 import { renameSession } from "@/sessions/rename"
 import type { SpaceId } from "@/spaces/api"
-import { within as isWithin } from "@/spaces/model"
-import { inPickedSpace } from "@/spaces/scope"
+import { inPickedSpace, projectInPickedSpace } from "@/spaces/scope"
 import type { AppState } from "@/store"
 import { projectsOf } from "@/store/projects"
 import { failureText, type Fetch, type TokenStorage } from "@/store/shell"
@@ -496,10 +495,8 @@ export function createSessionsSlice({ fetch, storage, tabStorage = storage, setT
 
     /** Whether `space` or a space in it may use the project of the row `group`. */
     function holdsRow(space: SpaceId, group: SessionGroup): boolean {
-      const { spaces } = get()
       const project = groupProject(group, projectsOf(get(), nodeOf(group)) ?? [])
-      const held = spaces && isWithin(spaces, space)
-      return held !== null && (project?.spaces ?? []).some((home) => held.has(home))
+      return project !== undefined && projectInPickedSpace({ space, spaces: get().spaces }, project)
     }
 
     /** The picked space, unless it is gone or `group` is a row outside it. */
@@ -632,8 +629,8 @@ export function createSessionsSlice({ fetch, storage, tabStorage = storage, setT
       },
       pickProject: (group) => pick(group, keptSpace(group)),
       pickSpace: (space) => {
-        const { group } = get()
-        pick(group !== null && (space === null || holdsRow(space, group)) ? group : null, space)
+        const { group, space: picked } = get()
+        if (space !== picked) pick(group !== null && (space === null || holdsRow(space, group)) ? group : null, space)
       },
       pickScopeOf: (id) => {
         const { known, sessions } = get()

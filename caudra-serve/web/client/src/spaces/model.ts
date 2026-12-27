@@ -2,7 +2,7 @@ import { PERMISSIONS_OPTION } from "@/acp/wire"
 import type { LinkedNode } from "@/nodes/api"
 import { needsUser, sessionAttention } from "@/sessions/organization"
 import { ALL_SPACES, GENERAL, MODES, type Access, type Allowance, type ItemKind, type ItemRef, type ItemSet, type Limits, type Mode, type SetPart, type SpaceId, type SpaceItem, type SpacesView, type SpaceView } from "@/spaces/api"
-import type { BlockedCall, Budget, LevelOwner, Refusal } from "@/spaces/refusal"
+import type { BlockedCall, Budget, LevelOwner, LimitPart, Refusal } from "@/spaces/refusal"
 import type { AppState } from "@/store"
 
 /** The tool that runs commands on this machine. */
@@ -94,6 +94,12 @@ const REFUSED_PARTS = {
   tool: "tools", website: "websites", provider_account: "provider_accounts", profile: "profiles", skill: "skills", mcp_server: "mcp_servers", connection: "connections", repository: "repositories",
 } as const
 const REFUSED_MODELS = { chat: "models.chat", decision: "models.decisions", embedding: "models.embeddings", image: "models.images" } as const
+
+/** The part of an access check, by its path in the limits document. */
+export const ACCESS_PARTS = Object.fromEntries<LimitPart>([
+  ...Object.entries(REFUSED_PARTS).map(([name, path]) => [path, name as keyof typeof REFUSED_PARTS] as const),
+  ...Object.entries(REFUSED_MODELS).map(([name, path]) => [path, { model: name as keyof typeof REFUSED_MODELS }] as const),
+])
 
 /** A refusal by the limits of a space, and not by those of a task or an agent. */
 export type SpaceRefusal = Extract<Refusal, { by: LevelOwner }> & { by: Extract<LevelOwner, { space: unknown }> }

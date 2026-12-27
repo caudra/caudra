@@ -14,12 +14,10 @@ import { countText, IN_DOLLARS, IN_TOKENS, NO_BUDGET_HERE, partWords, PER, PERIO
 
 const TARGET = "pointer-coarse:min-h-11"
 const DEFAULT_PERIOD: Period = "month"
-const TOKENS_ONLY = "Work here stops at this many tokens, whatever they cost."
-const NO_TOKENS = "No model can run here."
-const BOTH = "Work here stops at whichever runs out first."
 const NEAR_SPENT = "Close to what was spent here"
 
 type Draft = { usd: string; tokens: string; per: Period }
+type Existing = { view: SpacesView | null; space: SpaceView }
 
 interface Shown {
   value: Budget | undefined
@@ -29,28 +27,26 @@ interface Shown {
 }
 
 /** A budget in dollars, in tokens or in both. One line below the fields says what it means, or how to put a number right. */
-function Fields({ value, onChange, problem, none, meaning, children }: Shown & {
+function Fields({ value, onChange, problem, none, meaning = sayBudget, children }: Shown & {
   /** What leaving both fields empty means. */
   none: string
-  meaning?: (usd: number, per: Period) => string
+  meaning?: (budget: Budget) => string
   children?: (fill: (budget: { usd: number; per: Period }) => void) => ReactNode
 }) {
   const id = useId()
   const [draft, setDraft] = useState<Draft>({ usd: String(value?.usd ?? ""), tokens: value?.tokens === undefined ? "" : countText(value.tokens), per: value?.per ?? DEFAULT_PERIOD })
   const change = (next: Partial<Draft>) => {
     const edited = { ...draft, ...next }
-    const [usd, tokens] = [readDollars(edited.usd).amount, readTokens(edited.tokens).amount]
+    const [usd, tokens] = [readDollars(edited.usd, value?.usd).amount, readTokens(edited.tokens).amount]
     setDraft(edited)
     onChange(usd === null || tokens === null ? null : usd === undefined && tokens === undefined ? undefined : { usd, tokens, per: edited.per })
   }
-  const usd = readDollars(draft.usd)
+  const usd = readDollars(draft.usd, value?.usd)
   const tokens = readTokens(draft.tokens)
   const sayAmounts = (): Said => {
     if (problem !== null) return { text: problem, wrong: true }
-    if (tokens.amount === 0) return { text: NO_TOKENS }
-    if (usd.amount !== undefined && tokens.amount !== undefined) return { text: BOTH }
-    if (usd.amount !== undefined && usd.amount !== null) return { text: meaning?.(usd.amount, draft.per) ?? NO_BUDGET_HERE }
-    return { text: tokens.amount === undefined ? none : TOKENS_ONLY }
+    if (usd.amount == null && tokens.amount == null) return { text: none }
+    return { text: meaning({ usd: usd.amount ?? undefined, tokens: tokens.amount ?? undefined, per: draft.per }) }
   }
   return (
     <>
@@ -79,17 +75,17 @@ function Fields({ value, onChange, problem, none, meaning, children }: Shown & {
 }
 
 /** The budget of a space, with what it spent and budgets that fit that. Picking one only fills the fields. */
-function OfSpace({ view, space, ...shown }: Shown & { view: SpacesView; space: SpaceView }) {
+function OfSpace({ view, space, ...shown }: Shown & Existing) {
   const spent = space.spent_in
-  const outer = inherited(view, space.id, "budget").at(-1)
+  const outer = view ? inherited(view, space.id, "budget").at(-1) : undefined
   const near = budgetsNear(spent)
   return (
     <div className="flex flex-col gap-3">
-      <p className="min-h-4 text-xs text-muted-foreground" data-testid="budget-spent">{spentWords(spent)}</p>
+      <p className="min-h-4 text-xs text-muted-foreground" data-testid="budget-spent">{spentWords(spent)}{view?.spaces.some((child) => child.parent === space.id) && ". Includes spending in the spaces inside this one."}</p>
       <Fields
         {...shown}
         none={outer ? `No budget of its own. ${outer.space.name} has ${partWords(outer.value)} for everything in it.` : NO_BUDGET_HERE}
-        meaning={(usd, per) => sayBudget(usd, per, spent, outer ? { space: outer.space.name, budget: outer.value } : null)}
+        meaning={(budget) => sayBudget(budget, spent, outer && { space: outer.space.name, budget: outer.value })}
       >
         {(fill) => near.length > 0 && (
           <div className="flex flex-col gap-1.5">
@@ -107,6 +103,6 @@ function OfSpace({ view, space, ...shown }: Shown & { view: SpacesView; space: S
 }
 
 /** A budget to fill in. For a space that exists, it comes with what the space spent. */
-export function BudgetFields({ of, ...shown }: Shown & { of?: { view: SpacesView; space: SpaceView } }) {
+export function BudgetFields({ of, ...shown }: Shown & { of?: Existing }) {
   return of ? <OfSpace {...of} {...shown} /> : <Fields {...shown} none={NO_BUDGET_HERE} />
 }

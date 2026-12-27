@@ -3,9 +3,7 @@ import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-rout
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
-import { COMPUTERS_TITLE } from "@/computers/text"
 import { EFFECTS_KEY, REDUCED_EFFECTS, setEffects, useAppliedEffects } from "#web/components/effects"
-import { MESSAGING } from "#web/messaging/search"
 import { destinations, MIGRATE_TITLE, NOTIFICATIONS, RESTART_SERVER, RESTARTING, SERVER_SETTINGS, SettingsMenu, settingsActions, SETTINGS } from "#web/components/settings-menu"
 import type { Shell } from "#web/components/shell"
 import { Shortcuts } from "#web/components/shortcuts"
@@ -14,20 +12,21 @@ import { SidebarProvider } from "#web/components/ui/sidebar"
 import { TooltipProvider } from "#web/components/ui/tooltip"
 import { appRouter } from "#web/router"
 import { MANAGE, PREFERENCES } from "#web/fleet/navigation"
-import { SPACES_PAGE } from "#web/spaces/search"
+import { OVERVIEW, pageAddress, pageNamed, SPACE_PAGES } from "#web/spaces/space-pages"
 import { CONNECT_INTERFACE } from "@/lib/pair-interface"
 import { SESSION_HOSTS } from "@/sessions/hosts"
 import { SPACES } from "@/spaces/text"
+import { CLIENT, ONLY_GENERAL, TEST_SPACES } from "@/test/spaces"
 import { until } from "#web/test/owner-agent"
 import { toastsFromNow } from "#web/test/toasts"
-import { createAppStore, StoreContext, type AppStore, type ServerInfo, type WebhookListing } from "@/store"
+import { createAppStore, StoreContext, type AppState, type AppStore, type ServerInfo, type WebhookListing } from "@/store"
 import { MIGRATING_RESTART_PATH, MIGRATION_REQUIRED, RESTART_PATH } from "@/store/shell"
 
 const DEVICES = "Devices"
 const PROVIDER_ACCOUNTS = "Provider accounts"
 const NODES = "Nodes"
 const INTEGRATIONS = "Integrations"
-const APPS = "Apps"
+const AGENTS = pageNamed("agents")
 const WEBHOOKS = "Webhooks"
 const INBOX = "Inbox"
 const NO_TOKENS: WebhookListing = { kind: "listed", tokens: [] }
@@ -85,7 +84,8 @@ async function mount(
   connection: "online" | "unreachable",
   info: ServerInfo | null = null,
   webhookListing: WebhookListing | null = null,
-  fetch: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response> = () => new Promise<Response>(() => undefined)
+  fetch: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response> = () => new Promise<Response>(() => undefined),
+  spaces: Partial<Pick<AppState, "spaces" | "space">> = {}
 ) {
   const store: AppStore = createAppStore({
     fetch,
@@ -96,7 +96,7 @@ async function mount(
     newPromptId: () => crypto.randomUUID(),
     setTimeout: () => () => undefined,
   })
-  store.setState({ connection, info, webhookListing })
+  store.setState({ connection, info, webhookListing, ...spaces })
   const router = appRouter(createMemoryHistory({ initialEntries: ["/"] }))
   await router.load()
   const container = document.createElement("div")
@@ -216,20 +216,39 @@ test("picking effects saves them, and Full keeps blurs and animations on a brows
 test.each([
   [DEVICES, "/hub/devices"],
   [NODES, "/nodes"],
-  [SPACES, SPACES_PAGE],
+  [SPACES, OVERVIEW],
   [INTEGRATIONS, "/hub/integrations"],
-  [APPS, "/hub/apps"],
-  [MESSAGING, "/hub/messaging"],
-])("%s opens its page at %s", async (title, path) => {
+  ...SPACE_PAGES.map((page) => [page.label, pageAddress(page, null)]),
+])("Manage opens %s at %s", async (title, path) => {
   const router = await mount("online", null, NO_TOKENS)
   await openMenu()
 
-  if (title === APPS || title === MESSAGING) await select(menuItem(title))
-  else await manage(title)
+  await manage(title)
   await settle()
 
   expect(router.latestLocation.pathname).toBe(path)
   expect(document.querySelector('[role="menu"]')).toBeNull()
+})
+
+test.each([
+  ["the pages of the picked space", TEST_SPACES, CLIENT],
+  ["the pages of every space while there is only General", ONLY_GENERAL, null],
+])("Manage opens %s", async (_, spaces, shown) => {
+  const router = await mount("online", null, null, undefined, { spaces, space: CLIENT })
+  await openMenu()
+
+  await manage(AGENTS.label)
+
+  expect(router.latestLocation.pathname).toBe(pageAddress(AGENTS, shown))
+})
+
+test("the menu opens the overview of the spaces", async () => {
+  const router = await mount("online")
+  await openMenu()
+
+  await select(menuItem(SPACES))
+
+  expect(router.latestLocation.pathname).toBe(OVERVIEW)
 })
 
 test.each([PROVIDER_ACCOUNTS, INBOX, WEBHOOKS])("%s opens its dialog, which returns the keyboard to the settings button", async (title) => {
@@ -266,7 +285,7 @@ test("the launcher separates workspace destinations, browser preferences and man
   await mount("online", null, NO_TOKENS)
   await openMenu()
   const items = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].map((item) => item.textContent)
-  expect(items.slice(0, 6)).toEqual([`${INBOX}…`, MESSAGING, APPS, COMPUTERS_TITLE, `${PREFERENCES}This browser`, `${MANAGE}Hub & nodes`])
+  expect(items.slice(0, 4)).toEqual([`${INBOX}…`, SPACES, `${PREFERENCES}This browser`, `${MANAGE}Hub & nodes`])
   expect(menuItem(DEVICES)).toBeUndefined()
 })
 
@@ -297,7 +316,7 @@ test("Manage finds hub resources by alias and opens the match from the keyboard"
 test("offline disables remote actions but preferences still apply locally", async () => {
   await mount("unreachable")
   await openMenu()
-  for (const name of [MANAGE, APPS, INBOX, MESSAGING]) expect(menuItem(name).hasAttribute("data-disabled")).toBe(true)
+  for (const name of [MANAGE, SPACES, INBOX]) expect(menuItem(name).hasAttribute("data-disabled")).toBe(true)
   expect(menuItem("Keyboard shortcuts").hasAttribute("data-disabled")).toBe(false)
   await select(menuItem(PREFERENCES))
   expect(sheet(PREFERENCES)?.textContent).toContain("immediately in this browser")
@@ -306,14 +325,15 @@ test("offline disables remote actions but preferences still apply locally", asyn
   expect(localStorage.getItem(THEME_KEY)).toBe("dark")
 })
 
-test("the palette opens Devices, Nodes and Restart server only while the server answers, and sets the theme and effects", () => {
-  const shell: Shell = { openPalette: mock(), newSession: mock(), openHelp: mock(), openDevices: mock(), openProviderAccounts: mock(), openNodes: mock(), openSettings: mock(), openIntegrations: mock(), openApps: mock(), openConnect: mock(), openPush: mock(), openMessaging: mock(), openBudget: mock(), openWebhooks: mock(), openInbox: mock(), openIssues: mock(), askRestart: mock() }
-  const actions = (online: boolean, webhooks = false, hosts = false) => settingsActions(shell, online, destinations(shell, { webhooks, hosts }, mock(), mock()), mock())
+test("the palette opens Devices, Nodes, the pages of the spaces and Restart server only while the server answers, and sets the theme and effects", () => {
+  const shell: Shell = { openPalette: mock(), newSession: mock(), openHelp: mock(), openDevices: mock(), openProviderAccounts: mock(), openNodes: mock(), openSettings: mock(), openIntegrations: mock(), openConnect: mock(), openPush: mock(), openMessaging: mock(), openBudget: mock(), openWebhooks: mock(), openInbox: mock(), openIssues: mock(), askRestart: mock() }
+  const openPage = mock()
+  const actions = (online: boolean, webhooks = false, hosts = false) => settingsActions(shell, online, destinations(shell, { webhooks, hosts }, mock(), openPage), mock())
   const labels = (online: boolean, webhooks = false, hosts = false) => actions(online, webhooks, hosts).map((action) => action.label)
   const page = ["Theme: Light", "Theme: Dark", "Theme: System", "Effects: Auto", "Effects: Full", "Effects: Reduced"]
   const run = (label: string) => actions(false).find((action) => action.label === label)!.run()
 
-  expect(labels(true)).toEqual(expect.arrayContaining(["Open Devices", "Open Provider accounts", "Open Nodes", `Open ${SPACES}`, `Open ${SERVER_SETTINGS}`, "Open Integrations", "Open Apps", `Open ${CONNECT_INTERFACE}`, `Open ${NOTIFICATIONS}`, "Open Inbox", `Open ${MESSAGING}`, RESTART_SERVER, ...page]))
+  expect(labels(true)).toEqual(expect.arrayContaining(["Open Devices", "Open Provider accounts", "Open Nodes", `Open ${SPACES}`, `Open ${SERVER_SETTINGS}`, "Open Integrations", `Open ${CONNECT_INTERFACE}`, `Open ${NOTIFICATIONS}`, "Open Inbox", ...SPACE_PAGES.map(({ label }) => `Open ${label}`), RESTART_SERVER, ...page]))
   expect(labels(true)).not.toContain("Open Webhooks")
   expect(labels(true, true)).toContain("Open Webhooks")
   expect(labels(true)).not.toContain(`Open ${SESSION_HOSTS}`)
@@ -323,6 +343,8 @@ test("the palette opens Devices, Nodes and Restart server only while the server 
   actions(true).find((action) => action.label === `Open ${SERVER_SETTINGS}`)!.run()
   expect(shell.openSettings).toHaveBeenCalledTimes(1)
   expect(shell.openNodes).toHaveBeenCalledTimes(1)
+  actions(true).find((action) => action.label === `Open ${AGENTS.label}`)!.run()
+  expect(openPage).toHaveBeenLastCalledWith(AGENTS)
   actions(true).find((action) => action.label === RESTART_SERVER)!.run()
   expect(shell.askRestart).toHaveBeenCalledTimes(1)
   run("Theme: Dark")

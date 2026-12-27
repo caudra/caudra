@@ -52,7 +52,6 @@ import { AttentionProvider } from "#web/attention/provider"
 import { OverviewSheet } from "#web/attention/overview"
 import { InboxPanel } from "#web/inbox/inbox-panel"
 import { MESSAGING_PATH } from "#web/messaging/search"
-import { SPACES_PAGE } from "#web/spaces/search"
 import { WatchSheet } from "#web/watch/watch-sheet"
 import { useLeaveFleet, usePanel, useSpacePageShown } from "#web/router"
 import { SELF_NODE } from "@/lib/node"
@@ -267,7 +266,6 @@ export function Shortcuts({ children }: { children: ReactNode }) {
         void router.navigate({ to: "/nodes/$node/settings", params: { node: SELF_NODE } })
       },
       openIntegrations: () => show("/hub/integrations"),
-      openApps: () => show("/hub/apps"),
       openConnect: () => show("/hub/connect"),
       openPush: () => show("/hub/push"),
       openMessaging: (view) => {
@@ -276,7 +274,7 @@ export function Shortcuts({ children }: { children: ReactNode }) {
       },
       openBudget: (space) => {
         setSheet(null)
-        void router.navigate({ to: SPACES_PAGE, search: { space, edit: "budget" } })
+        void router.navigate({ to: "/spaces/$space/limits", params: { space }, search: { edit: "budget" } })
       },
       openWebhooks: () => setSheet("webhooks"),
       openInbox: () => setSheet("inbox"),
