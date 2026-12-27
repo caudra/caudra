@@ -560,6 +560,15 @@ A session the server does not know gets `404 Not Found`. A device follows at mos
 
 The routes under `/api/spaces` read and change your [spaces](/docs/spaces/). They take a [device token](#answers-and-authentication) only.
 
+### What a space spent
+
+Each row of `GET /api/spaces` says what the space and the spaces inside it spent, in US dollars and in tokens. Days, weeks, and months start when those of a [budget](/docs/spaces/limits/#set-a-budget) do.
+
+| Field | Value |
+|---|---|
+| `spent` | `{"usd": 12.5, "tokens": 48000, "per": "week"}`, for the current period of the space's budget. Without a budget, it covers this month |
+| `spent_in` | `{"day": {"usd": 1.5, "tokens": 2000}, "week": {…}, "month": {…}}`, for today, this week, and this month so far |
+
 ### Which spaces block an item
 
 `POST /api/spaces/access` checks a list of items against the [limits](/docs/spaces/limits/) of every space, such as `{"part": "tool", "items": ["browser:open", "shell"]}`. It changes nothing, so it needs no `If-Match`.

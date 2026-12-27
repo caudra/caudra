@@ -63,6 +63,7 @@ const setPartSchema = z.enum([
 /** A part of the limits that is a set of names, by its path in the document. */
 export type SetPart = z.infer<typeof setPartSchema>
 
+const amountSchema = z.object({ usd: z.number(), tokens: z.number() })
 const spaceSchema = z.object({
   id: z.string(),
   parent: z.string().nullable(),
@@ -77,7 +78,9 @@ const spaceSchema = z.object({
   /** Whether all levels together allow the tool `shell` here. */
   shell: z.boolean(),
   /** What the space and every space in it spent in the period of its budget, or this month without one. */
-  spent: z.object({ usd: z.number(), tokens: z.number(), per: periodSchema }),
+  spent: amountSchema.extend({ per: periodSchema }),
+  /** The same for today, this week and this month. */
+  spent_in: z.object({ day: amountSchema, week: amountSchema, month: amountSchema }),
 })
 export type SpaceView = z.infer<typeof spaceSchema>
 

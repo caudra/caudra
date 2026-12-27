@@ -30,7 +30,9 @@ use axum::{Extension, Json, Router};
 use caudra_agent::mcp::config::{McpConfigSource, RawTransport, read_config};
 use caudra_agent::secrets::scope;
 use caudra_agent::spaces::activity;
-use caudra_agent::spaces::owner::{self, Edit, OwnerError, SpaceChange, Spent, Written, sentence};
+use caudra_agent::spaces::owner::{
+    self, Edit, OwnerError, SpaceChange, Spent, SpentIn, Written, sentence,
+};
 use caudra_agent::spaces::{COMPUTERS_ONLY_BLOCKS, open, tool_names};
 use caudra_agent::tools::SHELL_TOOL_NAME;
 use caudra_config::limits::{Allowance, LevelOwner, LimitPart};
@@ -372,6 +374,7 @@ struct SpaceRow {
     /// this machine.
     shell: bool,
     spent: Spent,
+    spent_in: SpentIn,
 }
 
 async fn spaces(State(state): State<Arc<AppState>>, _: Owner) -> Answer {
@@ -398,6 +401,7 @@ fn view(state: &StateDir) -> Result<SpacesView, OwnerError> {
             revision: space.revision,
             shell: view.is_ok_and(|view| view.limits().allows(LimitPart::Tool, SHELL_TOOL_NAME)),
             spent: owner::spent(&spaces, &tree, space.id)?,
+            spent_in: owner::spent_in(&spaces, &tree, space.id)?,
         });
     }
     Ok(SpacesView {
