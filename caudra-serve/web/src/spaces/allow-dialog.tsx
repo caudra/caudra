@@ -5,7 +5,6 @@ import { Notice } from "#web/components/surfaces/notice"
 import { Button } from "#web/components/ui/button"
 import { problemAt, ReviewedDialog, useReviewedEdit } from "#web/spaces/reviewed-edit"
 import { useSaidSaved } from "#web/spaces/saved"
-import { SPACES_PAGE } from "#web/spaces/search"
 import type { LimitEdit, Written } from "@/spaces/api"
 import { spaceOf } from "@/spaces/model"
 import { FOR_EVERY_SESSION, limitWords, type ItemWords } from "@/spaces/text"
@@ -35,7 +34,7 @@ export function AllowDialog({ edit, words, close }: { edit: LimitEdit; words: It
           data-testid="space-allow-problem"
           action={
             <Button asChild size="sm" variant="outline" className="max-w-full pointer-coarse:min-h-11">
-              <Link to={SPACES_PAGE} search={{ space: edit.id, edit: "tools" }} title={link} onClick={() => close()}>
+              <Link to="/spaces/$space/limits" params={{ space: edit.id }} search={{ edit: "tools" }} title={link} onClick={() => close()}>
                 <span className="truncate">{link}</span>
               </Link>
             </Button>

@@ -1,7 +1,6 @@
 import { afterEach, expect, test } from "bun:test"
 
 import { AllowDialog } from "#web/spaces/allow-dialog"
-import { SPACES_PAGE } from "#web/spaces/search"
 import { buttonNamed, changeElsewhere, click, mount, saveButton, shows, testId, toastsSaid, unmount } from "#web/test/spaces"
 import { SPACES_PATH, type Allowance, type LimitEdit, type Written } from "@/spaces/api"
 import { spaceOf } from "@/spaces/model"
@@ -58,7 +57,7 @@ test("where another entry still allows the tool, the dialog says so and leads to
   const { closed } = await askToBlock(spacesHub({ write: () => refused(422, { error: why, kind: "invalid", field: "limits.tools" }) }), "computer:exec")
   const link = testId("space-allow")!.querySelector("a")!
   expect([testId("space-allow-problem")?.textContent, shows("space-edit-failed"), saveButton().disabled]).toEqual([why, false, true])
-  expect([link.textContent, link.getAttribute("href")]).toEqual(["Open Release", `${SPACES_PAGE}?space=${RELEASE}&edit=tools`])
+  expect([link.textContent, link.getAttribute("href")]).toEqual(["Open Release", `/spaces/${RELEASE}/limits?edit=tools`])
   await click(link)
   expect(closed).toEqual([undefined])
 })
