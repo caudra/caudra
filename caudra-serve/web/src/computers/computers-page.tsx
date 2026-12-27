@@ -1,4 +1,4 @@
-import { useEffect, useState, type DragEvent } from "react"
+import { useState, type DragEvent } from "react"
 import { useRouter, useRouterState } from "@tanstack/react-router"
 import { MonitorIcon, PlusIcon, TimerIcon } from "lucide-react"
 import { useShallow } from "zustand/react/shallow"
@@ -13,7 +13,7 @@ import { COMPUTERS_TITLE } from "@/computers/text"
 import { fenced } from "@/computers/transfers"
 import type { FleetPick } from "@/computers/updates"
 import { docsAddress } from "@/docs/address"
-import { useNodeComputers, useWatchTemplates } from "@/headless/use-computers"
+import { useNodeComputers, useWatchedComputers, useWatchTemplates } from "@/headless/use-computers"
 import { useComputerTransfers } from "@/headless/use-computer-transfers"
 import { useComputerUpdate } from "@/headless/use-computer-updates"
 import { useNodeFirewalls } from "@/headless/use-firewalls"
@@ -97,15 +97,6 @@ function useChoosable(): (computer: Computer) => boolean {
 }
 
 const keysOf = (node: NodeId, computers: Computer[]) => computers.map(({ id }) => chosenKey({ node, id }))
-
-/** Keeps the computers of `nodes` read. */
-function useWatchedComputers(nodes: NodeId[]) {
-  const watch = useApp((state) => state.watchComputers)
-  useEffect(() => {
-    const watches = nodes.map((node) => watch(node))
-    return () => watches.forEach((end) => end())
-  }, [watch, nodes.join()])
-}
 
 /** What every machine's list shares: the selection, dragging chosen rows onto another machine's heading, and what the menu
  * of a row offers to do with the space of its computer. */

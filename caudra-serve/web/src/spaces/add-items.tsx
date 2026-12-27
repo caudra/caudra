@@ -1,33 +1,20 @@
-import { useEffect } from "react"
+import { useShallow } from "zustand/react/shallow"
 
 import { AddItemsDialog } from "#web/spaces/item-dialogs"
-import type { LinkedNode } from "@/nodes/api"
-import { GENERAL, type SpaceItem, type SpacesView, type SpaceView } from "@/spaces/api"
-import { byName, itemKey, staysHere } from "@/spaces/model"
-import { followsSpaces, linkedMachines, remoteMachines, useApp } from "@/store"
+import { useHeld } from "#web/spaces/page-scope"
+import { useWatchedComputers } from "@/headless/use-computers"
+import type { SpaceItem, SpacesView, SpaceView } from "@/spaces/api"
+import { byName, staysHere } from "@/spaces/model"
+import { linkedMachines, remoteMachines, useApp } from "@/store"
 
-const isUnnamed = ({ kind, name }: SpaceItem) => kind === "computer" && name === ""
-
-/** Every item that has a name. The hub knows a computer of a linked machine only once it was moved or shared, and then by
- * its id alone. So the machine tells its name, and one that the hub does not know is in General while its machine follows
- * these spaces. */
+/** Every item that has a name. Only its machine names a linked computer, so one that no machine lists is left out. */
 function useNamedItems(): SpaceItem[] {
+  const { itemOf } = useHeld()
   const items = useApp((state) => state.spaceItems)?.items ?? []
-  const computers = useApp((state) => state.computers)
-  const watchComputers = useApp((state) => state.watchComputers)
-  const nodes = { nodeListing: useApp((state) => state.nodeListing) }
-  const machines = remoteMachines(nodes)
-  const online = linkedMachines(nodes).map(({ id }) => id)
-  useEffect(() => {
-    const watches = online.map((id) => watchComputers(id))
-    return () => watches.forEach((end) => end())
-  }, [watchComputers, online.join()])
-  const listed = ({ id, label }: LinkedNode) =>
-    (computers[id]?.listing ?? []).map((computer): SpaceItem => ({ kind: "computer", item: computer.id, name: computer.name, detail: label, home: GENERAL, shared: [] }))
-  const named = new Map(machines.flatMap(listed).map(({ item, name, detail }) => [item, { name, detail }]))
-  const known = new Set(items.map(itemKey))
-  const unplaced = machines.filter(({ id }) => followsSpaces(nodes, id)).flatMap(listed).filter((item) => !known.has(itemKey(item)))
-  return byName([...items.map((item) => (isUnnamed(item) ? { ...item, ...named.get(item.item) } : item)), ...unplaced].filter((item) => !isUnnamed(item)))
+  const listed = useApp(useShallow((state) => remoteMachines(state).flatMap(({ id }) => (state.computers[id]?.listing ?? []).map((computer) => computer.id))))
+  useWatchedComputers(useApp(useShallow((state) => linkedMachines(state).map(({ id }) => id))))
+  const others = items.filter(({ kind, item, name }) => kind !== "computer" || (name !== "" && !listed.includes(item)))
+  return byName([...others, ...listed.flatMap((id) => itemOf("computer", id) ?? [])])
 }
 
 /** Moves things of other spaces into `space` or shares them with it. A machine that a hub manages decides only over the
