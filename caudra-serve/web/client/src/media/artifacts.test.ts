@@ -7,11 +7,13 @@ import type { ChatItem } from "@/chat/types"
 import {
   artifactFileName,
   autoOpens,
+  filterArtifacts,
   selectArtifact,
   sessionArtifacts,
   shownChoice,
   versionChoice,
   watchArtifacts,
+  type ArtifactFilter,
   type ArtifactWatch,
   type AutoOpen
 } from "./artifacts"
@@ -214,6 +216,14 @@ describe("the role of an artifact", () => {
   })
 })
 
+test("the gallery's filter keeps the groups shown and the titles that hold its query, in order", () => {
+  const artifacts = sessionArtifacts([tool("1", read("/project/notes.md")), page("2", FIRST), tool("3", written("/project/table.csv"))])
+  const titles = (filter: ArtifactFilter) => filterArtifacts(artifacts, filter).map(({ title }) => title)
+  expect(titles({ groups: ["made"], query: "" })).toEqual(["table.csv", REPORT])
+  expect(titles({ groups: ["made", "viewed"], query: "" })).toEqual(["table.csv", REPORT, "notes.md"])
+  expect(titles({ groups: ["made", "viewed"], query: " NOTES " })).toEqual(["notes.md"])
+})
+
 describe("selectArtifact", () => {
   const artifacts = sessionArtifacts([page("1", FIRST), image("2", SECOND), page("3", THIRD)])
 
@@ -226,11 +236,7 @@ describe("selectArtifact", () => {
     expect(selectArtifact(artifacts, { artifact: `page:${REPORT}` })).toMatchObject({ version: 1, pinned: false })
   })
 
-  test("without a choice the artifact changed last shows", () => {
-    expect(selectArtifact(artifacts, {})).toMatchObject({ artifact: { title: REPORT }, version: 1 })
-  })
-
-  test.each([{ media: FOURTH }, { artifact: "page:Missing" }, { artifact: `media:${SECOND}`, media: FIRST }])("an unknown choice selects nothing", (choice) => {
+  test.each([{}, { media: FOURTH }, { artifact: "page:Missing" }, { artifact: `media:${SECOND}`, media: FIRST }])("an unknown choice selects nothing", (choice) => {
     expect(selectArtifact(artifacts, choice)).toBeNull()
   })
 

@@ -13,14 +13,11 @@ import {
   XIcon
 } from "lucide-react"
 import {
-  getDocument,
-  GlobalWorkerOptions,
   TextLayer,
   type PDFDocumentLoadingTask,
   type PDFDocumentProxy,
   type RenderTask
 } from "pdfjs-dist"
-import workerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url"
 import "pdfjs-dist/web/pdf_viewer.css"
 
 import type { Mark } from "@/annotate/marks"
@@ -29,20 +26,18 @@ import { drawMarks } from "#web/annotate/render"
 import { useNear } from "#web/chat/near"
 import { scrollerOf } from "#web/lib/scroller"
 import { choiceSetting } from "#web/lib/choice-setting"
-import { fromBase64 } from "@/lib/base64"
-import { DEVICE_TOKEN } from "@/store/shell"
 import {
   changedSince,
   downloadBlob,
   downloadFile,
   mediaError,
   mediaRequest,
-  rangedUrl,
   UNAVAILABLE
 } from "./client"
 import { sourceUrl } from "@/media/source"
 import { useMediaTarget, useMediaWorktree } from "./context"
 import type { PdfMedia } from "@/media/model"
+import { openPdf, pdfBytes, PDF_LOCKED } from "./pdf-document"
 import { findMatches, highlight } from "./pdf-find"
 import {
   anchorAt,
@@ -56,7 +51,6 @@ import {
 } from "./pdf-layout"
 import "./pdf.css"
 
-GlobalWorkerOptions.workerSrc = workerUrl
 const THUMBNAIL_WIDTH = 88
 const MAX_PAGE_EDGE = 4096
 const EMPTY_COUNTS: number[] = []
@@ -69,10 +63,6 @@ const SEARCH_DELAY_MS = 200
 const MATCH_MARGIN = 48
 const thumbnailSetting = choiceSetting("caudra-pdf-thumbnails", THUMBNAIL_CHOICES, "auto")
 const PDF_TYPE = "application/pdf"
-const RANGE_CHUNK_BYTES = 64 * 1024
-/** A worktree file's ranges are larger, since each pays for an admission and a path check on the
- * server. */
-const FILE_RANGE_CHUNK_BYTES = 256 * 1024
 const FILE_CHANGED = "This PDF changed on disk. Open it again to see the new version."
 
 /** Marks over a page, in its own units, and the indexes of those drawn faintly. */
@@ -81,11 +71,6 @@ export type PageMarks = { list: Mark[]; faded?: number[] }
 export type DrawnPage = { canvas: HTMLCanvasElement; view: PageView }
 /** A loaded PDF as the viewer's owner reaches it: how many pages it has, and any of them drawn. */
 export type LoadedPdf = { pages: number; draw: (page: number) => Promise<DrawnPage> }
-
-/** A copy of `data`'s bytes, which pdf.js may take from this thread. */
-function pdfBytes(data: string | Uint8Array<ArrayBuffer>) {
-  return typeof data === "string" ? fromBase64(data) : data.slice()
-}
 
 async function drawPage(pdf: PDFDocumentProxy, number: number): Promise<DrawnPage> {
   const page = await pdf.getPage(number)
@@ -412,28 +397,11 @@ export default function PdfViewer({
       return
     }
     void (async () => {
-      const token = localStorage.getItem(DEVICE_TOKEN)
-      const bytes = data
-        ? { data: pdfBytes(data) }
-        : {
-            url: await rangedUrl(source!, controller.signal, worktree(), node),
-            httpHeaders: token ? { Authorization: `Bearer ${token}` } : {},
-            withCredentials: false
-          }
-      if (controller.signal.aborted) return
-      const task = getDocument({
-        ...bytes,
-        disableStream: true,
-        disableAutoFetch: true,
-        rangeChunkSize: source?.type === "file" ? FILE_RANGE_CHUNK_BYTES : RANGE_CHUNK_BYTES,
-        disableFontFace: true,
-        useSystemFonts: true,
-        useWasm: false
-      })
+      const task = await openPdf(data ?? source!, { tree: worktree(), node }, controller.signal)
       loading = task
       task.onPassword = () => {
         if (!controller.signal.aborted)
-          setError("This PDF is password-protected. Download it to open it in a PDF reader.")
+          setError(PDF_LOCKED)
         controller.abort()
         void task.destroy()
       }

@@ -29,8 +29,7 @@ export interface Artifact {
 
 /** Which artifact and version a panel shows: a `media` hash pins a version, of `artifact` when it
  * names one, and among versions alike the one the card drawn under the scope `origin` showed. An
- * `artifact` id alone follows that artifact's latest version, and neither follows the artifact
- * changed last. */
+ * `artifact` id alone follows that artifact's latest version, and neither shows the gallery. */
 export interface ArtifactChoice {
   artifact?: string
   media?: string
@@ -42,6 +41,11 @@ export interface ArtifactSelection {
   version: number
   pinned: boolean
 }
+
+export const ARTIFACT_GROUPS = ["made", "attached", "viewed"] as const
+export type ArtifactGroup = (typeof ARTIFACT_GROUPS)[number]
+/** Which artifacts the gallery shows. */
+export type ArtifactFilter = { groups: readonly ArtifactGroup[]; query: string }
 
 /** What the agent made in the last turn so far, which tells a new artifact from one a load replayed. */
 export interface ArtifactWatch {
@@ -139,7 +143,20 @@ export function sessionArtifacts(items: readonly ChatItem[]): Artifact[] {
   return [...byId.values()].sort((first, second) => changed.get(second.id)! - changed.get(first.id)!)
 }
 
+/** The group of the gallery `artifact` shows in: what the agent made, finished or not, is one. */
+export function groupOf({ role }: Artifact): ArtifactGroup {
+  return role === "result" ? "made" : role
+}
+
+/** The artifacts in the groups `filter` shows whose title holds its query, in their order. */
+export function filterArtifacts(artifacts: readonly Artifact[], { groups, query }: ArtifactFilter): Artifact[] {
+  const sought = query.trim().toLowerCase()
+  return artifacts.filter((artifact) => groups.includes(groupOf(artifact)) && artifact.title.toLowerCase().includes(sought))
+}
+
+/** The artifact and version a choice names, or null when it names none, as the gallery's does. */
 export function selectArtifact(artifacts: readonly Artifact[], { artifact, media, origin }: ArtifactChoice): ArtifactSelection | null {
+  if (artifact === undefined && media === undefined) return null
   const candidates = artifact === undefined ? artifacts : artifacts.filter((candidate) => candidate.id === artifact)
   if (media === undefined) {
     const chosen = candidates[0]

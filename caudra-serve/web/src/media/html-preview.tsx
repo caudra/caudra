@@ -84,7 +84,7 @@ function StoredHtmlPreview({ item, panel, inlineActions }: { item: StoredPage; p
     setInteracting(false)
     manualHeight.current = false
     setHeight(FRAME_DEFAULT_HEIGHT)
-    if (box.current) box.current.style.height = `${FRAME_DEFAULT_HEIGHT}px`
+    if (box.current && !panel) box.current.style.height = `${FRAME_DEFAULT_HEIGHT}px`
     void frameTicket(hash, controller.signal, mediaRequest, node, session)
       .then((url) => {
         if (!controller.signal.aborted) setState({ status: "ready", url })
@@ -130,7 +130,7 @@ function StoredHtmlPreview({ item, panel, inlineActions }: { item: StoredPage; p
   return (
     <section
       aria-label={item.title}
-      className={`media-html flex min-h-0 flex-1 flex-col ${panel ? "overflow-y-auto overscroll-contain" : ""}`}
+      className={`media-html flex min-h-0 flex-1 flex-col ${panel ? "overflow-hidden" : ""}`}
       data-testid="html-preview"
     >
       <div className="media-toolbar">
@@ -211,8 +211,8 @@ function StoredHtmlPreview({ item, panel, inlineActions }: { item: StoredPage; p
       )}
       <div
         ref={box}
-        className="media-frame-box shrink-0"
-        style={{ height }}
+        className={`media-frame-box ${panel ? "media-frame-fill" : "shrink-0"}`}
+        style={panel ? undefined : { height }}
         onPointerDown={(event) => {
           const bounds = event.currentTarget.getBoundingClientRect()
           if (

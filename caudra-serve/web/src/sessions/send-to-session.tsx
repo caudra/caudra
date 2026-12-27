@@ -326,7 +326,7 @@ export function SendToSession({
             <>
               <button type="button" className="media-action min-w-0 rounded-r-none" title={title} aria-description={destination || undefined} disabled={disabled} onClick={add}>
                 <SendIcon aria-hidden className="size-4 shrink-0" />
-                <span className="max-w-48 truncate">{label}</span>
+                <span className="max-w-48 truncate @max-2xl/artifact:sr-only">{label}</span>
               </button>
               <PopoverTrigger asChild>
                 <button type="button" className="media-action rounded-l-none" {...chevronProps}>

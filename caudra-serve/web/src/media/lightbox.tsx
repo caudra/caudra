@@ -1,39 +1,72 @@
-import { lazy, Suspense, useEffect, useRef, useState } from "react"
-import { ChevronLeftIcon, ChevronRightIcon, PanelRightIcon, XIcon } from "lucide-react"
+import { lazy, Suspense, useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react"
+import { XIcon } from "lucide-react"
 
 import { Dialog, DialogContent, DialogTitle } from "#web/components/ui/dialog"
-import { usePanel } from "#web/router"
+import type { MediaItem } from "@/media/model"
+import type { LiveSheet } from "@/media/sheet"
 import { imageCache } from "./image-cache"
-import { CLEARED_ARTIFACT_CHOICE } from "@/media/artifacts"
-import { mediaKey, type MediaItem } from "@/media/model"
 import ImageViewer from "./image-viewer"
+import { Stepper, type Browse } from "./stepper"
 
 const Preview = lazy(() => import("./preview"))
 /** A find bar in the preview, which closes on Escape before the dialog does. */
 const FIND_BAR = '[role="search"]'
+/** What moves with the arrow keys itself. */
+const OWN_ARROWS =
+  'input, textarea, select, audio, video, [contenteditable]:not([contenteditable="false"]), [role="grid"], [role="slider"], [role="menu"], [role="listbox"], [role="radiogroup"], [role="tablist"], [data-testid="sheet-viewer"]'
 
+/** Where a key moves in `browse`, or null for a key that moves nowhere. */
+function keyTarget(key: string, { index, count }: Browse): number | null {
+  switch (key) {
+    case "ArrowLeft":
+      return index - 1
+    case "ArrowRight":
+      return index + 1
+    case "Home":
+      return 0
+    case "End":
+      return count - 1
+    default:
+      return null
+  }
+}
+
+/** One media item over the page. `browse` turns it to others, and `viewKey` names the view, which
+ * starts anew when it changes. `filled` covers the whole page, and `actions` join the toolbar. */
 export default function Lightbox({
   item,
-  items,
-  select,
+  viewKey,
+  live,
+  browse,
+  filled = false,
+  heading,
+  actions,
   close
 }: {
   item: MediaItem
-  items: MediaItem[]
-  select: (item: MediaItem) => void
+  viewKey: string
+  live?: LiveSheet | null
+  browse?: Browse
+  filled?: boolean
+  /** Shows under the title. */
+  heading?: ReactNode
+  actions?: ReactNode
   close: () => void
 }) {
   const trigger = useRef(document.activeElement)
-  const { setPanel } = usePanel()
-  const images = items.filter((entry) => entry.kind === "image")
-  const position = images.findIndex((entry) => mediaKey(entry) === mediaKey(item))
-  const browsable = position >= 0 && images.length > 1
-  const beside = (direction: number) => images[(position + direction + images.length) % images.length]
-  const move = (direction: number) => {
-    if (browsable) select(beside(direction))
-  }
   const [decoded] = useState(imageCache)
   useEffect(() => decoded.forget, [decoded])
+  const moves = browse && browse.count > 1 ? browse : null
+  const move = (direction: number) => moves?.go(moves.index + direction)
+  const turn = (event: KeyboardEvent<HTMLElement>) => {
+    if (!moves || event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
+    const { target, currentTarget } = event
+    if (!(target instanceof Element) || !currentTarget.contains(target) || target.closest(OWN_ARROWS)) return
+    const next = keyTarget(event.key, moves)
+    if (next === null) return
+    event.preventDefault()
+    moves.go(next)
+  }
   return (
     <Dialog
       open
@@ -43,6 +76,7 @@ export default function Lightbox({
     >
       <DialogContent
         className="media-dialog"
+        data-filled={filled || undefined}
         showCloseButton={false}
         foldable={false}
         aria-describedby={undefined}
@@ -53,58 +87,24 @@ export default function Lightbox({
           event.preventDefault()
           if (trigger.current instanceof HTMLElement) trigger.current.focus()
         }}
-        onKeyDown={(event) => {
-          if (item.kind !== "image") return
-          if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
-            event.preventDefault()
-            move(event.key === "ArrowLeft" ? -1 : 1)
-          }
-        }}
+        onKeyDown={turn}
       >
-        <div className="media-toolbar">
-          <DialogTitle className="min-w-0 flex-1 truncate px-2">{item.title}</DialogTitle>
-          {item.source?.type === "media" && (
-            <button
-              className="media-action"
-              aria-label="Open in Artifacts"
-              onClick={() => {
-                if (item.source?.type === "media")
-                  setPanel("preview", { ...CLEARED_ARTIFACT_CHOICE, media: item.source.sha256 })
-                close()
-              }}
-            >
-              <PanelRightIcon className="size-4" />
-            </button>
-          )}
-          {item.kind === "image" && browsable && (
-            <>
-              <button className="media-action" aria-label="Previous image" onClick={() => move(-1)}>
-                <ChevronLeftIcon className="size-4" />
-              </button>
-              <span className="text-xs tabular-nums">
-                {position + 1} / {images.length}
-              </span>
-              <button className="media-action" aria-label="Next image" onClick={() => move(1)}>
-                <ChevronRightIcon className="size-4" />
-              </button>
-            </>
-          )}
+        <div className="media-toolbar @container/artifact flex-nowrap!">
+          <div className="min-w-0 flex-1 px-2">
+            <DialogTitle className="truncate">{item.title}</DialogTitle>
+            {heading}
+          </div>
+          {moves && <Stepper browse={moves} />}
+          {actions}
           <button className="media-action" aria-label="Close media" onClick={close}>
             <XIcon className="size-5" />
           </button>
         </div>
-        {item.kind === "image" && (
-          <ImageViewer
-            key={mediaKey(item)}
-            item={item}
-            neighbours={browsable ? { previous: beside(-1), next: beside(1) } : undefined}
-            move={move}
-            images={decoded}
-          />
-        )}
-        {item.kind !== "image" && (
+        {item.kind === "image" ? (
+          <ImageViewer key={viewKey} item={item} neighbours={moves ?? undefined} move={move} images={decoded} />
+        ) : (
           <Suspense fallback={<p className="media-placeholder">Loading preview…</p>}>
-            <Preview item={item} />
+            <Preview key={viewKey} item={item} live={live} />
           </Suspense>
         )}
       </DialogContent>
