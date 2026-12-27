@@ -12,6 +12,7 @@ import { Toaster } from "#web/components/ui/sonner"
 import { useKeyboardDismissal } from "#web/hooks/use-keyboard-dismissal"
 import { usePhoneLayout } from "#web/hooks/use-mobile"
 import { useVisualViewport } from "#web/hooks/use-visual-viewport"
+import { NewArtifactsProvider } from "#web/media/new-artifacts"
 import { useFleetShown } from "#web/router"
 import { SessionPickerHost } from "#web/sessions/send-to-session"
 
@@ -44,11 +45,13 @@ export function App() {
   return (
     <TooltipProvider>
       <SidebarProvider className="app-shell min-h-0 flex-col">
-        <Shortcuts>
-          <ConnectionBanner />
-          <Pages />
-          <SessionPickerHost />
-        </Shortcuts>
+        <NewArtifactsProvider>
+          <Shortcuts>
+            <ConnectionBanner />
+            <Pages />
+            <SessionPickerHost />
+          </Shortcuts>
+        </NewArtifactsProvider>
       </SidebarProvider>
       <Toaster
         position="top-center"

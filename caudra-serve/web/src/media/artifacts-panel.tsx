@@ -20,7 +20,6 @@ import { sourceUrl } from "@/media/source"
 import { SaveToDialog } from "#web/workbench/save-as-dialog"
 import { SendToSession } from "#web/sessions/send-to-session"
 import { worktreeRefOf } from "#web/workbench/use-worktree"
-import { ARTIFACTS_PANEL_ATTRIBUTE } from "./auto-open"
 import { MediaProvider, useMediaRetry, useMediaTarget, useMediaWorktree, useMediaWorktreeKey } from "./context"
 import { mediaError, mediaRequest, probeMedia } from "./client"
 import { Download } from "./download"
@@ -83,7 +82,7 @@ export default function ArtifactsPanel() {
     setPanel(ARTIFACTS_PANEL, { ...CLEARED_ARTIFACT_CHOICE, artifact: artifact.id })
   }
   const body = (
-    <div className="flex min-h-0 flex-1 flex-col" data-testid="media-panel" {...{ [ARTIFACTS_PANEL_ATTRIBUTE]: "" }}>
+    <div className="flex min-h-0 flex-1 flex-col" data-testid="media-panel">
       <div className="media-toolbar shrink-0 border-b">
         <button className="media-action" aria-expanded={listing} onClick={() => setListing(!listing)}>
           {listing ? <ArrowLeftIcon className="size-4" /> : <LayersIcon className="size-4" />}

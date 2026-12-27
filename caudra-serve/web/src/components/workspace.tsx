@@ -18,7 +18,7 @@ import { errorMessage } from "@/lib/error-message"
 import { isEdgeSwipe, type Point } from "#web/lib/edge-swipe"
 import { draggedWidths, PANEL_IDS, readLayout, saveLayout, SIDEBAR_RAIL_PX, type PanelSelection } from "#web/lib/layout"
 import { undoToast } from "#web/lib/toast"
-import { useArtifactAutoOpen } from "#web/media/auto-open"
+import { NewCount, useNewArtifacts, withNewCount } from "#web/media/new-artifacts"
 import { useFleetShown, usePanel } from "#web/router"
 import { StoreContext, useApp } from "@/store"
 import { useCaudraFilesView } from "#web/workbench/files-view-setting"
@@ -39,7 +39,7 @@ export const PANELS = {
   tasks: { label: "Tasks", icon: ListTreeIcon },
   docs: { label: "Docs", icon: BookOpenIcon },
 } as const
-const PHONE_PANELS: PanelSelection[] = ["chat", "files", "changes", "tasks"]
+const PHONE_PANELS: PanelSelection[] = ["chat", "files", "changes", "preview", "tasks"]
 const PANEL_BUTTON = "min-h-9 min-w-9 rounded-none pointer-coarse:min-h-11 pointer-coarse:min-w-11"
 const OPEN_DIALOG = '[role="dialog"], [role="alertdialog"]'
 const PHONE_TAB_BAR = { Start: DrawerToggle, End: AppMenu }
@@ -93,21 +93,29 @@ function useTabFit(nav: RefObject<HTMLElement | null>, full: RefObject<HTMLEleme
 
 function TabButton({ id, phone = false, fit = "full", current, ...button }: ComponentProps<"button"> & { id: PanelSelection; phone?: boolean; fit?: TabFit; current: boolean }) {
   const { icon: Icon, label } = PANELS[id]
+  const count = useNewCount(id)
   return <button {...button} aria-current={current ? "page" : undefined}
-    className={`flex min-w-11 items-center justify-center gap-1 px-2 text-xs hover:bg-accent focus-visible:outline-2 focus-visible:outline-ring ${phone ? "min-h-11 flex-1" : "min-h-9 shrink-0 border-b-2 pointer-coarse:min-h-11"} ${current ? "border-primary bg-accent font-medium text-foreground" : "border-transparent text-muted-foreground"}`}>
+    className={`relative flex min-w-11 items-center justify-center gap-1 px-2 text-xs hover:bg-accent focus-visible:outline-2 focus-visible:outline-ring ${phone ? "min-h-11 flex-1" : "min-h-9 shrink-0 border-b-2 pointer-coarse:min-h-11"} ${current ? "border-primary bg-accent font-medium text-foreground" : "border-transparent text-muted-foreground"}`}>
     <Icon className={fit === "labels" ? "hidden" : phone ? "size-5" : "size-4"} /><span className={phone ? "sr-only" : fit === "icons" ? "hidden" : undefined}>{label}</span>
+    <NewCount count={count} />
   </button>
+}
+
+function useNewCount(panel: PanelSelection): number {
+  const { length } = useNewArtifacts()
+  return panel === "preview" ? length : 0
 }
 
 /** A desktop tab names itself in a tooltip while its label is hidden. */
 function PanelTab({ id, phone = false, fit, current, select }: { id: PanelSelection; phone?: boolean; fit?: TabFit; current: boolean; select: () => void }) {
   const { label } = PANELS[id]
+  const name = withNewCount(label, useNewCount(id))
   const [tip, setTip] = useState(false)
-  const tab = <TabButton id={id} phone={phone} fit={fit} current={current} aria-label={phone ? undefined : label} onClick={select} />
+  const tab = <TabButton id={id} phone={phone} fit={fit} current={current} aria-label={name} onClick={select} />
   if (phone) return tab
   return <Tooltip open={tip && fit === "icons"} onOpenChange={setTip}>
     <TooltipTrigger asChild>{tab}</TooltipTrigger>
-    <TooltipContent>{label}</TooltipContent>
+    <TooltipContent>{name}</TooltipContent>
   </Tooltip>
 }
 
@@ -240,7 +248,6 @@ export function Workspace() {
   const tabbed = useApp((state) => Object.values(state.center.tabs).some(isWorktreeTab))
   const [caudraView] = useCaudraFilesView()
   useFileLinks(isMobile)
-  useArtifactAutoOpen(isMobile)
   useEffect(() => { saveLayout(localStorage, sessionId, { panel }) }, [sessionId, panel])
   useEffect(() => { if (sessionId !== null) setOpenMobile(false) }, [sessionId, setOpenMobile])
   const fleet = useFleetShown()

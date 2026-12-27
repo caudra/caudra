@@ -4,7 +4,7 @@ import { z } from "zod"
 import { toolOutputSchema, type DeferredOutput, type ToolOutput } from "@/acp/structured"
 import { nestedScope } from "@/chat/child-calls"
 import type { ChatItem } from "@/chat/types"
-import { documentSchema, mediaHashSchema, storedMediaSchema, type DrawingCamera, type DrawingOutput, type HtmlRender, type SheetPreview, type StoredMedia, type SvgRender } from "./schema"
+import { documentSchema, mediaHashSchema, storedMediaSchema, type DrawingCamera, type DrawingOutput, type HtmlRender, type SheetOutput, type SheetPreview, type StoredMedia, type SvgRender } from "./schema"
 import { nodePrefix, type NodeId } from "@/lib/node"
 import { baseName, resolvePath } from "@/lib/paths"
 import type { DiffTarget } from "@/workbench/schema"
@@ -55,11 +55,15 @@ export type SheetMedia = { kind: "sheet"; title: string; source: MediaSource; pa
 export type DrawingMedia = { kind: "drawing"; title: string; source: MediaSource; path?: string; camera?: DrawingCamera }
 export type MediaItem = ImageMedia | PdfMedia | HtmlMedia | FileMedia | SheetMedia | DrawingMedia
 export type PreviewKind = MediaItem["kind"]
+/** How media came into a conversation: a finished `result` of the agent's work, anything else it
+ * `made`, what the user `attached`, or what the agent only `viewed`. */
+export type MediaRole = "result" | "made" | "attached" | "viewed"
 /** Media a card shows, and the scope the card is drawn under: the key of its transcript item, or
  * the nested scope of a call that a batch or snippet there ran. */
 export interface ShownMedia {
   media: MediaItem
   scope: string
+  role: MediaRole
 }
 const EXTENSIONS: Record<string, PreviewKind> = {
   csv: "csv",
@@ -203,10 +207,6 @@ export function renderScreenshot(image: { text: string; media?: StoredMedia }): 
   return size ? `${size[1]} × ${size[2]} px` : null
 }
 
-export function outputMedia(output: ToolOutput | DeferredOutput): MediaItem[] {
-  return shownMedia(output, "").map(({ media }) => media)
-}
-
 /** The media `output` shows, its own under `scope` and those of each call a batch or snippet ran
  * under that call's nested scope. */
 function shownMedia(output: ToolOutput | DeferredOutput, scope: string, depth = 0): ShownMedia[] {
@@ -219,15 +219,39 @@ function shownMedia(output: ToolOutput | DeferredOutput, scope: string, depth = 
       : "Batch" in output
         ? output.Batch.entries.map((entry) => entry.output)
         : null
-  if (children === null) return ownMedia(output).map((media) => ({ media, scope }))
+  if (children === null) {
+    const own = outputMedia(output).map((media) => ({ media, scope, role: outputRole(output) }))
+    return [...own, ...compiledMedia(output).map((media) => ({ media, scope, role: "result" as const }))]
+  }
   return children.flatMap((value, index) => {
     const parsed = toolOutputSchema.safeParse(value)
     return parsed.success ? shownMedia(parsed.data, nestedScope(scope, index), depth + 1) : []
   })
 }
 
-/** The media `output` shows itself, as an output that runs no calls of its own. */
-function ownMedia(output: ToolOutput): MediaItem[] {
+/** What the media `outputMedia` gives for `output` are to the conversation. */
+function outputRole(output: ToolOutput): MediaRole {
+  if ("HtmlRender" in output) return output.HtmlRender.display === "inline" ? "made" : "result"
+  if ("SvgRender" in output) return output.SvgRender.display === "artifact" ? "result" : "made"
+  if ("SavedImage" in output) return output.SavedImage.generated ? "result" : "made"
+  if ("Sheet" in output) return versionRole(output.Sheet.action)
+  if ("Drawing" in output) return versionRole(output.Drawing.action)
+  return "WriteCode" in output ? "made" : "viewed"
+}
+
+function versionRole(action: SheetOutput["action"] | DrawingOutput["action"]): MediaRole {
+  if (action === "create") return "result"
+  return action === "open" || action === "read" ? "viewed" : "made"
+}
+
+/** The PDFs a `typst` compilation wrote, which its card links instead of showing. */
+function compiledMedia(output: ToolOutput): MediaItem[] {
+  if (!("Typst" in output)) return []
+  return (output.Typst.written ?? []).flatMap((path) => fileMedia(path) ?? []).filter(({ kind }) => kind === "pdf")
+}
+
+/** The media the card of `output` shows, as an output that runs no calls of its own. */
+export function outputMedia(output: ToolOutput): MediaItem[] {
   if ("Image" in output) {
     const { source, text } = output.Image
     return [outputImage(source, text)]
@@ -326,9 +350,10 @@ export function itemMedia(item: ChatItem): readonly ShownMedia[] {
   if (known) return known
   const output = item.type === "tool" ? item.call.structured?.output : undefined
   const own = item.type === "message" ? (item.media ?? []) : documentMedia(item.call.structured?.documents)
+  const role: MediaRole = item.type === "tool" ? "viewed" : item.role === "user" ? "attached" : "made"
   const shown = [
     ...(output ? shownMedia(output, item.key) : []),
-    ...own.map((media) => ({ media, scope: item.key }))
+    ...own.map((media) => ({ media, scope: item.key, role }))
   ]
   ITEM_MEDIA.set(item, shown)
   return shown
