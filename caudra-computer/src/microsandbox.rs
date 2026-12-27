@@ -57,6 +57,8 @@ use crate::machine;
 use crate::progress::{Layers, Meter, Moved, Phase, Progress, Report};
 use crate::runtime::home::{self, HomeError};
 use crate::runtime::kernel::{self, KernelError, KernelOffer, KernelStatus};
+#[cfg(target_os = "linux")]
+use crate::runtime::kvm;
 
 pub const BACKEND_KIND: &str = "microsandbox";
 /// Never created: naming it keeps `~/.microsandbox/config.json` and `MSB_CONFIG_PATH` out.
@@ -565,6 +567,7 @@ impl ComputerBackend for MicrosandboxBackend {
         report: Report<'_>,
         cancel: &Cancel,
     ) -> Result<ComputerInfo, BackendError> {
+        check_virtualization()?;
         let (max_cpus, max_memory_mib) = headroom(spec.cpus, spec.memory_mib);
         let mut builder = self
             .sandboxes
@@ -636,6 +639,7 @@ impl ComputerBackend for MicrosandboxBackend {
     }
 
     async fn start(&self, name: &str) -> Result<(), BackendError> {
+        check_virtualization()?;
         self.sandboxes
             .start_detached(name)
             .await
@@ -1368,6 +1372,13 @@ fn refused(error: &OciDistributionError) -> bool {
         }
         _ => false,
     }
+}
+
+/// Refuses a boot this machine cannot run, before anything is downloaded for it.
+fn check_virtualization() -> Result<(), BackendError> {
+    #[cfg(target_os = "linux")]
+    kvm::check().map_err(BackendError::Kvm)?;
+    Ok(())
 }
 
 fn backend_error(error: MicrosandboxError) -> BackendError {
