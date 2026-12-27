@@ -1038,7 +1038,7 @@ fn a_rename_elsewhere_keeps_the_conversation_on_its_provider_account() {
 #[test_case(ProviderAccountSelection::Auto, &[PRIMARY, SECONDARY], Duration::ZERO, Some(SPENT_PERCENT), None => true ; "every_provider_is_spent")]
 #[test_case(pinned(PRIMARY), &[PRIMARY], Duration::ZERO, None, Some((EXCEPT, PRIMARY)) => false ; "the_refused_pin_is_blocked")]
 #[test_case(pinned(SECONDARY), &[PRIMARY], Duration::ZERO, None, Some((ONLY, PRIMARY)) => true ; "the_pin_with_quota_is_blocked")]
-#[test_case(ProviderAccountSelection::Auto, &[PRIMARY], Duration::ZERO, Some(HEALTHY_PERCENT), Some((ONLY, PRIMARY)) => true ; "the_other_provider_is_blocked")]
+#[test_case(ProviderAccountSelection::Auto, &[PRIMARY, SECONDARY], Duration::ZERO, Some(HEALTHY_PERCENT), Some((ONLY, PRIMARY)) => true ; "the_other_provider_is_blocked")]
 #[test_case(pinned(PRIMARY), &[PRIMARY, SECONDARY], Duration::ZERO, None, Some((ONLY, RENAMED)) => false ; "every_account_is_blocked")]
 fn a_model_is_spent_while_no_request_may_go_through(
     selection: ProviderAccountSelection,
