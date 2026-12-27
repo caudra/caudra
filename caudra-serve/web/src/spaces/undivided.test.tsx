@@ -5,12 +5,12 @@ import { TimelineItem } from "#web/chat/timeline-row"
 import { AppSidebar } from "#web/components/app-sidebar"
 import { ShellContext, type Shell } from "#web/components/shell"
 import { SidebarProvider } from "#web/components/ui/sidebar"
-import { NodeEnvPage } from "#web/env/node-env-page"
 import Home from "#web/home/home"
 import { RailCard } from "#web/sessions/rail-card"
 import { SessionPickerBody } from "#web/sessions/send-to-session"
 import SessionStarter from "#web/sessions/session-starter"
 import { useSendTo } from "#web/sessions/use-send-to"
+import { SecretsPage } from "#web/spaces/secrets-page"
 import { cutAfter, flush, htmlWith, mount, pickFromMenu, testId, testIds, unmount } from "#web/test/spaces"
 import { CreateWebhook } from "#web/webhooks/webhooks-panel"
 import { HOME_TAB } from "@/center/model"
@@ -24,18 +24,19 @@ import type { ListedSession } from "@/sessions/api"
 import { capabilitiesPath } from "@/settings/api"
 import type { SpaceId, SpacesView } from "@/spaces/api"
 import type { AppStore } from "@/store"
-import { CLIENT, ONLY_GENERAL, spacesHub, TEST_SPACES, testStatus } from "@/test/spaces"
+import { CLIENT, ONLY_GENERAL, spacesHub, TEST_SPACES, testItem, testStatus } from "@/test/spaces"
 
 const APP = "/work/app"
 const WAITING = "s-waiting"
 const WORKING = "s-working"
 const DONE = "s-done"
 const REVISION = "7"
+const SAVED = "DEPLOY_TOKEN"
 const EXPIRES_AT = Date.UTC(2100, 0, 1)
 
 /** Without `space_secrets`, as the server answers while no other space has a secret. */
 const ENV: Omit<EnvReply, "space_secrets"> = {
-  revision: REVISION, set: [], pass: [], host: [], remembered: [{ name: "DEPLOY_TOKEN" }], lent: [],
+  revision: REVISION, set: [], pass: [], host: [], remembered: [{ name: SAVED }], lent: [],
   session_secrets: [{ name: "PREVIEW_TOKEN", session_id: WORKING, title: "Ship it", expires_at_ms: EXPIRES_AT, expired: false }],
 }
 const ANSWERS: Record<string, unknown> = {
@@ -82,18 +83,22 @@ const press = (id: string) => act(async () => testId(id)!.click())
 
 async function open(screen: ReactNode, space?: SpaceId) {
   spyOn(globalThis, "fetch").mockImplementation((() => new Promise(() => undefined)) as unknown as typeof globalThis.fetch)
-  const { store } = await mount(spacesHub({ answers: ANSWERS, write: () => Response.json({ revision: REVISION }) }), screen)
-  await act(async () => store.setState(listed(space)))
+  const items = [testItem("secret", SAVED, SAVED), testItem("project", "app", "App", { ...(space && { home: space }) })]
+  const { store } = await mount(spacesHub({ answers: ANSWERS, items: { revision: 1, items }, write: () => Response.json({ revision: REVISION }) }), screen)
+  await act(async () => {
+    store.setState(listed(space))
+    await store.getState().refreshSpaceItems()
+  })
   await flush()
   return store
 }
 
 test.each<[string, ReactNode, string, (() => Promise<unknown>) | null]>([
   ["The session list", SIDEBAR, "session-row", null],
-  ["The switcher", SIDEBAR, "scope-projects", () => press("scope-switcher")],
+  ["The list of projects", SIDEBAR, "scope-projects", () => press("scope-switcher")],
   ["Home", <Home id={HOME_TAB} shown />, "home-working", null],
   ["The starter of a chat", <SessionStarter placement={{ group: "main" }} complete={() => undefined} />, "place-chip", null],
-  ["The environment", <NodeEnvPage node={SELF_NODE} />, "env-secret-scope", null],
+  ["The page of the secrets", <SecretsPage />, "env-secret-scope", null],
   ["The form of a token", <CreateWebhook />, "webhook-form", () => press("new-webhook")],
   ["A chat", CHAT, "notice", null],
 ])("%s has the same HTML while General is the only space as while there are none", async (_, screen, shows, prepare) => {
@@ -103,15 +108,19 @@ test.each<[string, ReactNode, string, (() => Promise<unknown>) | null]>([
   const without = await htmlWith(store, null)
 
   expect(testId(shows)).not.toBeNull()
-  expect(await htmlWith(store, ONLY_GENERAL)).toBe(without)
+  const undivided = await htmlWith(store, ONLY_GENERAL)
+  // What the user spent shows as soon as the spaces are read, and names none.
+  expect(undivided.replace(testId("page-spend")?.outerHTML ?? "", "")).toBe(without)
 })
 
 test.each<[string, ReactNode, string, string, number, (() => Promise<unknown>) | null]>([
-  ["The session list", SIDEBAR, "session-place", "Client · App", ROWS.length, null],
-  ["The switcher", SIDEBAR, "switcher-space", "Client", 1, () => press("scope-switcher")],
+  ["The session list", SIDEBAR, "session-place", "Client · App", 1, null],
+  ["What needs the user and what works", SIDEBAR, "session-space", "Client", 2, null],
+  ["The switcher", SIDEBAR, "space-choice", "Client", 1, () => press("space-switcher")],
+  ["The list of projects", SIDEBAR, "project-space", "Client", 1, () => press("scope-switcher")],
   ["Home", <Home id={HOME_TAB} shown />, "home-session", "Client · App", ROWS.length, null],
-  ["The starter of a chat", <SessionStarter placement={{ group: "main" }} complete={() => undefined} />, "place-chip", "Client · App", 1, null],
-  ["The environment", <NodeEnvPage node={SELF_NODE} />, "env-secret-scope", "All sessions in General", 1, null],
+  ["The starter of a chat", <SessionStarter placement={{ group: "main" }} complete={() => undefined} />, "starter-space", "Client", 1, null],
+  ["The page of the secrets", <SecretsPage />, "item-place", "General", 1, null],
 ])("%s names spaces once there is one besides General", async (_, screen, element, words, count, prepare) => {
   const store = await open(screen, CLIENT)
   await prepare?.()
@@ -125,9 +134,9 @@ test.each<[string, ReactNode, string, string, number, (() => Promise<unknown>) |
 })
 
 test.each<[string, ReactNode, number]>([
-  ["The session list", SIDEBAR, ROWS.length],
+  ["The session list", SIDEBAR, 1],
   ["The card of a session", <RailCard session={ROWS[0]!} pill={null} onReveal={() => undefined} />, 1],
-  ["Home, which also starts a chat,", <Home id={HOME_TAB} shown />, ROWS.length + 1],
+  ["Home", <Home id={HOME_TAB} shown />, ROWS.length],
   ["The picker of a session", <Picker />, ROWS.length],
 ])("%s cuts a long space name apart from the folder", async (_, screen, count) => {
   await open(screen, CLIENT)
@@ -136,7 +145,7 @@ test.each<[string, ReactNode, number]>([
 })
 
 test("a session's secret moves to the sessions of its space, and the page says to which", async () => {
-  await open(<NodeEnvPage node={SELF_NODE} />, CLIENT)
+  await open(<SecretsPage />, CLIENT)
 
   await pickFromMenu(testIds("env-secret-menu")[1]!, "Move to all sessions in Client")
 
