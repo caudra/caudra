@@ -504,7 +504,7 @@ mod tests {
         let server = Server::start(compass);
         let ranked = rank(
             &server,
-            json!({"query": QUERY, "texts": ["east", "south", "1", "north", "1"]}),
+            json!({"query": QUERY, "texts": ["east", "south", "2", "north", "2"]}),
             &Mutex::default(),
         )
         .unwrap();
@@ -512,8 +512,8 @@ mod tests {
             ranked,
             json!([
                 {"index": 3, "score": 1.0},
-                {"index": 2, "score": 0.707107},
-                {"index": 4, "score": 0.707107},
+                {"index": 2, "score": 0.894427},
+                {"index": 4, "score": 0.894427},
                 {"index": 0, "score": 0.0},
                 {"index": 1, "score": -1.0},
             ])
@@ -576,9 +576,9 @@ mod tests {
     fn embed_answers_unit_vectors_in_the_order_of_the_texts() {
         let server = Server::start(compass);
         assert_eq!(
-            embed(&server, json!({"texts": ["east", "north", "1"]})).unwrap(),
+            embed(&server, json!({"texts": ["east", "north", "2"]})).unwrap(),
             json!({
-                VECTORS_FIELD: [[1.0, 0.0], [0.0, 1.0], [0.707107, 0.707107]],
+                VECTORS_FIELD: [[1.0, 0.0], [0.0, 1.0], [0.447214, 0.894427]],
                 MODEL_FIELD: MODEL,
                 DIMENSIONS_FIELD: WIDTH,
             })
