@@ -379,7 +379,9 @@ fn registry_status(error: &RegistryError) -> (StatusCode, &'static str) {
             (StatusCode::GATEWAY_TIMEOUT, REASON_TIMED_OUT)
         }
         RegistryError::Store(ComputerStoreError::Session(_))
-        | RegistryError::Backend(BackendError::SpawnFailed(_) | BackendError::Runtime(_))
+        | RegistryError::Backend(
+            BackendError::SpawnFailed(_) | BackendError::Kvm(_) | BackendError::Runtime(_),
+        )
         | RegistryError::Catalog(_)
         | RegistryError::Settings { .. }
         | RegistryError::Secret(_)

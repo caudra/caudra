@@ -1,7 +1,8 @@
 // Vendored from microsandbox-cli 0.8.5 on crates.io (`lib/machine_cmd.rs`), published from
 // https://github.com/superradcompany/microsandbox at commit 051eb600cca8c47147264ee5cb90a490ec14b395.
 // Copyright Super Rad Company, licensed under the Apache License, Version 2.0. See
-// THIRD_PARTY_LICENSES/Microsandbox.txt. Caudra removed the test module and changed nothing else.
+// THIRD_PARTY_LICENSES/Microsandbox.txt. Caudra removed the test module, made `run`
+// record panics, and changed nothing else.
 // Keep it in step with the microsandbox crates in the root Cargo.toml.
 
 //! Handler for the `msb machine` subcommand.
@@ -181,6 +182,7 @@ pub fn run(args: MachineArgs) -> ! {
             std::process::exit(2);
         }
     };
+    super::crash::record_panics(launch.log_dir.clone());
     #[cfg(unix)]
     let parent_watchdog = match args
         .parent_watch_fd

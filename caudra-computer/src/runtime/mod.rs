@@ -1,8 +1,10 @@
 //! Caudra as its own microsandbox runtime. The SDK starts every VM by executing its runtime
 //! with a hidden command, as the `msb` CLI does with itself, and that runtime is `caudra`.
 
+mod crash;
 pub mod home;
 pub mod kernel;
+pub mod kvm;
 #[allow(unsafe_code, clippy::undocumented_unsafe_blocks)]
 mod machine_cmd;
 #[cfg(all(target_os = "linux", any(test, target_env = "musl")))]

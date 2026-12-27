@@ -14,7 +14,9 @@ use microsandbox::{
 
 use super::node::{NodeDevices, is_node_mount};
 use super::policy::{compile_policy, with_policy};
-use super::{MIB_PER_GIB, MicrosandboxBackend, backend_error, headroom, size_of};
+use super::{
+    MIB_PER_GIB, MicrosandboxBackend, backend_error, check_virtualization, headroom, size_of,
+};
 use crate::backend::{
     BackendError, Capture, ComputerBackend, ComputerInfo, Digests, FreshSource, FreshSpec, disk_id,
 };
@@ -280,6 +282,7 @@ impl MicrosandboxBackend {
                 "the runtime needs network policy support".into(),
             ));
         }
+        check_virtualization()?;
         let cpus = spec.validate()?;
         let home = spec
             .home

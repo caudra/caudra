@@ -19,6 +19,7 @@ use crate::firewall::Policy;
 use crate::machine::{self, Machine};
 use crate::microsandbox::node::{NodeLaunch, NodeProcess, NodeTransport};
 use crate::progress::Report;
+use crate::runtime::kvm::KvmError;
 
 /// What a terminal in a computer runs: bash when the image has it, else sh, as a login shell.
 pub const LOGIN_SHELL: &str =
@@ -67,6 +68,8 @@ pub enum BackendError {
     TooLarge { path: String, size: u64, max: u64 },
     #[error("a host port the computer publishes is taken by another process")]
     AddressInUse,
+    #[error(transparent)]
+    Kvm(KvmError),
     #[error("the computer runtime failed: {0}")]
     Runtime(String),
     #[error("the create of computer `{0}` was cancelled")]
@@ -90,6 +93,7 @@ impl BackendError {
             Self::NotAFile(_) => "not_a_file",
             Self::TooLarge { .. } => "too_large",
             Self::AddressInUse => "address_in_use",
+            Self::Kvm(_) => "kvm",
             Self::Runtime(_) => "runtime",
             Self::Cancelled(_) => "cancelled",
         }
