@@ -5,7 +5,7 @@ import type { PaneState, SessionStatus } from "@/events/stream"
 import { homePlaces, homeSessionRows, homeSessions, scopeName, type HomeState } from "#web/home/model"
 import { projectGroup, worktreeGroup, type Project, type Worktree } from "@/projects/api"
 import type { ListedSession } from "@/sessions/api"
-import { CLIENT } from "@/test/spaces"
+import { CLIENT, RELEASE } from "@/test/spaces"
 
 const MAIN: Worktree = { id: "main", root: "/work/app", branch: "main", main: true, sessions: [{ id: "old", title: "Old work", cwd: "/work/app", updated_at: 100 }] }
 const FEATURE: Worktree = { id: "feature", root: "/work/app-feature", branch: "feature", main: false, sessions: [{ id: "new", title: "New work", cwd: "/work/app-feature", updated_at: 300 }] }
@@ -102,10 +102,13 @@ test("archived sessions and those past the limit stay off Home", () => {
   expect(ids(sessions.recent)).toEqual(["new", "notes-session"])
 })
 
-test("a session that only its project lists is in the space the project's list names", () => {
+test.each<[string, Partial<HomeState>]>([
+  ["only its project lists", {}],
+  ["another list has from before it moved", { known: { "notes-session": row("notes-session", "/notes", new Date(200_000).toISOString(), { space: RELEASE }) } }],
+])("a session that %s is in the space the project's list names", (_, fields) => {
   const listed = { ...NOTES, sessions: [{ ...NOTES.sessions[0]!, space: CLIENT }] }
 
-  const { recent } = homeSessions(homeState({ projectTree: [APP, listed] }))
+  const { recent } = homeSessions(homeState({ projectTree: [APP, listed], ...fields }))
 
   expect(recent.map(({ id, space }) => [id, space])).toEqual([["new", undefined], ["notes-session", CLIENT], ["old", undefined]])
 })

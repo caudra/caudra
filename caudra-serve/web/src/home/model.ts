@@ -7,6 +7,7 @@ import { byWorkingOrder, needsUser, ROLL_UP, sessionAttention, type Attention } 
 import { pickedName } from "@/spaces/place"
 import { projectInPickedSpace } from "@/spaces/scope"
 import { projectsOf, remoteMachines, type AppState, type RecentFile } from "@/store"
+import { projectNode } from "@/store/nodes"
 import { browsable } from "@/workbench/model"
 
 /** What Home reads of the store. */
@@ -70,11 +71,15 @@ function projectRows(projects: Project[]): ListedSession[] {
   )
 }
 
-/** Every session the page knows a row of, a list's row over the project listing's. */
+/** Every session the page knows a row of, a list's row over the project listing's. The project tells which space its
+ * sessions work in now, while the row of an older list can name the one they were in before it moved. */
 function sessionIndex(state: HomeState): Map<string, ListedSession> {
-  const index = new Map(projectRows(homeProjects(state)).map((row) => [row.id, row]))
-  for (const row of Object.values(state.known)) index.set(row.id, row)
-  for (const row of state.listed ?? []) index.set(row.id, row)
+  const projects = new Map(projectRows(homeProjects(state)).map((row) => [row.id, row]))
+  const index = new Map(projects)
+  for (const row of [...Object.values(state.known), ...(state.listed ?? [])]) {
+    const inProject = projects.get(row.id)
+    index.set(row.id, inProject && projectNode(state, nodeOf(row)) === nodeOf(inProject) ? { ...row, space: inProject.space } : row)
+  }
   return index
 }
 

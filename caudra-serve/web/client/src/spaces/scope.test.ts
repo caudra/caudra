@@ -122,6 +122,23 @@ test("a picked space learns the open chats that it does not list, as their tabs 
   expect(listSessions.mock.calls.filter(([, , , space]) => space === undefined)).toHaveLength(1)
 })
 
+test("an open search and the archive of every project name the space a session moved to once the spaces change", async () => {
+  const { hub, listSessions, store } = load(browser().storage)
+  const lists = (row: ListedSession) => {
+    hub.answers = { ...hub.answers, [searchPath()]: { matches: [row], indexing: false } }
+    listSessions.mockResolvedValue({ sessions: [row], nextCursor: null })
+  }
+  lists(LISTED)
+  await store.getState().searchSessions("build")
+  await store.getState().showArchived()
+
+  const moved = { ...LISTED, space: CLIENT }
+  lists(moved)
+  store.getState().hearSpaces()
+  await settled()
+  expect([store.getState().search?.matches, store.getState().archived]).toEqual([[moved], [moved]])
+})
+
 test("an open search and the archive of a picked space lose what moved out of it once the spaces change", async () => {
   const { hub, listSessions, store } = load(browser({ [SPACE_KEY]: JSON.stringify(CAUDRA) }).storage)
   const finds = (matches: ListedSession[]) => { hub.answers = { ...hub.answers, [searchPath()]: { matches, indexing: false } } }

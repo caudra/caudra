@@ -25,8 +25,7 @@ export interface SpacesState {
   refreshSpaceItems: () => Promise<void>
   /** Reads the spaces now and whenever a session stops working, as it spent something, until the returned stop. */
   watchSpaces: () => () => void
-  /** Hears that the spaces changed, which can change what the session list shows, and for a picked space what an open
-   * search and the archive show. */
+  /** Hears that the spaces changed, which can change what the session list, an open search and the archive show. */
   hearSpaces: () => void
   /** The tools the server offers as the only ones of a space, once a chat asked, or null for none to show. */
   spaceOffers: Record<SpaceId, string[] | null>
@@ -100,9 +99,8 @@ export function createSpacesSlice(fetch: Fetch, storage: TokenStorage): StateCre
       },
       hearSpaces: () => {
         void refreshSpaces()
-        const { group, space, search, archived, archiveLoading, hearSessions, searchSessions, showArchived } = get()
+        const { group, search, archived, archiveLoading, hearSessions, searchSessions, showArchived } = get()
         hearSessions(group === null ? SELF_NODE : nodeOf(group))
-        if (space === null) return
         if (search !== null) void searchSessions(search.words)
         if (archived !== null || archiveLoading) void showArchived()
       },
