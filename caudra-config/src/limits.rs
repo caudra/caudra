@@ -563,8 +563,7 @@ impl Level {
         let sets = LimitPart::ALL
             .into_iter()
             .filter_map(|part| part.set(&limits).map(|set| (part, set)))
-            // All except nothing is everything, which is no limit.
-            .filter(|(_, set)| !matches!(set, ItemSet::Except(items) if items.is_empty()))
+            .filter(|(_, set)| !set.allows_all())
             .map(|(part, set)| {
                 let only = matches!(set, ItemSet::Only(_));
                 Ok(PartSet {

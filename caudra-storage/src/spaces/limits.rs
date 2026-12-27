@@ -72,6 +72,11 @@ impl ItemSet {
         }
     }
 
+    /// Whether it leaves nothing out, which is no limit.
+    pub fn allows_all(&self) -> bool {
+        matches!(self, Self::Except(items) if items.is_empty())
+    }
+
     /// Gives the items that `renamed` has another name for that name, and
     /// tells whether there was one.
     fn rename(&mut self, renamed: impl Fn(&str) -> Option<String>) -> bool {
@@ -262,8 +267,12 @@ pub struct Limits {
 }
 
 impl Limits {
+    /// Whether nothing is limited.
     pub fn is_empty(&self) -> bool {
-        is_default(self)
+        self.effort.is_none()
+            && self.budget.is_none()
+            && self.blocked.is_empty()
+            && self.sets().all(|(_, set)| set.allows_all())
     }
 
     pub fn validate(&self) -> Result<(), LimitsError> {
@@ -445,6 +454,18 @@ mod tests {
         let mut limits = accounts(before);
         let renamed = limits.rename_provider_account("openai", "work", "team");
         assert_eq!((limits, renamed), (accounts(after), before != after));
+    }
+
+    #[test_case("{}", true; "nothing")]
+    #[test_case(r#"{"models":{"chat":{"except":[]}},"repositories":{"except":[]}}"#, true; "all_except_nothing")]
+    #[test_case(r#"{"tools":{"except":["shell"]}}"#, false; "all_except_one")]
+    #[test_case(r#"{"tools":{"only":[]}}"#, false; "only_nothing")]
+    #[test_case(r#"{"effort":"low"}"#, false; "an_effort")]
+    #[test_case(r#"{"budget":{"tokens":1,"per":"day"}}"#, false; "a_budget")]
+    #[test_case(r#"{"blocked":[{"tool":"shell","scope":"rm *"}]}"#, false; "a_blocked_call")]
+    fn limits_are_empty_while_nothing_is_limited(text: &str, empty: bool) {
+        let limits: Limits = serde_json::from_str(text).unwrap();
+        assert_eq!(limits.is_empty(), empty);
     }
 
     #[test_case(r#"{"unknown":1}"#; "part")]
