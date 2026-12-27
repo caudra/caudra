@@ -1,6 +1,8 @@
 {
   "WireFrame": [
     {"sequence": 42, "epoch": 3, "optional": true, "envelope": {"event": {"type": "thinking_progress", "body": {"estimated_tokens": 1350}}, "subagent": null, "run_id": 7, "task": null}},
-    {"sequence": 42, "epoch": 3, "optional": true, "envelope": {"event": {"type": "request_wait", "body": {"wait": {"provider": "Anthropic", "model": "claude-opus", "accepted": true, "elapsed_ms": 1, "slow_after_ms": 2}}}, "subagent": null, "run_id": 7, "task": null}}
+    {"sequence": 42, "epoch": 3, "optional": true, "envelope": {"event": {"type": "request_wait", "body": {"wait": {"provider": "Anthropic", "model": "claude-opus", "accepted": true, "elapsed_ms": 1, "slow_after_ms": 2}}}, "subagent": null, "run_id": 7, "task": null}},
+    {"sequence": 42, "epoch": 3, "optional": true, "envelope": {"event": {"type": "provider_stall", "body": {"provider": "OpenAI", "model": "gpt-6", "cause": "spent", "message": "The usage limit has been reached", "until_ms": 1}}, "subagent": null, "run_id": 7, "task": null}},
+    {"sequence": 42, "epoch": 3, "optional": true, "envelope": {"event": {"type": "provider_stall", "body": null}, "subagent": null, "run_id": 7, "task": null}}
   ]
 }

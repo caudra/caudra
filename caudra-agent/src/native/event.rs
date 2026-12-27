@@ -2626,6 +2626,7 @@ pub(crate) mod tests {
                 "child_user_message",
                 "commission_span",
                 "prompt_progress",
+                "provider_stall",
                 "queue_changed",
                 "request_wait",
                 "thinking_progress",
