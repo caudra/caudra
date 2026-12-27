@@ -556,6 +556,29 @@ A session the server does not know gets `404 Not Found`. A device follows at mos
 
 `PUT /api/devices/self/seen/<node>/<session>` and `PUT /api/devices/self/notifications/<node>/<session>` answer `404` for a session ID that does not parse and `400` for a node ID over 128 bytes. A device that already mutes or snoozes 512 sessions gets `409` for another.
 
+## Spaces
+
+The routes under `/api/spaces` read and change your [spaces](/docs/spaces/). They take a [device token](#answers-and-authentication) only.
+
+### Which spaces block an item
+
+`POST /api/spaces/access` checks a list of items against the [limits](/docs/spaces/limits/) of every space, such as `{"part": "tool", "items": ["browser:open", "shell"]}`. It changes nothing, so it needs no `If-Match`.
+
+| Field | Value |
+|---|---|
+| `part` | The kind of the items: `tool`, `website`, `provider_account`, `profile`, `skill`, `mcp_server`, `connection`, or `repository`. For models, it is `{"model": "chat"}`, or `decision`, `embedding`, or `image` in place of `chat` |
+| `items` | The names of the items, as [limits](/docs/spaces/limits/#write-limits-in-a-file) write them |
+
+The answer names the spaces that block an item:
+
+```json
+{"blocked": {"browser:open": {"<space>": "<blocking space>"}}}
+```
+
+- `<space>` is the ID of a space whose agents may not use the item. `<blocking space>` is the ID of the space whose limits block it there, which is the same space or one around it.
+- `General` and the baseline of all spaces are in the answer as other spaces are.
+- A space that may use the item is left out, and so is an item that every space may use.
+
 ## Browser
 
 These routes drive the [built-in browser](/docs/serve/browser/) of a project.
