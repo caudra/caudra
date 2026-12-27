@@ -1424,6 +1424,7 @@ mod tests {
     const DESCRIPTION: &str = "Release checks";
     const PRIVATE: SpaceId = SpaceId::from_bytes([7; 16]);
     const PRIVATE_NAME: &str = "Private";
+    const OTHER_SPACE: SpaceId = SpaceId::from_bytes([8; 16]);
     const ACTOR: &str = "user";
 
     fn retention() -> Retention {
@@ -1866,6 +1867,64 @@ mod tests {
         let page = log.activity(&filter(OTHER_SESSION)).unwrap();
         assert_eq!(page.items.len(), 1);
         assert_eq!(page.items[0].seq, catch_up.seq);
+    }
+
+    #[test_case(MessageAudience::Direct, Some(PRIVATE), Some(OTHER_SPACE), &[PRIVATE, OTHER_SPACE]; "a_direct_message_between_two_spaces")]
+    #[test_case(MessageAudience::Direct, None, Some(PRIVATE), &[GENERAL, PRIVATE]; "a_direct_message_from_general")]
+    #[test_case(MessageAudience::Direct, Some(PRIVATE), None, &[GENERAL, PRIVATE]; "a_direct_message_to_general")]
+    #[test_case(topic(TOPIC), Some(PRIVATE), Some(PRIVATE), &[GENERAL, PRIVATE]; "a_post_on_a_topic_of_general")]
+    #[test_case(topic(&scoped(PRIVATE, TOPIC)), Some(OTHER_SPACE), Some(OTHER_SPACE), &[PRIVATE, OTHER_SPACE]; "a_post_on_a_topic_that_another_space_shares")]
+    fn activity_of_its_spaces_shows(
+        audience: MessageAudience,
+        sender: Option<SpaceId>,
+        reached: Option<SpaceId>,
+        expected: &[SpaceId],
+    ) {
+        let (_root, _state, mut log) = fixture();
+        let mut sent = message("sent", audience, ROUTE, SESSION);
+        sent.sender.space = sender;
+        let reached = MessageRecipient {
+            space: reached,
+            ..recipient()
+        };
+        log.record(&sent, &[reached]).unwrap();
+
+        let shown: Vec<_> = [GENERAL, PRIVATE, OTHER_SPACE]
+            .into_iter()
+            .filter(|space| {
+                let filter = ActivityFilter {
+                    space: Some(*space),
+                    ..Default::default()
+                };
+                !log.activity(&filter).unwrap().items.is_empty()
+            })
+            .collect();
+        assert_eq!(shown, expected);
+    }
+
+    #[test]
+    fn a_page_of_a_space_is_full_with_messages_of_others_in_between() {
+        let (_root, _state, mut log) = fixture();
+        let seqs = ["first", "second", "third"].map(|id| {
+            let mut sent = message(id, MessageAudience::Broadcast, ROUTE, SESSION);
+            sent.sender.space = Some(PRIVATE);
+            let seq = log.record(&sent, &[]).unwrap();
+            record_direct(&mut log, &format!("after-{id}"), SESSION, RECIPIENT);
+            seq
+        });
+        let mut filter = ActivityFilter {
+            space: Some(PRIVATE),
+            limit: Some(2),
+            ..Default::default()
+        };
+        let newest = log.activity(&filter).unwrap();
+        filter.before = newest.next;
+        let rest = log.activity(&filter).unwrap();
+
+        let shown =
+            [&newest, &rest].map(|page| page.items.iter().map(|m| m.seq).collect::<Vec<_>>());
+        assert_eq!(shown, [vec![seqs[2], seqs[1]], vec![seqs[0]]]);
+        assert_eq!([newest.next, rest.next], [Some(seqs[1]), None]);
     }
 
     #[test]

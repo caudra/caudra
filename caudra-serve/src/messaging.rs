@@ -375,6 +375,29 @@ mod tests {
     }
 
     #[test]
+    fn activity_narrows_to_the_space_whose_id_it_is_given() {
+        let server = TestServer::start();
+        let mut post_body = json!({"kind":"topic", "target":TOPIC, "key":KEY, "text":TEXT});
+        let preview = ok(post(&server, PREVIEW, &post_body));
+        post_body["confirmation"] = preview["confirmation"].clone();
+        ok(post(&server, SEND, &post_body));
+        let activity = |space: &str| {
+            let path = format!("{ACTIVITY}?space={space}");
+            server.send(Method::GET, &path, |request| {
+                request.bearer_auth(server.device_token())
+            })
+        };
+
+        let shown = [GENERAL, SpaceId::generate()].map(|space| {
+            let page = ok(activity(&space.to_string()));
+            page["items"].as_array().unwrap().len()
+        });
+
+        assert_eq!(shown, [1, 0]);
+        assert_eq!(activity(SPACE).status, StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
     fn preview_writes_nothing_and_a_repeated_send_records_one_owner_post() {
         let server = TestServer::start();
         let mut post_body = json!({"kind":"topic", "target":TOPIC, "key":KEY, "text":TEXT});
