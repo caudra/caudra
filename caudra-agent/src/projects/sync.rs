@@ -978,7 +978,10 @@ impl NodeProjects {
             ProjectsFrame::Alias { from, project } => {
                 let apart = own_spaces && apart(registry, *from, project.id)?;
                 keep(registry, &self.hub, project)?;
-                if !apart {
+                if apart {
+                    // Else this machine would offer it again at once.
+                    registry.mark_synced(*from)?;
+                } else {
                     registry.add_alias(*from, project.id)?;
                 }
                 Ok(Some(*from))
@@ -2682,6 +2685,8 @@ mod tests {
         assert_eq!(canonical(&fixture.hub_state, second), theirs);
         assert_eq!(canonical(&state, second), second);
         assert_eq!([theirs, second].map(|id| home(&state, id)), [own, GENERAL]);
+        let again = fixture.node(NODE_A).offer(&BTreeSet::new(), false).unwrap();
+        assert!(again.is_empty(), "{again:?}");
     }
 
     /// The user moved one of two projects to a space that only this machine has,
