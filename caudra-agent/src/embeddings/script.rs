@@ -477,26 +477,35 @@ fn value_error(message: &str) -> CallError {
 mod tests {
     use std::sync::Mutex;
 
+    use caudra_storage::sessions::SessionDatabase;
+    use caudra_storage::spaces::GENERAL;
     use serde_json::{Map, Value, json};
     use test_case::test_case;
 
     use super::{
         CallError, DIMENSIONS_FIELD, DIMENSIONS_TYPE, EmbedRequest, Embedder, EmbeddingError,
         EmbeddingRole, MAX_CALL_BYTES, MAX_EMBED_TEXTS, MAX_RANK_TEXTS, MAX_REQUEST_BYTES,
-        MAX_REQUEST_TEXTS, MAX_TEXT_BYTES, MODEL_FIELD, ROLE_TYPE, SpaceContext, Spent,
-        TIMEOUT_TYPE, TOO_MANY_BYTES, TOO_MANY_EMBED_TEXTS, TOO_MANY_RANK_TEXTS, TOP_K_TYPE,
-        VECTORS_FIELD, batches, embed_request, rank_request,
+        MAX_REQUEST_TEXTS, MAX_REQUESTS_INFLIGHT, MAX_TEXT_BYTES, MODEL_FIELD, ROLE_TYPE, Refusal,
+        SpaceContext, SpaceSpend, Spent, TIMEOUT_TYPE, TOO_MANY_BYTES, TOO_MANY_EMBED_TEXTS,
+        TOO_MANY_RANK_TEXTS, TOP_K_TYPE, VECTORS_FIELD, batches, embed_request, embedding_entry,
+        rank_request,
     };
     use crate::CancelToken;
     use crate::embeddings::EmbeddingsError;
     use crate::embeddings::testing::{
-        ENDPOINT, MODEL, REFUSED_STATUS, REFUSED_TEXT, Server, TOKENS_PER_TEXT, active_state,
+        ENDPOINT, MODEL, REFUSED_STATUS, REFUSED_TEXT, SPEC, Server, TOKENS_PER_TEXT, active_state,
     };
+    use crate::hold::tests::{Hold, limit, spend_dollars};
     use caudra_storage::StateDir;
     use tempfile::TempDir;
 
     const QUERY: &str = "north";
     const WIDTH: usize = 2;
+    const SPACE: &str = "Release";
+    /// Nobody answers there.
+    const ELSEWHERE: &str = "https://embed.invalid/v1";
+    const PRICED_BACKEND: &str = "openai";
+    const PRICED_MODEL: &str = "text-embedding-3-small";
 
     /// `north` and `east` at right angles, and every number at its own angle between them.
     fn compass(text: &str) -> Vec<f32> {
@@ -514,12 +523,32 @@ mod tests {
 
     fn embedder(server: &Server) -> Embedder {
         let (_dir, state) = active_state();
-        Embedder::active(&state, || server.providers(), &SpaceContext::detached()).unwrap()
+        embedder_in(&SpaceContext::detached(), &state, server)
+    }
+
+    fn embedder_in(space: &SpaceContext, state: &StateDir, server: &Server) -> Embedder {
+        Embedder::active(state, || server.providers(), space).unwrap()
+    }
+
+    /// The server as an agent of General asks it, and the state that holds the limits of General.
+    fn in_general(server: &Server) -> (TempDir, StateDir, Embedder) {
+        let (dir, state) = active_state();
+        let space = SpaceContext::enter(&state, None, GENERAL).unwrap();
+        let embedder = embedder_in(&space, &state, server);
+        (dir, state, embedder)
     }
 
     fn rank(server: &Server, value: Value, booked: &Mutex<Vec<Spent>>) -> Result<Value, CallError> {
+        rank_with(&embedder(server), value, booked)
+    }
+
+    fn rank_with(
+        embedder: &Embedder,
+        value: Value,
+        booked: &Mutex<Vec<Spent>>,
+    ) -> Result<Value, CallError> {
         let request = rank_request(&arguments(value))?;
-        smol::block_on(embedder(server).rank(
+        smol::block_on(embedder.rank(
             &request,
             &|spent| booked.lock().unwrap().push(spent),
             &CancelToken::none(),
@@ -527,8 +556,12 @@ mod tests {
     }
 
     fn embed(server: &Server, value: Value) -> Result<Value, CallError> {
+        embed_with(&embedder(server), value)
+    }
+
+    fn embed_with(embedder: &Embedder, value: Value) -> Result<Value, CallError> {
         let request = embed_request(&arguments(value))?;
-        smol::block_on(embedder(server).embed(&request, &|_| (), &CancelToken::none()))
+        smol::block_on(embedder.embed(&request, &|_| (), &CancelToken::none()))
     }
 
     fn error_of(outcome: Result<impl Sized, CallError>) -> CallError {
@@ -665,6 +698,94 @@ mod tests {
         assert!(booked.iter().all(|spent| spent.cost.is_none()
             && spent.model == MODEL
             && spent.provider == format!("embeddings:{ENDPOINT}")));
+    }
+
+    #[test_case(|state| Hold::Pause.begin(state, GENERAL) ; "a_paused_space")]
+    #[test_case(|state| Hold::SpentBudget.begin(state, GENERAL) ; "a_spent_budget")]
+    #[test_case(|state| limit(state, GENERAL, json!({"models": {"embeddings": {"except": [SPEC]}}})) ; "a_blocked_model")]
+    fn a_space_refuses_a_call_unsent_and_says_why(restrict: fn(&StateDir)) {
+        let server = Server::start(compass);
+        let (_dir, state, embedder) = in_general(&server);
+        restrict(&state);
+
+        let error = error_of(embed_with(&embedder, json!({"texts": [QUERY]})));
+
+        assert!(matches!(error, CallError::Refused(_)), "{error}");
+        let noted = embedder.space.refusal_in(&error.to_string());
+        assert!(noted.is_some(), "{error}");
+        assert!(server.requests.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_budget_spent_during_a_call_stops_the_rest_of_it() {
+        let server = Server::start(compass);
+        let (_dir, state, embedder) = in_general(&server);
+        limit(
+            &state,
+            GENERAL,
+            json!({"budget": {"tokens": 1, "per": "month"}}),
+        );
+        let texts = vec![QUERY; MAX_REQUESTS_INFLIGHT * MAX_REQUEST_TEXTS];
+
+        let error = error_of(rank_with(
+            &embedder,
+            json!({"query": QUERY, "texts": texts}),
+            &Mutex::default(),
+        ));
+
+        assert!(
+            matches!(error, CallError::Refused(Refusal::Spent { .. })),
+            "{error}"
+        );
+        assert!(server.requests.lock().unwrap().len() <= MAX_REQUESTS_INFLIGHT);
+    }
+
+    /// A model without a known price is free only on the user's own network.
+    #[test]
+    fn a_spent_budget_in_dollars_leaves_the_users_own_server() {
+        let server = Server::start(compass);
+        let (_dir, state, own) = in_general(&server);
+        spend_dollars(&state, GENERAL);
+        let mut providers = server.providers();
+        let endpoint = providers.embeddings.get_mut(ENDPOINT).unwrap();
+        endpoint.base_url = ELSEWHERE.to_owned();
+        let elsewhere = Embedder::active(&state, || providers, &own.space).unwrap();
+        let texts = json!({"texts": [QUERY]});
+
+        embed_with(&own, texts.clone()).unwrap();
+        let error = error_of(embed_with(&elsewhere, texts));
+
+        assert!(
+            matches!(error, CallError::Refused(Refusal::Unpriced { .. })),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_call_is_paid_by_the_space_it_is_made_in() {
+        let server = Server::start(compass);
+        let (_dir, state) = active_state();
+        let database = SessionDatabase::open_state(&state).unwrap();
+        let spaces = database.spaces();
+        let payer = spaces.made(SPACE);
+        let space = SpaceContext::enter(&state, None, payer).unwrap();
+        let mut embedder = embedder_in(&space, &state, &server);
+        embedder.priced = embedding_entry(PRICED_BACKEND, PRICED_MODEL);
+        let cost = embedder.cost(TOKENS_PER_TEXT).unwrap();
+
+        embed_with(&embedder, json!({"texts": [QUERY]})).unwrap();
+
+        let spent = |space| {
+            let every_day = 0..u32::MAX.into();
+            spaces.spend(&[space].into(), every_day).unwrap()
+        };
+        assert_eq!(
+            [payer, GENERAL].map(spent),
+            [
+                SpaceSpend::new(cost, TOKENS_PER_TEXT),
+                SpaceSpend::default()
+            ]
+        );
     }
 
     #[test]

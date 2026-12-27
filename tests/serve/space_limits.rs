@@ -7,14 +7,16 @@ use std::path::Path;
 use std::process::Command;
 
 use caudra_config::CODE_TOOL_NAME;
+use caudra_config::limits::{LimitPart, ModelUse};
 use caudra_storage::usage_ledger::LedgerPurpose;
+use http::Method;
 use serde_json::{Value, json};
 use test_case::test_case;
 
 use super::eventually;
 use super::space_hub::{
-    DONE, Hub, INNER, JUDGE, MODEL, OUTER, OWNER, REQUEST_TOKENS, SIBLING, Step, VERDICT,
-    project_of, run,
+    DONE, EMBEDDER, Hub, INNER, JUDGE, MODEL, OUTER, OWNER, REQUEST_TOKENS, SIBLING, Step, VECTOR,
+    VERDICT, project_of, run,
 };
 use super::spaces::{CODE_FIELD, returned, snippet, write_app};
 
@@ -38,8 +40,9 @@ const ANY_OBJECT: &str = r#"{"type":"object"}"#;
 const ITEMS: &str = "items.jsonl";
 const ANSWERS: &str = "answers.jsonl";
 const APP: &str = "jury";
-/// The tool of [`APP`], which asks [`JUDGE`].
+/// The tool of [`APP`], which asks [`EMBEDDER`] and [`JUDGE`].
 const ASK: &str = "ask";
+const APPS_PATH: &str = "/api/apps";
 
 fn list() -> Step {
     Step::call("file_glob", json!({"pattern": "*"}))
@@ -59,6 +62,21 @@ impl Hub {
             .spend(&[space].into(), every_day)
             .expect("spend")
             .tokens
+    }
+
+    /// The items of `part` that the page of `space` says its sessions used.
+    fn used(&self, space: &str, part: &str) -> Vec<String> {
+        let tree = self.database().spaces().tree().expect("spaces");
+        let id = tree.find(space).expect(space);
+        let path = format!("/api/spaces/{id}/activity");
+        let activity = self.browser.json(Method::GET, &path, None);
+        activity["used"]
+            .as_array()
+            .expect("what they used")
+            .iter()
+            .filter(|used| used["part"] == part)
+            .map(|used| used["item"].as_str().expect("an item").to_owned())
+            .collect()
     }
 
     /// What the requests of this machine were made for.
@@ -100,10 +118,11 @@ fn asking_app(question: &Value) -> String {
   tools: {{
     {ASK}: {{ description: "Has a model judge a text.", input: {{ type: "object" }}, read_only: true }},
   }},
-  uses: {{ models: true }},
+  uses: {{ embeddings: true, models: true }},
 }};
 
 export async function {ASK}(_input: {{}}, ctx: AppContext) {{
+  await ctx.embeddings.embed(["{PROMPT}"]);
   return await ctx.models.structured({question});
 }}
 "#
@@ -296,12 +315,13 @@ fn a_space_pays_for_every_request_of_its_sessions() {
     assert!(hub.model.requests().is_empty());
 }
 
-/// The app belongs to another space, which shares it.
+/// The app belongs to another space, which shares it and pays for what its page asks.
 #[test]
 fn a_session_pays_for_the_models_its_snippets_and_apps_ask() {
     let hub = Hub::start();
+    run(&mut hub.home.caudra(&["embeddings", "use", EMBEDDER]));
     let question = json!({"model": JUDGE, "input": PROMPT, "schema": {"type": "object"}});
-    let test = json!({"tool": ASK, "models": [{"answer": {}}]});
+    let test = json!({"tool": ASK, "embeddings": [{"answer": {}}], "models": [{"answer": {}}]});
     let draft = hub.folder(OWNER).join(APP);
     write_app(&draft, &asking_app(&question), ASK, &test);
     hub.calls(OWNER, &[("apps.publish", json!([APP]))]);
@@ -311,18 +331,33 @@ fn a_session_pays_for_the_models_its_snippets_and_apps_ask() {
     let answers = hub.calls(
         INNER,
         &[
+            ("embeddings.embed", json!([[PROMPT]])),
             ("models.structured", json!([question])),
             ("apps.call", json!([APP, ASK, {}])),
         ],
     );
-
-    let judged = answers.iter().filter(|answer| answer.contains(VERDICT));
-    assert_eq!(judged.count(), 2, "{answers:#?}");
     let asked = hub.model.requests().len();
-    let expected = [asked, published].map(|requests| requests as u64 * REQUEST_TOKENS);
+    let apps = hub.browser.json(Method::GET, APPS_PATH, None);
+    let call = json!({"revision": apps["apps"][0]["revision"], "tool": ASK});
+    let page = format!("{APPS_PATH}/{APP}/call");
+    hub.browser.json(Method::POST, &page, Some(call));
+
+    let [embedded, judged @ ..] = answers.as_slice() else {
+        panic!("{answers:#?}");
+    };
+    assert!(embedded.contains(VECTOR), "{answers:#?}");
+    let judged = judged.iter().filter(|answer| answer.contains(VERDICT));
+    assert_eq!(judged.count(), 2, "{answers:#?}");
+    let at_home = published + hub.model.requests().len() - asked;
+    let expected = [asked, at_home].map(|requests| requests as u64 * REQUEST_TOKENS);
     eventually(PAID, || {
         [INNER, OWNER].map(|space| hub.spent(space)) == expected
     });
+    let embedding = LimitPart::Model(ModelUse::Embedding).path();
+    assert_eq!(
+        hub.used(INNER, embedding),
+        [format!("{EMBEDDER}/{EMBEDDER}")]
+    );
 }
 
 /// `--bare` and `caudra batch` work where a session in their folder would, or where they are told.

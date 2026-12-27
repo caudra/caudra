@@ -1284,6 +1284,7 @@ mod tests {
 
     use axum::Router;
     use axum::response::IntoResponse;
+    use axum::routing::post;
     use caudra_agent::apps::mcp::{DISCOVERY_TIMEOUT, install, stub_pool};
     use caudra_agent::apps::{home_host, shared};
     use caudra_agent::cancel::CancelToken;
@@ -1305,11 +1306,13 @@ mod tests {
         FailureKind, HostFailure, MessageRequest, NotifyRequest, Received,
     };
     use caudra_config::InboundPolicy;
+    use caudra_config::embeddings::{EMBEDDINGS_PATH, EmbeddingEndpointDef};
     use caudra_config::global_config_dir;
     use caudra_config::providers::ProvidersFile;
     use caudra_config::spaces::SpaceContext;
     use caudra_storage::StateDir;
     use caudra_storage::apps::{OccurrenceKind, OccurrenceStatus, Principal, RunRecord, RunStatus};
+    use caudra_storage::embeddings::ACTIVE_EMBEDDING_ENDPOINT;
     use caudra_storage::id::{SessionId, SpaceId};
     use caudra_storage::project_registry::{DecidedBy, LOCAL_NODE, ProjectKind};
     use caudra_storage::secrets::save_remembered_secret;
@@ -1415,6 +1418,7 @@ mod tests {
     const LIST_ISSUES: &str = "list_issues";
     const ISSUE: &str = "PROJ-1 Fix reconnect";
     const JUDGE: &str = "judge";
+    const EMBEDDER: &str = "embedder";
     const LOOPBACK: &str = "127.0.0.1:0";
     const READER_SOURCE: &str = r#"export const meta = {
   name: "reader",
@@ -1499,17 +1503,18 @@ export async function on_hub(event: WebhookEvent, ctx: AppContext) {
 "#;
     const JUDGE_SOURCE: &str = r#"export const meta = {
   name: "ticker",
-  description: "Has a model judge main every hour.",
+  description: "Has main embedded and judged every hour.",
   tools: {
     noop: { description: "Does nothing.", input: { type: "object" }, read_only: true },
   },
   triggers: { hourly: { schedule: { cron: "0 * * * *", timezone: "UTC" } } },
-  uses: { models: true },
+  uses: { embeddings: true, models: true },
 };
 
 export async function noop(_input: {}, _ctx: AppContext) {}
 
 export async function on_hourly(_event: ScheduleEvent, ctx: AppContext) {
+  await ctx.embeddings.embed(["main"]);
   await ctx.models.structured({ model: "judge/judge", input: "main", schema: { type: "object" } });
 }
 "#;
@@ -1531,6 +1536,8 @@ data: {}
 
 "#;
     const VERDICT_TOKENS: u64 = 100;
+    const VECTOR: &str = r#"{"data": [{"embedding": [1.0]}], "usage": {"prompt_tokens": 7}}"#;
+    const VECTOR_TOKENS: u64 = 7;
 
     /// The app a fake commissioner opens sessions for, installed so its commissions record.
     const COMMISSIONER_SOURCE: &str = r#"export const meta = {
@@ -2689,27 +2696,36 @@ export async function on_commission_finished(event: CommissionFinishedEvent, ctx
     }
 
     #[test]
-    fn the_space_of_an_app_pays_for_the_model_its_trigger_asks() {
+    fn the_space_of_an_app_pays_for_the_models_its_trigger_asks() {
         if env::var_os(OWN_CONFIG_ENV).is_none() {
             return in_own_config(thread::current().name().unwrap(), &[]);
         }
         let runtime = Runtime::new().unwrap();
         let listener = runtime.block_on(TcpListener::bind(LOOPBACK)).unwrap();
-        let definition = json!({
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let judge = json!({
             "protocol": "anthropic",
-            "base_url": format!("http://{}", listener.local_addr().unwrap()),
+            "base_url": base_url,
             "api_key": "",
             "discover_models": false,
         });
-        let definition = serde_json::from_value(definition).unwrap();
+        let judge = serde_json::from_value(judge).unwrap();
+        let embedder = json!({"protocol": "openai", "base_url": base_url, "model": EMBEDDER});
+        let embedder: EmbeddingEndpointDef = serde_json::from_value(embedder).unwrap();
         let mut providers = ProvidersFile::load().unwrap();
-        providers.upsert(JUDGE.to_owned(), definition).unwrap();
+        providers.upsert(JUDGE.to_owned(), judge).unwrap();
+        providers.upsert_endpoint(EMBEDDER, &embedder).unwrap();
         providers.save().unwrap();
-        let model = Router::new().fallback(|| async { VERDICT });
+        let model = Router::new()
+            .route(EMBEDDINGS_PATH, post(|| async { VECTOR }))
+            .fallback(|| async { VERDICT });
         runtime.spawn(async { axum::serve(listener, model).await });
         let (_state, triggers) = triggers_without_apps(&runtime);
         let apps = shared(&triggers.state_dir).unwrap();
         apps.publish(&bundle(JUDGE_SOURCE), None, &[]).unwrap();
+        ACTIVE_EMBEDDING_ENDPOINT
+            .persist(&triggers.state_dir, Some(EMBEDDER))
+            .unwrap();
         let home = move_out(&triggers.state_dir);
 
         triggers.pass(mid_hour(), &CancelToken::none());
@@ -2725,7 +2741,10 @@ export async function on_commission_finished(event: CommissionFinishedEvent, ctx
             let spend = database.spaces().spend(&[space].into(), every_day);
             spend.unwrap().tokens
         };
-        assert_eq!([home, GENERAL].map(spent), [VERDICT_TOKENS, 0]);
+        assert_eq!(
+            [home, GENERAL].map(spent),
+            [VECTOR_TOKENS + VERDICT_TOKENS, 0]
+        );
         println!("{OWN_CONFIG_DONE}");
     }
 

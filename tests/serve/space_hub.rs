@@ -36,6 +36,11 @@ pub(super) const JUDGE: &str = "judge/judge";
 /// How a request names it.
 const JUDGED: &str = r#""model":"judge""#;
 pub(super) const VERDICT: &str = r#"{"label":"good"}"#;
+/// Turns a text into [`VECTOR`] once `caudra embeddings use` names it.
+pub(super) const EMBEDDER: &str = "embedder";
+/// How a request names it.
+const EMBEDDED: &str = r#""model":"embedder""#;
+pub(super) const VECTOR: &str = "[1]";
 /// What the model says once its script has ended.
 pub(super) const DONE: &str = "done";
 /// Holds the folder of every project.
@@ -110,10 +115,14 @@ impl ScriptedModel {
             return;
         };
         let judged = request.contains(JUDGED);
+        let embedded = request.contains(EMBEDDED);
         let mut script = script.lock().expect("script");
         script.requests.push(request);
         if judged {
             return judge(stream);
+        }
+        if embedded {
+            return embed(stream);
         }
         let (step, asked) = (script.next(), script.requests.len());
         let (delta, reason) = match step {
@@ -198,6 +207,15 @@ fn judge(mut stream: TcpStream) {
     }
 }
 
+fn embed(mut stream: TcpStream) {
+    let usage = json!({"prompt_tokens": REQUEST_TOKENS});
+    write!(
+        stream,
+        r#"{{"data": [{{"embedding": {VECTOR}}}], "usage": {usage}}}"#
+    )
+    .expect("a vector");
+}
+
 pub(super) struct Hub {
     pub(super) model: ScriptedModel,
     pub(super) runtime: Runtime,
@@ -247,6 +265,10 @@ api_key = "local-test-only"
 discover_models = false
 [openai]
 api_key = "local-test-only"
+[embeddings.{EMBEDDER}]
+protocol = "openai"
+base_url = "http://{address}/v1"
+model = "{EMBEDDER}"
 "#
             ),
         )

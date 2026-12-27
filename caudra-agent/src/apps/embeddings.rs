@@ -176,10 +176,11 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
-    use crate::embeddings::testing::{REFUSED_TEXT, Server, TOKENS_PER_TEXT, active_state};
+    use crate::embeddings::testing::{REFUSED_TEXT, SPEC, Server, TOKENS_PER_TEXT, active_state};
 
     const TIMEOUT: Duration = Duration::from_secs(30);
     const NOT_FOUND: u16 = 404;
+    const LEVEL: &str = "scout";
 
     fn by_length(text: &str) -> Vec<f32> {
         vec![1.0, text.len() as f32]
@@ -194,10 +195,16 @@ mod tests {
     }
 
     fn asked(call: &EmbeddingCall) -> (Result<Value, EndpointFailure>, Vec<Spent>) {
+        asked_in(&SpaceContext::detached(), call)
+    }
+
+    fn asked_in(
+        space: &SpaceContext,
+        call: &EmbeddingCall,
+    ) -> (Result<Value, EndpointFailure>, Vec<Spent>) {
         let server = Server::start(by_length);
         let (_dir, state) = active_state();
-        let space = SpaceContext::detached();
-        let embedder = Embedder::active(&state, || server.providers(), &space).unwrap();
+        let embedder = Embedder::active(&state, || server.providers(), space).unwrap();
         let spent = Mutex::default();
         let answer = ask(&embedder, call, &spent, &CancelToken::none());
         (answer, spent.into_inner().unwrap())
@@ -232,6 +239,19 @@ mod tests {
             json!({ "texts": [REFUSED_TEXT] }),
         ));
         assert_eq!(answer.unwrap_err().cause, Some(EndpointCause::Budget));
+    }
+
+    /// Without a cause, the app's health stays what the endpoint last made it.
+    #[test]
+    fn a_refusal_of_the_space_is_no_fault_of_the_endpoint() {
+        let limits = json!({ "models": { "embeddings": { "except": [SPEC] } } });
+        let space = SpaceContext::detached()
+            .with_limits(LEVEL, serde_json::from_value(limits).unwrap())
+            .unwrap();
+        let call = call(EmbeddingKind::Embed, json!({ "texts": ["a"] }));
+        let failed = asked_in(&space, &call).0.unwrap_err();
+        assert_eq!(failed.failure.kind, FailureKind::Refused);
+        assert_eq!(failed.cause, None);
     }
 
     #[test]

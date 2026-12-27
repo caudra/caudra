@@ -2109,8 +2109,8 @@ mod tests {
     use crate::code::module::{CallRun, MemberDoc, Reach, UNREAD_NOTE};
     use crate::code::names::HISTORY_MODULE;
     use crate::code::names::{
-        DECIDE_HELPER, DECISIONS_MODULE, MODELS_MODULE, READ_RESOURCE_HELPER, RERANK_HELPER,
-        RESOURCES_HELPER, SEARCH_HELPER, SERVERS_HELPER,
+        DECIDE_HELPER, DECISIONS_MODULE, EMBEDDINGS_MODULE, MODELS_MODULE, RANK_HELPER,
+        READ_RESOURCE_HELPER, RERANK_HELPER, RESOURCES_HELPER, SEARCH_HELPER, SERVERS_HELPER,
     };
     use crate::code::runner::ScriptException;
     use crate::code::runner::{ReplState, ScriptRunner, install};
@@ -3024,6 +3024,7 @@ mod tests {
                 Arc::new(AbsentModule::new(&MCP_DOC, NO_MCP)),
                 Arc::new(DecisionsModule::new(None)),
                 Arc::new(ModelsModule),
+                Arc::new(EmbeddingsModule::for_session()),
             ],
         )
     }
@@ -3091,6 +3092,7 @@ mod tests {
     #[test_case(None, HISTORY_MODULE, SEARCH_HELPER ; "the_index")]
     #[test_case(Some(HISTORY_MODULE), HISTORY_MODULE, SEARCH_HELPER ; "the_module_page")]
     #[test_case(Some(MODELS_MODULE), MODELS_MODULE, STRUCTURED ; "the_page_of_models")]
+    #[test_case(Some(EMBEDDINGS_MODULE), EMBEDDINGS_MODULE, RANK_HELPER ; "the_page_of_embeddings")]
     fn help_says_which_calls_the_space_blocks(topic: Option<&str>, module: &str, call: &str) {
         let blocked = format!("{module}{GUARD_NAME_SEPARATOR}{call}");
         let shown = help(&help_gateway_in(held_to(&blocked)), topic).unwrap();
