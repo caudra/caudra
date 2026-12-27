@@ -3,10 +3,17 @@ import { act, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { createAppStore, DEVICE_TOKEN, StoreContext, webhooksOn, type AppStore } from "@/store"
+import { inSpace } from "@/env/text"
+import { GENERAL } from "@/spaces/api"
+import { spaceOf } from "@/spaces/model"
+import { moreElsewhere } from "@/spaces/text"
 import { CLIENT, RELEASE, TEST_SPACES } from "@/test/spaces"
 import { INVALID_TOKEN, REFUSED_SETTINGS, tokenPath, TOKENS_PATH, type MailToken, type NewMailToken } from "@/webhooks/api"
 import { DEFAULT_SETTINGS, LABEL_REQUIRED, SCOPE_REQUIRED } from "#web/webhooks/model"
 import { CreateWebhook, MESSAGING_UNAVAILABLE, NEVER_USED, NO_WEBHOOKS, POLICIES, REVOKED, SHOWN_ONCE, SIGNED, WebhookList } from "#web/webhooks/webhooks-panel"
+import { pageAddress, pageNamed } from "#web/spaces/space-pages"
+import { pathText } from "#web/spaces/switch"
+import { Routed } from "#web/test/router"
 import { choose as pick } from "#web/test/spaces"
 
 const SECRET = "secret-0123456789abcdef"
@@ -21,6 +28,9 @@ const NOT_FOUND = 404
 const UNAVAILABLE = 503
 const USED = Date.UTC(2026, 10, 1, 12)
 const CARD = '[data-testid="webhook-card"]'
+const NEW_TOKEN = "New token"
+/** The page of `space`, or of every space for null. */
+const page = (space: string | null) => pageAddress(pageNamed("agents"), space)
 
 const TOKEN: MailToken = {
   ...DEFAULT_SETTINGS,
@@ -90,12 +100,12 @@ function hubStore(fetch: (path: string, init?: RequestInit) => Promise<Response>
   })
 }
 
-function mount(store: AppStore, element: ReactNode) {
+function mount(store: AppStore, element: ReactNode, at = page(null)) {
   const container = document.createElement("div")
   document.body.append(container)
   const root = createRoot(container)
   mounted.push(root)
-  act(() => root.render(<StoreContext.Provider value={store}>{element}</StoreContext.Provider>))
+  act(() => root.render(<StoreContext.Provider value={store}><Routed at={at}>{element}</Routed></StoreContext.Provider>))
 }
 
 async function click(element: Element | null | undefined) {
@@ -268,18 +278,37 @@ test("only a token of another space says so on its card and in its details", asy
   expect(await scopes(cards[0]!)).toStartWith("Names@house-agent")
 })
 
-test.each<[string, string | null, { space?: string }]>([
-  ["General unless another is picked", null, {}],
-  ["the picked space", "Client", { space: CLIENT }],
-])("a new token goes to %s", async (_, picked, expected) => {
+test("the page of a space lists its tokens alone, and those of the other spaces once asked", async () => {
+  const token = (label: string, space?: string, revoked_ms: number | null = null): MailToken => ({ ...TOKEN, id: `mtk_${label}`, label, scopes: { ...TOKEN.scopes, space }, revoked_ms })
+  const store = hubStore(fakeHub([token("home"), token("release", RELEASE), token("client", CLIENT), token("old", CLIENT, USED)]).fetch)
+  store.setState({ spaces: TEST_SPACES })
+  mount(store, <WebhookList />, page(RELEASE))
+  await act(() => store.getState().refreshWebhooks())
+  const listed = () => [...document.querySelectorAll('[data-testid="webhook-label"]')].map(({ textContent }) => textContent)
+  expect([listed(), byTestId("webhooks-elsewhere")?.textContent, byTestId("revoked-webhooks") === null]).toEqual([["release"], moreElsewhere(2), true])
+
+  await click(byTestId("webhooks-elsewhere"))
+  expect(listed()).toEqual(["home", "release", "client"])
+  await click(byTestId("webhooks-elsewhere"))
+  expect(listed()).toEqual(["release"])
+})
+
+test.each<[string, string | null, string | null, { space?: string }]>([
+  ["General unless another space is picked", null, null, {}],
+  ["the picked space", null, "Client", { space: CLIENT }],
+  ["the space whose page is open", RELEASE, null, { space: RELEASE }],
+  ["General on its page", GENERAL, null, {}],
+])("a new token goes to %s", async (_, shown, picked, expected) => {
   const hub = fakeHub([])
   const store = hubStore(hub.fetch)
   store.setState({ spaces: TEST_SPACES })
-  mount(store, <CreateWebhook />)
+  mount(store, <CreateWebhook />, page(shown))
 
   await click(byTestId("new-webhook"))
-  expect(byTestId("webhook-space")?.textContent).toBe("General")
-  if (picked) await pick(byTestId("webhook-space"), picked)
+  const space = shown && spaceOf(TEST_SPACES, shown)
+  expect(document.querySelector('[role="dialog"] h2')?.textContent).toBe(inSpace(NEW_TOKEN, space ? pathText(TEST_SPACES, space) : null))
+  expect(byTestId("new-thing-space")?.textContent).toBe(shown === null ? "General" : undefined)
+  if (picked) await pick(byTestId("new-thing-space"), picked)
   await type("Label", LABEL)
   await type("Messaging names", ALIAS)
   await submit()
