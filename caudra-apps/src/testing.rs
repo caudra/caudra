@@ -33,6 +33,9 @@
 //! `{ "error": "unavailable" }`, the kind it fails with. A call past the list fails the test, and
 //! so does a scripted answer the call never asked for.
 //!
+//! `ctx.models` asks no model: each call takes the next of the test's `models`, in order, in the
+//! same form as `decisions`.
+//!
 //! `ctx.embeddings` sends no text: each `embed` or `rank` takes the next of the test's
 //! `embeddings`, which are written as `decisions` are and fail the test as they do.
 //!
@@ -70,6 +73,7 @@ use crate::host::{
 };
 use crate::mcp::{McpAnswer, McpCall, McpFailure};
 use crate::meta::{AppMeta, COMMISSION_FINISHED, ToolSpec, TriggerKind, commission_tool};
+use crate::models::ModelCall;
 use crate::notify;
 use crate::state::Memory;
 use crate::triggers::{CommissionOutcome, Reply, commission_event, schedule_event};
@@ -110,6 +114,9 @@ pub const UNSENT_CONNECTION: &str = "the test scripts a connection call the call
 pub const UNSCRIPTED_DECISION: &str = "the call asked a decision the test does not script:";
 pub const UNASKED_DECISIONS: &str = "the test scripts decisions the call never asked for:";
 pub const SCRIPTED_DECISION_FAILURE: &str = "the test fails this decision";
+pub const UNSCRIPTED_MODEL_CALL: &str = "the call asked a model the test does not script:";
+pub const UNASKED_MODELS: &str = "the test scripts model answers the call never asked for:";
+pub const SCRIPTED_MODEL_FAILURE: &str = "the test fails this model call";
 pub const UNSCRIPTED_EMBEDDING: &str = "the call asked for embeddings the test does not script:";
 pub const UNASKED_EMBEDDINGS: &str = "the test scripts embeddings the call never asked for:";
 pub const SCRIPTED_EMBEDDING_FAILURE: &str = "the test fails this embedding call";
@@ -157,6 +164,9 @@ pub struct TestCase {
     /// How the engine answers the call's `ctx.decisions` calls, in order.
     #[serde(default)]
     pub decisions: Vec<ScriptedAnswer>,
+    /// How the models answer the call's `ctx.models` calls, in order.
+    #[serde(default)]
+    pub models: Vec<ScriptedAnswer>,
     /// How the endpoint answers the call's `ctx.embeddings` calls, in order.
     #[serde(default)]
     pub embeddings: Vec<ScriptedAnswer>,
@@ -183,7 +193,7 @@ pub struct ScriptedMcp {
     pub error: Option<FailureKind>,
 }
 
-/// One decision or embedding call's answer, or a failure of `error`'s kind.
+/// One decision, model or embedding call's answer, or a failure of `error`'s kind.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScriptedAnswer {
@@ -299,6 +309,7 @@ struct ScriptedHost {
     commissions: Mutex<VecDeque<ScriptedCommission>>,
     messages: Mutex<VecDeque<ScriptedMessage>>,
     decisions: Mutex<VecDeque<ScriptedAnswer>>,
+    models: Mutex<VecDeque<ScriptedAnswer>>,
     embeddings: Mutex<VecDeque<ScriptedAnswer>>,
     mcp: Mutex<VecDeque<ScriptedMcp>>,
     notifications: Mutex<Vec<Value>>,
@@ -431,6 +442,7 @@ fn run_case(program: &Program, case: TestCase, limits: &AppLimits) -> Vec<String
         commissions: Mutex::new(case.commissions.into()),
         messages: Mutex::new(case.messages.into()),
         decisions: Mutex::new(case.decisions.into()),
+        models: Mutex::new(case.models.into()),
         embeddings: Mutex::new(case.embeddings.into()),
         mcp: Mutex::new(case.mcp.into()),
         notifications: Mutex::default(),
@@ -496,11 +508,12 @@ fn run_case(program: &Program, case: TestCase, limits: &AppLimits) -> Vec<String
                 )
             }),
     );
-    for (scripted, problem) in [
+    for (script, problem) in [
         (host.decisions, UNASKED_DECISIONS),
+        (host.models, UNASKED_MODELS),
         (host.embeddings, UNASKED_EMBEDDINGS),
     ] {
-        let unasked = scripted
+        let unasked = script
             .into_inner()
             .unwrap_or_else(PoisonError::into_inner)
             .len();
@@ -788,6 +801,15 @@ impl AppHost for ScriptedHost {
             format!("{UNSCRIPTED_EMBEDDING} {}", call.kind.as_str()),
             SCRIPTED_EMBEDDING_FAILURE,
         )
+    }
+
+    fn structured(&self, call: ModelCall) -> Result<Value, HostFailure> {
+        self.scripted(
+            &self.models,
+            format!("{UNSCRIPTED_MODEL_CALL} {}", call.model),
+            SCRIPTED_MODEL_FAILURE,
+        )
+        .map_err(|failure| failure.failure)
     }
 
     fn mcp(&self, call: McpCall) -> Result<McpAnswer, McpFailure> {

@@ -28,8 +28,9 @@ use caudra_serve::{
     PLAIN_HTTP, PairChoice, PairingId, PairingState, Projects, READY_LINE, RUNNING_LINE,
     ReadyScreen, Running, SIGNED_IN_LINE, STOPPED_LINE, ServeError, Server, SessionVisibility,
     Starting, StatusFeed, VERSION, colour, erase, find_interface, grant_node, invite_node,
-    no_interface_line, no_pair_line, node_lines, pair_lines, pair_screen, pid_line, print_line,
-    print_warning, remove_node, revoke_node, sessions_may_run, settled_pairing, show_starting,
+    listed_stall, no_interface_line, no_pair_line, node_lines, pair_lines, pair_screen, pid_line,
+    print_line, print_warning, remove_node, revoke_node, sessions_may_run, settled_pairing,
+    show_starting,
 };
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::OpenSession;
@@ -581,6 +582,7 @@ pub(super) fn told_to(status: &StatusFeed) -> ActivitySink {
                     todos: activity.todos,
                     mode: activity.mode,
                     request: activity.request,
+                    stall: activity.stall.map(listed_stall),
                     ..StatusActivity::new(activity.state, activity.subagents, activity.shells)
                 };
                 (activity.session, Some(doing))

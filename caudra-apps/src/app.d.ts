@@ -311,6 +311,48 @@ interface AppDecisions {
   ): Promise<{ index: number; score: number }[]>;
 }
 
+/** What `ctx.models.structured` asks. */
+interface ModelQuestion {
+  /** `provider/model` of an account the user has, such as `anthropic/claude-haiku-5-5`. */
+  model: string;
+  /** The user message: text as is, anything else as JSON. */
+  input: unknown;
+  /** The JSON Schema of the answer, with `type: "object"` at its root. */
+  schema: Record<string, unknown>;
+  system?: string;
+  /** `none`, `low`, `medium`, `high` or another level the model has. */
+  effort?: string;
+  /** Only for models that take one. */
+  temperature?: number;
+  /** Only for models that take one. */
+  seed?: number;
+}
+
+interface ModelAnswer {
+  outcome: "ok" | "schema_failure" | "refusal";
+  /** The object, or null unless `outcome` is `ok`. */
+  structured_output: any;
+  /** Why `outcome` is not `ok`. */
+  error?: string;
+  /** The answer as the model wrote it. */
+  result: string;
+  reasoning: string;
+  total_cost_usd: number;
+  /** What a subscription covered, at API list rates. */
+  subscription_cost_usd: number;
+}
+
+/**
+ * The models of the user's accounts. Needs `models: true` in `meta.uses`. At most 16 calls per
+ * run. A call throws with `kind` `invalid_argument` when the model or schema cannot do what it
+ * asks, `unavailable` when the provider gave no answer, and `timeout` when the run ran out of
+ * time. Read-only tools may call it.
+ */
+interface AppModels {
+  /** One request that holds only what you pass. The answer is checked against `schema`. */
+  structured(question: ModelQuestion): Promise<ModelAnswer>;
+}
+
 interface EmbeddingOptions {
   /** The vector width to use instead of the endpoint's, for a model trained for shorter vectors. */
   dimensions?: number;
@@ -388,6 +430,7 @@ interface AppContext {
    */
   notify(text: string, options?: { title?: string }): Promise<{ status: "queued" | "off" }>;
   decisions: AppDecisions;
+  models: AppModels;
   embeddings: AppEmbeddings;
   /** The roles in `meta.uses.mcp`, each bound to one of the user's MCP servers. */
   mcp: Record<string, McpServer>;

@@ -828,7 +828,8 @@ pub(crate) fn event(event: &AgentEvent) -> Option<Value> {
         | AgentEvent::PromptProgress { .. }
         | AgentEvent::RequestWait { .. }
         | AgentEvent::AuthRestored => serde_json::to_value(event).ok(),
-        AgentEvent::UserExchangeAdmitted { .. }
+        AgentEvent::ProviderStall(_)
+        | AgentEvent::UserExchangeAdmitted { .. }
         | AgentEvent::ChildUserMessage { .. }
         | AgentEvent::UserDocumentsStored { .. }
         | AgentEvent::TaskAdmitted(_)
@@ -1057,6 +1058,9 @@ impl Stream {
             (None, Some(run)) if fenced => outbound.run_notice(session, run, EVENT_METHOD, params),
             (None, _) => outbound.notify_ext(EVENT_METHOD, params),
         };
+        if let AgentEvent::ProviderStall(stall) = event {
+            outbound.provider_stalled(subagent, stall.as_deref());
+        }
         if let Some(notice) = self.thinking_notice(event) {
             send(
                 json!({ "sessionId": session, "runId": run, "event": notice }),

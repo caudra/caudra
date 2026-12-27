@@ -41,6 +41,7 @@ use caudra_agent::session::control::ModeModel;
 use caudra_agent::session::hooks::SessionHooks;
 use caudra_agent::session::session_queue::SessionQueue;
 use caudra_agent::session_fork::{ForkStart, ForkTarget, fork_stored_session};
+use caudra_agent::structured::Schema;
 use caudra_agent::tools::native::plan::PlanTarget;
 use caudra_agent::tools::{QUESTION_TOOL_NAME, REQUEST_SECRET_TOOL_NAME, ToolRegistry};
 use caudra_agent::types::{AutopilotEvent, BACKGROUND_EVENT_RUN_ID, TaskProvenance};
@@ -85,6 +86,7 @@ use thiserror::Error;
 use tracing::warn;
 
 use crate::cli::Cli;
+use crate::print::StructuredResult;
 
 pub(crate) const AUTO_PERMISSION_MODE: &str = "auto";
 const MODEL_VALUE_EXPECTED: &str = "model must be a model id or null";
@@ -1038,6 +1040,10 @@ struct ResultPayload {
     duration_api_ms: u128,
     num_turns: u32,
     result: String,
+    /// The answer parsed, when `--json-schema` constrained it. Null on a
+    /// mismatch, which `is_error` also reports.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    structured_output: Option<Value>,
     total_cost_usd: f64,
     /// What a subscription covered, at API list rates. Reported beside
     /// `total_cost_usd` and never added to it, which stays actual spend.
@@ -1445,6 +1451,8 @@ pub struct SdkParams {
     pub prompt_profiles: Arc<PromptProfileCatalog>,
     pub fast: bool,
     pub thinking: ThinkingConfig,
+    /// What every answer must match.
+    pub schema: Option<Arc<Schema>>,
     pub model_policy: Arc<ModelPolicy>,
     pub plugin_rules: Arc<PluginRuleStore>,
     pub hooks: HooksConfig,
@@ -1527,6 +1535,7 @@ pub fn run(params: SdkParams) -> Result<()> {
         prompt_profiles,
         fast,
         thinking,
+        schema,
         model_policy,
         plugin_rules,
         hooks,
@@ -1670,6 +1679,7 @@ pub fn run(params: SdkParams) -> Result<()> {
         session_permission_mode,
         system_prompt_override,
         append_system_prompt: cli.append_system_prompt.clone().filter(|s| !s.is_empty()),
+        output: schema.as_deref().map(Schema::controls),
         model_policy: Arc::clone(&model_policy),
         plugin_rules,
         local_tools: Default::default(),
@@ -1775,6 +1785,7 @@ pub fn run(params: SdkParams) -> Result<()> {
         subscription_cost: None,
         auxiliary_usage: TokenUsage::default(),
         request_counter: 0,
+        schema,
     }
     .spawn(mem::replace(
         &mut handle.event_rx,
@@ -3001,6 +3012,7 @@ struct EventPump {
     subscription_cost: Option<f64>,
     auxiliary_usage: TokenUsage,
     request_counter: u64,
+    schema: Option<Arc<Schema>>,
 }
 
 impl EventPump {
@@ -3082,6 +3094,11 @@ impl EventPump {
         // Zero on an unpriced model, which is what its turns reported too.
         let total_cost_usd = self.cost.unwrap_or_default();
         let subscription_cost_usd = self.subscription_cost.unwrap_or_default();
+        let StructuredResult {
+            is_error,
+            result,
+            structured_output,
+        } = StructuredResult::of(self.schema.as_deref(), is_error, result);
         self.writer.emit(WireInner::Result(ResultPayload {
             run: self.run.as_ref().map(RunInfo::from),
             background_active: self.background.as_ref().map(BackgroundTasks::active_count),
@@ -3095,6 +3112,7 @@ impl EventPump {
             duration_api_ms: duration_ms,
             num_turns,
             result,
+            structured_output,
             total_cost_usd,
             subscription_cost_usd,
             usage,
@@ -3245,6 +3263,7 @@ impl EventPump {
             | AgentEvent::LearnerActivity(_)
             | AgentEvent::PromptProgress { .. }
             | AgentEvent::RequestWait { .. }
+            | AgentEvent::ProviderStall(_)
             | AgentEvent::CommissionSpan(_) => {}
             AgentEvent::Learned(notice) => self
                 .writer
@@ -3971,6 +3990,7 @@ mod tests {
             subscription_cost: None,
             auxiliary_usage: TokenUsage::default(),
             request_counter: 0,
+            schema: None,
         };
         (pump, out_rx, shared)
     }
@@ -4855,6 +4875,7 @@ mod tests {
                 duration_api_ms: 1000,
                 num_turns: 1,
                 result: "done".into(),
+                structured_output: None,
                 total_cost_usd: 0.01,
                 subscription_cost_usd: 0.0,
                 usage: TokenUsage::default(),

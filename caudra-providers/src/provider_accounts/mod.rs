@@ -16,7 +16,7 @@ pub mod resolved;
 pub mod route;
 mod router;
 
-pub use across::{CrossRoute, cross_route};
+pub use across::{CrossRoute, cross_route, spent_until};
 pub use health::{QUOTA_STALE, quota_window};
 pub use keepalive::start_provider_account_refresh;
 pub use login::{

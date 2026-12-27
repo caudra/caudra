@@ -81,6 +81,7 @@ pub mod patch;
 pub mod permissions;
 pub mod projects;
 pub mod prompt;
+mod provider_stall;
 pub mod pstack;
 pub mod restart;
 pub mod scratch;
@@ -94,6 +95,7 @@ mod shell_slots;
 pub mod skill_pack;
 pub mod speed;
 mod stored_session;
+pub mod structured;
 mod subagent_history;
 pub mod template;
 #[cfg(debug_assertions)]
@@ -151,12 +153,12 @@ pub use types::{
     INDEX_TRUNCATED, IndexDirectoryEntry, IndexDirectoryEntryKind, IndexLine, IndexLineSemantic,
     IndexOutput, IndexSourceRange, InstructionBlock, LuaToolProvenance, MEMORY_DIRECTORY_LABEL,
     MEMORY_TAG_SEPARATOR, MemoryHit, MemoryLine, MemoryNote, MemoryNoteEntry, MemoryOrigin,
-    MemoryOutput, MemoryTagGroup, NO_FILES_FOUND, PatchedFile, PeerOutput, QueueConsumedItem,
-    RequestWait, SearchCap, SharedBuf, ShellFilterInfo, ShellOutput, SkillOutput, SnapshotLine,
-    SnapshotSpan, SourceCodeGraphRow, SourceCodeGraphSource, SpanStyle, SubagentActivity,
-    SubagentEnd, SubagentInfo, SubagentProgress, TaskCard, TaskOutput, TaskProvenance, TextOutput,
-    ToolAccounting, ToolDoneEvent, ToolInput, ToolOutput, ToolOutputLimits, ToolStartEvent,
-    TurnCompleteEvent,
+    MemoryOutput, MemoryTagGroup, NO_FILES_FOUND, PatchedFile, PeerOutput, ProviderStall,
+    QueueConsumedItem, RequestWait, SearchCap, SharedBuf, ShellFilterInfo, ShellOutput,
+    SkillOutput, SnapshotLine, SnapshotSpan, SourceCodeGraphRow, SourceCodeGraphSource, SpanStyle,
+    SubagentActivity, SubagentEnd, SubagentInfo, SubagentProgress, TaskCard, TaskOutput,
+    TaskProvenance, TextOutput, ToolAccounting, ToolDoneEvent, ToolInput, ToolOutput,
+    ToolOutputLimits, ToolStartEvent, TurnCompleteEvent,
 };
 pub use types::{
     ReasoningSummary, counted, format_live_duration, format_settled_duration, reasoning_summary,

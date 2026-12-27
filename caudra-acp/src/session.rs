@@ -5427,7 +5427,7 @@ mod tests {
         let shown = Arc::clone(shown);
         Arc::new(move |change| match change {
             ActivityChange::Doing(activity) => {
-                locked(&shown).insert(activity.session.clone(), activity);
+                locked(&shown).insert(activity.session.clone(), *activity);
             }
             ActivityChange::Ended { session } => {
                 locked(&shown).remove(&session);
@@ -5483,6 +5483,7 @@ mod tests {
                 todos: None,
                 mode: PaneMode::Build,
                 request: None,
+                stall: None,
             })
             .into_iter()
             .map(|activity| (activity.session.clone(), activity))

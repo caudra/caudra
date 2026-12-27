@@ -147,6 +147,8 @@ impl MobileSession {
             }
             Alert::Plan
             | Alert::Secret
+            | Alert::Provider
+            | Alert::Quota
             | Alert::Failed
             | Alert::Review
             | Alert::Browser

@@ -11,12 +11,13 @@ export const MAX_LINEAGE_STEPS = 12
 /** The steps a plan line shows before it knows how wide it is. */
 const UNMEASURED_STEPS = 12
 
-export type Attention = "approval" | "secret" | "input" | "plan" | "failed" | "working" | "unseen"
+export type Attention = "approval" | "secret" | "input" | "plan" | "provider" | "failed" | "working" | "unseen"
 export const ATTENTION_LABELS: Record<Attention, string> = {
   approval: "Approval",
   secret: "Secret",
   input: "Input",
   plan: "Plan",
+  provider: "Provider",
   failed: "Failed",
   working: "Working",
   unseen: "Done",
@@ -35,8 +36,9 @@ export function attention(
   if (blocked === "permission" || session?.asks.some((ask) => ask.kind === "permission"))
     return "approval"
   if (blocked === "secret" || session?.asks.some(isSecretAsk)) return "secret"
-  if ((blocked !== null && blocked !== "plan") || session?.asks.some((ask) => ask.kind !== "permission")) return "input"
+  if ((blocked !== null && blocked !== "plan" && blocked !== "provider") || session?.asks.some((ask) => ask.kind !== "permission")) return "input"
   if (blocked === "plan" && !session?.turn) return "plan"
+  if (blocked === "provider") return "provider"
   if (state === "working" || session?.turn) return "working"
   if (state === "error" || session?.failure) return "failed"
   return unseen ? "unseen" : null
@@ -249,11 +251,11 @@ export function hiddenSteps(line: PlanLine, window: PlanWindow, side: "before" |
 
 /** Whether a session waits on the user rather than works or rests. */
 export function needsUser(pill: Attention | null): boolean {
-  return pill === "approval" || pill === "secret" || pill === "input" || pill === "plan" || pill === "failed"
+  return pill === "approval" || pill === "secret" || pill === "input" || pill === "plan" || pill === "provider" || pill === "failed"
 }
 
 /** Every attention, what waits on the user before what only informs. */
-export const ROLL_UP: Attention[] = ["approval", "secret", "input", "plan", "failed", "unseen", "working"]
+export const ROLL_UP: Attention[] = ["approval", "secret", "input", "plan", "provider", "failed", "unseen", "working"]
 
 /** The one mark for many sessions: what waits on the user before what
  * only informs. */

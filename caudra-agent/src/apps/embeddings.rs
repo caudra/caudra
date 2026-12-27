@@ -13,11 +13,12 @@ use caudra_config::providers::ProvidersConfig;
 use caudra_providers::embeddings::EmbeddingError;
 use caudra_storage::StateDir;
 use caudra_storage::endpoint_usage::UsageClass;
-use caudra_storage::usage_ledger::{LedgerPurpose, TurnUsage, UsageLedger};
+use caudra_storage::usage_ledger::{LedgerPurpose, TurnUsage};
 use serde_json::Value;
 use tracing::warn;
 
 use super::endpoints::{self, KeyPrint, answer_within, key_print, unavailable};
+use crate::agent::budget::write_rows;
 use crate::cancel::CancelToken;
 use crate::decisions::script::{FORBIDDEN, PAYMENT_REQUIRED, TOO_MANY_REQUESTS, UNAUTHORIZED};
 use crate::embeddings::script::{self, CallError, Embedder, Spent};
@@ -113,24 +114,23 @@ fn book(state: &StateDir, spent: Vec<Spent>) {
     if spent.is_empty() {
         return;
     }
-    let booked = UsageLedger::open(state).and_then(|ledger| {
-        spent.into_iter().try_for_each(|spent| {
-            ledger.record(&TurnUsage {
-                provider: spent.provider,
-                provider_account: String::new(),
-                model: spent.model,
-                cwd: String::new(),
-                purpose: LedgerPurpose::App,
-                input: spent.tokens,
-                output: 0,
-                cache_creation: 0,
-                cache_read: 0,
-                cost: spent.cost,
-                subscription: false,
-            })
+    let rows: Vec<TurnUsage> = spent
+        .into_iter()
+        .map(|spent| TurnUsage {
+            provider: spent.provider,
+            provider_account: String::new(),
+            model: spent.model,
+            cwd: String::new(),
+            purpose: LedgerPurpose::App,
+            input: spent.tokens,
+            output: 0,
+            cache_creation: 0,
+            cache_read: 0,
+            cost: spent.cost,
+            subscription: false,
         })
-    });
-    if let Err(error) = booked {
+        .collect();
+    if let Err(error) = write_rows(state, &rows) {
         warn!(%error, "an app's embedding spend was not booked");
     }
 }
@@ -165,12 +165,14 @@ fn refused(error: CallError) -> EndpointFailure {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use caudra_storage::usage_ledger::UsageLedger;
     use serde_json::json;
     use test_case::test_case;
 
     use super::*;
     use crate::embeddings::testing::{REFUSED_TEXT, Server, TOKENS_PER_TEXT, active_state};
-    use std::time::Duration;
 
     const TIMEOUT: Duration = Duration::from_secs(30);
     const NOT_FOUND: u16 = 404;

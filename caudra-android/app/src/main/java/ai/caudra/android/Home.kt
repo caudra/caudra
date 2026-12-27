@@ -127,6 +127,7 @@ private val Session.reason get() = when (status) {
         "question" -> "Question to answer"
         "auth" -> "Sign-in required"
         "plan" -> "Plan ready"
+        "provider" -> "Provider not answering"
         else -> "Needs you"
     }
     "failed" -> "Turn failed"
@@ -139,9 +140,13 @@ private val Session.steps get() = progress?.active?.takeIf { status == "working"
 
 internal val attentionOrder = compareBy<Session> {
     when {
-        it.status == "waiting" -> if (it.blocker == "plan") 1 else 0
-        it.status == "failed" -> 2
-        else -> 3
+        it.status == "waiting" -> when (it.blocker) {
+            "plan" -> 1
+            "provider" -> 2
+            else -> 0
+        }
+        it.status == "failed" -> 3
+        else -> 4
     }
 }.thenBy { it.waitingSince ?: Long.MAX_VALUE }.thenBy { it.key }
 

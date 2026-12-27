@@ -21,7 +21,9 @@ use serde_json::{Value, json};
 use tracing::{debug, info, warn};
 
 use crate::model::{Model, TokenUsage};
-use crate::provider::{BoxFuture, CacheWarm, Provider, WireRequest};
+use crate::provider::{
+    BoxFuture, CONTROL_SEED, CONTROL_TEMPERATURE, CacheWarm, Provider, WireRequest, refusal,
+};
 use crate::provider_accounts::{
     ProviderAccountSecret, QuotaWindow, ResolvedProviderAccount, WindowKind, quota,
 };
@@ -66,6 +68,8 @@ const AUTH_CHANGED_STATUS: u16 = 503;
 const AUTH_CHANGED_MESSAGE: &str = "Anthropic authentication changed while retrying";
 const NO_CREDENTIAL: &str = "this Anthropic account has neither a login nor an API key";
 const STATUS_OK: u16 = 200;
+const NO_SEED: &str = "the Anthropic API has no such field";
+const TEMPERATURE_WHILE_THINKING: &str = "Claude takes one only with thinking off";
 /// `tool_choice` types that make the model call a tool, so it must output.
 const FORCED_TOOL_CHOICES: &[&str] = &["any", "tool"];
 
@@ -93,6 +97,15 @@ fn apply_fast_mode(body: &mut Value, model: &Model, opts: &RequestOptions) -> bo
         body["speed"] = json!("fast");
     }
     on
+}
+
+fn apply_output_controls(body: &mut Value, opts: &RequestOptions) {
+    if let Some(schema) = opts.schema() {
+        body["output_config"]["format"] = json!({"type": "json_schema", "schema": schema});
+    }
+    if let Some(temperature) = opts.temperature() {
+        body["temperature"] = json!(temperature);
+    }
 }
 
 /// Newer models sign each thinking block over everything before it, and newer
@@ -811,6 +824,7 @@ impl Anthropic {
         } else {
             Vec::new()
         };
+        apply_output_controls(&mut body, opts);
         if apply_fast_mode(&mut body, model, opts) {
             betas.push(FAST_MODE_BETA);
         }
@@ -983,6 +997,9 @@ impl Anthropic {
             let body_text = response.body_mut().text().await?;
             let page: ModelsPage = serde_json::from_str(&body_text)?;
             for m in page.data {
+                if !super::serves_endpoint(&m.supported_endpoints, MESSAGES_PATH) {
+                    continue;
+                }
                 if m.max_input_tokens >= shared::LONG_CONTEXT_WINDOW {
                     models.push(crate::model::ModelInfo::id_only(format!(
                         "{}{}",
@@ -1272,6 +1289,14 @@ impl Provider for Anthropic {
         })
     }
 
+    fn refuses(&self, model: &Model, opts: &RequestOptions) -> Option<String> {
+        if opts.seed().is_some() {
+            return Some(refusal(model, CONTROL_SEED, NO_SEED));
+        }
+        (opts.temperature().is_some() && opts.thinking.resolve(model).is_enabled())
+            .then(|| refusal(model, CONTROL_TEMPERATURE, TEMPERATURE_WHILE_THINKING))
+    }
+
     fn wire_request(
         &self,
         model: &Model,
@@ -1399,11 +1424,14 @@ struct ApiModelInfo {
     id: String,
     #[serde(default)]
     max_input_tokens: u32,
+    #[serde(default)]
+    supported_endpoints: Value,
 }
 
 #[derive(Deserialize)]
 struct ModelsPage {
     data: Vec<ApiModelInfo>,
+    #[serde(default)]
     has_more: bool,
     last_id: Option<String>,
 }
@@ -1460,8 +1488,8 @@ mod tests {
     use crate::providers::ResolvedAuth;
     use crate::providers::test_support::CREDENTIAL_IN_URL;
     use crate::{
-        ContentBlock, EMPTY_RESPONSE_MARKER, INVALID_TOOL_JSON_KEY, ProviderEvent, Role,
-        StopReason, ThinkingConfig, TokenUsage,
+        ContentBlock, EMPTY_RESPONSE_MARKER, INVALID_TOOL_JSON_KEY, OutputControls, ProviderEvent,
+        Role, StopReason, ThinkingConfig, TokenUsage,
     };
     use caudra_config::client::Body;
     use caudra_storage::id::SessionId;
@@ -1494,6 +1522,7 @@ mod tests {
     const UNWARMABLE_WARMED: &str = "a request the API refuses at max_tokens 0 must not warm";
     /// A model that keeps an explicit thinking budget instead of adapting it.
     const BUDGET_MODEL: &str = "anthropic/claude-sonnet-4-5";
+    const OPTIONAL_THINKING_MODEL: &str = "anthropic/claude-haiku-5-5";
     const CHEAP_TTL_DISAGREES: &str =
         "the cheap lifetime check must agree with the warm the request builds";
     const WARM_REPLY: &str = r#"{"id":"msg_1","type":"message","role":"assistant","content":[],
@@ -1834,6 +1863,61 @@ mod tests {
         assert_eq!(wire.body["model"], WIRE_MODEL);
         assert_eq!(wire.body.pointer(system_at), Some(&json!(SYSTEM_PROMPT)));
         assert_eq!(wire.body["tools"][0]["name"], tool_name);
+    }
+
+    fn controlled(thinking: ThinkingConfig, output: OutputControls) -> RequestOptions {
+        RequestOptions {
+            thinking,
+            output: Some(Arc::new(output)),
+            ..RequestOptions::default()
+        }
+    }
+
+    #[test_case(resolve_auth_from_key(CREDENTIAL, None), AuthMode::ApiKey ; "api_key")]
+    #[test_case(oauth_auth(), AuthMode::ClaudeOauth ; "subscription")]
+    fn a_schema_joins_the_effort_in_the_output_config(resolved: ResolvedAuth, mode: AuthMode) {
+        let schema = json!({"type": "object"});
+        let opts = controlled(
+            ThinkingConfig::Effort("high".into()),
+            OutputControls {
+                schema: Some(schema.clone()),
+                ..OutputControls::default()
+            },
+        );
+        let provider = Anthropic::with_test_auth(resolved, mode);
+        let model = Model::from_spec(LONG_CONTEXT_MODEL).unwrap();
+        let wire = provider
+            .wire_request(&model, &[], SYSTEM_PROMPT, &json!([]), &opts, None)
+            .unwrap();
+
+        assert_eq!(provider.refuses(&model, &opts), None);
+        assert_eq!(
+            wire.body["output_config"],
+            json!({"effort": "high", "format": {"type": "json_schema", "schema": schema}})
+        );
+    }
+
+    #[test_case(ThinkingConfig::Off, OutputControls { seed: Some(1), ..OutputControls::default() }, Some(NO_SEED) ; "seed")]
+    #[test_case(ThinkingConfig::Budget(BUDGET_TOKENS), OutputControls { temperature: Some(0.into()), ..OutputControls::default() }, Some(TEMPERATURE_WHILE_THINKING) ; "temperature_while_thinking")]
+    #[test_case(ThinkingConfig::Off, OutputControls { temperature: Some(0.into()), ..OutputControls::default() }, None ; "temperature_without_thinking")]
+    fn refuses_what_the_messages_api_cannot_take(
+        thinking: ThinkingConfig,
+        output: OutputControls,
+        reason: Option<&str>,
+    ) {
+        let provider =
+            Anthropic::with_test_auth(resolve_auth_from_key(CREDENTIAL, None), AuthMode::ApiKey);
+        let refused = provider.refuses(
+            &Model::from_spec(OPTIONAL_THINKING_MODEL).unwrap(),
+            &controlled(thinking, output),
+        );
+
+        assert_eq!(refused.is_some(), reason.is_some());
+        assert!(
+            refused
+                .unwrap_or_default()
+                .ends_with(reason.unwrap_or_default())
+        );
     }
 
     fn warm_for(provider: &Anthropic, opts: &RequestOptions) -> Option<AnthropicWarm> {

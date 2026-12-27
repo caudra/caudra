@@ -194,6 +194,12 @@ class LiveCardTest {
   }
 
   @Test
+  fun a_card_whose_provider_gives_no_answers_says_so() {
+    val text = cardText(snapshot(payload(state = "blocked", reason = "provider", todos = null)), countsOnly = false)
+    assertEquals("Model provider not answering", text.text)
+  }
+
+  @Test
   fun a_whole_short_list_gets_one_step_per_item_in_list_order() {
     val todos = LiveTodos(
       listOf(LiveTodo("a", TodoStatus.COMPLETED), LiveTodo("b", TodoStatus.CANCELLED), LiveTodo("c", TodoStatus.IN_PROGRESS), LiveTodo("d", TodoStatus.PENDING)),

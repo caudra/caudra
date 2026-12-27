@@ -47,6 +47,8 @@ const WARM_SKIPS_LEND_ONLY: &str = "a lend-only provider account is never warmed
 const RENAMED: &str = "renamed";
 const TWIN: &str = "twin";
 const RENAME_SLUG: &str = "test-rename";
+const SPENT_SLUG: &str = "test-spent";
+const SPENT_MODEL: &str = "test-spent/claude-opus-4-8";
 const SIGNED_OUT: &str = "signed out";
 const EVERY_LEND_ONLY: &str = "account here is lend only";
 const PINNED_LEND_ONLY: &str = "is selected but lend only";
@@ -877,6 +879,50 @@ fn a_rename_elsewhere_keeps_the_conversation_on_its_provider_account() {
             .is_none(),
         "{RENAME_KEEPS_PROVIDER_ACCOUNT}"
     );
+}
+
+/// Every account is refused in turn, `ago` before now, and `away` is how much of the other
+/// provider's quota is used.
+#[test_case(ProviderAccountSelection::Auto, &[PRIMARY, SECONDARY], Duration::ZERO, None => true ; "every_account_is_refused")]
+#[test_case(ProviderAccountSelection::Auto, &[PRIMARY], Duration::ZERO, None => false ; "another_account_has_quota")]
+#[test_case(pinned(PRIMARY), &[PRIMARY], Duration::ZERO, None => true ; "the_pinned_account_is_refused")]
+#[test_case(pinned(SECONDARY), &[PRIMARY], Duration::ZERO, None => false ; "the_pinned_account_has_quota")]
+#[test_case(ProviderAccountSelection::Auto, &[PRIMARY, SECONDARY], QUOTA_STALE, None => false ; "an_old_refusal_is_tried_again")]
+#[test_case(ProviderAccountSelection::Auto, &[PRIMARY, SECONDARY], Duration::ZERO, Some(HEALTHY_PERCENT) => false ; "another_provider_takes_over")]
+#[test_case(ProviderAccountSelection::Auto, &[PRIMARY, SECONDARY], Duration::ZERO, Some(SPENT_PERCENT) => true ; "every_provider_is_spent")]
+fn a_model_is_spent_while_no_request_may_go_through(
+    selection: ProviderAccountSelection,
+    refused: &[&str],
+    ago: Duration,
+    away: Option<f32>,
+) -> bool {
+    let harness = Harness::on(SPENT_SLUG, &[PRIMARY, SECONDARY], selection);
+    register_pool(Arc::clone(&harness.state));
+    let now_ms = now_millis();
+    let until = now_ms + HOUR_MS;
+    for name in refused {
+        let refused_at = now_ms - ago.as_millis() as u64;
+        harness
+            .state
+            .health
+            .block(name, until, BLOCKED_RATE_LIMITED, refused_at);
+    }
+    let cross = away.map(|used_percent| {
+        let away = Harness::on(AWAY_SLUG, &[PRIMARY], ProviderAccountSelection::Auto);
+        away.observe(PRIMARY, used_percent);
+        register_pool(Arc::clone(&away.state));
+        CrossRoute {
+            home: SPENT_MODEL.to_owned(),
+            targets: vec![SPENT_MODEL.to_owned(), AWAY_MODEL.to_owned()],
+        }
+    });
+    let mut model = harness.model.clone();
+    model.provider = SPENT_SLUG.into();
+
+    let spent = across::spent_until(&model, cross.as_ref());
+
+    assert!(spent.is_none_or(|spent| spent == until));
+    spent.is_some()
 }
 
 #[test]

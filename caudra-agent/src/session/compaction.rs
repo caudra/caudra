@@ -130,6 +130,7 @@ async fn compact(
             options: RequestOptions {
                 purpose: Some(LedgerPurpose::Compaction.storage_name()),
                 cross: None,
+                output: None,
                 ..last.opts.clone()
             },
             cache_key: last.cache_key.as_ref(),

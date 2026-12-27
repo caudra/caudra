@@ -37,6 +37,15 @@ export const WAIT_CHILD_REPLY = "The child waited."
 export const OVERLOADED_PROMPT = "Answer once the scripted provider has room."
 export const OVERLOADED_REPLY = "The scripted provider had room."
 const OVERLOADED = { status: 503, headers: { "Retry-After": "60" } }
+/** Hands `STALL_CHILD_PROMPT` to a child. The scripted model is out for as long as anyone asks it, and any other answers. */
+export const STALL_PROMPT = "Hand a request to a child of a provider that is out."
+export const STALL_REPLY = "The child was handed its request."
+export const STALL_CHILD_LABEL = "Review auth"
+export const STALL_CHILD_REPLY = "The auth review is done."
+const STALL_CHILD_PROMPT = "Review auth while the scripted provider is out."
+/** Another model of the scripted provider, for a request to move to. */
+export const SPARE_MODEL = "spare"
+const OUT = { status: 503, headers: { "Retry-After": "600" } }
 export const PREFILL_REQUESTS = [
   [{ processed: 8_000, total: 48_000, cache: 8_000 }, { processed: 20_000, total: 48_000, cache: 8_000 }],
   [{ processed: 49_000, total: 50_000, cache: 48_000 }],
@@ -741,6 +750,8 @@ export const SCENARIOS: Scenario[] = [{
   { prompt: WAIT_PROMPT, turns: [{ silent: true, text: WAIT_REPLY }] },
   { prompt: WAIT_CHILD_PROMPT, turns: [{ tool: childTask(WAIT_CHILD_LABEL, WAIT_PROMPT) }, { text: WAIT_CHILD_REPLY }] },
   { prompt: OVERLOADED_PROMPT, turns: [{ text: OVERLOADED_REPLY }] },
+  { prompt: STALL_PROMPT, turns: [{ tool: childTask(STALL_CHILD_LABEL, STALL_CHILD_PROMPT) }, { text: STALL_REPLY }] },
+  { prompt: STALL_CHILD_PROMPT, turns: [{ text: STALL_CHILD_REPLY }] },
   { prompt: THINK_PROMPT, turns: [{ thinking: THINK_TEXT, hold: true, tool: { name: "file_read", arguments: { filePath: "fixture.txt" } } }, { text: THINK_REPLY }] },
   { prompt: TODOS_PROMPT, turns: [{ tool: { name: "todo_write", parts: [TODOS_ARGUMENTS.slice(0, TODOS_CUT), TODOS_ARGUMENTS.slice(TODOS_CUT)] } }, { text: TODOS_REPLY }] },
   { prompt: TODOS_NEXT_PROMPT, turns: [{ text: TODOS_NEXT_REPLY }] },
@@ -834,7 +845,7 @@ export const SCENARIOS: Scenario[] = [{
 ]
 
 interface Message { role: string; content?: string | { text?: string; type?: string; image_url?: { url: string } }[]; tool_calls?: unknown[] }
-interface CompletionRequest { stream?: boolean; messages: Message[]; tools?: unknown[] }
+interface CompletionRequest { model: string; stream?: boolean; messages: Message[]; tools?: unknown[] }
 
 function text(message: Message) {
   return typeof message.content === "string" ? message.content : message.content?.map((part) => part.text ?? "").join("") ?? ""
@@ -910,6 +921,9 @@ export function scriptedModel(record: (entry: unknown) => void) {
       if (body.tools?.length && scenario?.prompt === OVERLOADED_PROMPT) {
         refused = !refused
         if (refused) return Response.json({ error: { message: "The scripted provider is full." } }, OVERLOADED)
+      }
+      if (scenario?.prompt === STALL_CHILD_PROMPT && body.model === "scripted") {
+        return Response.json({ error: { message: "The scripted provider is out." } }, OUT)
       }
       const released = () => new Promise<void>((resolve) => {
         const release = () => { held.delete(release); request.signal.removeEventListener("abort", release); resolve() }

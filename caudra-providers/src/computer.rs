@@ -494,6 +494,7 @@ impl Request {
             fast: self.fast,
             cross: None,
             purpose: Some(purpose),
+            output: None,
         }
         .clamped(model);
         Ok(Call {

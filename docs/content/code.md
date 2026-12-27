@@ -90,6 +90,7 @@ A module groups async calls that reach outside the runtime. Use `await` with the
 | `mcp` | `search`, `servers`, `resources`, `read_resource`. Each MCP server is also a namespace of its own, such as `github` |
 | `messaging` | `sessions`, `send`, `publish`, `read`, `work` and the `*_work` calls, `commission`, `commissions` and the `*_commission` calls: [agent messaging](/docs/messaging/) |
 | `decisions` | `decide`, `rerank`: [judgements from the decision engine](#decisions-and-reranking) |
+| `models` | `structured`: [one question to one model](#structured-model-calls), answered as an object that matches your schema |
 | `embeddings` | `rank`, `embed`: [similarity of meaning](#embeddings) from the embedding endpoint |
 | `image` | `generate`: a raster image, as [Image generation](#image-generation) describes |
 | `render` | `svg`, `chart`, `table`, `html`, `screenshot`: SVG illustrations, charts, tables, and HTML pages shown in the chat, as [The render module](/docs/serve/previews/#the-render-module) describes |
@@ -412,6 +413,43 @@ Both calls work in plan mode without approval. Answers never grant permission. T
 
 Both rows open in full. Click the footer to switch to the returned JSON or back. Selecting any part of either view copies all the JSON. The [web UI](/docs/serve/chat/) shows the same results without the JSON view.
 
+## Structured model calls
+
+`models.structured` sends one request to a model of your provider accounts and returns an object that matches a JSON Schema. Use it to label, grade, or extract data that a snippet gathered.
+
+```ts
+const answer = await models.structured({
+  model: "anthropic/claude-haiku-5-5",
+  system: "Label the issue.",
+  input: { title: issue.title, body: issue.body },
+  schema: {
+    type: "object",
+    properties: { label: { type: "string", enum: ["bug", "feature", "question"] } },
+    required: ["label"],
+    additionalProperties: false,
+  },
+});
+return answer.structured_output?.label ?? answer.error;
+```
+
+| Option | Value |
+| --- | --- |
+| `input` | Required. The user message. Caudra sends a string as it is and any other value as JSON. |
+| `schema` | Required. The [schema](/docs/headless/structured/#schemas) of the answer. |
+| `model` | `provider/model`. Defaults to the session's model. |
+| `system` | The system prompt. The request has none without it. |
+| `effort` | An [effort level](/docs/headless/structured/#effort-and-thinking) the model has. Defaults to the session's thinking. |
+| `temperature`, `seed` | Sent where the [provider has the setting](/docs/headless/structured/#provider-support), otherwise an error |
+
+The answer has an `outcome` of `ok`, `schema_failure`, or `refusal`. It also has `structured_output`, `reasoning`, and the other fields of an [output row](/docs/headless/structured/#output-rows). For `schema_failure` and `refusal`, `structured_output` is `null` and `error` says why.
+
+- The model gets no tools, no conversation, and no instructions beyond `system`.
+- Calls need no approval and work in plan mode. Only models that [`allowed_models`](/docs/configuration/#provider) permits work.
+- Up to 8 calls run at once in one Caudra process, across all snippets and apps. Further calls wait for a free place.
+- A snippet stops at its `timeoutSec`, 120 by default. Raise it for a high effort level or many calls.
+- The spend counts toward the session and appears in [`/usage`](/docs/token-economy/#lifetime-spend) under `structured`.
+- A model or schema that cannot do what the call asks throws an `Error` before anything is sent.
+
 ## Embeddings
 
 An active [embedding endpoint](/docs/providers/#embedding-endpoints) lets snippets compare many texts by meaning. Without one, calls throw an `Error` naming `caudra auth login --embedding`.
@@ -597,6 +635,7 @@ Starting `code` needs no prompt by default. Caudra reviews each call separately 
 | `history` in the current project | Allowed |
 | `history` in another project, or `scope: "all"` | Asks, as [Privacy and permissions](#privacy-and-permissions) describes |
 | `decisions.decide()`, `decisions.rerank()` | Allowed |
+| `models.structured()` | Allowed |
 | `embeddings.rank()`, `embeddings.embed()` | Allowed |
 | `image`, `render`, `sheet`, `drawing`, `graph`, `typst`, `pdf`, `docs`, `host`, `browser` | Under the rules of the tool the call runs, such as `image_generate`. The prompt shows the call as the snippet made it |
 | `pstack.log()`, an `orch` command that changes the store, `statechart` with a `.tla` file, `from-spec` or `from-chart` | Asks, scoped to `pstack:<script>`, naming the log file, store directory, or the input and output paths, so file rules and protected paths apply. Plan mode refuses them because they write files |

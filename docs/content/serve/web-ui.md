@@ -406,7 +406,7 @@ Home shows these lists, each hidden while empty:
 
 | List | Shows |
 |---|---|
-| `Needs you` | The sessions waiting on an approval, a secret, an answer, or a finished plan, or stopped by a failure, the most pressing first. Then the [apps](/docs/apps/page/#health) whose health is `Failing`, `Outcome unknown`, `Needs setup`, or `Limited`, with the main reason, whichever row you picked. Click an app to open its page in place of the workspace |
+| `Needs you` | The sessions waiting on an approval, a secret, an answer, or a finished plan, held up by a [model provider](/docs/serve/chat/#model-provider-problems), or stopped by a failure, the most pressing first. Then the [apps](/docs/apps/page/#health) whose health is `Failing`, `Outcome unknown`, `Needs setup`, or `Limited`, with the main reason, whichever row you picked. Click an app to open its page in place of the workspace |
 | `Working` | The sessions running a turn, the latest to start first. The heading counts them, such as `Working · 2` |
 | `Resume` | Up to eight of the newest other sessions |
 | `Commit graph` | When the row holds a single checkout, its ten newest commits on their lanes. Click one to open it, or `Open graph` for the whole graph |

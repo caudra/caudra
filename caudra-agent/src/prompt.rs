@@ -181,6 +181,10 @@ pub const MEMORY_NUDGE_NOTES_SLOT: &str = "{notes}";
 /// Asks the agent waiting on a background shell, once per interval it runs,
 /// whether the wait is still worth it or the command hangs.
 pub const SHELL_WAIT_NUDGE_PROMPT: &str = include_str!("prompts/shell_wait_nudge.md");
+/// Tells the owner of a task that its model provider gives it no answers.
+pub const PROVIDER_STALL_NOTE_PROMPT: &str = include_str!("prompts/provider_stall_note.md");
+pub const HEADLINE_SLOT: &str = "{headline}";
+pub const RESET_SLOT: &str = "{reset}";
 pub const TASK_ID_SLOT: &str = "{task_id}";
 pub const ELAPSED_SLOT: &str = "{elapsed}";
 pub const FACTS_SLOT: &str = "{facts}";

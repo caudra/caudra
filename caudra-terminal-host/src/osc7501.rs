@@ -82,6 +82,9 @@ fn sequence(state: PaneState) -> String {
         PaneState::Blocked(Some(BlockKind::Secret)) => {
             ("blocked", ":kind=question", "Waiting for a secret")
         }
+        PaneState::Blocked(Some(BlockKind::Provider)) => {
+            ("blocked", ":kind=question", "Model provider not answering")
+        }
         PaneState::Done => ("done", "", "Task complete"),
         PaneState::Error => ("error", "", "Task failed"),
     };

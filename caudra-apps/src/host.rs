@@ -18,6 +18,7 @@ use crate::decisions::DecisionCall;
 use crate::embeddings::EmbeddingCall;
 use crate::endpoints::EndpointFailure;
 use crate::mcp::{McpAnswer, McpCall, McpFailure};
+use crate::models::ModelCall;
 
 /// The longest a request may take, and the default.
 pub const MAX_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -79,6 +80,12 @@ pub trait AppHost: Send + Sync {
     /// timeout, and answers in the `code` tool's `embeddings` shape.
     fn embed(&self, _call: EmbeddingCall) -> Result<Value, EndpointFailure> {
         Err(HostFailure::new(FailureKind::Unavailable, NO_EMBEDDINGS).into())
+    }
+
+    /// Asks `call.model` of the user's accounts within `call.timeout`, and answers what the `code`
+    /// tool's `models.structured` does.
+    fn structured(&self, _call: ModelCall) -> Result<Value, HostFailure> {
+        Err(HostFailure::new(FailureKind::Unavailable, NO_MODELS))
     }
 
     /// Calls `call.tool` on the user's MCP server `call.server` within `call.timeout`, once the
@@ -329,6 +336,11 @@ pub const TRIAL_EMBEDDINGS: &str = "embeddings are not available to apps.try; te
 /// What a draft's host answers for any decision call: a trial spends nothing on the user's engine.
 pub const TRIAL_DECISIONS: &str = "decisions are not available to apps.try; test with scripted decisions in tests/*.json or publish the app";
 
+/// What a host without the user's accounts answers a model call.
+pub const NO_MODELS: &str = "models are unavailable in this process";
+/// What a draft's host answers for any model call: a trial spends nothing on the user's accounts.
+pub const TRIAL_MODELS: &str = "models are not available to apps.try; test with scripted models in tests/*.json or publish the app";
+
 /// What a host without MCP servers answers an MCP call.
 pub const NO_MCP: &str = "MCP servers are unavailable in this process";
 /// What a draft's host answers for any MCP call: no one granted unpublished code a server.
@@ -362,6 +374,10 @@ impl AppHost for WithoutSecrets<'_> {
 
     fn decide(&self, _call: DecisionCall) -> Result<Value, EndpointFailure> {
         Err(HostFailure::new(FailureKind::Refused, TRIAL_DECISIONS).into())
+    }
+
+    fn structured(&self, _call: ModelCall) -> Result<Value, HostFailure> {
+        Err(HostFailure::new(FailureKind::Refused, TRIAL_MODELS))
     }
 
     fn embed(&self, _call: EmbeddingCall) -> Result<Value, EndpointFailure> {
@@ -607,6 +623,20 @@ mod tests {
         assert_eq!(
             (failure.kind, failure.message.as_str()),
             (FailureKind::Refused, TRIAL_DECISIONS)
+        );
+    }
+
+    #[test]
+    fn a_trial_host_refuses_every_model_call() {
+        let call = ModelCall {
+            model: NAME.to_owned(),
+            arguments: Map::new(),
+            timeout: MAX_HTTP_TIMEOUT,
+        };
+        let failure = WithoutSecrets(&NoHost).structured(call).unwrap_err();
+        assert_eq!(
+            (failure.kind, failure.message.as_str()),
+            (FailureKind::Refused, TRIAL_MODELS)
         );
     }
 

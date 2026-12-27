@@ -103,7 +103,7 @@ pub(super) fn render(
 
 /// Fills every slot in one pass, so a command or its output that happens to
 /// contain a slot's name is never filled in turn.
-fn fill(template: &str, slots: &[(&str, &str)]) -> String {
+pub(crate) fn fill(template: &str, slots: &[(&str, &str)]) -> String {
     let mut filled = String::with_capacity(template.len());
     let mut rest = template;
     while let Some((at, slot, value)) = slots

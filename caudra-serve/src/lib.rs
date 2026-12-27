@@ -218,7 +218,7 @@ pub use console::{
     Look, PLAIN_HTTP, ReadyScreen, Starting, colour, erase, pair_block, print_line, print_warning,
     show_starting,
 };
-pub use events::{Activity, MAX_LISTED_SUBAGENTS, StatusFeed};
+pub use events::{Activity, MAX_LISTED_SUBAGENTS, StatusFeed, listed_stall};
 pub use incognito::IncognitoTurn;
 pub use instance::{Claim, HTTP_SCHEME, Instance, RECORD_FILE, Running, ServeRecord};
 #[cfg(unix)]

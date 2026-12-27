@@ -403,6 +403,9 @@ pub enum LedgerPurpose {
     Computer,
     /// An app's own calls, such as its `ctx.decisions`, which no session makes.
     App,
+    /// One request of the caller's own, without an agent: `--bare`, `caudra batch`,
+    /// or the `code` tool's `models`.
+    Structured,
 }
 
 impl LedgerPurpose {
@@ -427,6 +430,7 @@ impl LedgerPurpose {
             Self::Browser => "browser",
             Self::Computer => "computer",
             Self::App => "app",
+            Self::Structured => "structured",
         }
     }
 
@@ -451,6 +455,7 @@ impl LedgerPurpose {
             "browser" => Some(Self::Browser),
             "computer" => Some(Self::Computer),
             "app" => Some(Self::App),
+            "structured" => Some(Self::Structured),
             _ => None,
         }
     }
@@ -2021,6 +2026,7 @@ mod tests {
     #[test_case(LedgerPurpose::Browser ; "browser")]
     #[test_case(LedgerPurpose::Computer ; "computer")]
     #[test_case(LedgerPurpose::App ; "app")]
+    #[test_case(LedgerPurpose::Structured ; "structured")]
     fn a_purpose_round_trips_through_the_ledger(purpose: LedgerPurpose) {
         let (_temp, dir) = state_dir();
         ledger(&dir)

@@ -2,12 +2,13 @@
 //! or a side question beside the conversation, read from the events it sends.
 
 use std::collections::BTreeSet;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use caudra_providers::{Billing, Model, StreamResponse, TokenUsage};
-use caudra_storage::sessions::{StoredTokenUsage, add_cost};
-use caudra_storage::usage_ledger::{LedgerPurpose, UsageLedger};
+use caudra_storage::StateDir;
+use caudra_storage::sessions::{SessionError, StoredTokenUsage, add_cost};
+use caudra_storage::usage_ledger::{LedgerPurpose, TurnUsage, UsageLedger};
 use thiserror::Error;
 use tracing::warn;
 
@@ -15,6 +16,10 @@ use super::aside::ASIDE_TOOLS_SPENT;
 use crate::memory::compactor::Ledger;
 use crate::session::persist::Spend;
 use crate::types::{AgentEvent, EventSender, TurnCompleteEvent};
+
+/// Calls that end together write one after another. Left to the database's own lock, one of them
+/// can wait past its timeout, and its spend is lost.
+static LEDGER_WRITES: Mutex<()> = Mutex::new(());
 
 /// The tool calls, and the tokens, one run may spend before it is stopped,
 /// with what it has spent so far.
@@ -301,6 +306,13 @@ pub async fn record_spend(ledger: &Ledger, turn: &TurnCompleteEvent, purpose: Le
     record_event(ledger, &spend_event(turn, purpose)).await;
 }
 
+/// Writes `rows` to the usage ledger of `state`, in turn with this process's other writes. Blocks.
+pub(crate) fn write_rows(state: &StateDir, rows: &[TurnUsage]) -> Result<(), SessionError> {
+    let _turn = LEDGER_WRITES.lock().unwrap_or_else(PoisonError::into_inner);
+    let ledger = UsageLedger::open(state)?;
+    rows.iter().try_for_each(|row| ledger.record(row))
+}
+
 /// Writes the row of `spent`, an [`AgentEvent::ModelUsage`], to the usage
 /// ledger, warning when it cannot.
 pub(crate) async fn record_event(ledger: &Ledger, spent: &AgentEvent) {
@@ -311,7 +323,8 @@ pub(crate) async fn record_event(ledger: &Ledger, spent: &AgentEvent) {
         return;
     };
     let state = ledger.state.clone();
-    if let Err(error) = smol::unblock(move || UsageLedger::open(&state)?.record(&row)).await {
+    let written = smol::unblock(move || write_rows(&state, &[row]));
+    if let Err(error) = written.await {
         warn!(
             %error,
             %model,

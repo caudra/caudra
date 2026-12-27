@@ -26,8 +26,8 @@ use caudra_hooks::spec::HookSpec;
 use caudra_providers::model::{Billing, Model};
 use caudra_providers::provider::Provider;
 use caudra_providers::{
-    AgentError, CacheKey, HistoryItem, Message, ProviderEvent, RequestOptions, StopReason,
-    StreamResponse, Timeouts, TokenUsage, active_history_items, expand_message,
+    AgentError, CacheKey, HistoryItem, Message, OutputControls, ProviderEvent, RequestOptions,
+    StopReason, StreamResponse, Timeouts, TokenUsage, active_history_items, expand_message,
 };
 use caudra_providers::{ContentBlock, Role};
 use caudra_storage::StateDir;
@@ -516,6 +516,7 @@ pub(super) struct TestSession {
     pub(super) hooks: Option<Arc<dyn SessionHooks>>,
     pub(super) system_override: Option<String>,
     pub(super) append_system: Option<String>,
+    pub(super) output: Option<Arc<OutputControls>>,
     pub(super) profile: Option<Arc<SystemPromptProfile>>,
     /// The conversation the session resumes.
     pub(super) history: Vec<Message>,
@@ -569,6 +570,7 @@ impl TestSession {
             hooks: None,
             system_override: None,
             append_system: None,
+            output: None,
             profile: None,
             history: Vec::new(),
             model: Model::from_spec(MODEL_SPEC).unwrap(),
@@ -676,6 +678,7 @@ impl TestSession {
             session_permission_mode: store.session.meta.permission_mode.clone(),
             system_prompt_override: self.system_override.clone(),
             append_system_prompt: self.append_system.clone(),
+            output: self.output.clone(),
             model_policy: Arc::new(ModelPolicy::default()),
             plugin_rules: Arc::default(),
             local_tools: LocalTools::default(),

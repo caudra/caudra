@@ -15,6 +15,7 @@ mod http;
 pub mod invoke;
 pub mod mcp;
 pub mod meta;
+pub mod models;
 pub mod notify;
 pub mod schedule;
 pub mod sessions;
@@ -36,7 +37,7 @@ pub use host::{
     AppHost, CommissionFailure, CommissionRequest, ConnectionAnswer, ConnectionCall,
     ConnectionReply, FailureKind, HostFailure, HttpAnswer, MessageRequest, Method, NotifyRequest,
     Operation, OutboundRequest, Redactor, Secret, TRIAL_CONNECTION, TRIAL_DECISIONS,
-    TRIAL_EMBEDDINGS, TRIAL_MCP, TRIAL_SECRET,
+    TRIAL_EMBEDDINGS, TRIAL_MCP, TRIAL_MODELS, TRIAL_SECRET,
 };
 pub use invoke::{
     AppClock, Apps, Caller, Installed, Invocation, InvokeError, MAX_RUNS_PAGE, Trial, TrialState,
@@ -47,6 +48,7 @@ pub use meta::{
     AppMeta, COMMISSION_FINISHED, MetaError, Sessions, ToolSpec, TriggerKind, TriggerSpec, Uses,
     WebhookScheme, parse_app,
 };
+pub use models::ModelCall;
 pub use store::{Activation, Active, Published, Revision, RevisionStore, StoreError};
 pub use testing::{TestResult, run_tests};
 pub use triggers::{

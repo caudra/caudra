@@ -37,6 +37,7 @@ The JSON result has these fields:
 | `duration_ms` | The run's duration in milliseconds |
 | `num_turns` | The number of turns |
 | `result` | The final answer as `text` prints it, without text the model wrote before its last tool call or a compaction summary |
+| `structured_output` | The final answer as an object that matches the schema, or `null` when it does not match. Present only with [`--json-schema`](/docs/headless/structured/#answers-from-the-full-agent). |
 | `stop_reason` | Why the run stopped |
 | `session_id` | The session's id |
 | `total_cost_usd` | Money owed for the run |
@@ -51,7 +52,18 @@ The `--print` exit code reports success or failure in every output format.
 | Code | When |
 | --- | --- |
 | `0` | The run succeeded. |
-| `1` | The run failed (`is_error: true`), for example because a provider refused the request or a goal was impossible. |
+| `1` | The run failed (`is_error: true`), for example because a provider refused the request, a goal was impossible, or the final answer does not match `--json-schema`. |
+
+### Flags for one run
+
+These flags shape a `--print` run without changing your configuration:
+
+| Flag | Effect |
+| --- | --- |
+| `--system-prompt <TEXT>` | Replaces Caudra's system prompt |
+| `--append-system-prompt <TEXT>` | Adds text to the end of the system prompt |
+| `--effort <LEVEL>`, `--thinking <SETTING>` | Sets [how much the model thinks](/docs/headless/structured/#effort-and-thinking) |
+| `--json-schema <FILE\|JSON>` | Holds the final answer to a [JSON Schema](/docs/headless/structured/#schemas) |
 
 ### Autopilot in headless runs
 
@@ -65,6 +77,10 @@ With `--autopilot`, [autopilot](/docs/autopilot/#headless-and-ci) answers the ru
 - `end` is absent while autopilot is still engaged. [Autopilot events](/docs/headless/sdk/#autopilot-events) lists its shapes.
 - An end for a spent budget or an error makes the run an error, as an impossible goal already does. A stall that autopilot recovered from does not.
 - `json` with `--verbose` and `stream-json` include each autopilot event as an SDK `system` message. Without `--verbose` or `stream-json`, [caveats](/docs/headless/sdk/#caveats) go to stderr.
+
+## Structured answers and batches
+
+A structured answer is a JSON object that matches your schema. `--print --bare` gets one with a single request that has no tools and saves no session, and `caudra batch` sends one such request per line of a file. See [Structured answers](/docs/headless/structured/).
 
 ## Claude Code compatibility
 

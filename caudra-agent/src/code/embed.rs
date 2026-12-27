@@ -55,7 +55,7 @@ pub static DOC: ModuleDoc = ModuleDoc {
     cues: &[],
     namespace: EMBEDDINGS_MODULE,
     reach: Reach::Local,
-    summary: "`embeddings`: rank or embed many texts by meaning",
+    summary: "`embeddings`: rank many texts by meaning; vectors",
     page: GUIDANCE,
     members: &[
         MemberDoc {

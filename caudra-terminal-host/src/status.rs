@@ -34,6 +34,39 @@ pub enum RequestDelay {
     Retrying,
 }
 
+/// Why requests to a provider get nowhere.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StallCause {
+    /// No account the conversation may use has quota left.
+    Spent,
+    /// Every attempt failed for a while: an outage, a rate limit or a lost connection.
+    Failing,
+}
+
+/// The stalled conversation of a session that the user hears of first.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionStall {
+    /// The provider as the user knows it, such as `Anthropic`.
+    pub provider: String,
+    pub cause: StallCause,
+    /// When quota comes back, in Unix milliseconds, where the provider said so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until_ms: Option<u64>,
+    /// The subagent that is stuck, when it is not the main agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent: Option<StalledSubagent>,
+    /// How many more conversations of the session are stuck.
+    #[serde(default)]
+    pub more: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StalledSubagent {
+    pub id: String,
+    pub name: String,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BlockKind {
@@ -44,6 +77,9 @@ pub enum BlockKind {
     Plan,
     /// The agent's `request_secret` card waits for a token, key or password.
     Secret,
+    /// A model provider gives a conversation no answers, so it waits until the provider recovers or
+    /// the user moves it to another model.
+    Provider,
 }
 
 impl PaneState {

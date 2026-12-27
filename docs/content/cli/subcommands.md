@@ -1,6 +1,6 @@
 ---
 title: "CLI subcommands"
-description: "Subcommands for auth, models, MCP, updates, the server, nodes, config, storage, usage, and more."
+description: "Subcommands for auth, models, batches, MCP, updates, the server, nodes, config, storage, usage, and more."
 ---
 
 ## caudra decisions
@@ -183,6 +183,16 @@ caudra models speed reset --all
 | `(decision)` | A [decision endpoint](/docs/providers/#decision-endpoints). Its replies arrive whole, so its decode rate shows `-` and its TTFT is the time to the whole reply |
 
 `--json` names each row's `kind` and whether it `decodes`. `reset` deletes the measurements of the endpoint whose ID the table shows, or of every endpoint with `--all`.
+
+## `caudra batch`
+
+`caudra batch` sends each row of a JSONL file to a model as one request without tools, and writes the answers as JSONL. Run the same command again to continue a stopped batch.
+
+```bash
+caudra batch items.jsonl -o answers.jsonl -m openai/gpt-6.3-astra --json-schema schema.json --concurrency 8
+```
+
+See [Structured answers](/docs/headless/structured/#caudra-batch) for the rows, the options, and the exit codes.
 
 ## `caudra mcp`
 

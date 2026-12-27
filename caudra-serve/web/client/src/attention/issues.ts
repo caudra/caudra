@@ -1,5 +1,6 @@
 import type { LoginRisk, QuotaRisk } from "@/attention/quota"
 import type { AppSummary } from "@/apps/api"
+import type { SessionStall } from "@/events/stream"
 import type { InboxSummary } from "@/inbox/api"
 import { nodeOf, SELF_NODE } from "@/lib/node"
 import { needsUser, ROLL_UP, sessionAttention, type Attention } from "@/sessions/organization"
@@ -10,7 +11,7 @@ export type ReviewKind = typeof REVIEW_KINDS[number]
 export type Priority = "waiting" | "failure" | "risk"
 export type Issue = { key: string; count: number; priority: Priority } & (
   | { kind: "review"; review: ReviewKind }
-  | { kind: "session"; id: string; reason: Attention; block: string | null; inbox: boolean }
+  | { kind: "session"; id: string; reason: Attention; block: string | null; inbox: boolean; stall?: SessionStall }
   | { kind: "quota"; risk: QuotaRisk }
   | { kind: "login"; login: LoginRisk }
   | { kind: "app"; name: string; health: AppSummary["health"]; reason: AppSummary["reasons"][number] | undefined }
@@ -34,6 +35,7 @@ export function sessionIssues(state: SessionState): Issue[] {
     const reason = sessionAttention(state, id) ?? (inbox && !status ? "input" : null)
     if (!reason || !needsUser(reason)) continue
     rows.push({ kind: "session", id, reason, block: block ?? (inbox ? approval.block : null), inbox,
+      ...(reason === "provider" && status?.stall && { stall: status.stall }),
       key: `session:${inbox ? approval.node : owner}:${id}`, count: 1, priority: reason === "failed" ? "failure" : "waiting" })
   }
   return rows.sort((a, b) => ROLL_UP.indexOf(a.reason) - ROLL_UP.indexOf(b.reason) || a.key.localeCompare(b.key))

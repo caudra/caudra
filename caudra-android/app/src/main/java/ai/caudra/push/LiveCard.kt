@@ -37,6 +37,7 @@ private val BLOCKED: Map<String, String> = mapOf(
   "secret" to "Needs a secret from you",
   "auth" to "Needs you to sign in",
   "plan" to "Plan ready for review",
+  "provider" to "Model provider not answering",
 )
 
 internal enum class LiveState(val wire: String) { WORKING("working"), BLOCKED("blocked"), ENDED("ended") }

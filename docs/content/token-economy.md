@@ -272,7 +272,8 @@ caudra storage usage --prune-older-than 1y
 | `learning` | [Learning](/docs/learning/) runs |
 | `browser` | Browser model calls to compose text for fields |
 | `computer` | Browser model calls to compose text a [computer run](/docs/computers/#runs) types |
-| `app` | `ctx.decisions` and `ctx.embeddings` calls from [apps](/docs/apps/#decisions) |
+| `app` | `ctx.decisions`, `ctx.models`, and `ctx.embeddings` calls from [apps](/docs/apps/) |
+| `structured` | [Structured answers](/docs/headless/structured/) from `--bare`, `caudra batch`, and `models.structured` |
 | `tool_json_repair` | Model repairs of malformed tool arguments |
 | `cache_warm` | [Cache warming](#cache-warming) on the model whose cache the request refreshes |
 

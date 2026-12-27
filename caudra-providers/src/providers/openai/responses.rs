@@ -34,6 +34,8 @@ const EXPLICIT_BREAKPOINT_MODE: &str = "explicit";
 const ACTIVE_PLAN: &str = "Active plan: ";
 const SUMMARY_DONE: &str = "response.reasoning_summary_text.done";
 const PART_DONE: &str = "response.reasoning_summary_part.done";
+/// How a request with a schema refuses, in place of output text.
+const REFUSAL_DELTA: &str = "response.refusal.delta";
 
 /// Routes the request to the cache holding this conversation. The field is
 /// part of OpenAI's Responses and Chat Completions APIs alike.
@@ -565,6 +567,7 @@ async fn parse_sse(
     let mut usage = TokenUsage::default();
     let mut stop_reason: Option<StopReason> = None;
     let mut response_complete = false;
+    let mut refused = false;
     let mut is_first_content = true;
     let mut deadline = Instant::now() + stream_timeout;
     let mut current_event = String::new();
@@ -605,7 +608,8 @@ async fn parse_sse(
         };
 
         match parsed_event.as_str() {
-            "response.output_text.delta" => {
+            "response.output_text.delta" | REFUSAL_DELTA => {
+                refused |= parsed_event == REFUSAL_DELTA;
                 let parsed: Value = match serde_json::from_str(data) {
                     Ok(v) => v,
                     Err(_) => continue,
@@ -930,7 +934,9 @@ async fn parse_sse(
                 }
                 stop_reason = Some(match status {
                     "completed" => {
-                        if tool_accumulators.is_empty() {
+                        if refused {
+                            StopReason::Refusal
+                        } else if tool_accumulators.is_empty() {
                             StopReason::EndTurn
                         } else {
                             StopReason::ToolUse
@@ -1511,6 +1517,22 @@ data: {\"response\":{\"error\":{\"code\":\"rate_limit_exceeded\",\"message\":\"R
                 other => panic!("expected Api error, got: {other:?}"),
             }
         })
+    }
+
+    #[test]
+    fn a_refusal_is_the_text_and_the_stop_reason() {
+        let sse = "\
+event: response.refusal.delta\n\
+data: {\"delta\":\"I cannot\"}\n\
+\n\
+event: response.completed\n\
+data: {\"response\":{\"status\":\"completed\"}}\n\
+\n";
+        let (resp, _) = smol::block_on(run_sse(sse));
+        let resp = resp.unwrap();
+
+        assert_eq!(resp.stop_reason, Some(StopReason::Refusal));
+        assert_eq!(resp.message.first_text_content(), Some("I cannot"));
     }
 
     #[test]

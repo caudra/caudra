@@ -4,7 +4,7 @@ use caudra_storage::auth::{McpServerName, validate_name};
 use caudra_storage::id::{ComputerId, NodeId};
 use caudra_storage::log::HIDDEN_URL;
 use caudra_storage::thinking::{ReasoningOption, ReasoningOptions};
-use caudra_terminal_host::status::{PaneMode, RequestDelay};
+use caudra_terminal_host::status::{PaneMode, RequestDelay, SessionStall};
 use futures::{
     future::poll_fn,
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -512,6 +512,10 @@ pub struct StatusActivity {
     /// too old to tell it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request: Option<RequestDelay>,
+    /// Absent while no provider stalls the session, and from a node too old to
+    /// tell it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stall: Option<SessionStall>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

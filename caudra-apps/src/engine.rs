@@ -33,6 +33,7 @@ use crate::mcp::{self, McpCause};
 use crate::meta::{
     AppMeta, MetaError, ToolSpec, Uses, commission_handler, compile_schema, parse_app,
 };
+use crate::models;
 use crate::state::{Committed, DEFAULT_LIST_LIMIT, Op, Overlay, STATE_TOO_LARGE, StateError};
 use crate::{notify, sessions};
 
@@ -70,6 +71,7 @@ const SYNC_MESSAGE: &str = "message";
 const SYNC_NOTIFY: &str = "notify";
 const SYNC_DECIDE: &str = "decide";
 const SYNC_RERANK: &str = "rerank";
+const SYNC_STRUCTURED: &str = "structured";
 const SYNC_EMBED: &str = "embed";
 const SYNC_RANK: &str = "rank";
 const SYNC_MCP_ROLES: &str = "mcp_roles";
@@ -194,6 +196,12 @@ pub enum Effect {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cause: Option<EndpointCause>,
     },
+    /// A question put to a model of the user's accounts. Never holds the question or the answer.
+    Model {
+        model: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<FailureKind>,
+    },
     /// A tool called on an MCP server a role is bound to. Never holds the arguments or the
     /// result.
     Mcp {
@@ -303,6 +311,7 @@ enum Outbound {
     Message(MessageRequest),
     Notify(NotifyRequest),
     Decision(decisions::Pending),
+    Model(models::Pending),
     Embedding(embeddings::Pending),
     Mcp(mcp::Pending),
 }
@@ -327,6 +336,7 @@ struct Shared {
     messages: u32,
     notifications: u32,
     decisions: u32,
+    model_calls: u32,
     embeddings: u32,
     mcp_calls: u32,
     limits: AppLimits,
@@ -569,6 +579,7 @@ pub(crate) fn execute(call: Call<'_>) -> Execution {
         messages: 0,
         notifications: 0,
         decisions: 0,
+        model_calls: 0,
         embeddings: 0,
         mcp_calls: 0,
         limits: limits.clone(),
@@ -671,6 +682,7 @@ pub(crate) fn execute(call: Call<'_>) -> Execution {
                 unredacted @ (Effect::Message { .. }
                 | Effect::Notify { .. }
                 | Effect::Decision { .. }
+                | Effect::Model { .. }
                 | Effect::Embedding { .. }
                 | Effect::Mcp { .. }) => unredacted,
             })
@@ -738,6 +750,7 @@ fn drive(
                 };
                 decisions::perform(pending, host, origin, time_left, redactor)
             }
+            Outbound::Model(pending) => models::perform(pending, host, time_left, redactor),
             Outbound::Embedding(pending) => embeddings::perform(pending, host, time_left, redactor),
             Outbound::Mcp(pending) => mcp::perform(pending, host, time_left, redactor),
         };
@@ -946,6 +959,13 @@ impl Shared {
                     .map_err(refused)?;
                 self.decisions += 1;
                 self.pending.push_back(Outbound::Decision(pending));
+                Ok(Value::Null)
+            }
+            SYNC_STRUCTURED => {
+                let pending =
+                    models::check(take(0), self.uses.models, self.model_calls).map_err(refused)?;
+                self.model_calls += 1;
+                self.pending.push_back(Outbound::Model(pending));
                 Ok(Value::Null)
             }
             SYNC_EMBED | SYNC_RANK => {

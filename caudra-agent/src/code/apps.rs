@@ -101,6 +101,7 @@ const FINISHED_HANDLER: &str =
     "handler on_commission_finished (runs when a commissioned session ends its first turn)";
 const NOTIFY: &str = "notifications to your devices";
 const DECISIONS: &str = "decisions";
+const MODELS: &str = "models of your accounts";
 const EMBEDDINGS: &str = "embeddings";
 const SYSTEM_ZONE: &str = "the system time zone";
 
@@ -1397,8 +1398,8 @@ async fn holders(peer: Option<PeerSession>) -> Result<Vec<Holder>, String> {
 /// Whether `next` may reach what `before` could not: an origin, a secret, a tool or a trigger it
 /// did not have, a tool that writes or destroys where it did not, a trigger that fires
 /// differently, sessions it could not open or message, a handler for the end of a
-/// commissioned session's first turn, notifications to the user's devices, or the user's
-/// decision engine or embedding endpoint.
+/// commissioned session's first turn, notifications to the user's devices, the user's decision
+/// engine or embedding endpoint, or the models of the user's accounts.
 fn widens(before: &AppMeta, next: &AppMeta) -> bool {
     let gains = |old: &[String], new: &[String]| new.iter().any(|item| !old.contains(item));
     gains(&before.uses.http, &next.uses.http)
@@ -1417,6 +1418,7 @@ fn widens(before: &AppMeta, next: &AppMeta) -> bool {
         || (next.commission_finished && !before.commission_finished)
         || (next.uses.notify && !before.uses.notify)
         || (next.uses.decisions && !before.uses.decisions)
+        || (next.uses.models && !before.uses.models)
         || (next.uses.embeddings && !before.uses.embeddings)
 }
 
@@ -1548,6 +1550,14 @@ fn reach(lines: &mut Vec<String>, before: Option<&AppMeta>, next: &AppMeta) {
     ) {
         (false, true) => lines.push(format!("+ {DECISIONS} {}", decisions_target())),
         (true, false) => lines.push(format!("- {DECISIONS}")),
+        _ => {}
+    }
+    match (
+        before.is_some_and(|meta| meta.uses.models),
+        next.uses.models,
+    ) {
+        (false, true) => lines.push(format!("+ {MODELS}")),
+        (true, false) => lines.push(format!("- {MODELS}")),
         _ => {}
     }
     match (
@@ -2565,6 +2575,7 @@ mod tests {
                 sessions: None,
                 notify: false,
                 decisions: false,
+                models: false,
                 embeddings: false,
                 mcp: Vec::new(),
             },
@@ -2709,6 +2720,23 @@ mod tests {
                 context.contains(&format!("{mark} {DECISIONS}")),
                 "{context}"
             );
+        }
+    }
+
+    #[test_case(false, true, Some('+') ; "asking_models_now")]
+    #[test_case(true, true, None ; "asking_models_still")]
+    #[test_case(true, false, Some('-') ; "asking_models_no_more")]
+    fn models_widen_a_revision(before_asks: bool, next_asks: bool, shown: Option<char>) {
+        let mut before = meta(APP, &[], &[], vec![spec(TOOL, false)]);
+        before.uses.models = before_asks;
+        let mut next = before.clone();
+        next.uses.models = next_asks;
+
+        let context = publish_context(&next, NEXT_DIGEST, Some((DIGEST, &before)), &[]);
+
+        assert_eq!(widens(&before, &next), shown == Some('+'));
+        if let Some(mark) = shown {
+            assert!(context.contains(&format!("{mark} {MODELS}")), "{context}");
         }
     }
 

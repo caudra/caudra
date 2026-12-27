@@ -75,7 +75,7 @@ You can also tap the chat title to open the switcher. It has a `Terminals` butto
 
 | Filter | Sessions |
 | --- | --- |
-| `Needs you` | Waiting for an answer, approval, or secret |
+| `Needs you` | Waiting for an answer, approval, or secret, or for a [model provider](/docs/serve/chat/#model-provider-problems) that does not answer |
 | `All` | Every session |
 | `Working` | Running a turn |
 | `Finished since you looked` | Changed since a signed-in device last opened them |

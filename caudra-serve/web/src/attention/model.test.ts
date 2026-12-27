@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test"
 import { issues, sessionIssues } from "@/attention/issues"
 import type { LoginRisk, QuotaRisk } from "@/attention/quota"
+import type { PaneState } from "@/events/stream"
 import { SELF_NODE } from "@/lib/node"
 import { testNodeId } from "@/test/ids"
 import { attentionIndex } from "#web/attention/model"
@@ -24,6 +25,14 @@ test("the sidebar counts issues rather than groups, pages, approvals or borrower
   for (const path of ["messaging", "inbox"]) expect(marks.get(path)?.total).toBe(3)
   for (const path of ["nodes", "providers", "provider-accounts", `node:${remote}`, `node:${remote}:providers`, `pool:${remote}:anthropic`, `account:${remote}:anthropic:work (hub)`, "account:hub-page:anthropic:work"]) expect(marks.get(path)?.label).toBe("8% left")
   for (const path of ["push", "usage", "apps"]) expect(marks.has(path)).toBe(false)
+})
+
+test("a stalled provider waits for the user with who is stuck, and an ended stall leaves with it", () => {
+  const stall = { provider: "OpenAI", cause: "spent", subagent: { id: "tsk_review", name: "Review auth" }, more: 0 } as const
+  const rows = (state: PaneState) => sessionIssues({ statuses: { a: { ...blocked, subagents: [], stall, state } }, info: null, sessions: {}, known: {}, unseenSessions: {}, inboxSummary: null })
+  expect(rows({ blocked: "provider" })).toMatchObject([{ kind: "session", id: "a", reason: "provider", priority: "waiting", stall }])
+  expect(rows({ blocked: "permission" })[0]).not.toHaveProperty("stall")
+  expect(rows("working")).toEqual([])
 })
 
 test("as held reviews clear, only quota paths remain until the final reset", () => {

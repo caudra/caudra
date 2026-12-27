@@ -27,7 +27,7 @@ stateDiagram-v2
 
 | Call | Waits by default | Moves to the background when |
 | --- | --- | --- |
-| `task` | Until its final result | The model passes `background: true` for independent work, or you run `/tasks background <id>` |
+| `task` | Until its final result | The model passes `background: true` for independent work, you run `/tasks background <id>`, or its [model provider does not answer](#tasks-waiting-for-a-model-provider) |
 | `shell` | Up to `agent.shell_foreground_limit_secs` (default 600 seconds, or 10 minutes) | The command reaches that limit, or the model passes `background: true` to start a server, watcher, or long build in the background immediately |
 | Either call in one-shot `--print` | Until it ends, with no foreground limit | Never. Neither tool accepts `background` |
 
@@ -43,6 +43,15 @@ Change the foreground limit in `[agent]`:
 [agent]
 shell_foreground_limit_secs = 600
 ```
+
+### Tasks waiting for a model provider
+
+A task whose model has no quota left does not hold up the agent that started it:
+
+- **Before it starts.** `task` refuses, and names the model and when its quota resets. The agent can start a task on another model or ask you. The task starts as usual when [another provider or an API key](/docs/accounts/) can take over.
+- **While it runs.** Once the quota runs out or requests have failed for two minutes, the task moves to the background. The agent gets one note with the reason and the reset time. It can carry on with other work, or cancel the task and start a new one on another model.
+
+You can still choose `Retry now` or `Switch model` in the task's conversation. In `--print`, the task keeps waiting because background work is not available.
 
 ### Foreground shell slots
 

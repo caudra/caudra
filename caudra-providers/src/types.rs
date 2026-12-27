@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use crate::provider_accounts::{
     CrossRoute, ProviderAccountSwitch, QuotaWindow, RoutedProviderAccount, WindowKind,
 };
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Number, Value, json};
 use strum::{Display, IntoStaticStr};
 use tracing::warn;
 
@@ -38,6 +38,7 @@ pub const MAX_TOOL_INPUT_BYTES: usize = 1024 * 1024;
 const HEADER_SAFE_REPLACEMENT: char = '-';
 const MEMORY_CACHE_KEY_PREFIX: &str = "memory/";
 const INCOGNITO_CACHE_KEY_PREFIX: &str = "incognito/";
+const STRUCTURED_CACHE_KEY_PREFIX: &str = "structured/";
 const PEER_MESSAGE_HEADER: &str = "<peer-message>\n\
 The host delivered this message from another Caudra session or a script on this machine, \
 or from a session on the machine sender_machine names, which the user's messaging settings \
@@ -2092,6 +2093,19 @@ pub struct RequestOptions {
     /// What the request is for, such as `chat` or `title`, so timings and
     /// usage can tell a conversation turn from side work.
     pub purpose: Option<&'static str>,
+    /// What the answer must look like and how it is sampled. Boxed behind one
+    /// pointer because almost no request sets it.
+    pub output: Option<Arc<OutputControls>>,
+}
+
+/// Controls a provider either puts on the wire or refuses through
+/// [`crate::provider::Provider::refuses`]. None is ever dropped silently.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OutputControls {
+    /// The JSON Schema the answer's text is constrained to.
+    pub schema: Option<Value>,
+    pub temperature: Option<Number>,
+    pub seed: Option<u64>,
 }
 
 impl RequestOptions {
@@ -2116,7 +2130,20 @@ impl RequestOptions {
             fast: self.fast && model.supports_fast(),
             cross: self.cross.clone(),
             purpose: self.purpose,
+            output: self.output.clone(),
         }
+    }
+
+    pub fn schema(&self) -> Option<&Value> {
+        self.output.as_ref()?.schema.as_ref()
+    }
+
+    pub fn temperature(&self) -> Option<&Number> {
+        self.output.as_ref()?.temperature.as_ref()
+    }
+
+    pub fn seed(&self) -> Option<u64> {
+        self.output.as_ref()?.seed
     }
 }
 
@@ -2152,6 +2179,12 @@ impl CacheKey {
     /// One incognito chat, named by the page that holds its turns.
     pub fn incognito(chat: &str) -> Self {
         Self(header_safe(&format!("{INCOGNITO_CACHE_KEY_PREFIX}{chat}")))
+    }
+
+    /// One lane of structured calls. Calls in a lane run one after another, so
+    /// the provider account that served a call is the one its failure is about.
+    pub fn structured(lane: &str) -> Self {
+        Self(header_safe(&format!("{STRUCTURED_CACHE_KEY_PREFIX}{lane}")))
     }
 
     pub fn as_str(&self) -> &str {

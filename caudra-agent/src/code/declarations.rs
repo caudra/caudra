@@ -68,9 +68,11 @@ mod tests {
     use crate::AgentMode;
     use crate::code::board::BoardModule;
     use crate::code::decide::DecisionsModule;
+    use crate::code::embed::EmbeddingsModule;
     use crate::code::gateway::Gateway;
     use crate::code::history::HistoryModule;
     use crate::code::messaging::MessagingModule;
+    use crate::code::models::ModelsModule;
     use crate::code::module::HostModule;
     use crate::code::pstack::PstackModule;
     use crate::code::runner::ScriptHost;
@@ -125,6 +127,8 @@ const resources = await mcp.resources("github");
 const resource = await mcp.read_resource("github", "file:///a.md");
 const verdict = await decisions.decide({ body: "b" }, [{ type: "predicate", name: "bug", instructions: "A bug?" }], { timeout_ms: 1000 });
 const ranked = await decisions.rerank("crash at startup", ["a", { title: "b" }], { top_k: 1, threshold: 0.5 });
+const label = await models.structured({ input: { title: "a" }, schema: { type: "object" }, model: "anthropic/claude-haiku-5-5", effort: "low", seed: 1 });
+console.log(label.structured_output);
 const saved = await image.generate("a fox", "fox.png", { quality: "high", images: ["ref.png"] });
 const env = await host.environment();
 const armed = await hooks.arm({ name: "nightly", on: [{ kind: "schedule", cron: "0 3 * * *" }, { kind: "idle", after: "10m" }], action: { source: { file: "hooks/nightly.ts" } }, args: { hour: 3 }, limits: { max_per_hour: 2 } });
@@ -268,6 +272,8 @@ return issues.total_count;
                 servers(),
             )),
             Arc::new(DecisionsModule::new(None)),
+            Arc::new(ModelsModule),
+            Arc::new(EmbeddingsModule::for_session()),
             Arc::new(ToolModule::image(&ctx)),
             Arc::new(ToolModule::host(&ctx)),
             hooks::module(&ctx),
@@ -295,6 +301,7 @@ return issues.total_count;
     #[test_case("await github.list_issues({ owner: \"o\", nope: 1 });", EXCESS_PROPERTY ; "tool_argument_the_schema_lacks")]
     #[test_case("await github.list_issues({ owner: \"o\", state: \"merged\" });", ASSIGNABILITY ; "tool_argument_outside_its_enum")]
     #[test_case("await help(1);", ARGUMENT ; "help_topic_of_the_wrong_type")]
+    #[test_case("await models.structured({ input: \"x\" });", ARGUMENT ; "a_structured_call_needs_a_schema")]
     #[test_case("await board.create({ title: 42 });", ASSIGNABILITY ; "board_title_must_be_text")]
     #[test_case("await board.update('id', { title: 'fix' });", ARGUMENT ; "board_update_requires_revision")]
     #[test_case("await board.link('id', 'another_session');", ARGUMENT_COUNT ; "board_links_only_caller")]

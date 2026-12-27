@@ -7,6 +7,7 @@ use futures_lite::StreamExt;
 use futures_lite::io::AsyncBufRead;
 use http::request::Builder;
 use serde::Deserialize;
+use serde_json::Value;
 use url::Url;
 
 use crate::AgentError;
@@ -113,6 +114,18 @@ pub(crate) fn urlenc(s: &str) -> String {
         }
     }
     out
+}
+
+/// Whether a listed model takes requests at `path`, by the
+/// `supported_endpoints` its server reports. A server that reports none keeps
+/// every model.
+pub(crate) fn serves_endpoint(supported_endpoints: &Value, path: &str) -> bool {
+    supported_endpoints.as_array().is_none_or(|endpoints| {
+        endpoints
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|endpoint| endpoint.ends_with(path))
+    })
 }
 
 #[derive(Deserialize)]
@@ -236,7 +249,12 @@ pub(crate) fn exchange_client(
 #[cfg(test)]
 pub(crate) mod test_support {
     use std::collections::BTreeMap;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
     use std::sync::Arc;
+    use std::sync::mpsc::{self, Receiver};
+    use std::thread;
+    use std::time::Duration;
 
     use crate::history::{HistoryItem, expand_message, project_messages};
     use crate::types::{
@@ -256,6 +274,7 @@ pub(crate) mod test_support {
     const IMAGE_DATA: &str = "aGVsbG8=";
     const IMAGE_QUESTION: &str = "what is in this picture?";
 
+    const SERVE_TIMEOUT: Duration = Duration::from_secs(5);
     const FETCH_TOOL: &str = "web_fetch";
 
     pub(crate) struct Restored {
@@ -720,6 +739,43 @@ pub(crate) mod test_support {
             ..Message::default()
         }
     }
+
+    /// Answers one request with `body` and hands back what it received.
+    pub(crate) fn serve(status: u16, body: &str) -> (String, Receiver<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let reply = format!(
+            "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let (sent, received) = mpsc::channel();
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(SERVE_TIMEOUT)).unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut request = String::new();
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    length = value.trim().parse().unwrap();
+                }
+                request.push_str(&line);
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            request.push_str(&String::from_utf8(body).unwrap());
+            stream.write_all(reply.as_bytes()).unwrap();
+            sent.send(request).unwrap();
+        });
+        (base_url, received)
+    }
 }
 
 #[cfg(test)]
@@ -729,7 +785,10 @@ mod tests {
 
     use super::*;
     use futures_lite::io::AsyncBufReadExt;
+    use serde_json::json;
     use test_case::test_case;
+
+    use super::openai_compat::CHAT_COMPLETIONS_PATH;
 
     const STREAM_TIMEOUT: Duration = Duration::from_secs(300);
     /// More lines than the reader may consume before the competing task runs.
@@ -758,6 +817,16 @@ mod tests {
     #[test_case("abc", "abc"   ; "passthrough")]
     fn urlenc_encodes(input: &str, expected: &str) {
         assert_eq!(urlenc(input), expected);
+    }
+
+    #[test_case(Value::Null, true ; "missing")]
+    #[test_case(json!("/v1/embeddings"), true ; "not_a_list")]
+    #[test_case(json!([]), false ; "empty")]
+    #[test_case(json!(["/v1/embeddings", "/v1/chat/completions"]), true ; "listed")]
+    #[test_case(json!(["/chat/completions"]), true ; "listed_without_the_version")]
+    #[test_case(json!(["/v1/completions"]), false ; "legacy_completions")]
+    fn only_a_list_without_the_endpoint_rules_a_model_out(supported: Value, expected: bool) {
+        assert_eq!(serves_endpoint(&supported, CHAT_COMPLETIONS_PATH), expected);
     }
 
     fn sse_error(r#type: &str) -> AgentError {
