@@ -1,4 +1,5 @@
 import { useId, useState, type FormEvent } from "react"
+import { useRouter } from "@tanstack/react-router"
 import { PencilIcon, PlusIcon, Trash2Icon } from "lucide-react"
 
 import { ConfirmAction } from "#web/components/surfaces/confirm-action"
@@ -157,11 +158,11 @@ function EntryDialog({ hub, editing, onClose }: { hub: HubEnv; editing: HubEntry
   )
 }
 
-/** Brings the hub's own section that changes a config-backed entry into view. */
-function showOwnSection(entry: HubEntry) {
-  const section = document.getElementById(entry.kind === "secret" ? "env-secrets" : "env-variables")
+/** Brings the hub's own variable `name` into view, where a lendable entry made from it changes. */
+function showOwnVariable(name: string) {
+  const section = document.getElementById("env-variables")
   section?.scrollIntoView({ block: "start" })
-  const target = section?.querySelector<HTMLElement>(`[data-name="${entry.name}"] button`) ?? section?.querySelector<HTMLElement>("button")
+  const target = section?.querySelector<HTMLElement>(`[data-name="${name}"] button`) ?? section?.querySelector<HTMLElement>("button")
   target?.focus()
 }
 
@@ -211,6 +212,7 @@ function EntryRow({ hub, group, entry, label, onEdit }: { hub: HubEnv; group: Hu
 
 function LendableEntries({ hub, canEditConfig }: { hub: HubEnv; canEditConfig: boolean }) {
   const label = useNodeLabel()
+  const router = useRouter()
   const [editing, setEditing] = useState<HubEntry | null | undefined>(undefined)
   const groups = hub.reply === null ? [] : entryGroups(hub.reply)
   return (
@@ -233,7 +235,8 @@ function LendableEntries({ hub, canEditConfig }: { hub: HubEnv; canEditConfig: b
           </Sticky>
           <ul className="flex flex-col divide-y">
             {group.entries.map((entry) => {
-              const editConfig = canEditConfig ? () => showOwnSection(entry) : undefined
+              const showOwn = () => (entry.kind === "secret" ? void router.navigate({ to: "/hub/secrets" }) : showOwnVariable(entry.name))
+              const editConfig = canEditConfig ? showOwn : undefined
               return <EntryRow key={entry.id} hub={hub} group={group} entry={entry} label={label} onEdit={entry.config_backed ? editConfig : () => setEditing(entry)} />
             })}
           </ul>

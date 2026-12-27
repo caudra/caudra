@@ -5,12 +5,12 @@ import { TimelineItem } from "#web/chat/timeline-row"
 import { AppSidebar } from "#web/components/app-sidebar"
 import { ShellContext, type Shell } from "#web/components/shell"
 import { SidebarProvider } from "#web/components/ui/sidebar"
-import { NodeEnvPage } from "#web/env/node-env-page"
 import Home from "#web/home/home"
 import { RailCard } from "#web/sessions/rail-card"
 import { SessionPickerBody } from "#web/sessions/send-to-session"
 import SessionStarter from "#web/sessions/session-starter"
 import { useSendTo } from "#web/sessions/use-send-to"
+import { SecretsPage } from "#web/spaces/secrets-page"
 import { cutAfter, flush, htmlWith, mount, pickFromMenu, testId, testIds, unmount } from "#web/test/spaces"
 import { CreateWebhook } from "#web/webhooks/webhooks-panel"
 import { HOME_TAB } from "@/center/model"
@@ -93,7 +93,7 @@ test.each<[string, ReactNode, string, (() => Promise<unknown>) | null]>([
   ["The switcher", SIDEBAR, "scope-projects", () => press("scope-switcher")],
   ["Home", <Home id={HOME_TAB} shown />, "home-working", null],
   ["The starter of a chat", <SessionStarter placement={{ group: "main" }} complete={() => undefined} />, "place-chip", null],
-  ["The environment", <NodeEnvPage node={SELF_NODE} />, "env-secret-scope", null],
+  ["The page of secrets", <SecretsPage />, "env-secret-scope", null],
   ["The form of a token", <CreateWebhook />, "webhook-form", () => press("new-webhook")],
   ["A chat", CHAT, "notice", null],
 ])("%s has the same HTML while General is the only space as while there are none", async (_, screen, shows, prepare) => {
@@ -111,7 +111,7 @@ test.each<[string, ReactNode, string, string, number, (() => Promise<unknown>) |
   ["The switcher", SIDEBAR, "switcher-space", "Client", 1, () => press("scope-switcher")],
   ["Home", <Home id={HOME_TAB} shown />, "home-session", "Client · App", ROWS.length, null],
   ["The starter of a chat", <SessionStarter placement={{ group: "main" }} complete={() => undefined} />, "place-chip", "Client · App", 1, null],
-  ["The environment", <NodeEnvPage node={SELF_NODE} />, "env-secret-scope", "All sessions in General", 1, null],
+  ["The page of secrets", <SecretsPage />, "item-place", "General", 1, null],
 ])("%s names spaces once there is one besides General", async (_, screen, element, words, count, prepare) => {
   const store = await open(screen, CLIENT)
   await prepare?.()
@@ -136,7 +136,7 @@ test.each<[string, ReactNode, number]>([
 })
 
 test("a session's secret moves to the sessions of its space, and the page says to which", async () => {
-  await open(<NodeEnvPage node={SELF_NODE} />, CLIENT)
+  await open(<SecretsPage />, CLIENT)
 
   await pickFromMenu(testIds("env-secret-menu")[1]!, "Move to all sessions in Client")
 
