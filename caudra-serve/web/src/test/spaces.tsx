@@ -32,8 +32,6 @@ export const testIds = (id: string, within: ParentNode = document) => [...within
 export const cutAfter = (space: string, within: ParentNode = document) =>
   [...within.querySelectorAll(".truncate")].filter(({ textContent, nextElementSibling }) => textContent === space && nextElementSibling !== null).map(({ parentElement }) => parentElement!.lastElementChild!.textContent)
 export const saveButton = () => testId("space-edit-save") as HTMLButtonElement
-/** The box of the tool `name` in the form of a limit. */
-export const nameBox = (name: string) => document.querySelector<HTMLElement>(`[data-testid="set-name"][data-name="${name}"]`)
 export const buttonNamed = (name: string) => [...document.querySelectorAll("button")].find(({ textContent }) => textContent === name) ?? null
 
 export async function flush() {
