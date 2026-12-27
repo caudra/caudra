@@ -26,7 +26,7 @@ use caudra_storage::mail_events::{
     Subscription,
 };
 use caudra_storage::mail_ingress::{IngressToken, IngressTokens, ScopeKind};
-use caudra_storage::spaces::{GENERAL, scoped};
+use caudra_storage::spaces::scoped;
 use futures_util::stream::{self, StreamExt};
 use http::StatusCode;
 use http::header::CONNECTION;
@@ -342,9 +342,8 @@ async fn stream(
         .try_acquire_owned()
         .map_err(|_| MailError::new(StatusCode::TOO_MANY_REQUESTS, TOO_MANY_STREAMS))?;
     let id = query.subscription;
-    let space = token.scopes.space.unwrap_or(GENERAL);
     let token = token.id;
-    let subscription = mail
+    let (subscription, space) = mail
         .events(move |events| events.take_over(&id, &token, now_ms()))
         .await?;
     let filter: SubscriptionFilter =

@@ -335,26 +335,27 @@ impl MailEvents {
     }
 
     /// Hands the subscription to a new stream under the next generation,
-    /// fencing every stream that held an older one.
+    /// fencing every stream that held an older one, with the space its token
+    /// is for in that generation.
     pub fn take_over(
         &mut self,
         id: &SubscriptionId,
         token: &MailTokenId,
         now_ms: u64,
-    ) -> Result<Subscription, MailEventError> {
+    ) -> Result<(Subscription, SpaceId), MailEventError> {
         let mut statement = self.database.connection().prepare_cached(&format!(
             "UPDATE mail_subscriptions SET generation = generation + 1, last_seen_ms = ?3
-             WHERE subscription_id = ?1 AND token_id = ?2 RETURNING {SUBSCRIPTION_COLUMNS}"
+             WHERE subscription_id = ?1 AND token_id = ?2 RETURNING {SUBSCRIPTION_COLUMNS},
+             (SELECT coalesce(scopes ->> '$.space', ?4) FROM mail_tokens WHERE token_id = ?2)"
         ))?;
         let mut rows = statement.query(params![
             id.to_string(),
             token.to_string(),
-            to_i64(now_ms, TIME_FIELD)?
+            to_i64(now_ms, TIME_FIELD)?,
+            GENERAL.to_string()
         ])?;
-        rows.next()?
-            .map(subscription_row)
-            .transpose()?
-            .ok_or(MailEventError::UnknownSubscription)
+        let row = rows.next()?.ok_or(MailEventError::UnknownSubscription)?;
+        Ok((subscription_row(row)?, parsed(row, 7)?))
     }
 
     /// Moves the cursor up to `seq` for the stream holding `generation`,
@@ -650,48 +651,49 @@ mod tests {
         NewMailEvent,
     };
     use crate::StateDir;
-    use crate::id::MailTokenId;
+    use crate::id::{MailTokenId, SpaceId};
     use crate::mail_ingress::{
         IngressTokens, NewIngressToken, ScopeKind, SecretHash, TokenLimits, TokenPolicy,
         TokenScopes,
     };
+    use crate::sessions::SessionDatabase;
+    use crate::spaces::GENERAL;
 
     const NOW_MS: u64 = 1_800_000_000_000;
     const BODY: &str = r#"{"state":"accepted"}"#;
     const FILTER: &str = r#"{"kinds":["commission"]}"#;
     const LABEL: &str = "dashboard";
-    const SECRET: &str = "subscribe-secret";
     const APPENDERS: usize = 2;
     const EVENTS_EACH: usize = 20;
 
     fn fixture(kind: ScopeKind) -> (TempDir, StateDir, MailEvents, MailTokenId) {
         let temp = tempdir().unwrap();
         let state = StateDir::from_path(temp.path().to_owned());
-        let token = IngressTokens::open(&state)
-            .unwrap()
-            .create(
-                &NewIngressToken {
-                    signed: false,
-                    label: LABEL.into(),
-                    scopes: TokenScopes {
-                        kind,
-                        ..TokenScopes::default()
-                    },
-                    policy: TokenPolicy::Hold,
-                    limits: TokenLimits {
-                        rate_per_minute: 1,
-                        daily_messages: 1,
-                        daily_bytes: 1,
-                        daily_micros: None,
-                    },
-                },
-                &SecretHash::of(SECRET),
-                NOW_MS,
-            )
-            .unwrap()
-            .id;
+        let token = token(&state, None, kind);
         let events = MailEvents::open(&state).unwrap();
         (temp, state, events, token)
+    }
+
+    fn token(state: &StateDir, space: Option<SpaceId>, kind: ScopeKind) -> MailTokenId {
+        let new = NewIngressToken {
+            signed: false,
+            label: LABEL.into(),
+            scopes: TokenScopes {
+                space,
+                kind,
+                ..TokenScopes::default()
+            },
+            policy: TokenPolicy::Hold,
+            limits: TokenLimits {
+                rate_per_minute: 1,
+                daily_messages: 1,
+                daily_bytes: 1,
+                daily_micros: None,
+            },
+        };
+        let secret = SecretHash::of(&format!("{space:?}"));
+        let tokens = IngressTokens::open(state).unwrap();
+        tokens.create(&new, &secret, NOW_MS).unwrap().id
     }
 
     fn event(created_ms: u64) -> NewMailEvent {
@@ -833,7 +835,7 @@ mod tests {
         let subscription = events.subscribe(&token, FILTER, NOW_MS).unwrap();
         let seq = events.append(&event(NOW_MS)).unwrap();
 
-        let taken = events.take_over(&subscription.id, &token, NOW_MS).unwrap();
+        let (taken, _) = events.take_over(&subscription.id, &token, NOW_MS).unwrap();
 
         assert_eq!(taken.generation, subscription.generation + 1);
         assert!(matches!(
@@ -846,6 +848,26 @@ mod tests {
                 .unwrap(),
             seq
         );
+    }
+
+    #[test]
+    fn a_takeover_names_the_space_its_token_is_for_by_then() {
+        let (_temp, state, mut events, general) = fixture(ScopeKind::Subscribe);
+        let database = SessionDatabase::open_state(&state).unwrap();
+        let spaces = database.spaces();
+        let [doomed, heir] = ["Doomed", "Heir"].map(|name| spaces.made(name));
+        let private = token(&state, Some(doomed), ScopeKind::Subscribe);
+        let mut space_of = |token| {
+            let subscription = events.subscribe(token, FILTER, NOW_MS).unwrap();
+            let taken = events.take_over(&subscription.id, token, NOW_MS);
+            taken.unwrap().1
+        };
+        assert_eq!(space_of(&general), GENERAL);
+        assert_eq!(space_of(&private), doomed);
+
+        spaces.delete(doomed, heir, LABEL).unwrap();
+
+        assert_eq!(space_of(&private), heir);
     }
 
     #[test_case(false, 0; "unacked_events_kept")]
