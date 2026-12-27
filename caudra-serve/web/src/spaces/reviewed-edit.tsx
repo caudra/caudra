@@ -221,7 +221,7 @@ export function ReviewedDialog({ title, detail, action, icon = CheckIcon, destru
           <DialogTitle>{title}</DialogTitle>
           {detail !== undefined && <DialogDescription>{detail}</DialogDescription>}
         </DialogHeader>
-        <DialogForm noValidate onSubmit={(event) => { event.preventDefault(); void review.save() }}>
+        <DialogForm noValidate onSubmit={(event) => { event.preventDefault(); if (review.ready) void review.save() }}>
           <div className={cn("contents", fill && "tight:-mx-4 tight:-my-1 tight:flex tight:min-h-0 tight:flex-1 tight:flex-col tight:gap-4 tight:overflow-y-auto tight:px-4 tight:py-1")}>
           {children && <DialogBody className={cn("flex flex-col gap-4 *:shrink-0", fill && "min-h-33 shrink-999 tight:m-0 tight:flex-none tight:overflow-visible tight:p-0")}>{children}</DialogBody>}
           <div className={cn("-mt-4 flex max-h-[40dvh] min-h-0 flex-col overflow-y-auto *:not-empty:mt-4", fill && "tight:max-h-none tight:shrink-0 tight:overflow-visible")}>

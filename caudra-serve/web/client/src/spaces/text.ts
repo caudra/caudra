@@ -70,6 +70,14 @@ export const limitsSaved = (space: string) => `Saved the limits of ${space}.`
 
 export const ALLOW = "Allow"
 export const BLOCK = "Block"
+export const ALLOWED = "Allowed"
+export const BLOCKED_HERE = "Blocked here"
+export const ACCESS_FAILED = "Caudra could not check which spaces have access."
+export const CHAT_MODELS_FAILED = "The chat models could not be loaded."
+export function allowedIn(count: number, spaces: number): string {
+  if (count === spaces) return "Allowed in every space"
+  return count === 0 ? "Blocked in every space" : `Allowed in ${count} of ${spaces} spaces`
+}
 export const FOR_EVERY_SESSION = "This changes the limits for every session in this space and its inner spaces."
 export const allowIn = (space: string) => `${ALLOW} in ${space}`
 export const blockIn = (space: string) => `${BLOCK} in ${space}`
@@ -99,6 +107,8 @@ export const SLIGHTLY_OVER = "Replies that are already running may finish, so a 
 export const OFFLINE_SPENDING = "An offline machine can spend what remained when it last synced. Other machines can spend that amount too. Replies already running can finish."
 export const NOT_DOLLARS = "Write the dollars as a number, such as 20 or 7.50."
 export const NOT_TOKENS = "Write the tokens as a whole number, such as 5,000,000."
+export const NO_TOKENS = "No model can run here."
+export const NO_DOLLARS = "Only models that cost nothing can run here."
 
 export const NEW_SPACE = "New space"
 export const NEW_SPACE_INSIDE = "New space inside"

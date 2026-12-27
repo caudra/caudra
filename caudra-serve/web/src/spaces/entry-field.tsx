@@ -2,14 +2,15 @@ import { useEffect, useId, useRef, useState, type KeyboardEvent, type ReactNode 
 import { cn } from "cn"
 import { CheckIcon, ChevronDownIcon } from "lucide-react"
 
-import { Notice } from "#web/components/surfaces/notice"
 import { Button } from "#web/components/ui/button"
 import { Input } from "#web/components/ui/input"
+import { composing } from "#web/composer/paste-field"
 import { moveKeyboardTo, useAutoFocus } from "#web/lib/soft-keyboard"
 import { LIST_FAILED, READING_LIST, TYPE_INSTEAD } from "@/spaces/text"
 
 const ADD = "Add"
 const NO_MATCH = "Nothing in the list matches."
+const ONE_ENTRY = "Paste one entry at a time."
 
 /** Something a field takes: what people call it, and the ID it is saved as. */
 export interface Entry {
@@ -25,7 +26,7 @@ export interface EntryList {
   title: string
   entries: Entry[]
 }
-export type Lists = EntryList[] | "reading" | "failed"
+export type Lists = EntryList[]
 /** One way to go on from the text of a field. A text goes into the field, and nothing is saved by it. */
 export interface Fix {
   label: string
@@ -50,9 +51,9 @@ export function FieldSaid({ id, said: { text, wrong = false, fixes = [] }, chang
     <div className="flex min-h-8 items-start gap-2 pointer-coarse:min-h-12 pointer-coarse:items-center">
       <p id={id} aria-live="polite" className={cn("min-w-0 flex-1 text-xs wrap-anywhere", wrong ? "text-destructive" : "text-muted-foreground")} data-testid={`${testId}-said`} data-wrong={wrong || undefined}>{text}</p>
       {fixes.length > 0 && (
-        <span className="flex shrink-0 flex-wrap justify-end gap-1.5 max-w-2/3">
+        <span className="flex max-w-2/3 shrink-0 flex-wrap justify-end gap-1.5">
           {fixes.map((fix) => (
-            <Button key={fix.label} type="button" size="xs" variant="outline" className="h-auto min-h-6 max-w-full whitespace-normal pointer-coarse:min-h-11" onClick={() => { apply(fix, change); focus() }} data-testid={`${testId}-fix`}>{fix.label}</Button>
+            <Button key={fix.label} type="button" size="xs" variant="outline" className="h-auto min-h-6 max-w-full whitespace-normal wrap-anywhere pointer-coarse:min-h-11" onClick={() => { apply(fix, change); focus() }} data-testid={`${testId}-fix`}>{fix.label}</Button>
           ))}
         </span>
       )}
@@ -63,13 +64,14 @@ export function FieldSaid({ id, said: { text, wrong = false, fixes = [] }, chang
 /**
  * The one field for a limit and for each part of an agent. It takes a text of its own or a pick from its list, which has
  * what was used here first and picks nothing by itself. The arrow keys walk the list. Enter picks, adds, or takes the
- * first way on that stands beside the text.
+ * correction when there is just one.
  */
-export function EntryField({ label, value, onChange, lists, ticked, pick, said, own, link, placeholder, over = false, none, before, children, mono = true, focus = false, testId }: {
+export function EntryField({ label, value, onChange, lists, status, ticked, pick, said, own, link, placeholder, over = false, none, before, children, mono = true, focus = false, testId }: {
   label: string
   value: string
   onChange: (text: string) => void
   lists: Lists
+  status?: "reading" | "failed"
   /** The IDs with a tick, for a field that takes several. */
   ticked?: string[]
   pick: (entry: Entry) => void
@@ -99,13 +101,14 @@ export function EntryField({ label, value, onChange, lists, ticked, pick, said, 
   const [typing, setTyping] = useState(false)
   const [opened, setOpened] = useState(false)
   const [active, setActive] = useState<string | null>(null)
+  const [multiple, setMultiple] = useState(false)
   const sought = typing ? value.trim().toLowerCase() : ""
-  const shown = (Array.isArray(lists) ? lists : []).map(({ title, entries }) => ({ title, entries: entries.filter(holds(sought)) })).filter(({ entries }) => entries.length > 0)
+  const shown = lists.map(({ title, entries }) => ({ title, entries: entries.filter(holds(sought)) })).filter(({ entries }) => entries.length > 0)
   /** A list over the form has to go once nothing in it matches, as it hides what the field says of the text. */
-  const open = !over || (opened && (shown.length > 0 || sought === ""))
+  const open = !over || (opened && !multiple && (shown.length > 0 || sought === ""))
   const free = shown.flatMap(({ entries }) => entries).filter(({ off }) => !off)
   const current = open ? free.find((entry) => entry.id === active) : undefined
-  const optionId = (entry: Entry) => `${id}-${entry.id}`
+  const optionId = (entry: Entry) => `${id}-${encodeURIComponent(entry.id)}`
 
   useEffect(() => {
     if (over && open) list.current?.scrollIntoView({ block: "nearest" })
@@ -116,6 +119,8 @@ export function EntryField({ label, value, onChange, lists, ticked, pick, said, 
 
   const refocus = () => void moveKeyboardTo(input.current)
   const change = (text: string) => {
+    setActive(null)
+    setMultiple(false)
     setTyping(false)
     setOpened(text === "")
     onChange(text)
@@ -123,43 +128,45 @@ export function EntryField({ label, value, onChange, lists, ticked, pick, said, 
   const take = (entry: Entry) => {
     if (entry.off) return
     pick(entry)
+    setMultiple(false)
     setTyping(false)
     setOpened(false)
-    if (over) setActive(null)
+    if (over || !ticked) setActive(null)
   }
   const add = () => {
     own?.()
     setTyping(false)
+    setActive(null)
     refocus()
   }
   const step = (by: 1 | -1) => {
     setOpened(true)
-    const at = free.findIndex((entry) => entry.id === active) + by
+    const at = active === null && by < 0 ? free.length - 1 : free.findIndex((entry) => entry.id === active) + by
     setActive(free[Math.min(at, free.length - 1)]?.id ?? null)
   }
-  const press = (event: KeyboardEvent) => {
-    if (event.nativeEvent.isComposing) return
+  const press = (event: KeyboardEvent<HTMLInputElement>) => {
+    if (event.nativeEvent.isComposing || composing(event.nativeEvent, event.currentTarget)) return
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault()
       step(event.key === "ArrowDown" ? 1 : -1)
     } else if (event.key === "Enter") {
-      const only = over && typing && free.length === 1 ? free[0] : undefined
-      const [way] = said.fixes ?? []
-      const picked = current ?? only
-      if (!picked && own === undefined && !way) return
+      if (!open && own === undefined && !said.fixes?.length && !multiple) return
       event.preventDefault()
-      if (picked) take(picked)
-      else if (own || !way) add()
-      else apply(way, change)
+      if (current) take(current)
+      else if (multiple) setMultiple(false)
+      else if (own) add()
+      else if (said.fixes?.length === 1) apply(said.fixes[0]!, change)
+      else setOpened(false)
     } else if (event.key === "Escape" && over && open) {
       event.preventDefault()
       event.stopPropagation()
       setOpened(false)
+      setActive(null)
     }
   }
 
   // The height ends within a row, which shows that more of them follow.
-  const options = (
+  const options = open && (
     <div
       ref={list}
       id={`${id}-list`}
@@ -169,8 +176,8 @@ export function EntryField({ label, value, onChange, lists, ticked, pick, said, 
       className={cn("overflow-y-auto overscroll-contain p-1", over ? "absolute inset-x-0 top-full z-50 mt-1 max-h-68 rounded-md border bg-popover shadow-md" : "h-41 rounded-lg border pointer-coarse:h-45.5", !over && children && "mt-1.5")}
       data-testid={`${testId}-list`}
     >
-      {shown.map(({ title, entries }) => (
-        <div key={title} role="group" aria-label={title || undefined} className="not-first:mt-1">
+      {shown.map(({ title, entries }, index) => (
+        <div key={`${index}-${title}`} role="group" aria-label={title || undefined} className="not-first:mt-1">
           {title && <p aria-hidden className="px-2 pt-1 pb-0.5 text-xs font-medium text-muted-foreground">{title}</p>}
           {entries.map((entry) => {
             const { id: key, name, detail, note, off = false } = entry
@@ -182,9 +189,8 @@ export function EntryField({ label, value, onChange, lists, ticked, pick, said, 
                 role="option"
                 aria-selected={ticked ? ticked.includes(key) : key === value}
                 aria-disabled={off || undefined}
-                className="flex min-h-7.5 cursor-pointer items-center gap-2 rounded-md px-2 py-1 aria-disabled:cursor-default aria-disabled:opacity-60 data-active:bg-accent pointer-coarse:min-h-11"
+                className="flex min-h-7.5 cursor-pointer items-center gap-2 rounded-md px-2 py-1 not-aria-disabled:hover:bg-accent aria-disabled:cursor-default aria-disabled:opacity-60 data-active:bg-accent pointer-coarse:min-h-11"
                 onPointerDown={(event) => event.preventDefault()}
-                onPointerMove={() => { if (!off) setActive(key) }}
                 onClick={() => take(entry)}
                 data-active={current === entry || undefined}
                 data-testid={`${testId}-option`}
@@ -196,16 +202,16 @@ export function EntryField({ label, value, onChange, lists, ticked, pick, said, 
                   </span>
                 )}
                 <span className="flex min-w-0 flex-1 flex-col">
-                  <span className={cn("truncate", name === undefined && "font-mono text-xs")}>{name ?? key}</span>
-                  {second && <span className={cn("truncate text-xs text-muted-foreground", detail === undefined && "font-mono")}>{second}</span>}
+                  <span className={cn("wrap-anywhere", name === undefined && "font-mono text-xs")}>{name ?? key}</span>
+                  {second && <span className={cn("wrap-anywhere text-xs text-muted-foreground", detail === undefined && "font-mono")}>{second}</span>}
                 </span>
-                {note && <span className="shrink-0 text-xs text-muted-foreground">{note}</span>}
+                {note && <span className="max-w-1/2 shrink-0 text-xs wrap-anywhere text-muted-foreground">{note}</span>}
               </div>
             )
           })}
         </div>
       ))}
-      {shown.length === 0 && <p className="px-2 py-1.5 text-xs text-muted-foreground">{lists === "reading" ? READING_LIST : sought === "" && none ? none : NO_MATCH}</p>}
+      {(status || shown.length === 0) && <p role="status" className="px-2 py-1.5 text-xs text-muted-foreground">{status === "failed" ? `${LIST_FAILED} ${TYPE_INSTEAD}` : status === "reading" ? READING_LIST : sought === "" && none ? none : NO_MATCH}</p>}
     </div>
   )
 
@@ -225,7 +231,7 @@ export function EntryField({ label, value, onChange, lists, ticked, pick, said, 
               aria-activedescendant={current && optionId(current)}
               aria-autocomplete="list"
               aria-describedby={`${id}-said`}
-              aria-invalid={said.wrong && !(over && open)}
+              aria-invalid={multiple || (said.wrong && !(over && open))}
               value={value}
               placeholder={placeholder}
               autoComplete="off"
@@ -233,16 +239,23 @@ export function EntryField({ label, value, onChange, lists, ticked, pick, said, 
               autoCorrect="off"
               spellCheck={false}
               enterKeyHint={own === undefined ? undefined : "done"}
-              onChange={(event) => { setTyping(true); setActive(null); setOpened(true); onChange(event.target.value) }}
+              onChange={(event) => { setMultiple(false); setTyping(true); setActive(null); setOpened(true); onChange(event.target.value) }}
               onPaste={(event) => {
-                const taken = link?.(event.clipboardData.getData("text/plain")) ?? null
-                if (taken === null) return
-                event.preventDefault()
-                setTyping(false)
-                onChange(taken)
+                const pasted = event.clipboardData.getData("text/plain").trim()
+                if (/[\r\n]/.test(pasted)) {
+                  event.preventDefault()
+                  setMultiple(true)
+                  setActive(null)
+                  return
+                }
+                const taken = link?.(pasted)
+                if (taken != null) {
+                  event.preventDefault()
+                  change(taken)
+                }
               }}
               onClick={() => setOpened(true)}
-              onBlur={() => { setOpened(false); setTyping(false); setActive(null) }}
+              onBlur={() => { setOpened(false); setTyping(false); setActive(null); setMultiple(false) }}
               onKeyDown={press}
               className={cn("pointer-coarse:min-h-11", mono && value !== "" && "font-mono", over && "pr-8")}
               data-testid={testId}
@@ -251,12 +264,11 @@ export function EntryField({ label, value, onChange, lists, ticked, pick, said, 
           </div>
           {own !== undefined && <Button type="button" variant="outline" className="pointer-coarse:min-h-11" disabled={own === null} onClick={add} data-testid={`${testId}-add`}>{ADD}</Button>}
         </div>
-        {over && open && Array.isArray(lists) && options}
+        {over && options}
       </div>
-      <FieldSaid id={`${id}-said`} said={said} change={change} focus={refocus} testId={testId} />
+      <FieldSaid id={`${id}-said`} said={multiple ? { text: ONE_ENTRY, wrong: true } : said} change={change} focus={refocus} testId={testId} />
       {children}
       {!over && options}
-      {lists === "failed" && <Notice tone="warning">{`${LIST_FAILED} ${TYPE_INSTEAD}`}</Notice>}
     </div>
   )
 }

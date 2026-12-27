@@ -544,7 +544,7 @@ Messaging assumes you trust every machine linked to your hub and every program r
 | Linked session | The hub identifies the machine by its link keys and accepts only sessions that machine lists. One linked machine cannot send as a session on another. |
 | [Script](/docs/messaging/programs/#messages-from-scripts) | Local user checks cannot prove a program is Caudra. Any program running as your user can run `caudra message` with any `--from` label except one starting with `app:`. The label is a claim. |
 | [Webhook](/docs/messaging/programs/#webhooks-and-machine-senders) | The hub checks the ingress token and permitted names and topics. The sender proves possession of the token and chooses its own label. A `hold` token requires review regardless of recipient policy. |
-| `You` on the [Messaging page](/docs/messaging/web/#message-agents-as-you) | Only the hub can mark messages from a device you signed in as yours. A linked machine, token, app, or `--from` label cannot claim that identity. |
+| `You` on the [`Agents and topics` page](/docs/messaging/web/#message-agents-as-you) | Only the hub can mark messages from a device you signed in as yours. A linked machine, token, app, or `--from` label cannot claim that identity. |
 
 The hub stores waiting messages in plain text. Message history also stores plain text, including direct messages. File permissions exclude other users. Any program running as your user can read the history, for example with [`caudra message log`](/docs/cli/messaging/#caudra-message).
 
@@ -556,7 +556,7 @@ Messages you send as `You` pass through inbound policy and screening like other 
 
 ### Subscriptions and consumer groups
 
-Only you can change a session's subscriptions, consumer groups, or broadcast setting, in the session or on the [Messaging page](/docs/messaging/web/#change-memberships).
+Only you can change a session's subscriptions, consumer groups, or broadcast setting, in the session or on the [`Agents and topics` page](/docs/messaging/web/#change-memberships).
 
 - For a session on another machine, the node also needs the [`mail:control` scope](/docs/serve/nodes/#node-scopes). Pairing does not grant it.
 - `mail` and `mail:wake` cannot change membership. Neither apps nor agent tools can create, join, or change a group.

@@ -3,16 +3,13 @@ title: "The Apps page"
 description: "See every app's health, runs, and triggers in the web UI, and pause, roll back, or uninstall an app."
 ---
 
-The Apps page at `/hub/apps` in the web UI lists every [app](/docs/apps/) on the server, with or without a UI. Open it in one of these ways:
+The `Apps` page lists the [apps](/docs/apps/) in or shared with the [open space](/docs/spaces/web/), with or without a UI. Choose `All spaces` for the full list at `/hub/apps`.
 
-- `Apps` in the `Settings` menu
-- `Apps` in the command palette
-- `Apps` in the list of [server pages](/docs/serve/web-ui/#server-pages)
-- `All apps` on [Home](/docs/serve/web-ui/#home)
+Open `Apps` from the sidebar, run `Open Apps` in the command palette, or choose `All apps` on [Home](/docs/serve/web-ui/#home).
 
 Each app's card shows its [health](#health), its description, its current or last run, when its next trigger fires, and how many of its triggers are paused. `Open` shows the app's UI in a workspace tab. Click anywhere else on the card to open the app's own page at `/hub/apps/<name>`.
 
-Apps also show on [Home](/docs/serve/web-ui/#home). An app that needs you joins `Needs you`, and a folded `Apps` section lists every app.
+An app that needs you joins `Needs you` on Home. The folded `Apps` section follows the open space.
 
 ## An app's page
 

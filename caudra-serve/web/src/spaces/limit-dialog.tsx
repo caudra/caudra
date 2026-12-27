@@ -11,8 +11,8 @@ import { useSaidSaved } from "#web/spaces/saved"
 import { SetEditor } from "#web/spaces/set-editor"
 import type { ItemSet, SetPart, SpacesView, SpaceView } from "@/spaces/api"
 import { choicesFor } from "@/spaces/choices"
-import { divided, inherited, mayHoldComputer, namesIn, partOf, SHELL, withPart, type Part, type PartValues } from "@/spaces/model"
-import type { BlockedCall, Budget } from "@/spaces/refusal"
+import { divided, inherited, mayHoldComputer, partOf, SHELL, withPart, type Part, type PartValues } from "@/spaces/model"
+import type { BlockedCall } from "@/spaces/refusal"
 import {
   INSIDE_COMPUTERS,
   LIMITS_ONLY_TOOLS,
@@ -37,12 +37,15 @@ import { remoteMachines, StoreContext, useApp } from "@/store"
 /** The choice of no effort, which no effort is called. */
 const UNSET = "unset"
 const TARGET = "pointer-coarse:min-h-11"
+const OVER_BUDGET = "Replies already in progress can finish, so spending can go a little over budget."
+const SAVED = "Saved the limits."
 
 /** The names of `part` that this machine knows, null while they cannot be read. */
-function useNames(part: Part): string[] | null {
+function useNames(part: Part | null): string[] | null {
   const store = useContext(StoreContext)!
   const [names, setNames] = useState<string[] | null>([])
   useEffect(() => {
+    if (part === null) return
     let current = true
     choicesFor(part, store.getState).then(
       (groups) => { if (current) setNames(groups.flatMap((group) => group.names)) },
@@ -77,9 +80,10 @@ function EffortEditor({ value, onChange, unset, problem }: { value: string | und
  * names to propose as the only ones of `part`, and lets new sessions use them without asking. */
 export function LimitDialog({ view, space, part, offer, close }: { view: SpacesView; space: SpaceView; part: Part; offer?: string[]; close: () => void }) {
   const said = useSaidSaved()
+  const several = divided(view)
   const computers = useApp((state) => mayHoldComputer(view, space.id, state))
   const linked = useApp((state) => remoteMachines(state).length > 0)
-  const tools = useNames("blocked")
+  const tools = useNames(part === "blocked" ? part : null)
   const own = partOf(space.limits, part)
   const [{ value, unfinished }, setDraft] = useState<{ value: PartValues[Part] | undefined; unfinished?: boolean }>({ value: offer ? { only: offer } : own })
   const [stopAsking, setStopAsking] = useState(false)
@@ -89,7 +93,7 @@ export function LimitDialog({ view, space, part, offer, close }: { view: SpacesV
   const offered = offer && typeof value === "object" && "only" in value ? value.only : null
   const review = useReviewedEdit(
     nothing ? null : { kind: "change", id: space.id, patch: { limits: withPart(space.limits, part, value), ...(offered && stopAsking && { default_mode: "yolo" }) } },
-    ({ change }) => said(limitsSaved(space.name), change),
+    ({ change }) => said(several ? limitsSaved(space.name) : SAVED, change),
     close,
     own,
   )
@@ -104,8 +108,8 @@ export function LimitDialog({ view, space, part, offer, close }: { view: SpacesV
     if (part === "budget") {
       return (
         <>
-          <BudgetFields value={value as Budget | undefined} onChange={(budget) => change(budget ?? undefined, budget === null)} problem={problem} of={{ view, space }} />
-          <p className="text-xs text-muted-foreground">{linked ? OFFLINE_SPENDING : SLIGHTLY_OVER}</p>
+          <BudgetFields value={space.limits.budget} onChange={(budget) => change(budget ?? undefined, budget === null)} problem={problem} of={{ view: several ? view : null, space }} />
+          <p className="text-xs text-muted-foreground">{linked ? OFFLINE_SPENDING : several ? SLIGHTLY_OVER : OVER_BUDGET}</p>
         </>
       )
     }
@@ -129,7 +133,7 @@ export function LimitDialog({ view, space, part, offer, close }: { view: SpacesV
         value={value as ItemSet | undefined}
         onChange={change}
         unset={unset}
-        above={around.flatMap((outer) => ("except" in (outer.value as ItemSet) ? [{ space: outer.space.name, names: namesIn(outer.value as ItemSet) }] : []))}
+        above={around.length > 0 ? space.parent : null}
         problem={problem}
       >
         {offer && offered && (
@@ -145,7 +149,7 @@ export function LimitDialog({ view, space, part, offer, close }: { view: SpacesV
 
   return (
     <ReviewedDialog
-      title={divided(view) ? partInSpace(part, space.name) : partTitle(part)}
+      title={several ? partInSpace(part, space.name) : partTitle(part)}
       action={SAVE}
       review={{ ...review, ready: review.ready && !unfinished }}
       quiet={quietText(part)}

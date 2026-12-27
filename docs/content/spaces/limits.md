@@ -21,7 +21,7 @@ flowchart TD
 - A change applies at once. A turn that is already running follows it from its next tool call and its next model request. A turn [in a computer](/docs/spaces/computers/#sessions-in-a-computer-of-a-space) may stop instead.
 - In the web UI and the Android app, an open chat keeps the list of models it was opened with. Reload the page or open the chat again to pick a model that you have allowed since.
 
-Only you change limits, on the [Spaces page](/docs/spaces/web/#change-a-limit) of the web UI or with [`caudra space`](/docs/cli/spaces/). When a chat says that a space blocks something, you can [allow it from there](#allow-something-from-a-chat).
+Only you change limits. Choose [`Limits and budget`](/docs/spaces/web/#change-a-limit) in the sidebar or run [`caudra space`](/docs/cli/spaces/). You can also [check access in settings](/docs/spaces/web/#check-access-in-settings) or [allow something a chat blocked](#allow-something-from-a-chat).
 
 An agent that runs `caudra space` in its shell is refused. Once you have a second space, `caudra acp`, `agents`, `browser`, `commissions`, `computer`, `decisions`, `memory`, `permissions`, `project`, `serve sessions`, `skills` and `storage` are refused there too, because they reach what every space has. Of `caudra message`, only `send`, `publish` and `broadcast` still work there.
 
