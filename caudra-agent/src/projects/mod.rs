@@ -739,13 +739,14 @@ mod tests {
         merge(&fixture.state, project, fixture.create_project()).unwrap();
     }
 
-    /// Stores that [`MACHINE`] reported its folder [`PLAIN`].
-    fn report(fixture: &Fixture, decision: Decision) {
+    /// Stores that [`MACHINE`] reported the `folder` in its root, which is its id
+    /// too.
+    fn report(fixture: &Fixture, folder: &str, decision: Decision) {
         let folder = NodeBinding {
             node: MACHINE.to_owned(),
-            local_id: PLAIN.to_owned(),
+            local_id: folder.to_owned(),
             decision,
-            display_path: PLAIN.to_owned(),
+            display_path: format!("/{folder}"),
             updated_ms: START,
         };
         let database = open(&fixture.state).unwrap();
@@ -769,7 +770,7 @@ mod tests {
             let Binding {
                 local_id, decision, ..
             } = fixture.binding(&folder);
-            report(&fixture, decision.clone());
+            report(&fixture, PLAIN, decision.clone());
 
             let settled = operator::answer_folder(&fixture.state, &local_id, guess, belongs);
             let on_a_node = operator::node_folder_guessed(&fixture.state, MACHINE, PLAIN, guess);
@@ -1111,17 +1112,24 @@ mod tests {
         assert_eq!(fixture.home_of(split.id), had_it);
     }
 
-    #[test]
-    fn a_folder_split_off_on_a_linked_machine_stays_in_the_space_that_had_it() {
+    #[test_case(PLAIN, DecidedBy::Auto, true ; "through_its_own_project")]
+    #[test_case(&format!("{PLAIN}/{SOURCE}"), DecidedBy::Operator, true ; "through_the_folder_around_it")]
+    #[test_case(&format!("{PLAIN}/{SOURCE}"), DecidedBy::Auto, false ; "with_only_a_match_around_it")]
+    fn a_folder_split_off_on_a_linked_machine_stays_in_the_space_that_had_it(
+        folder: &str,
+        decided_by: DecidedBy,
+        had_it: bool,
+    ) {
         let fixture = Fixture::new();
         let (project, space) = (fixture.create_project(), space(&fixture.state, NAME));
         let database = open(&fixture.state).unwrap();
         database.project_registry().place(project, space).unwrap();
-        report(&fixture, bound(project, DecidedBy::Auto));
+        report(&fixture, folder, refused());
+        report(&fixture, PLAIN, bound(project, decided_by));
 
-        let split = operator::project_for_node_folder(&fixture.state, MACHINE, PLAIN).unwrap();
+        let split = operator::project_for_node_folder(&fixture.state, MACHINE, folder).unwrap();
 
-        assert_eq!(fixture.home_of(split.id), space);
+        assert_eq!(fixture.home_of(split.id) == space, had_it);
     }
 
     /// A session of another space makes a project while the folders are read.

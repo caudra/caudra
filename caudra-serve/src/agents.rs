@@ -13,6 +13,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use caudra_agent::peers::parse_handle;
 use caudra_agent::peers::setup::{HubReach, SetupFacts, SetupReport};
+use caudra_agent::projects::operator;
 use caudra_agent::spaces;
 use caudra_config::limits::Level;
 use caudra_storage::StateDir;
@@ -31,7 +32,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::client::Client;
-use crate::link::{MAIL_OFF, below, local_hub, now_ms};
+use crate::link::{MAIL_OFF, local_hub, now_ms};
 use crate::mail_ingress::{MailError, MailIngress, service};
 use crate::routes::AppState;
 use crate::workbench::page::encoded;
@@ -284,13 +285,8 @@ async fn create(
 fn space_on(state: &StateDir, node: &str, cwd: &str) -> Result<SpaceId, ProjectRegistryError> {
     let database = SessionDatabase::open_state(state)?;
     let registry = database.project_registry();
-    let around = registry
-        .node_bindings(Some(node))?
-        .into_iter()
-        .filter(|folder| below(cwd, &folder.display_path))
-        .filter_map(|folder| Some((folder.display_path.len(), folder.decision.project?)))
-        .max_by_key(|(length, _)| *length);
-    around.map_or(Ok(GENERAL), |(_, project)| registry.home(project))
+    operator::node_keeper(&registry, node, cwd)?
+        .map_or(Ok(GENERAL), |project| registry.home(project))
 }
 
 async fn edit(

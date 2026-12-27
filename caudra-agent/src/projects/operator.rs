@@ -3,6 +3,7 @@
 //! each node, and decisions about one folder by its local id, which is all
 //! the hub knows of a node's folder.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
@@ -478,8 +479,9 @@ fn is_guess(
     }
 }
 
-/// A new project for node `node`'s folder `local_id`, of the kind and in the
-/// space of the project it is bound to, for the operator to bind it to.
+/// A new project for node `node`'s folder `local_id`, of the kind of the project
+/// it is bound to and in the space that had the folder, for the operator to bind
+/// it to.
 pub fn project_for_node_folder(
     state: &StateDir,
     node: &str,
@@ -492,10 +494,74 @@ pub fn project_for_node_folder(
                 let keeper = existing(registry, project)?;
                 (keeper.kind, Some(keeper.id))
             }
-            None => (ProjectKind::Folder, None),
+            None => (
+                ProjectKind::Folder,
+                node_keeper(registry, node, &folder.display_path)?,
+            ),
         };
         Ok(create_for(registry, &folder.display_path, kind, keeper)?)
     })
+}
+
+/// The project that has what is at `path` on the machine of node `node`, as far
+/// as the node told of its folders: that of the nearest one around `path`, else
+/// that of the nearest one that the user bound.
+pub fn node_keeper(
+    registry: &ProjectRegistry<'_>,
+    node: &str,
+    path: &str,
+) -> Result<Option<ProjectId>, ProjectRegistryError> {
+    let mut around = registry.node_bindings(Some(node))?;
+    around.retain(|folder| below(path, &folder.display_path));
+    around.sort_by_key(|folder| Reverse(folder.display_path.len()));
+    let mut decisions = around.into_iter().map(|folder| folder.decision);
+    let nearest = decisions.next().and_then(|decision| decision.project);
+    Ok(nearest.or_else(|| {
+        decisions
+            .filter(|decision| decision.decided_by == Some(DecidedBy::Operator))
+            .find_map(|decision| decision.project)
+    }))
+}
+
+/// Whether `path` is `root` or a folder in it. Both belong to another machine,
+/// which may run another OS. The selected node resolves symlinks and enforces
+/// roots again before serving the request.
+pub fn below(path: &str, root: &str) -> bool {
+    let windows = root.starts_with("\\\\") || root.as_bytes().get(1) == Some(&b':');
+    let (Some(path), Some(root)) = (components(path, windows), components(root, windows)) else {
+        return false;
+    };
+    let same = |(part, of_root): (&&str, &&str)| match windows {
+        true => part.eq_ignore_ascii_case(of_root),
+        false => part == of_root,
+    };
+    path.len() >= root.len() && path.iter().zip(&root).all(same)
+}
+
+fn components(path: &str, windows: bool) -> Option<Vec<&str>> {
+    let separator = |ch| ch == '/' || (windows && ch == '\\');
+    let drive = windows && path.as_bytes().get(1) == Some(&b':');
+    if !path.starts_with(separator) && !(drive && path[2..].starts_with(separator)) {
+        return None;
+    }
+    let prefix = if windows && path.starts_with("\\\\") {
+        2
+    } else {
+        usize::from(drive)
+    };
+    let mut parts = Vec::new();
+    for part in path.split(separator) {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if parts.len() > prefix {
+                    parts.pop();
+                }
+            }
+            _ => parts.push(part),
+        }
+    }
+    Some(parts)
 }
 
 /// A new project named after the folder at `path`, in the space of the project
@@ -573,4 +639,34 @@ fn folder_name(path: &str) -> String {
         || path.to_owned(),
         |name| name.to_string_lossy().into_owned(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use test_case::test_case;
+
+    use super::below;
+
+    const ROOT: &str = "/work/project";
+
+    #[test_case("/work/project", ROOT, true; "root")]
+    #[test_case("/work/project/child", ROOT, true; "descendant")]
+    #[test_case("/work/project-other", ROOT, false; "shared_prefix")]
+    #[test_case("/work/project/../other", ROOT, false; "parent_components")]
+    #[test_case("/work/project/./child", ROOT, true; "current_components")]
+    #[test_case("/work/project/child/..", ROOT, true; "parent_inside")]
+    #[test_case("/work/project", "/", true; "filesystem_root")]
+    #[test_case(r"C:\work\project\child", r"C:\work\project", true; "windows_descendant")]
+    #[test_case(r"C:\work\project-other", r"C:\work\project", false; "windows_prefix")]
+    #[test_case(r"C:\work\project\..\other", r"C:\work\project", false; "windows_traversal")]
+    #[test_case(r"C:\work\project\child\..", r"C:\work\project", true; "windows_parent_inside")]
+    #[test_case(r"c:\Work\project\child", r"C:\work\project", true; "windows_ignores_case")]
+    #[test_case("/Work/project", ROOT, false; "case_counts_elsewhere")]
+    fn remote_paths_are_matched_without_probing_the_hub_filesystem(
+        path: &str,
+        root: &str,
+        admitted: bool,
+    ) {
+        assert_eq!(below(path, root), admitted);
+    }
 }
