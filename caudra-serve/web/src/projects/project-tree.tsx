@@ -582,8 +582,10 @@ function machineHeading(state: AppState, node: NodeId, alone: boolean): string {
  * cannot reach keeps what it listed, read-only. */
 function MachineProjects({ node, alone, all }: { node: NodeId; alone: boolean; all: boolean }) {
   const heading = useApp((state) => machineHeading(state, node, alone))
-  const projects = useApp(useShallow((state) => projectsOf(state, node)?.filter((project) => projectInPickedSpace(state, project)) ?? null))
-  const others = useApp((state) => (projectsOf(state, node)?.length ?? 0) - (projects?.length ?? 0))
+  const everyProject = useApp((state) => projectsOf(state, node))
+  const pickedSpace = useApp(useShallow(({ space, spaces }) => ({ space, spaces })))
+  const projects = everyProject?.filter((project) => projectInPickedSpace(pickedSpace, project)) ?? null
+  const others = (everyProject?.length ?? 0) - (projects?.length ?? 0)
   const switchTo = useSwitchSpace()
   const { view, space, itemOf } = useHeld("sidebar")
   const inSpaces = useItemMenu("sidebar")
