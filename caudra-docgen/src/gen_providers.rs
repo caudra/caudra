@@ -67,8 +67,8 @@ A job can use an exact `provider/model-id` or follow `Chat`, `Plan`, `Fast`, or 
 Three rows follow the jobs:
 
 - `Decisions` shows the active [decision endpoint](#decision-endpoints) or `off`. `/decisions model` opens it directly. Invalid endpoints show errors. `/decisions next` or `Ctrl+X d` selects the next valid name alphabetically. Endpoints stay out of `Favorites` and `Recent`.
-- `Images` or `/model images` selects the [image model](#image-endpoints) for `image_generate` and shows your choice or `default`.
-- `Embeddings` shows the active [embedding endpoint](#embedding-endpoints) or `off`. Both endpoint rows let you switch, disable, or add endpoints through `/login`.
+- `Images` or `/model images` selects the [image model](#image-endpoints) for `image_generate` and shows your choice or `default`. The page also lists [models your backends offer](#listed-image-models).
+- `Embeddings` shows the active [embedding endpoint](#embedding-endpoints) or `off`. Both endpoint rows let you switch or disable endpoints, choose [another model of an endpoint](#listed-endpoint-models), or add endpoints through `/login`.
 
 Unassigned jobs use these defaults:
 
@@ -628,6 +628,23 @@ Variables come from the process or global `.env`, never a project `.env`. Withou
 
 Other processes and headless runs read the selection at startup. Reselect or restart to reload an edited endpoint. The web UI's [`Models` tab](/docs/serve/node-settings/#node-models) adds, tests, switches, renames, and removes endpoints on managed machines.
 
+#### Listed endpoint models
+
+Caudra asks the server of a decision or embedding endpoint for its models, so you can select one instead of typing its name.
+
+| Place | What you can do |
+| --- | --- |
+| `/login` | After the key, select a listed model or type any name. |
+| `Decisions` and `Embeddings` in `/model` | Select another model below the endpoints. The endpoint switches to it and becomes active, and keeps its name, key, and usage history. |
+| `Model` in the web UI's [`Models` tab](/docs/serve/node-settings/#add-or-change-a-model-endpoint) | Select a listed model or type any name. |
+
+- Models come first when the server or their name says they fit. `Other models` holds those the server says nothing about, so test one before you rely on it.
+- Caudra leaves out models the server marks for another use. It reads `supported_endpoints`, Google's `supportedGenerationMethods`, and the type or output fields of Together AI, GitHub Copilot, and OpenRouter.
+- A new embedding model that reports its vector widths clears `dimensions` if the model does not support that width.
+- A saved key goes only to the address it was saved for.
+- If the server does not answer or has no list, Caudra shows the reason and you can still type a name.
+- Endpoints [borrowed from a hub](/docs/serve/hub/#hub-models) keep the model the hub chose.
+
 #### Decision prices
 
 [`/usage`](/docs/token-economy/#lifetime-spend) counts calls that reach a decision endpoint under `decision`, grouped by `usage_provider` and endpoint.
@@ -668,6 +685,14 @@ models = ["sd-turbo"]
 
 {image_fields}
 For custom endpoints, `caudra auth login --image <name>` overrides `api_key`. No variable applies by default. Local servers receive no key if neither source provides one. Requests follow [proxy settings](/docs/cli/#network-proxies).
+
+#### Listed image models
+
+`Images` in `/model` and the web UI's `Models` tab add the image models that your signed-in backends list. Selecting one saves it as `<backend>/<model>`.
+
+- OpenAI, Google, OpenRouter, xAI, and custom endpoints with `wire = "openai"`, `"openrouter"`, or `"gemini"` are asked. A ChatGPT subscription, Black Forest Labs, and fal show only the models Caudra knows.
+- A custom endpoint's model appears only if the server marks it for images, such as with `/v1/images/generations` in `supported_endpoints`. Add other models to `models`.
+- Caudra never uses a listed model unless you select it.
 
 #### Image prices
 
@@ -732,7 +757,7 @@ model = "embeddinggemma"
 {embedding_fields}
 `protocol = "openai"` appends `/embeddings` to a versioned `base_url` and sends the model, the texts, and any vector width or role. A full endpoint URL fails validation.
 
-- Use the model ID your OpenAI-compatible server serves, including Ollama, llama.cpp, or vLLM.
+- Use the model ID your OpenAI-compatible server serves, including Ollama, llama.cpp, or vLLM. `/login`, `/model`, and the web UI [list them](#listed-endpoint-models).
 - [Decision endpoint rules](#decision-endpoints) govern proxies and HTTP. Outside numeric loopback, HTTP requires `allow_http = true`.
 - A saved key in `auth/embeddings/<name>.json` under the state directory overrides `api_key`, which overrides the preset variable. Without a key, requests send none.
 

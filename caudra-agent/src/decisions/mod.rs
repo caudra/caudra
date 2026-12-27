@@ -94,6 +94,8 @@ pub use permission::{
     PERMISSION_QUESTION_FILE, PermissionAction, PermissionDecision, PermissionFlag,
     PermissionPurpose,
 };
+#[cfg(test)]
+pub(crate) use probe::tests::serve;
 pub use probe::{DecisionProbe, test_decision_endpoint};
 pub(crate) use rerank::join_answered;
 pub use rerank::{

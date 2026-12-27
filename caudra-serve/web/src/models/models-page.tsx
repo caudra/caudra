@@ -13,9 +13,11 @@ import { Button } from "#web/components/ui/button"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "#web/components/ui/select"
 import { HelpButton } from "#web/docs/help-button"
 import { AddEndpointDialog, CLASS_HELP, EditEndpointDialog } from "#web/models/endpoint-dialog"
+import { ImageModelSection } from "#web/models/image-model"
 import { RENAME, RenameEndpointDialog } from "#web/models/rename-endpoint-dialog"
 import { TestLine, TESTING } from "#web/models/test-line"
 import { NodeHubModels } from "#web/hub-provider-accounts/node-models"
+import { useImageModels } from "@/headless/use-image-models"
 import { testKey, useNodeModels, type NodeModels } from "@/headless/use-models"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import { MODEL_CLASSES, type ClassReply, type Endpoint, type ModelClass } from "@/models/api"
@@ -219,14 +221,19 @@ function ClassSection({ node, kind, reply, models }: { node: NodeId; kind: Model
   )
 }
 
-/** A node's decision and embedding models, which this hub manages. */
+/** A node's decision, embedding, and image models, which this hub manages. */
 export function ModelsPage({ node }: { node: NodeId }) {
   const models = useNodeModels(node)
+  const images = useImageModels(node, models.canReadImages)
   const { view } = models
+  const refresh = () => {
+    models.reread()
+    images.reread()
+  }
   return (
     <section aria-label="Models" className="flex flex-col gap-6" data-testid="node-models">
       <ResourceHeader description={MODELS_DETAIL}>
-        <RefreshButton refresh={models.reread} busy={models.busy || view.state === "loading"} testId="models-refresh" />
+        <RefreshButton refresh={refresh} busy={models.busy || view.state === "loading"} testId="models-refresh" />
       </ResourceHeader>
       {view.state === "ready" && !models.canWrite && <Notice tone="info" data-testid="models-read-only">This node allows viewing model endpoints but not changing them.</Notice>}
       {models.notice && <Notice tone="info" role="status" data-testid="models-notice">{models.notice}</Notice>}
@@ -235,6 +242,7 @@ export function ModelsPage({ node }: { node: NodeId }) {
       {view.state === "unsupported" && <Notice tone="info" data-testid="models-unsupported">{MODELS_UNSUPPORTED}</Notice>}
       {view.state === "failed" && <Notice tone="danger" role="alert" data-testid="models-unreadable">{view.message}</Notice>}
       {view.state === "ready" && MODEL_CLASSES.map((kind) => <ClassSection key={kind} node={node} kind={kind} reply={view.reply[kind]} models={models} />)}
+      {models.canReadImages && <ImageModelSection images={images} canPick={models.canPickImages} />}
       {view.state === "ready" && node !== SELF_NODE && <NodeHubModels node={node} onLent={models.awaitLent} />}
     </section>
   )

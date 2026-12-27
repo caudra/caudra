@@ -1,8 +1,8 @@
 //! `manage/`: what a node serves the hub that manages it, beside its
 //! workloads: which management operations it answers, its provider accounts, and
-//! its settings, its decision and embedding models, its link limits, its
-//! shell environment and secrets, its skills, profiles and commands, and
-//! the model speeds and task efficiency it measured.
+//! its settings, its decision, embedding and image models, its link limits,
+//! its shell environment and secrets, its skills, profiles and commands,
+//! and the model speeds and task efficiency it measured.
 //! The hub's own node serves them to the hub's command line and devices.
 //! A node across a link serves them only to the hub its pin names its
 //! managing hub, acting for someone. Management is not a workload, so
@@ -10,6 +10,7 @@
 
 pub(crate) mod efficiency;
 pub(crate) mod env;
+pub(crate) mod images;
 pub(crate) mod library;
 pub(crate) mod limits;
 pub(crate) mod logins;
@@ -45,7 +46,7 @@ pub(crate) const CAPABILITIES_PATH: &str = "/manage/capabilities";
 /// Raised whenever an operation's meaning changes. A new operation is only
 /// listed.
 pub(crate) const CAPABILITIES_VERSION: u32 = 1;
-const OPERATIONS: [&str; 32] = [
+const OPERATIONS: [&str; 35] = [
     provider_accounts::READ_OPERATION,
     provider_accounts::REFRESH_OPERATION,
     provider_accounts::WRITE_OPERATION,
@@ -61,6 +62,9 @@ const OPERATIONS: [&str; 32] = [
     models::READ_OPERATION,
     models::WRITE_OPERATION,
     models::TEST_OPERATION,
+    models::AVAILABLE_OPERATION,
+    images::READ_OPERATION,
+    images::WRITE_OPERATION,
     mcp::READ_OPERATION,
     mcp::WRITE_OPERATION,
     mcp::AUTH_OPERATION,
@@ -83,7 +87,7 @@ const CAPABILITIES_OPERATION: &str = "capabilities.read";
 /// What the hub's audit log names a request no management route answers.
 const UNKNOWN_OPERATION: &str = "unknown";
 /// Each management route, and the operation the hub's audit log names it.
-const ROUTE_OPERATIONS: [(Method, &str, &str); 69] = [
+const ROUTE_OPERATIONS: [(Method, &str, &str); 73] = [
     (Method::GET, CAPABILITIES_PATH, CAPABILITIES_OPERATION),
     (Method::GET, usage::USAGE_PATH, usage::READ_OPERATION),
     (Method::GET, usage::SESSIONS_PATH, usage::READ_OPERATION),
@@ -168,6 +172,14 @@ const ROUTE_OPERATIONS: [(Method, &str, &str); 69] = [
     ),
     (Method::POST, models::RENAME_PATH, models::WRITE_OPERATION),
     (Method::POST, models::TEST_PATH, models::TEST_OPERATION),
+    (
+        Method::POST,
+        models::AVAILABLE_PATH,
+        models::AVAILABLE_OPERATION,
+    ),
+    (Method::GET, images::IMAGES_PATH, images::READ_OPERATION),
+    (Method::PUT, images::IMAGES_PATH, images::WRITE_OPERATION),
+    (Method::POST, images::AVAILABLE_PATH, images::READ_OPERATION),
     (Method::GET, mcp::MCP_PATH, mcp::READ_OPERATION),
     (Method::PUT, mcp::SERVER_PATH, mcp::WRITE_OPERATION),
     (Method::PATCH, mcp::SERVER_PATH, mcp::WRITE_OPERATION),
@@ -395,6 +407,7 @@ pub(crate) fn routes(managers: Option<Managers>) -> Router<Arc<NodeState>> {
         .merge(settings::routes())
         .merge(limits::routes())
         .merge(models::routes())
+        .merge(images::routes())
         .merge(mcp::routes())
         .merge(env::routes())
         .merge(library::routes())
@@ -509,7 +522,7 @@ mod tests {
     use crate::node::SELF_FRAME_PREFIX;
     use crate::test_server::{TestServer, private_dir, self_path};
 
-    const OPERATIONS: [&str; 32] = [
+    const OPERATIONS: [&str; 35] = [
         "provider_accounts.read",
         "provider_accounts.refresh",
         "provider_accounts.write",
@@ -525,6 +538,9 @@ mod tests {
         "models.read",
         "models.write",
         "models.test",
+        "models.available",
+        "image_models.read",
+        "image_models.write",
         "mcp.read",
         "mcp.write",
         "mcp.auth",
@@ -622,6 +638,10 @@ mod tests {
     #[test_case(Method::PUT, "manage/models/embeddings/local", "models.write" ; "models_save")]
     #[test_case(Method::DELETE, "manage/models/embeddings/local", "models.write" ; "models_remove")]
     #[test_case(Method::POST, "manage/models/decisions/typesafe/test", "models.test" ; "models_test")]
+    #[test_case(Method::POST, "manage/models/decisions/typesafe/available", "models.available" ; "models_available")]
+    #[test_case(Method::GET, "manage/image-models", "image_models.read" ; "image_models_read")]
+    #[test_case(Method::PUT, "manage/image-models", "image_models.write" ; "image_models_pick")]
+    #[test_case(Method::POST, "manage/image-models/available", "image_models.read" ; "image_models_available")]
     #[test_case(Method::GET, "manage/mcp", "mcp.read" ; "mcp_read")]
     #[test_case(Method::PUT, "manage/mcp/docs", "mcp.write" ; "mcp_save")]
     #[test_case(Method::PATCH, "manage/mcp/docs", "mcp.write" ; "mcp_toggle")]

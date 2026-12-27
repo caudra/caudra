@@ -30,6 +30,7 @@
   "node-providers": "serve/node-settings#node-providers",
   "decision-endpoints": "providers#decision-endpoints",
   "embedding-endpoints": "providers#embedding-endpoints",
+  "image-endpoints": "providers#image-endpoints",
   "hub-sign-in": "accounts#accounts-from-a-hub",
   "hub-sign-in-again": "serve/hub#sign-in-again",
   "hub-sign-in-enterprise": "providers#copilot-enterprise",

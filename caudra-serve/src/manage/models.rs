@@ -2,10 +2,11 @@
 //! `providers.toml`, which `/login` and `/model` in its TUI edit, and the
 //! one of each class in use. `GET manage/models` lists them with presets to
 //! add from, `PUT` and `DELETE manage/models/{class}/{name}` save and remove
-//! one, `PUT manage/models/{class}` picks one or none, and `POST
-//! manage/models/{class}/{name}/test` sends it one fixed request. Each write
-//! names the revision it read in `If-Match`. A key goes one way: a write
-//! takes it, and no answer or log carries it back.
+//! one, `PUT manage/models/{class}` picks one or none, `POST
+//! manage/models/{class}/{name}/test` sends it one fixed request, and `POST
+//! manage/models/{class}/{name}/available` asks its server for its models.
+//! Each write names the revision it read in `If-Match`. A key goes one way:
+//! a write takes it, and no answer or log carries it back.
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -38,6 +39,7 @@ use caudra_config::providers::{
 };
 use caudra_config::settings::Applies;
 use caudra_link::control::ModelClass;
+use caudra_providers::endpoint_models::ListedModel;
 use caudra_providers::endpoint_usage::EndpointOwnership;
 use caudra_providers::provider::{provider_known, usage_provider_name};
 use caudra_providers::provider_accounts::hub::lent_endpoints;
@@ -64,10 +66,12 @@ pub(crate) const CLASS_PATH: &str = "/manage/models/{class}";
 pub(crate) const ENDPOINT_PATH: &str = "/manage/models/{class}/{name}";
 pub(crate) const TEST_PATH: &str = "/manage/models/{class}/{name}/test";
 pub(crate) const RENAME_PATH: &str = "/manage/models/{class}/{name}/rename";
+pub(crate) const AVAILABLE_PATH: &str = "/manage/models/{class}/{name}/available";
 /// The operations [`super::Capabilities`] lists for these routes.
 pub(super) const READ_OPERATION: &str = "models.read";
 pub(super) const WRITE_OPERATION: &str = "models.write";
 pub(super) const TEST_OPERATION: &str = "models.test";
+pub(super) const AVAILABLE_OPERATION: &str = "models.available";
 const DECISIONS_CLASS: &str = "decisions";
 const EMBEDDINGS_CLASS: &str = "embeddings";
 /// What starts an `{env:}` or `{file:}` reference in a written value.
@@ -431,6 +435,15 @@ enum Tested {
     },
 }
 
+/// The models an endpoint's server lists for its class, the suggested ones
+/// first.
+#[derive(Serialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+enum Available {
+    Listed { models: Vec<ListedModel> },
+    Failed { reason: String },
+}
+
 /// Why a request changed nothing.
 enum Refusal {
     Stale,
@@ -494,6 +507,7 @@ pub(super) fn routes() -> Router<Arc<NodeState>> {
         .route(ENDPOINT_PATH, put(upsert).delete(remove))
         .route(RENAME_PATH, post(rename))
         .route(TEST_PATH, post(test))
+        .route(AVAILABLE_PATH, post(available))
 }
 
 async fn read(State(state): State<Arc<NodeState>>) -> Response {
@@ -1208,13 +1222,8 @@ async fn test(
     let Some(class) = Class::of(&class) else {
         return unknown_class();
     };
-    let draft = if body.is_empty() {
-        None
-    } else {
-        match serde_json::from_slice::<Draft>(&body) {
-            Ok(draft) => Some(draft),
-            Err(_) => return refused(StatusCode::BAD_REQUEST, INVALID_BODY, INVALID_BODY_KIND),
-        }
+    let Ok(draft) = optional_draft(&body) else {
+        return refused(StatusCode::BAD_REQUEST, INVALID_BODY, INVALID_BODY_KIND);
     };
     let tests = Arc::clone(&state.model_tests);
     let state_dir = state.state_dir.clone();
@@ -1282,6 +1291,64 @@ fn probe<C: EndpointClass>(
             draft.key()?,
         )?,
     })
+}
+
+/// The models the server of the saved endpoint `name`, or of the draft the
+/// body holds, lists for its class. The key follows the rule a test does,
+/// and the draft's model may be blank.
+async fn available(
+    State(state): State<Arc<NodeState>>,
+    Path((class, name)): Path<(String, String)>,
+    body: Bytes,
+) -> Response {
+    let Some(class) = Class::of(&class) else {
+        return unknown_class();
+    };
+    let Ok(draft) = optional_draft(&body) else {
+        return refused(StatusCode::BAD_REQUEST, INVALID_BODY, INVALID_BODY_KIND);
+    };
+    let state_dir = state.state_dir.clone();
+    blocking(move || {
+        let file = ProvidersFile::load().map_err(Refusal::file)?;
+        let draft = draft.as_ref();
+        let listed = match class {
+            Class::Decisions => {
+                listed::<DecisionEndpoints>(&file, &state_dir, &name, draft, decision_def)
+            }
+            Class::Embeddings => {
+                listed::<EmbeddingEndpoints>(&file, &state_dir, &name, draft, embedding_def)
+            }
+        }?;
+        Ok(Json(listed).into_response())
+    })
+    .await
+}
+
+fn listed<C: EndpointClass>(
+    file: &ProvidersFile,
+    state_dir: &StateDir,
+    name: &str,
+    draft: Option<&Draft>,
+    def: impl FnOnce(&ProvidersFile, &str, &Draft) -> Result<C::Def, Refusal>,
+) -> Result<Available, Refusal> {
+    let draft = draft
+        .map(|draft| Ok::<_, Refusal>((def(file, name, draft)?, draft.key()?)))
+        .transpose()?;
+    Ok(
+        match named_endpoints::available_models::<C>(file, state_dir, name, draft)? {
+            Ok(models) => Available::Listed { models },
+            Err(error) => Available::Failed {
+                reason: error.to_string(),
+            },
+        },
+    )
+}
+
+/// The draft `body` holds, `None` when it is empty.
+fn optional_draft(body: &[u8]) -> serde_json::Result<Option<Draft>> {
+    (!body.is_empty())
+        .then(|| serde_json::from_slice(body))
+        .transpose()
 }
 
 fn millis(latency: Duration) -> u64 {
@@ -1496,7 +1563,7 @@ fn file_refusal(error: &ProvidersFileError) -> Response {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
     use std::sync::mpsc::{self, Receiver, Sender};
@@ -1542,6 +1609,11 @@ mod tests {
     const ECHOING_VECTOR: &str =
         r#"{"model": "sk-canary-models-7f3a", "data": [{"embedding": [0.1, 0.2, 0.3]}]}"#;
     const VECTOR_WIDTH: u64 = 3;
+    const MODEL_LIST: &str = r#"{"data": [
+        {"id": "unlabelled"},
+        {"id": "chat", "supported_endpoints": ["/v1/chat/completions"]},
+        {"id": "nomic-embed-text", "supported_endpoints": ["/v1/embeddings"], "embedding_dimensions": 3}
+    ]}"#;
     const UNAUTHORIZED: &str = r#"{"error": {"message": "the key was refused"}}"#;
     const REFUSED_STATUS: u16 = 401;
     const REVISION_FIELD: &str = "revision";
@@ -1565,7 +1637,10 @@ mod tests {
 
     /// An embedding server on loopback that answers every request with
     /// `status` and `body`, and hands over each request's authorization.
-    fn embedding_server(status: u16, body: &'static str) -> (String, Receiver<Option<String>>) {
+    pub(in crate::manage) fn embedding_server(
+        status: u16,
+        body: &'static str,
+    ) -> (String, Receiver<Option<String>>) {
         let (base_url, received, _release) = held_server(status, body, false);
         (base_url, received)
     }
@@ -1631,13 +1706,13 @@ mod tests {
         false
     }
 
-    struct Node {
+    pub(in crate::manage) struct Node {
         server: TestServer,
         token: String,
     }
 
     impl Node {
-        fn start() -> Self {
+        pub(in crate::manage) fn start() -> Self {
             let server = TestServer::start();
             let token = server.device_token();
             Self { server, token }
@@ -1671,7 +1746,7 @@ mod tests {
             self.list()[REVISION_FIELD].as_str().unwrap().to_owned()
         }
 
-        fn write(
+        pub(in crate::manage) fn write(
             &self,
             method: Method,
             path: &str,
@@ -1724,6 +1799,15 @@ mod tests {
             self.write(
                 Method::POST,
                 &format!("{}/test", endpoint_path(EMBEDDINGS_CLASS, name)),
+                None,
+                draft,
+            )
+        }
+
+        fn available(&self, name: &str, draft: Option<Value>) -> (Reply, Value) {
+            self.write(
+                Method::POST,
+                &format!("{}/available", endpoint_path(EMBEDDINGS_CLASS, name)),
                 None,
                 draft,
             )
@@ -1954,6 +2038,44 @@ mod tests {
         assert_eq!(body["outcome"], "passed");
         assert_eq!(moved_requests.recv().unwrap().as_deref(), Some(OTHER_KEY));
         assert!(moved_requests.try_recv().is_err());
+        println!("{OWN_CONFIG_DONE}");
+    }
+
+    #[test]
+    fn an_endpoint_offers_the_models_its_server_lists() {
+        if !own_config("an_endpoint_offers_the_models_its_server_lists") {
+            return;
+        }
+        let node = Node::start();
+        let (listing, requests) = embedding_server(200, MODEL_LIST);
+        let (failing, _refusals) = embedding_server(REFUSED_STATUS, UNAUTHORIZED);
+        node.save(LOCAL, draft(&listing, Some(CANARY)));
+        let blank = json!({ "protocol": "openai", "base_url": failing });
+
+        let (saved, body) = node.available(LOCAL, None);
+        let (moved, refusal) = node.available(LOCAL, Some(blank.clone()));
+        let (unsaved, failed) = node.available(OTHER, Some(blank));
+
+        assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+        assert_eq!(
+            body,
+            json!({ "outcome": "listed", "models": [
+                { "id": MODEL, "suggested": true, "widths": [VECTOR_WIDTH] },
+                { "id": "unlabelled", "suggested": false, "widths": [] },
+            ]})
+        );
+        assert_eq!(requests.recv().unwrap().as_deref(), Some(CANARY));
+        assert_eq!(moved.status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(refusal[KIND_FIELD], KEY_REQUIRED_KIND);
+        assert_eq!(unsaved.status, StatusCode::OK, "{}", unsaved.body);
+        assert_eq!(failed["outcome"], "failed");
+        assert!(
+            failed["reason"]
+                .as_str()
+                .unwrap()
+                .contains(&REFUSED_STATUS.to_string()),
+            "{failed}"
+        );
         println!("{OWN_CONFIG_DONE}");
     }
 

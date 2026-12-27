@@ -18,6 +18,7 @@ pub(crate) mod decisions_modal;
 pub mod docs_link;
 pub(crate) mod docs_modal;
 pub(crate) mod document_view;
+mod endpoint_model_step;
 pub(crate) mod env_modal;
 pub(crate) mod environment_card;
 pub(crate) mod file_picker;

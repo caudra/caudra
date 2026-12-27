@@ -4,6 +4,7 @@ pub mod computer;
 pub mod decision_pricing;
 pub mod embedding_pricing;
 pub mod embeddings;
+pub mod endpoint_models;
 pub mod endpoint_usage;
 pub(crate) mod error;
 pub mod history;

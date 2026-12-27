@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use arc_swap::ArcSwapOption;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent};
-use jiff::Timestamp;
+use flume::{Receiver, TryRecvError};
 use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
 
@@ -14,7 +14,8 @@ use caudra_config::images::ImageSpec;
 use caudra_config::named_endpoint::KeySource;
 use caudra_config::providers::{ProvidersConfig, builtin_provider};
 use caudra_grab::grab_scope;
-use caudra_providers::images::{ImageChoice, image_pricing, price_summary};
+use caudra_providers::endpoint_models::ListedModel;
+use caudra_providers::images::{DiscoveredImages, ImageChoice};
 use caudra_providers::model_registry::{self, Binding};
 use caudra_providers::provider::{ProviderKind, provider_display_name};
 use caudra_providers::{Model, ModelPurpose, catalog_display_name, dynamic};
@@ -80,6 +81,10 @@ const IMAGES_DEFAULT_SUFFIX: &str = "default";
 const IMAGES_PICKED_SUFFIX: &str = "picked";
 const IMAGES_DEFAULT_DETAIL: &str = "[images] model, else the first backend with a credential";
 const IMAGE_NO_CREDENTIAL: &str = "no credential: ";
+const LISTING_MODELS: &str = "· listing models… ";
+const MODELS_NOT_LISTED: &str = "models not listed: ";
+const ENDPOINT_MODELS: &str = " models";
+const ENDPOINT_OTHER_MODELS: &str = " other models";
 const IMAGE_SPEC_PREFIX: &str = "@image:";
 const PSTACK_TITLE_PREFIX: &str = " pstack › ";
 const PSTACK_SEAT: &str = " seat ";
@@ -155,9 +160,19 @@ pub enum ModelPickerAction {
     ToggleFavorite(String),
     /// The endpoint to screen with, `None` for off.
     SelectDecision(Option<EndpointSelection>),
+    /// Runs this machine's own `endpoint` on another of its server's models,
+    /// and makes it the one in use.
+    SelectDecisionModel {
+        endpoint: String,
+        model: ListedModel,
+    },
     AddDecisionEndpoint,
     /// The embedding endpoint to make active, `None` for off.
     SelectEmbedding(Option<EndpointSelection>),
+    SelectEmbeddingModel {
+        endpoint: String,
+        model: ListedModel,
+    },
     AddEmbeddingEndpoint,
     /// The image model to run, `None` for the default.
     SelectImage(Option<ImageSpec>),
@@ -230,14 +245,23 @@ impl EndpointChoice {
     }
 }
 
+/// What the server of this machine's own endpoint `name` lists for the
+/// endpoint's class, or why it did not.
+pub struct EndpointModels {
+    pub name: String,
+    pub listed: Result<Vec<ListedModel>, String>,
+}
+
 type ChoiceSource = Box<dyn Fn() -> Vec<EndpointChoice>>;
 type ActiveSource = Box<dyn Fn() -> Option<EndpointSummary>>;
 type ImageSource = Box<dyn Fn() -> Vec<ImageChoice>>;
+type ModelsSource = Box<dyn Fn(EndpointClass, Vec<String>) -> Receiver<EndpointModels>>;
+type DiscoveredSource = Box<dyn Fn() -> Receiver<DiscoveredImages>>;
 type ImagePickSource = Box<dyn Fn() -> Option<ImageSpec>>;
 
 /// A class of named endpoints with a page of its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum EndpointClass {
+pub enum EndpointClass {
     Decisions,
     Embeddings,
 }
@@ -266,6 +290,13 @@ impl EndpointClass {
         }
     }
 
+    fn select_model(self, endpoint: String, model: ListedModel) -> ModelPickerAction {
+        match self {
+            Self::Decisions => ModelPickerAction::SelectDecisionModel { endpoint, model },
+            Self::Embeddings => ModelPickerAction::SelectEmbeddingModel { endpoint, model },
+        }
+    }
+
     fn add(self) -> ModelPickerAction {
         match self {
             Self::Decisions => ModelPickerAction::AddDecisionEndpoint,
@@ -281,6 +312,11 @@ enum EndpointRow {
     Off,
     Endpoint(EndpointSelection),
     Add,
+    /// Another model of this machine's own endpoint `endpoint`.
+    Model {
+        endpoint: String,
+        model: ListedModel,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -456,11 +492,16 @@ pub struct ModelPicker {
     active_embedding: Option<EndpointSummary>,
     /// The endpoints of the class whose page is open.
     endpoint_choices: Vec<EndpointChoice>,
+    endpoint_models: Vec<EndpointModels>,
+    endpoint_listing: Option<Receiver<EndpointModels>>,
+    models_source: ModelsSource,
     decision_source: ChoiceSource,
     embedding_source: ChoiceSource,
     active_embedding_source: ActiveSource,
     image_picked: Option<ImageSpec>,
     image_choices: Vec<ImageChoice>,
+    image_listing: Option<Receiver<DiscoveredImages>>,
+    discovered_source: DiscoveredSource,
     image_source: ImageSource,
     image_pick_source: ImagePickSource,
 }
@@ -488,11 +529,16 @@ impl ModelPicker {
             active_decision: None,
             active_embedding: None,
             endpoint_choices: Vec::new(),
+            endpoint_models: Vec::new(),
+            endpoint_listing: None,
+            models_source: Box::new(|_, _| flume::bounded(1).1),
             decision_source: Box::new(Vec::new),
             embedding_source: Box::new(Vec::new),
             active_embedding_source: Box::new(|| None),
             image_picked: None,
             image_choices: Vec::new(),
+            image_listing: None,
+            discovered_source: Box::new(|| flume::bounded(1).1),
             image_source: Box::new(Vec::new),
             image_pick_source: Box::new(|| None),
         }
@@ -529,6 +575,25 @@ impl ModelPicker {
 
     /// Where the Images page reads its models when it opens, and where every
     /// open reads the model picked there.
+    /// Where the models the endpoints named list come from, each as it
+    /// answers.
+    pub fn with_models_source(
+        mut self,
+        source: impl Fn(EndpointClass, Vec<String>) -> Receiver<EndpointModels> + 'static,
+    ) -> Self {
+        self.models_source = Box::new(source);
+        self
+    }
+
+    /// Where the image models beyond [`Self::with_image_source`]'s come from.
+    pub fn with_discovered_images(
+        mut self,
+        source: impl Fn() -> Receiver<DiscoveredImages> + 'static,
+    ) -> Self {
+        self.discovered_source = Box::new(source);
+        self
+    }
+
     pub fn with_image_source(
         mut self,
         choices: impl Fn() -> Vec<ImageChoice> + 'static,
@@ -662,6 +727,9 @@ impl ModelPicker {
     fn open_home_page(&mut self) {
         self.page = PickerPage::Home;
         self.binding = None;
+        self.endpoint_listing = None;
+        self.image_listing = None;
+        self.picker.set_info_text(None);
         self.picker.set_footer_builder(home_footer_line);
         let entries = self.load_entries();
         self.picker.open(entries, HOME_TITLE);
@@ -688,10 +756,19 @@ impl ModelPicker {
             EndpointClass::Decisions => (self.decision_source)(),
             EndpointClass::Embeddings => (self.embedding_source)(),
         };
+        let own: Vec<String> = self
+            .endpoint_choices
+            .iter()
+            .filter(|choice| choice.hub.is_none() && choice.endpoint.is_ok())
+            .map(|choice| choice.name.clone())
+            .collect();
+        self.endpoint_models.clear();
+        self.endpoint_listing = (!own.is_empty()).then(|| (self.models_source)(class, own));
         self.picker.set_footer_builder(use_footer_line);
         self.sync_empty_text();
         let entries = self.load_entries();
-        self.picker.open(entries, class.labels().title);
+        let title = page_title(class.labels().title, self.endpoint_listing.is_some());
+        self.picker.open(entries, title);
         self.preselect_page();
         self.capture_anchor();
     }
@@ -701,10 +778,11 @@ impl ModelPicker {
         self.binding = None;
         self.anchor = None;
         self.image_choices = (self.image_source)();
+        self.image_listing = Some((self.discovered_source)());
         self.picker.set_footer_builder(use_footer_line);
         self.sync_empty_text();
         let entries = self.load_entries();
-        self.picker.open(entries, IMAGES_TITLE);
+        self.picker.open(entries, page_title(IMAGES_TITLE, true));
         self.preselect_page();
         self.capture_anchor();
     }
@@ -737,10 +815,52 @@ impl ModelPicker {
             return Dirty::NO;
         }
         let arrived = self.available.poll(self.models.load_full());
-        if arrived == Dirty::NO && !self.needs_rebuild {
+        let listed = self.take_endpoint_models() | self.take_discovered_images();
+        if (arrived | listed) == Dirty::NO && !self.needs_rebuild {
             return Dirty::NO;
         }
         self.rebuild();
+        Dirty::YES
+    }
+
+    fn take_endpoint_models(&mut self) -> Dirty {
+        let (Some(listing), PickerPage::Endpoints(class)) = (&self.endpoint_listing, self.page)
+        else {
+            return Dirty::NO;
+        };
+        let known = self.endpoint_models.len();
+        let ended = loop {
+            match listing.try_recv() {
+                Ok(models) => self.endpoint_models.push(models),
+                Err(error) => break error == TryRecvError::Disconnected,
+            }
+        };
+        if ended {
+            self.endpoint_listing = None;
+            self.picker.set_title(class.labels().title);
+        }
+        Dirty::from(ended || self.endpoint_models.len() > known)
+    }
+
+    fn take_discovered_images(&mut self) -> Dirty {
+        let Some(listing) = &self.image_listing else {
+            return Dirty::NO;
+        };
+        let discovered = match listing.try_recv() {
+            Ok(discovered) => discovered,
+            Err(TryRecvError::Empty) => return Dirty::NO,
+            Err(TryRecvError::Disconnected) => DiscoveredImages::default(),
+        };
+        self.image_listing = None;
+        self.picker.set_title(IMAGES_TITLE);
+        merge_discovered(&mut self.image_choices, discovered.choices);
+        let failures: Vec<String> = discovered
+            .failures
+            .iter()
+            .map(|(backend, error)| format!("{MODELS_NOT_LISTED}{backend}: {error}"))
+            .collect();
+        self.picker
+            .set_info_text((!failures.is_empty()).then(|| failures.join("\n")));
         Dirty::YES
     }
 
@@ -921,8 +1041,9 @@ impl ModelPicker {
         std::iter::once(default).chain(models).collect()
     }
 
-    /// Off, every configured endpoint in name order, then the row that adds
-    /// one. The active choice is the selected row.
+    /// Off, every configured endpoint in name order, the row that adds one,
+    /// then the other models each endpoint's server lists. The active choice
+    /// is the selected row.
     fn endpoint_entries(&self, class: EndpointClass) -> Vec<ModelEntry> {
         let labels = class.labels();
         let active = self.active_endpoint(class);
@@ -938,7 +1059,10 @@ impl ModelPicker {
             let selected = active.is_some_and(|active| {
                 active.name == choice.name && active.lent == choice.hub.is_some()
             });
-            endpoint_choice_entry(class, choice, selected)
+            let not_listed = self
+                .models_of(choice)
+                .and_then(|models| models.listed.as_ref().err());
+            endpoint_choice_entry(class, choice, not_listed.map(String::as_str), selected)
         });
         let add = endpoint_entry(
             class,
@@ -948,7 +1072,30 @@ impl ModelPicker {
             ENDPOINT_ADD_DETAIL.into(),
             false,
         );
-        std::iter::once(off).chain(endpoints).chain([add]).collect()
+        let models = self.endpoint_choices.iter().flat_map(|choice| {
+            let current = choice
+                .endpoint
+                .as_ref()
+                .map_or("", |endpoint| &endpoint.model);
+            self.models_of(choice)
+                .and_then(|models| models.listed.as_deref().ok())
+                .unwrap_or_default()
+                .iter()
+                .filter(move |model| model.id != current)
+                .map(move |model| endpoint_model_entry(class, &choice.name, model))
+        });
+        std::iter::once(off)
+            .chain(endpoints)
+            .chain([add])
+            .chain(models)
+            .collect()
+    }
+
+    /// A lent endpoint has none, even beside an own one of the same name.
+    fn models_of(&self, choice: &EndpointChoice) -> Option<&EndpointModels> {
+        self.endpoint_models
+            .iter()
+            .find(|models| choice.hub.is_none() && models.name == choice.name)
     }
 
     fn mark_selection(&self, entry: &mut ModelEntry, current_spec: &str) {
@@ -1162,6 +1309,7 @@ impl ModelPicker {
                 EndpointRow::Off => class.select(None),
                 EndpointRow::Endpoint(selection) => class.select(Some(selection)),
                 EndpointRow::Add => class.add(),
+                EndpointRow::Model { endpoint, model } => class.select_model(endpoint, model),
             },
             PickerAction::Select(ModelEntry {
                 image: Some(row), ..
@@ -1402,6 +1550,7 @@ fn endpoint_menu_entry(class: EndpointClass, active: Option<&EndpointSummary>) -
 fn endpoint_choice_entry(
     class: EndpointClass,
     choice: &EndpointChoice,
+    not_listed: Option<&str>,
     selected: bool,
 ) -> ModelEntry {
     let source = |label: &str| match choice.hub {
@@ -1412,10 +1561,13 @@ fn endpoint_choice_entry(
         Ok(endpoint) => (
             source(endpoint.protocol),
             format!(
-                "{}{DETAIL_SEPARATOR}{}{DETAIL_SEPARATOR}{ENDPOINT_KEY_PREFIX}{}",
+                "{}{DETAIL_SEPARATOR}{}{DETAIL_SEPARATOR}{ENDPOINT_KEY_PREFIX}{}{}",
                 endpoint.model,
                 endpoint.host,
-                KeySource::label(choice.key)
+                KeySource::label(choice.key),
+                not_listed
+                    .map(|error| format!("{DETAIL_SEPARATOR}{MODELS_NOT_LISTED}{error}"))
+                    .unwrap_or_default()
             ),
         ),
         Err(error) => (source(ENDPOINT_INVALID), error.clone()),
@@ -1428,6 +1580,44 @@ fn endpoint_choice_entry(
         detail,
         selected,
     )
+}
+
+/// Another model of `endpoint`, under the endpoint's name.
+fn endpoint_model_entry(class: EndpointClass, endpoint: &str, model: &ListedModel) -> ModelEntry {
+    let row = EndpointRow::Model {
+        endpoint: endpoint.to_owned(),
+        model: model.clone(),
+    };
+    let section = if model.suggested {
+        format!("{endpoint}{ENDPOINT_MODELS}")
+    } else {
+        format!("{endpoint}{ENDPOINT_OTHER_MODELS}")
+    };
+    let mut entry = endpoint_entry(class, row, &model.id, None, String::new(), false);
+    entry.spec = format!("{}{endpoint}/{}", class.labels().spec_prefix, model.id);
+    entry.provider_display = section;
+    entry.with_search_text()
+}
+
+fn page_title(title: &str, listing: bool) -> String {
+    if listing {
+        format!("{title}{LISTING_MODELS}")
+    } else {
+        title.to_owned()
+    }
+}
+
+/// Adds each discovered model to the end of its backend's rows, or of the
+/// signed-in backends' when that backend has none.
+fn merge_discovered(choices: &mut Vec<ImageChoice>, discovered: Vec<ImageChoice>) {
+    for choice in discovered {
+        let end = choices
+            .iter()
+            .rposition(|other| other.spec.backend == choice.spec.backend)
+            .or_else(|| choices.iter().rposition(|other| other.login_hint.is_none()))
+            .map_or(0, |last| last + 1);
+        choices.insert(end, choice);
+    }
 }
 
 fn endpoint_entry(
@@ -1477,16 +1667,6 @@ fn images_menu_entry(picked: Option<&ImageSpec>) -> ModelEntry {
 /// A model under its backend, priced from the model file. A backend without
 /// a credential still lists, with what to do about it.
 fn image_choice_entry(choice: &ImageChoice, selected: bool) -> ModelEntry {
-    let label = choice
-        .entry
-        .as_ref()
-        .map_or(choice.spec.model.as_str(), |entry| {
-            entry.display_name.as_str()
-        });
-    let price = choice
-        .entry
-        .as_ref()
-        .and_then(|entry| price_summary(image_pricing(entry, Timestamp::now())));
     let detail = match &choice.login_hint {
         Some(hint) => format!(
             "{}{DETAIL_SEPARATOR}{IMAGE_NO_CREDENTIAL}{hint}",
@@ -1496,9 +1676,9 @@ fn image_choice_entry(choice: &ImageChoice, selected: bool) -> ModelEntry {
     };
     image_entry(
         ImageRow::Model(choice.spec.clone()),
-        label,
+        choice.label(),
         &choice.backend_display,
-        price,
+        choice.price(),
         detail,
         selected,
     )
@@ -1627,6 +1807,8 @@ fn parse_model_entry(spec: &str, providers: &ProvidersConfig) -> Option<ModelEnt
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+
     use super::*;
     use crate::components::buffer_text;
     use crate::components::key;
@@ -1637,6 +1819,7 @@ mod tests {
     use caudra_providers::ModelPricing;
     use caudra_providers::images::{ImageModel, ImagePricing};
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use flume::Sender;
     use test_case::test_case;
 
     const IMAGE_BACKEND: &str = "bfl";
@@ -1645,6 +1828,7 @@ mod tests {
     const PRICED_IMAGE: &str = "bfl/flux-2-pro";
     const PRICED_IMAGE_LABEL: &str = "FLUX-2-PRO";
     const PRICED_IMAGE_PRICE: &str = "$0.03/MP";
+    const DISCOVERED_IMAGE: &str = "bfl/flux-3";
     const SIGNED_OUT_IMAGE_ID: &str = "seedream-4";
     const SIGNED_OUT_IMAGE: &str = "fal/seedream-4";
     const SIGNED_OUT_DISPLAY: &str = "fal.ai";
@@ -2604,6 +2788,9 @@ mod tests {
     const ENDPOINT_AUTHORITY: &str = "127.0.0.1:8080";
     const ENDPOINT_MODEL: &str = "embed-small";
     const BROKEN_ERROR: &str = "base_url must use https";
+    const LARGER_MODEL: &str = "embed-large";
+    const UNLABELLED_MODEL: &str = "chat";
+    const LIST_REFUSED: &str = "the key was refused";
     const SAVED_KEY_DETAIL: &str = "key: saved";
     const OPENAI_PROTOCOL: &str = "openai";
     const UNEXPECTED_ENDPOINT_ACTION: &str = "unexpected action for the endpoint row";
@@ -2967,6 +3154,151 @@ mod tests {
         assert_eq!(selected_endpoint(&p), Some(row));
     }
 
+    fn listed(id: &str, suggested: bool) -> ListedModel {
+        ListedModel {
+            id: id.into(),
+            suggested,
+            widths: Vec::new(),
+        }
+    }
+
+    fn model_row(id: &str, suggested: bool) -> EndpointRow {
+        EndpointRow::Model {
+            endpoint: FIRST_ENDPOINT.into(),
+            model: listed(id, suggested),
+        }
+    }
+
+    fn first_endpoint_models() -> EndpointModels {
+        EndpointModels {
+            name: FIRST_ENDPOINT.into(),
+            listed: Ok(vec![
+                listed(ENDPOINT_MODEL, true),
+                listed(LARGER_MODEL, true),
+                listed(UNLABELLED_MODEL, false),
+            ]),
+        }
+    }
+
+    /// The picker, where the test answers for the endpoints' servers, and
+    /// which endpoints were asked.
+    fn listing_picker(
+        choices: fn() -> Vec<EndpointChoice>,
+    ) -> (ModelPicker, Sender<EndpointModels>, Receiver<Vec<String>>) {
+        let (answer, listing) = flume::unbounded();
+        let (ask, asked) = flume::unbounded();
+        let answers = RefCell::new(Some(listing));
+        let picker = ModelPicker::new(test_models())
+            .with_decision_source(choices)
+            .with_embedding_source(choices, || None)
+            .with_models_source(move |_, names| {
+                ask.send(names).unwrap();
+                answers.take().unwrap()
+            });
+        (picker, answer, asked)
+    }
+
+    #[test_case(EndpointClass::Decisions; "decisions")]
+    #[test_case(EndpointClass::Embeddings; "embeddings")]
+    fn the_other_models_of_an_endpoint_follow_and_can_be_chosen(class: EndpointClass) {
+        let (mut p, answer, _asked) = listing_picker(endpoint_choices);
+        open_endpoints(&mut p, class, None);
+        select_endpoint(&mut p, class, own(SECOND_ENDPOINT));
+        assert!(render(&mut p).contains(LISTING_MODELS.trim()));
+
+        answer.send(first_endpoint_models()).unwrap();
+        drop(answer);
+        assert_eq!(p.refresh(), Dirty::YES);
+
+        assert_eq!(selected_endpoint(&p), Some((class, own(SECOND_ENDPOINT))));
+        assert!(!render(&mut p).contains(LISTING_MODELS.trim()));
+        let models: Vec<_> = p
+            .load_entries()
+            .into_iter()
+            .filter(|entry| matches!(entry.endpoint, Some((_, EndpointRow::Model { .. }))))
+            .map(|entry| (entry.section().unwrap().to_owned(), entry.id))
+            .collect();
+        assert_eq!(
+            models,
+            [
+                (
+                    format!("{FIRST_ENDPOINT}{ENDPOINT_MODELS}"),
+                    LARGER_MODEL.to_owned()
+                ),
+                (
+                    format!("{FIRST_ENDPOINT}{ENDPOINT_OTHER_MODELS}"),
+                    UNLABELLED_MODEL.to_owned()
+                ),
+            ]
+        );
+
+        select_endpoint(&mut p, class, model_row(LARGER_MODEL, true));
+        match (class, p.handle_key(key(KeyCode::Enter))) {
+            (
+                EndpointClass::Decisions,
+                ModelPickerAction::SelectDecisionModel { endpoint, model },
+            )
+            | (
+                EndpointClass::Embeddings,
+                ModelPickerAction::SelectEmbeddingModel { endpoint, model },
+            ) => {
+                assert_eq!(endpoint, FIRST_ENDPOINT);
+                assert_eq!(model.id, LARGER_MODEL);
+            }
+            _ => panic!("{UNEXPECTED_ENDPOINT_ACTION}"),
+        }
+    }
+
+    #[test]
+    fn an_endpoint_whose_models_were_not_listed_says_why() {
+        let (mut p, answer, _asked) = listing_picker(endpoint_choices);
+        open_endpoints(&mut p, EndpointClass::Decisions, None);
+
+        answer
+            .send(EndpointModels {
+                name: FIRST_ENDPOINT.into(),
+                listed: Err(LIST_REFUSED.into()),
+            })
+            .unwrap();
+        assert_eq!(p.refresh(), Dirty::YES);
+
+        let refused: Vec<_> = p
+            .load_entries()
+            .into_iter()
+            .filter(|entry| entry.detail.contains(LIST_REFUSED))
+            .filter_map(|entry| entry.endpoint)
+            .collect();
+        assert_eq!(refused, [(EndpointClass::Decisions, own(FIRST_ENDPOINT))]);
+    }
+
+    #[test]
+    fn a_lent_endpoint_is_not_asked_and_takes_no_models_of_its_namesake() {
+        let (mut p, answer, asked) = listing_picker(|| {
+            let mut choices = endpoint_choices();
+            choices.push(EndpointChoice {
+                name: FIRST_ENDPOINT.into(),
+                endpoint: Ok(EndpointSummary {
+                    lent: true,
+                    ..summary(FIRST_ENDPOINT)
+                }),
+                key: Some(KeySource::Hub),
+                hub: Some(LENDER.into()),
+            });
+            choices
+        });
+        open_endpoints(&mut p, EndpointClass::Decisions, None);
+        assert_eq!(asked.recv().unwrap(), [FIRST_ENDPOINT, SECOND_ENDPOINT]);
+
+        answer.send(first_endpoint_models()).unwrap();
+        assert_eq!(p.refresh(), Dirty::YES);
+
+        let offers = endpoint_rows(&p, EndpointClass::Decisions)
+            .into_iter()
+            .filter(|row| *row == model_row(LARGER_MODEL, true))
+            .count();
+        assert_eq!(offers, 1);
+    }
+
     fn image_spec(spec: &str) -> ImageSpec {
         spec.parse().unwrap()
     }
@@ -3152,6 +3484,44 @@ mod tests {
             .filter_map(|entry| entry.image)
             .collect();
         assert_eq!(marked, [ImageRow::Model(image_spec(PRICED_IMAGE))]);
+    }
+
+    #[test]
+    fn discovered_images_join_their_backend_and_failures_are_named() {
+        let (answer, listing) = flume::bounded(1);
+        let answers = RefCell::new(Some(listing));
+        let mut p = images_picker(None).with_discovered_images(move || answers.take().unwrap());
+        open_images(&mut p);
+        select_image(&mut p, ImageRow::Model(image_spec(SIGNED_OUT_IMAGE)));
+
+        answer
+            .send(DiscoveredImages {
+                choices: vec![ImageChoice {
+                    spec: image_spec(DISCOVERED_IMAGE),
+                    backend_display: IMAGE_BACKEND_DISPLAY.into(),
+                    entry: None,
+                    login_hint: None,
+                }],
+                failures: vec![(SIGNED_OUT_DISPLAY.into(), LIST_REFUSED.into())],
+            })
+            .unwrap();
+        assert_eq!(p.refresh(), Dirty::YES);
+
+        assert_eq!(
+            image_rows(&p),
+            [
+                ImageRow::Default,
+                ImageRow::Model(image_spec(PRICED_IMAGE)),
+                ImageRow::Model(image_spec(DISCOVERED_IMAGE)),
+                ImageRow::Model(image_spec(SIGNED_OUT_IMAGE)),
+            ]
+        );
+        assert_eq!(
+            selected_image(&p),
+            Some(ImageRow::Model(image_spec(SIGNED_OUT_IMAGE)))
+        );
+        let info = p.picker.info_text().unwrap();
+        assert!(info.contains(SIGNED_OUT_DISPLAY) && info.contains(LIST_REFUSED));
     }
 
     fn discovered(id: &str, pricing: ModelPricing) -> ModelInfo {

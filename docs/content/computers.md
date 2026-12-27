@@ -8,7 +8,7 @@ A computer is a Linux microVM with its own disk, started from a container image.
 Choose a host that supports hardware virtualization:
 
 - **Apple Silicon Mac:** Use the ARM64 build of Caudra on macOS 14 or later. It runs ARM64 Linux guests through Hypervisor.framework. Intel Macs and the Intel build under Rosetta cannot host computers.
-- **Linux:** Use an x86-64 or ARM64 machine with KVM. The user that runs `caudra serve` must be able to open `/dev/kvm`.
+- **Linux:** Use an x86-64 or ARM64 machine with KVM. The user that runs `caudra serve` must be able to open `/dev/kvm`. See [KVM on Linux](#kvm-on-linux).
 
 ## Set up
 
@@ -17,6 +17,15 @@ Open the **Computers** page at `/hub/computers` from the list of [server pages](
 If Caudra reports a missing hypervisor entitlement on a Mac, install the ARM64 release or rebuild with `make build`. A plain `cargo build` does not sign the executable for virtualization. If the VM socket path is too long, set `XDG_DATA_HOME` to a shorter private directory before starting Caudra. Changing this directory also changes where Caudra looks for existing computers.
 
 When the server refuses with `computers refuse to keep files below PATH`, a directory above the server's state directory lets other accounts write in it, and one of them could swap the files below it. Remove group and world write from it with `chmod g-w,o-w PATH`, as the message says.
+
+### KVM on Linux
+
+Caudra opens `/dev/kvm` before it creates or starts a computer, and names the problem when it cannot:
+
+- **No working `/dev/kvm`.** Turn on Intel VT-x or AMD-V in the machine's firmware. A virtual server needs nested virtualization, which its provider may not offer. A container needs the device passed to it, for example with `docker run --device /dev/kvm`.
+- **The account may not open it.** Add the account that runs Caudra to the group that owns the device, usually with `sudo usermod -aG kvm USER`. Restart the machine so that a running `caudra serve` gets the new group.
+
+Then choose **Try again** on the failed computer.
 
 ## On linked machines
 

@@ -106,7 +106,7 @@ pub(super) mod tests {
 
     /// A server that answers one request with `status` and `body`, at the
     /// base URL it returns, and hands over the request it read.
-    pub(in crate::decisions) fn serve(status: u16, body: &str) -> (String, Receiver<String>) {
+    pub(crate) fn serve(status: u16, body: &str) -> (String, Receiver<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base_url = format!("http://{}", listener.local_addr().unwrap());
         let reply = format!(

@@ -1,24 +1,33 @@
 import { expect, test } from "bun:test"
 
 import { Refused } from "@/lib/api"
-import type { Endpoint, Preset } from "@/models/api"
+import type { Endpoint, ImageChoice, Preset } from "@/models/api"
 import {
   asksBaseUrl,
   asksDimensions,
   automaticUsageProvider,
   CONSENT_NEEDED,
+  DEFAULT_IMAGE,
   defaultUsageProvider,
+  dimensionsFor,
   draftOf,
   fieldsOf,
   freeName,
+  imageChoices,
+  imageGroups,
   KEY_FOR_NEW_ADDRESS,
   keyNeededForTest,
   LENT_NAME_TAKEN,
+  listDraftOf,
+  listNameOf,
   matchingPresets,
+  modelGroups,
   NAME_EMPTY,
   NAME_RULES,
   NAME_TAKEN,
   needsConsent,
+  neededToList,
+  OTHER_MODELS,
   passedText,
   problemsOf,
   protocolLabel,
@@ -28,6 +37,7 @@ import {
   sameUrl,
   STALE_MODELS,
   takesKey,
+  URL_NEEDED_TO_LIST,
   type FormTarget,
 } from "@/models/form"
 
@@ -219,4 +229,53 @@ test("the preset search matches label, name, and host", () => {
   expect(matchingPresets(PRESETS, "local").map(({ name }) => name)).toEqual(["ollama"])
   expect(matchingPresets(PRESETS, "api.voyage").map(({ name }) => name)).toEqual(["voyage"])
   expect(matchingPresets(PRESETS, "")).toHaveLength(PRESETS.length)
+})
+
+test("a list request carries only where to ask and the key, whatever model and width the form holds", () => {
+  const custom: FormTarget = { kind: "new", preset: null }
+  const fields = { ...fieldsOf(custom, [], ["openai"]), baseUrl: OPENAI.base_url, model: "half-typed", dimensions: "wide", key: KEY, usageProvider: "ninfer" }
+
+  expect(listDraftOf(fields, custom, "embeddings", PRESETS)).toEqual({ protocol: "openai", base_url: OPENAI.base_url, model: "", api_key: KEY })
+})
+
+test("a new endpoint asks for models under a free name, and a saved one under its own", () => {
+  const placeholder = listNameOf({ kind: "new", preset: null }, [])
+
+  expect(renameProblem(placeholder, SAVED.name, [])).toBeNull()
+  expect(listNameOf({ kind: "new", preset: null }, [placeholder])).toBe(`${placeholder}-2`)
+  expect(listNameOf(edit, [SAVED.name])).toBe(SAVED.name)
+})
+
+test.each([
+  ["a blank address", { baseUrl: " " }, URL_NEEDED_TO_LIST],
+  ["an address that does not parse", { baseUrl: "api.example" }, URL_NEEDED_TO_LIST],
+  ["plain HTTP without consent", { baseUrl: "http://100.64.0.2:8080/v1", key: KEY }, CONSENT_NEEDED],
+  ["a moved address without a key", { baseUrl: "https://elsewhere.example/v1" }, KEY_FOR_NEW_ADDRESS],
+  ["the saved address", {}, null],
+])("the server of %s is asked for its models: %p", (_, changed, needed) => {
+  expect(neededToList({ ...fieldsOf(edit, [], ["openai"]), ...changed }, edit)).toBe(needed)
+})
+
+test("suggested models come before a group of the others", () => {
+  const groups = modelGroups([{ id: "chat", suggested: false, widths: [] }, { id: "embed", suggested: true, widths: [256, 1024] }])
+
+  expect(groups.map(({ label, options }) => [label, options.map(({ value }) => value)])).toEqual([[undefined, ["embed"]], [OTHER_MODELS, ["chat"]]])
+})
+
+test.each([
+  ["a width the model reports", [256, 1024], "256", "256"],
+  ["a width it does not report", [256, 1024], "512", ""],
+  ["any width when it reports none", [], "512", "512"],
+])("picking a model with %s", (_, widths, before, after) => {
+  expect(dimensionsFor({ id: "embed", suggested: true, widths }, before)).toBe(after)
+})
+
+const image = (model: string, backend: string, extra: Partial<ImageChoice> = {}): ImageChoice => ({ model, label: model, backend, price: null, login_hint: null, ...extra })
+
+test("found image models join their service's group once, after the default", () => {
+  const reply = { picked: null, in_use: null, choices: [image("a/one", "A", { price: "$1" }), image("b/two", "B", { login_hint: "Sign in" })] }
+  const choices = imageChoices(reply, { choices: [image("a/new", "A"), image("a/one", "A")], failures: [] })
+
+  expect(imageGroups(choices).map(({ label, options }) => [label, options.map((option) => option.label)])).toEqual([[undefined, [DEFAULT_IMAGE]], ["A", ["a/one", "a/new"]], ["B", ["b/two"]]])
+  expect(imageGroups(choices).flatMap(({ options }) => options.slice(0, 1).map(({ detail }) => detail)).slice(1)).toEqual(["$1", "Sign in"])
 })

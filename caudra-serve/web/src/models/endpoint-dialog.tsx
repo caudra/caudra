@@ -1,6 +1,8 @@
 import { useId, useState, type FormEvent, type ReactNode } from "react"
 import { ChevronRightIcon, ExternalLinkIcon, PlusIcon, SearchIcon } from "lucide-react"
+import { cn } from "cn"
 
+import { Combobox, keepsEscape } from "#web/components/combobox"
 import { Notice } from "#web/components/surfaces/notice"
 import { Button } from "#web/components/ui/button"
 import { Checkbox } from "#web/components/ui/checkbox"
@@ -9,6 +11,7 @@ import { Input } from "#web/components/ui/input"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "#web/components/ui/select"
 import { DialogHelpTitle, type HelpTopic } from "#web/docs/help-button"
 import { TestLine } from "#web/models/test-line"
+import { useEndpointModels } from "@/headless/use-endpoint-models"
 import type { NodeModels } from "@/headless/use-models"
 import type { ClassReply, ModelClass, Preset } from "@/models/api"
 import { isWholeReference } from "@/providers/form"
@@ -17,11 +20,13 @@ import {
   asksDimensions,
   automaticUsageProvider,
   defaultUsageProvider,
+  dimensionsFor,
   draftOf,
   fieldsOf,
   hostOf,
   keyNeededForTest,
   matchingPresets,
+  modelGroups,
   needsConsent,
   presetOf,
   problemsOf,
@@ -33,6 +38,7 @@ import {
   USAGE_PROVIDER_LABEL,
   type EndpointFields,
   type FormTarget,
+  type ListState,
   type TestState,
 } from "@/models/form"
 
@@ -53,6 +59,12 @@ export const BASE_URL_LABEL = "Base URL"
 export const BASE_URL_HINT = "The address of its API, without the path Caudra adds to it."
 export const MODEL_LABEL = "Model"
 export const MODEL_HINT = "The model name the server serves."
+export const MODEL_LIST_HINT = "Pick a model the server lists, or type any name."
+export const LISTING_MODELS = "Asking the server for its models…"
+export const NO_MODELS_LISTED = "The server lists no models for this. Type a name."
+export const LIST_AGAIN = "Try again"
+export const LISTED_MODELS = "Models the server lists"
+export const LISTED_WIDTHS = "Dimensions the model offers"
 export const DIMENSIONS_LABEL = "Dimensions"
 export const DIMENSIONS_HINT = "The vector width to ask for. Leave empty for the model's own."
 export const KEY_LABEL = "API key"
@@ -79,7 +91,7 @@ const FIELD_CLASS = "pointer-coarse:min-h-11"
 const AUTOMATIC = ":automatic"
 export const CLASS_HELP: Record<ModelClass, HelpTopic> = { decisions: "decision-endpoints", embeddings: "embedding-endpoints" }
 
-function Field({ id, label, hint, problem, aside, children }: { id: string; label: string; hint: string; problem?: string; aside?: ReactNode; children: ReactNode }) {
+function Field({ id, label, hint, problem, aside, action, children }: { id: string; label: string; hint: string; problem?: string; aside?: ReactNode; action?: ReactNode; children: ReactNode }) {
   return (
     <div className="flex flex-col gap-1 text-sm">
       <div className="flex items-center gap-2">
@@ -87,7 +99,10 @@ function Field({ id, label, hint, problem, aside, children }: { id: string; labe
         {aside}
       </div>
       {children}
-      <span id={`${id}-hint`} className={problem === undefined ? "text-xs text-muted-foreground" : "text-xs text-destructive"}>{problem ?? hint}</span>
+      <div className="flex items-start gap-2">
+        <span id={`${id}-hint`} aria-live="polite" className={cn("min-w-0 flex-1 text-xs wrap-anywhere", problem === undefined ? "text-muted-foreground" : "text-destructive")}>{problem ?? hint}</span>
+        {action}
+      </div>
     </div>
   )
 }
@@ -135,6 +150,17 @@ function PresetPicker({ presets, choose }: { presets: readonly Preset[]; choose:
   )
 }
 
+/** What the model field says under it of the list its server gives. */
+function listHint(list: ListState | undefined): string {
+  switch (list?.state) {
+    case "asking": return LISTING_MODELS
+    case "failed":
+    case "blocked": return list.message
+    case "listed": return list.models.length === 0 ? NO_MODELS_LISTED : MODEL_LIST_HINT
+    default: return MODEL_LIST_HINT
+  }
+}
+
 /** The key field's hint. `references` says the node writes a typed reference as one, which an older node saves as the
  * key, so only then does it offer them. */
 export function keyHint(target: FormTarget, preset: Preset | null, references: boolean) {
@@ -170,6 +196,13 @@ function EndpointForm({ kind, reply, target: opening, models, back, done }: { ki
   const name = fields.name.trim()
   const usageProviders = models.view.state === "ready" ? models.view.reply.usage_providers : undefined
   const draft = () => draftOf(fields, target, kind, reply.presets, usageProviders !== undefined)
+  const { list, open: openList, retry } = useEndpointModels(models, kind, reply, fields, target)
+  const listed = list?.state === "listed" ? list.models : []
+  const widths = listed.find((model) => model.id === fields.model.trim())?.widths ?? []
+  const pickModel = (id: string) => {
+    const model = listed.find((offered) => offered.id === id)
+    if (model) set({ model: id, dimensions: dimensionsFor(model, fields.dimensions) })
+  }
 
   const runTest = async () => {
     setChecked(true)
@@ -219,6 +252,8 @@ function EndpointForm({ kind, reply, target: opening, models, back, done }: { ki
   const invalid = (problem: string | undefined) => ({ "aria-invalid": shown(problem) !== undefined })
   const customProtocol = preset === null && reply.protocols.length > 1
   const consent = needsConsent(fields.baseUrl) || askConsent
+  const modelField = { id: `${id}-model`, value: fields.model, "aria-describedby": `${id}-model-hint`, ...invalid(problems.model), className: FIELD_CLASS, "data-testid": "model-model" }
+  const dimensionsField = { id: `${id}-dimensions`, inputMode: "numeric", value: fields.dimensions, "aria-describedby": `${id}-dimensions-hint`, ...invalid(problems.dimensions), className: FIELD_CLASS, "data-testid": "model-dimensions" } as const
   return (
     <DialogForm onSubmit={(event) => void submit(event)} noValidate data-testid="model-form">
       <DialogBody className="flex flex-col gap-3">
@@ -255,12 +290,26 @@ function EndpointForm({ kind, reply, target: opening, models, back, done }: { ki
             </div>
           </div>
         )}
-        <Field id={`${id}-model`} label={MODEL_LABEL} hint={MODEL_HINT} problem={shown(problems.model)}>
-          <Input id={`${id}-model`} autoComplete="off" spellCheck={false} autoCapitalize="none" value={fields.model} onChange={(event) => set({ model: event.target.value })} aria-describedby={`${id}-model-hint`} {...invalid(problems.model)} className={FIELD_CLASS} data-testid="model-model" />
+        <Field
+          id={modelField.id}
+          label={MODEL_LABEL}
+          hint={models.canList ? listHint(list) : MODEL_HINT}
+          problem={shown(problems.model)}
+          action={list?.state === "failed" && <Button type="button" variant="link" size="xs" className="h-auto p-0 pointer-coarse:min-h-11" onClick={() => void retry()} data-testid="model-list-retry">{LIST_AGAIN}</Button>}
+        >
+          {models.canList ? (
+            <Combobox {...modelField} groups={modelGroups(listed)} listLabel={LISTED_MODELS} onType={(model) => set({ model })} onPick={pickModel} onOpen={openList} />
+          ) : (
+            <Input autoComplete="off" spellCheck={false} autoCapitalize="none" {...modelField} onChange={(event) => set({ model: event.target.value })} />
+          )}
         </Field>
         {asksDimensions(kind, target, reply.presets) && (
-          <Field id={`${id}-dimensions`} label={DIMENSIONS_LABEL} hint={DIMENSIONS_HINT} problem={shown(problems.dimensions)}>
-            <Input id={`${id}-dimensions`} inputMode="numeric" autoComplete="off" value={fields.dimensions} onChange={(event) => set({ dimensions: event.target.value })} aria-describedby={`${id}-dimensions-hint`} {...invalid(problems.dimensions)} className={FIELD_CLASS} data-testid="model-dimensions" />
+          <Field id={dimensionsField.id} label={DIMENSIONS_LABEL} hint={DIMENSIONS_HINT} problem={shown(problems.dimensions)}>
+            {widths.length > 0 ? (
+              <Combobox {...dimensionsField} groups={[{ options: widths.map((width) => ({ value: String(width), label: String(width) })) }]} listLabel={LISTED_WIDTHS} onType={(dimensions) => set({ dimensions })} onPick={(dimensions) => set({ dimensions })} />
+            ) : (
+              <Input autoComplete="off" {...dimensionsField} onChange={(event) => set({ dimensions: event.target.value })} />
+            )}
           </Field>
         )}
         {usageProviders && (
@@ -343,7 +392,7 @@ export function AddEndpointDialog({ kind, reply, models }: { kind: ModelClass; r
           {ADD_MODEL}
         </Button>
       </DialogTrigger>
-      <DialogContent className="sm:max-w-md" data-testid="model-dialog">
+      <DialogContent className="sm:max-w-md" onEscapeKeyDown={(event) => keepsEscape(event.target) && event.preventDefault()} data-testid="model-dialog">
         <DialogHeader>
           <DialogHelpTitle topic={CLASS_HELP[kind]}>{target?.kind === "new" ? (target.preset?.label ?? CUSTOM_ENDPOINT) : ADD_TITLES[kind]}</DialogHelpTitle>
           <DialogDescription>{target === null ? PICK_DETAIL : FORM_DETAIL}</DialogDescription>
@@ -364,7 +413,7 @@ export function AddEndpointDialog({ kind, reply, models }: { kind: ModelClass; r
 export function EditEndpointDialog({ kind, reply, target, models, close }: { kind: ModelClass; reply: ClassReply; target: Extract<FormTarget, { kind: "edit" }> | null; models: NodeModels; close: () => void }) {
   return (
     <Dialog open={target !== null} onOpenChange={(next) => { if (!next) close() }}>
-      <DialogContent className="sm:max-w-md" data-testid="model-dialog">
+      <DialogContent className="sm:max-w-md" onEscapeKeyDown={(event) => keepsEscape(event.target) && event.preventDefault()} data-testid="model-dialog">
         <DialogHeader>
           <DialogHelpTitle topic={CLASS_HELP[kind]}>{target === null ? "" : editTitle(target.endpoint.name)}</DialogHelpTitle>
           <DialogDescription>{FORM_DETAIL}</DialogDescription>
