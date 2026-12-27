@@ -447,6 +447,9 @@ enum Matcher {
     /// Names or patterns of them. A tool's name also covers those below it, and
     /// a blocked model's every other name that runs the same model.
     Names(GlobSet),
+    /// Names or patterns of them. One in the hub's library also goes by the name
+    /// it has there.
+    Library(GlobSet),
     /// Hosts, each with everything below it.
     Hosts(BTreeSet<String>),
 }
@@ -476,12 +479,19 @@ impl Matcher {
         let names = names
             .build()
             .map_err(|error| LevelError::Pattern { part, error })?;
-        Ok(Self::Names(names))
+        Ok(match part {
+            LimitPart::Skill | LimitPart::Profile => Self::Library(names),
+            _ => Self::Names(names),
+        })
     }
 
     fn matches(&self, item: &str) -> bool {
         match self {
             Self::Names(names) => names.is_match(item),
+            Self::Library(names) => {
+                let shared = strip_hub_prefix(item);
+                names.is_match(item) || shared.is_some_and(|name| names.is_match(name))
+            }
             Self::Hosts(hosts) => host(item).is_some_and(|host| {
                 hosts.iter().any(|known| {
                     host.strip_suffix(known.as_str())
@@ -650,8 +660,7 @@ impl EffectiveLimits {
 
     /// Whether every level allows `item`. An MCP server's tool also needs its
     /// server. A module that starts programs is blocked where the shell is, and
-    /// a level that lists what it allows has to list the module itself. A skill
-    /// or a profile of the hub's library also goes by the name it has there.
+    /// a level that lists what it allows has to list the module itself.
     pub fn check(&self, part: LimitPart, item: &str) -> Result<(), Blocked> {
         if let LimitPart::Model(_) = part {
             return self.check_model(part, item);
@@ -665,9 +674,7 @@ impl EffectiveLimits {
                 self.check(LimitPart::McpServer, server)?;
             }
         }
-        let in_library = matches!(part, LimitPart::Skill | LimitPart::Profile);
-        let alias = strip_hub_prefix(item).filter(|_| in_library);
-        self.check_either(part, item, alias)?;
+        self.check_either(part, item, None)?;
         let module = item.split(BELOW_A_TOOL).next().unwrap_or(item);
         let blocks_shell = |level: &&Arc<Level>| level.blocks_by_name(LimitPart::Tool, SHELL);
         match self.levels.iter().find(blocks_shell) {
@@ -1012,6 +1019,12 @@ mod tests {
         "a_model_by_its_providers_other_name"
     )]
     #[test_case(
+        json!({"skills": {"except": ["deploy", "review"]}}),
+        item(LimitPart::Skill, "hub:deploy"),
+        json!({"skills": {"except": ["review"]}}), &["deploy"];
+        "a_skill_of_the_hubs_library_by_its_name_there"
+    )]
+    #[test_case(
         json!({"tools": {"only": ["browser"]}}),
         item(LimitPart::Tool, "browser:open"),
         json!({"tools": {"only": ["browser"]}}), &[];
@@ -1106,6 +1119,15 @@ mod tests {
         let error = block(&limits, LimitPart::Tool, "computer:exec").unwrap_err();
         assert_eq!(error.field(), "limits.tools");
         assert_eq!(error.to_string(), says);
+    }
+
+    #[test]
+    fn an_entry_for_the_hubs_library_is_named() {
+        let limits = from_value(json!({"skills": {"only": ["deploy", "hub:deploy"]}})).unwrap();
+        match block(&limits, LimitPart::Skill, "hub:deploy") {
+            Err(LevelError::StillAllowed { entries, .. }) => assert_eq!(entries, ["deploy"]),
+            blocked => panic!("deploy still allows it, got {blocked:?}"),
+        }
     }
 
     #[test_case("*:exec", "computer", true; "a_call_of_any_module")]
