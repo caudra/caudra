@@ -482,7 +482,7 @@ return kept.map((hit) => titles[top[hit.index].index]);
 
 An empty list returns an empty result without a request. A blank or oversized text throws a `RangeError` naming its index. One failed request fails the entire call.
 
-Both calls work in plan mode without approval, and send the texts to the endpoint's server. [`/usage`](/docs/token-economy/#lifetime-spend) lists their spend under `embedding`. The card shows the ten best texts with their scores for `rank()`, and the count, width, and model for `embed()`.
+Both calls work in plan mode without approval, and send the texts to the endpoint's server. The [space](/docs/spaces/limits/#limit-models-and-effort) of the session has to allow the model. [`/usage`](/docs/token-economy/#lifetime-spend) lists their spend under `embedding`. The card shows the ten best texts with their scores for `rank()`, and the count, width, and model for `embed()`.
 
 ## Tools reached from `code`
 

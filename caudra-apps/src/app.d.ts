@@ -292,7 +292,8 @@ interface DecisionOptions {
  * The user's decision engine, set up under `[decisions]` in the global config. Its answers are
  * probabilities: act on about 0.85 or more. Needs `decisions: true` in `meta.uses`. At most 16
  * calls per run. A failed call throws with `kind` `unavailable` when no engine is set up or it
- * gave no answer, and `timeout` when it ran out of time. Read-only tools may call it.
+ * gave no answer, `refused` when a space blocks the model, is paused, or has spent its budget, and
+ * `timeout` when it ran out of time. Read-only tools may call it.
  */
 interface AppDecisions {
   /**
@@ -368,8 +369,9 @@ interface EmbeddingOptions {
 /**
  * The user's active embedding endpoint. Needs `embeddings: true` in `meta.uses`. At most 16 calls
  * per run. Each text is at most 32 KiB, and the texts of a call 2 MiB together. A failed call
- * throws with `kind` `unavailable` when no endpoint is set up or it gave no answer, and `timeout`
- * when it ran out of time. Read-only tools may call it.
+ * throws with `kind` `unavailable` when no endpoint is set up or it gave no answer, `refused` when
+ * a space blocks the model, is paused, or has spent its budget, and `timeout` when it ran out of
+ * time. Read-only tools may call it.
  */
 interface AppEmbeddings {
   /**

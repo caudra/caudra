@@ -61,7 +61,7 @@ A part you leave out adds no limit at this level. Caudra refuses a file with a p
 | --- | --- | --- |
 | `tools` | [Tools](/docs/tools/), calls of the `code` tool, MCP servers and apps | `webfetch`, `computer:exec`, `mcp:github` |
 | `websites` | Hosts | `docs.rs` |
-| `models.chat`, `models.decisions`, `models.images` | Models, with `*` for any text | `anthropic/*` |
+| `models.chat`, `models.decisions`, `models.embeddings`, `models.images` | Models, with `*` for any text | `anthropic/*` |
 | `provider_accounts` | Provider and account name | `anthropic:work` |
 | `profiles` | [System prompt profiles](/docs/system-prompts/), with `builtin` for the one Caudra comes with | `review` |
 | `skills` | [Skills](/docs/skills/) | `pstack` |
@@ -78,7 +78,7 @@ Three parts are not lists: [`blocked`](#block-single-commands-and-files), [`effo
 The name of a tool covers everything below it. `computer` covers `computer:exec`, and `mcp:github` covers every tool of that MCP server. A blocked tool is not offered to agents. Modules of `code` stay listed, and a call of a blocked one is refused.
 
 - A tool that agents [reach through `code`](/docs/tools/#reached-from-code) has the name of its module call. Write `image:generate` for `image.generate(...)`, or `image` for the whole module. A tool of an [app](/docs/apps/) also has the name of the app, so write `apps:standup.add_note` for `standup.add_note(...)`.
-- `decisions` and `models:structured` cover calls in snippets. An [app](/docs/apps/#models) that asks a model keeps to `models.decisions` and `models.chat` instead.
+- `decisions`, `embeddings` and `models:structured` cover calls in snippets. An [app](/docs/apps/#models) that asks a model keeps to `models.decisions`, `models.embeddings` and `models.chat` instead.
 - `batch`, `code` and `tool_output` only carry other calls. They are always available, even if a list under `except` names them, and the calls inside them are checked one by one.
 - Blocking `shell` also blocks `host` and `pstack`, because they start programs on this machine. A list under `only` has to name each of them.
 - With a list under `only`, name each MCP tool, such as `mcp:github.list_issues`, or every tool of a server with `mcp:github`. `mcp:search`, `mcp:servers`, `mcp:resources` and `mcp:read_resource` need entries of their own. If you also limit `mcp_servers`, the server has to be allowed there.
@@ -119,7 +119,7 @@ The limit does not hold for:
 
 ## Limit models and effort
 
-`models.chat` covers every request an agent sends to a chat model, including titles, compaction, side questions and [structured answers](/docs/headless/structured/). `models.decisions` and `models.images` cover decision models and image generation. `effort` is the highest reasoning effort, such as `medium`. A request that asks for more goes out with that level, or with the lowest one the model has if that is higher.
+`models.chat` covers every request an agent sends to a chat model, including titles, compaction, side questions and [structured answers](/docs/headless/structured/). `models.decisions`, `models.embeddings` and `models.images` cover decision models, embedding models and image generation. `effort` is the highest reasoning effort, such as `medium`. A request that asks for more goes out with that level, or with the lowest one the model has if that is higher.
 
 - Under `except`, the name of a model blocks every other name of the same model: its releases, such as `-latest` or a date, its long context window (`-1m`) and variants such as `:free`. Where a provider has several names for a model, such as `openai/gpt-5.6` and `openai/gpt-5.6-sol`, each one blocks them all. Under `only`, a name allows itself and no other. Case does not matter. The same model at another provider, such as OpenRouter, needs its own entry.
 - Each version of a decision model, such as `typesafe/jev-latest` and `typesafe/jev-1.16`, counts as a model of its own. To block them all, name `typesafe/jev-*`.
@@ -128,7 +128,7 @@ The limit does not hold for:
 - A session that has no model of its own starts on your default model. If the space blocks that one, Caudra picks the recommended model of a signed-in provider that the space allows, or else one that the space names in full. If there is none, the first message is refused until you choose an allowed model.
 - A model that you assigned to a [job](/docs/providers/#model-jobs) in `/model` never stops a session. When the space blocks the model or all its accounts, or has a [budget](#set-a-budget) in dollars and the price of the model is unknown, Caudra uses the model that does the job without your assignment, or turns the feature off. A blocked model that a task or a prompt profile names is refused.
 - A blocked decision model turns off the features that need it. [Auto mode](/docs/permissions/auto-mode/) then asks about the calls that the model would have checked. [Content screening](/docs/permissions/auto-mode/#content-screening) is off in the space. If only the limits of a subagent or a persistent agent block the model, enforced content screening stays on and withholds what it cannot check.
-- `models.embeddings` limits [embedding endpoints](/docs/providers/#embedding-endpoints). It has no effect yet, because no session uses them.
+- The name of an embedding model starts with the name of its [endpoint](/docs/providers/#embedding-endpoints), such as `openai/text-embedding-3-small`.
 
 ## Limit provider accounts
 
@@ -169,12 +169,12 @@ caudra space set Release --budget "5000000 tokens/week"
 
 When a budget is spent, running replies finish and the next request is refused. Goals, messages and results of background work start no turn until the budget starts over or you raise it. Then the refused turn goes on by itself, unless you set [`resume_interrupted`](/docs/sessions/#agent-resume-interrupted) to `ask` or `off`. A turn [in a computer](/docs/spaces/computers/#sessions-in-a-computer-of-a-space) never goes on by itself. The [inbox](/docs/messaging/web/#the-inbox-in-the-web-ui) asks you once whether to raise the budget or to wait.
 
-- Everything counts that a session of the space asks a model for: chat, titles, side questions, compaction, subagents, structured answers, decision models and images. The requests of [`--bare` and `caudra batch`](/docs/headless/structured/) count too.
+- Everything counts that a session of the space asks a model for: chat, titles, side questions, compaction, subagents, structured answers, decision models, embedding models and images. The requests of [`--bare` and `caudra batch`](/docs/headless/structured/) count too.
 - Dollars are list prices, also when a subscription covers the request.
 - What you spent before you updated to a version with spaces does not count. The [usage page](/docs/serve/usage/) still shows it.
 - An image whose provider names no tokens counts with an estimate from its size.
 - Caudra checks the budget before each request, so spending can pass the amount by what the running replies cost.
-- Under a budget in dollars, a model without a known price is refused. Models of the built-in Ollama and llama.cpp providers count as free, and so does a decision model on your own network that has no known price. They go on after the amount is spent. For a chat model on another server of your own, set `pricing_input = 0` and `pricing_output = 0` in [`providers.toml`](/docs/providers/).
+- Under a budget in dollars, a model without a known price is refused. Models of the built-in Ollama and llama.cpp providers count as free, and so does a decision or embedding model on your own network that has no known price. They go on after the amount is spent. For a chat model on another server of your own, set `pricing_input = 0` and `pricing_output = 0` in [`providers.toml`](/docs/providers/).
 - A reply that was stopped counts with an estimate once the provider started to answer.
 - A budget of $0 allows only models that cost nothing, and a budget of 0 tokens allows none. The inbox does not ask about either.
 

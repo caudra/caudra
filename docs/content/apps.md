@@ -407,6 +407,7 @@ const ranked = await ctx.decisions.rerank("reports of a crash at startup", title
 | `rerank` candidates | At most 256 |
 | Calls per run | At most 16. A 17th call stops the run. |
 | No engine set up, or no key for it | The call fails with `unavailable`, which the tool can catch. |
+| A [space](/docs/spaces/limits/) blocks the model, is paused, or has spent its budget | The call fails with `refused`. |
 | The run's time runs out while a call waits | The call fails with `timeout`. |
 | The engine refuses its key | Caudra remembers the refusal for 10 minutes, and the app's [health](/docs/apps/page/#health) shows `Needs setup`. |
 
@@ -457,7 +458,7 @@ const { vectors, model, dimensions } = await ctx.embeddings.embed(titles, { role
 - The run log records each call and how many texts it held, never a text or a vector.
 - An app that stores vectors should keep their `model` and `dimensions` too, and embed the texts again when either changes.
 
-A run makes at most 16 embedding calls, and a 17th stops it. A missing endpoint or key, a refused key, and a timeout behave as they do for [decisions](#decisions).
+A run makes at most 16 embedding calls, and a 17th stops it. A missing endpoint or key, a refused key, a timeout, and a limit of a space behave as they do for [decisions](#decisions).
 
 ## Triggers
 
