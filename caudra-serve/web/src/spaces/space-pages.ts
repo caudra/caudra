@@ -55,8 +55,9 @@ export function openList<View, Tab>({ page, space }: SpaceAddress, { view, tab }
 }
 export const pageNamed = (id: SpacePageId): SpacePage => SPACE_PAGES.find((page) => page.id === id)!
 
+/** What shows now, which is the page that is left until the one at a new address has loaded. */
 export function useSpaceAddress(): SpaceAddress | null {
-  return useRouterState({ select: (state) => spaceAddress(state.location.pathname), structuralSharing: true })
+  return useRouterState({ select: ({ matches, location }) => spaceAddress(matches.at(-1)?.pathname ?? location.pathname), structuralSharing: true })
 }
 
 /** Whether a page covers the chats. The sidebar marks the page then, and no chat. */

@@ -632,8 +632,8 @@ export function createSessionsSlice({ fetch, storage, tabStorage = storage, setT
       },
       pickProject: (group) => pick(group, keptSpace(group)),
       pickSpace: (space) => {
-        const { group } = get()
-        pick(group !== null && (space === null || holdsRow(space, group)) ? group : null, space)
+        const { group, space: picked } = get()
+        if (space !== picked) pick(group !== null && (space === null || holdsRow(space, group)) ? group : null, space)
       },
       pickScopeOf: (id) => {
         const { known, sessions } = get()

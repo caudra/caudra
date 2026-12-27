@@ -5,9 +5,10 @@ import { ShieldAlertIcon } from "lucide-react"
 
 import { Button } from "#web/components/ui/button"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "#web/components/ui/select"
+import { fleetSearch } from "#web/lib/layout"
 import { Group } from "#web/spaces/parts"
 import { useSaveNow } from "#web/spaces/saved"
-import { nextSearch, SPACES_PAGE } from "#web/spaces/search"
+import { pageAddress, pageNamed } from "#web/spaces/space-pages"
 import { MODES, type SpacesView, type SpaceView } from "@/spaces/api"
 import { divided, inherited, modeCap, PART_GROUPS, partOf, type Part } from "@/spaces/model"
 import {
@@ -96,7 +97,7 @@ function LimitRow({ view, space, part, edit }: { view: SpacesView; space: SpaceV
         </p>
         {part === "budget" && own !== undefined && <p className="text-xs text-muted-foreground">{spendText(space)}</p>}
         {around.map(({ space: outer, value }) => (
-          <Link key={outer.id} to={SPACES_PAGE} search={(previous) => nextSearch(previous, { space: outer.id })} className={cn(LINK, "text-xs wrap-anywhere text-muted-foreground")} data-testid="space-limit-around">
+          <Link key={outer.id} to={pageAddress(pageNamed("limits"), outer.id)} search={fleetSearch} className={cn(LINK, "text-xs wrap-anywhere text-muted-foreground")} data-testid="space-limit-around">
             {setBy(outer, value, most)}
           </Link>
         ))}

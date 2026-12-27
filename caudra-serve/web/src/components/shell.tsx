@@ -32,12 +32,11 @@ export interface Shell {
   /** The server's own settings page, as `/settings` edits them in its terminal UI. */
   openSettings: () => void
   openIntegrations: () => void
-  openApps: () => void
   openConnect: () => void
   openPush: () => void
   /** The Messaging page, on its overview or `view`. */
   openMessaging: (view?: MessagingView) => void
-  /** The editor of the budget of `space`, on the Spaces page. */
+  /** The editor of the budget of `space`, on the page of its limits. */
   openBudget: (space: SpaceId) => void
   openWebhooks: () => void
   openInbox: () => void

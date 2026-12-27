@@ -2,7 +2,6 @@ import { useEffect } from "react"
 import { Link } from "@tanstack/react-router"
 
 import { Button } from "#web/components/ui/button"
-import { SPACES_PAGE } from "#web/spaces/search"
 import { askingSpace } from "@/spaces/model"
 import { noNewTool, NOT_NOW, REVIEW_LIMITS, spaceLabel } from "@/spaces/text"
 import { useApp } from "@/store"
@@ -30,7 +29,7 @@ export function LimitsHint({ sessionId }: { sessionId: string }) {
   return (
     <p className="mt-1.5 flex flex-wrap items-center gap-x-4 text-xs text-muted-foreground" data-testid="limits-hint">
       <span className="min-w-0 wrap-anywhere">{noNewTool(spaceLabel(view, space.id)!)}</span>
-      <Button asChild variant="link" size="xs" className="px-0 pointer-coarse:min-h-11"><Link to={SPACES_PAGE} search={{ space: space.id, tab: "activity" }}>{REVIEW_LIMITS}</Link></Button>
+      <Button asChild variant="link" size="xs" className="px-0 pointer-coarse:min-h-11"><Link to="/spaces/$space/activity" params={{ space: space.id }}>{REVIEW_LIMITS}</Link></Button>
       <Button type="button" variant="link" size="xs" className="px-0 pointer-coarse:min-h-11" onClick={({ currentTarget }) => { focusQuestion(currentTarget); putOff(space.id) }}>{NOT_NOW}</Button>
     </p>
   )

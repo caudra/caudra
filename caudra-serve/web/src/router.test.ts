@@ -2,7 +2,9 @@ import { expect, mock, test } from "bun:test"
 import { createMemoryHistory } from "@tanstack/react-router"
 
 import { SELF_NODE } from "@/lib/node"
+import { ALL_SPACES } from "@/spaces/api"
 import { testNodeId } from "@/test/ids"
+import { RELEASE } from "@/test/spaces"
 import { appRouter, followFocusedChat, onFleetPage, routedSession, routerSessionRoute, syncSessionRoute, takePromptLink } from "#web/router"
 import type { AppState, AppStore } from "@/store"
 
@@ -140,6 +142,31 @@ async function sessionThenFleet() {
   await router.navigate({ to: "/nodes" })
   return { history, router, resume }
 }
+
+test.each<[string, string, Record<string, unknown>]>([
+  ["", "/spaces", {}],
+  ["undo=4", "/spaces", { undo: 4 }],
+  [`space=${RELEASE}`, `/spaces/${RELEASE}/limits`, {}],
+  [`space=${RELEASE}&tab=limits&edit=budget`, `/spaces/${RELEASE}/limits`, { edit: "budget" }],
+  [`space=${RELEASE}&tab=contents`, `/spaces/${RELEASE}/memory`, {}],
+  [`space=${RELEASE}&tab=activity&undo=4`, `/spaces/${RELEASE}/activity`, { undo: 4 }],
+  [`space=${ALL_SPACES}`, `/spaces/${ALL_SPACES}/limits`, {}],
+  ["edit=budget", `/spaces/${ALL_SPACES}/limits`, { edit: "budget" }],
+  ["tab=activity", `/spaces/${ALL_SPACES}/activity`, {}],
+  [`space=${RELEASE}&panel=docs&doc=spaces%2Fweb`, `/spaces/${RELEASE}/limits`, { panel: "docs", doc: "spaces/web" }],
+])("the old address of the spaces with %j leads to %s in its place, with what was open", async (search, pathname, kept) => {
+  const history = createMemoryHistory({ initialEntries: ["/", `/hub/spaces?${search}`] })
+  const router = appRouter(history)
+  await router.load()
+  expect([router.state.location.pathname, history.length]).toEqual([pathname, 2])
+  expect(router.state.location.search).toEqual(kept)
+})
+
+test.each(["", "/", "/nonsense", "/memory/deeper"])("a space with %j after it leads to its limits", async (rest) => {
+  const router = appRouter(createMemoryHistory({ initialEntries: [`/spaces/${RELEASE}${rest}`] }))
+  await router.load()
+  expect(router.state.location.pathname).toBe(`/spaces/${RELEASE}/limits`)
+})
 
 test("a fleet page keeps the session the workspace showed, and coming back resumes nothing", async () => {
   const { router, resume } = await sessionThenFleet()

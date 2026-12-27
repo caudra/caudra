@@ -37,7 +37,6 @@ export const HOLDS_EVERYWHERE = "These limits hold in every space."
 export const CHANGE_ON_HUB = "Change spaces on the hub that manages this machine."
 export const managedBy = (hub: string) => `Managed by ${hub}`
 export const TAB_NAMES = { limits: "Limits", contents: "Contents", activity: "Activity" }
-export const DETAILS = "Details"
 export const CHOOSE_SPACE = "Choose a space"
 /** Stands for the name of the picked space while the page does not hold it. */
 export const PICKED_SPACE = "Picked space"
@@ -53,7 +52,6 @@ export const pausedByText = (space: string) => `Paused by ${space}`
 export const resumeNamed = (space: string) => `${RESUME} ${space}`
 /** `around` is a paused space around `space`, which holds it still. */
 export const resumedSpace = (space: string, around?: string) => `Resumed ${space}.${around === undefined ? "" : ` It stays paused while ${around} is.`}`
-export const SHOW_SESSIONS = "Show the sessions on Home"
 export const runningText = (count: number) => `${count} running`
 export const waitingText = (count: number) => `${count} waiting`
 
@@ -89,15 +87,8 @@ export const TYPE_A_NAME = "Type a name"
 export const READING_LIST = "Reading the list…"
 export const LIST_FAILED = "The list could not be loaded."
 export const TYPE_INSTEAD = "You can type names."
-export const addName = (name: string) => `Add ${name}`
-export const notAdded = (name: string) => `"${name}" is not added yet.`
 
 export const TOOL = "Tool"
-export const PATTERN = "Pattern"
-export const PATTERN_EXAMPLE = "git push *"
-export const ADD_PATTERN = "Add a pattern"
-export const REMOVE_PATTERN = "Remove this pattern"
-export const PATTERNS_WORK = "Patterns work as in permission rules."
 
 export const IN_DOLLARS = "Dollars"
 export const IN_TOKENS = "Tokens"
@@ -149,12 +140,8 @@ export const KIND_NAMES: Record<ItemKind, string> = {
   app: "Apps",
   secret: "Saved secrets",
 }
-export const ON_THIS_MACHINE = "On this machine"
-export const BELONGS_HERE = "Belongs here"
-export const SHARED_HERE = "Shared with this space"
 export const belongsTo = (space: string) => `Belongs to ${space}`
 export const sharedWith = (spaces: string[]) => `Shared with ${listText(spaces)}`
-export const HOLDS_NOTHING = "This space holds nothing yet."
 export const COMPUTERS_AWAY = "The computers in this space are listed here once their machine is connected."
 export const READING_CONTENTS = "Reading the contents…"
 export const CONTENTS_FAILED = "The contents could not be loaded."

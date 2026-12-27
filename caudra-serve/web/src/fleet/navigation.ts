@@ -2,7 +2,7 @@ import { createContext } from "react"
 import { BellIcon, BlocksIcon, BrainIcon, ChartColumnIcon, CpuIcon, FolderGitIcon, KeyRoundIcon, LayersIcon, LibraryBigIcon, MessagesSquareIcon, MonitorIcon, MonitorSmartphoneIcon, NetworkIcon, PlugIcon, RadioTowerIcon, ServerCogIcon, VariableIcon } from "lucide-react"
 
 import { MESSAGING } from "#web/messaging/search"
-import { SPACES_PAGE } from "#web/spaces/search"
+import { OVERVIEW, spaceAddress } from "#web/spaces/space-pages"
 import { COMPUTERS_TITLE } from "@/computers/text"
 import { ENV_TITLE } from "@/env/text"
 import { PROJECTS_TITLE } from "@/hub-projects/text"
@@ -13,7 +13,6 @@ import { MEMORY_TITLE } from "@/memory/text"
 import { PROVIDERS } from "@/providers/text"
 import { SESSION_HOSTS } from "@/sessions/hosts"
 import { SPACES } from "@/spaces/text"
-import { spaceAddress } from "#web/spaces/space-pages"
 
 const SESSION_HOSTS_PAGE = "session-hosts"
 export const PREFERENCES = "Preferences"
@@ -29,7 +28,7 @@ export const SettingsNavigation = createContext<((panel: SettingsPanel) => void)
 export const FLEET_PAGES = [
   { id: "nodes", to: "/nodes", label: "Nodes", icon: NetworkIcon, group: FLEET, aliases: "machines pairing remote node settings" },
   { id: "usage", to: "/usage", label: "Usage", icon: ChartColumnIcon, group: FLEET, aliases: "cost tokens spending" },
-  { id: "spaces", to: SPACES_PAGE, label: SPACES, icon: LayersIcon, group: HUB, aliases: "limits budget pause isolation" },
+  { id: "spaces", to: OVERVIEW, label: SPACES, icon: LayersIcon, group: HUB, aliases: "limits budget pause isolation" },
   { id: "providers", to: "/hub/providers", label: PROVIDERS, icon: KeyRoundIcon, group: HUB, aliases: "accounts models endpoints" },
   { id: "mcp", to: "/hub/mcp", label: MCP_SERVERS, icon: ServerCogIcon, group: HUB, aliases: "tools" },
   { id: "env", to: "/hub/env", label: ENV_TITLE, icon: VariableIcon, group: HUB, aliases: "environment variables" },
@@ -49,7 +48,7 @@ export type FleetAddress = typeof FLEET_PAGES[number]["to"]
 type FleetPage = typeof FLEET_PAGES[number]
 
 /** The pages the page list of the settings leaves out, as the sidebar has them for each space. */
-export const isSpacePage = ({ to }: FleetPage) => to === SPACES_PAGE || spaceAddress(to) !== null
+export const isSpacePage = ({ to }: FleetPage) => spaceAddress(to) !== null
 
 /** The pages the server offers now: Session hosts only while it runs them, or some still run. */
 export function shownFleetPages(hosts: boolean): readonly FleetPage[] {

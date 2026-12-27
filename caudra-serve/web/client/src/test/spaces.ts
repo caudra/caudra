@@ -1,3 +1,4 @@
+import { TICKET_PATH } from "../acp/wire"
 import type { SessionStatus } from "../events/stream"
 import type { LinkedNode } from "../nodes/api"
 import { ALL_SPACES, GENERAL, SPACE_CHOICES_PATH, SPACE_HISTORY_PATH, SPACE_ITEMS_PATH, SPACES_PATH, type ItemKind, type SpaceActivity, type SpaceChoices, type SpaceHistory, type SpaceId, type SpaceItem, type SpaceItems, type SpacesView, type SpaceView, type Written } from "../spaces/api"
@@ -148,6 +149,8 @@ export function spacesHub(start: Partial<SpacesHub> = {}): SpacesHub {
         if (hub.down.includes(path)) return new Response("down", { status: SERVER_ERROR })
         return path in answers ? Response.json(answers[path]) : new Promise(() => undefined)
       }
+      // A picked space lists its sessions over the chat connection, which stays unopened here.
+      if (path === TICKET_PATH) return new Promise(() => undefined)
       const headers = new Headers(init?.headers)
       const edit: SentEdit = {
         method,

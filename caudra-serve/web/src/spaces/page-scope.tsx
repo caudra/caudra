@@ -47,7 +47,7 @@ export function useHeld(at: "page" | "sidebar" = "page"): Held {
   const items = useApp((state) => state.spaceItems?.items)
   const itemOf = (kind: ItemKind, id: string) => items?.find((item) => item.kind === kind && item.item === id)
   const shows = (kind: ItemKind, id: string) => space === null || isIn(space.id, itemOf(kind, id))
-  const sharedIn = (kind: ItemKind, id: string) => space !== null && (itemOf(kind, id)?.home ?? GENERAL) !== space.id
+  const sharedIn = (kind: ItemKind, id: string) => itemOf(kind, id)?.shared.some((share) => share.space === space?.id) === true
   return {
     view, space, itemOf, shows, sharedIn,
     pick: (kind, all, idOf) => {

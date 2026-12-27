@@ -30,8 +30,7 @@ import { projectsOf, StoreContext, useApp } from "@/store"
 /** Lists the nodes once the server is reachable, which the event stream
  * then keeps current, as it does the sessions and every machine's
  * projects; and the sessions when one opens that the list does not hold. */
-function useListedSessions() {
-  const online = useApp((state) => state.connection === "online")
+function useListedSessions(online: boolean) {
   const activeSessionId = useApp((state) => state.activeSessionId)
   const unlisted = useApp(
     (state) =>
@@ -56,9 +55,8 @@ function useListedSessions() {
 }
 
 /** Keeps the spaces and what is in them current, which the switcher, the rows and the pages name. */
-function useKeptSpaces() {
+export function useKeptSpaces(online: boolean) {
   const store = useContext(StoreContext)!
-  const online = useApp((state) => state.connection === "online")
   const revision = useApp((state) => state.spaces?.revision)
   useEffect(() => (online ? store.getState().watchSpaces() : undefined), [store, online])
   useEffect(() => { if (online && revision !== undefined) void store.getState().refreshSpaceItems() }, [store, online, revision])
@@ -113,8 +111,9 @@ export function AppSidebar(props: ComponentProps<typeof Sidebar>) {
     return () => observer.disconnect()
   }
   const hover = useHoverCards()
-  useListedSessions()
-  useKeptSpaces()
+  const online = useApp((state) => state.connection === "online")
+  useListedSessions(online)
+  useKeptSpaces(online)
   return (
     <Sidebar {...props} onEscapeKeyDown={back} onKeyDown={event => {
       if (event.key === "Escape" && event.currentTarget.contains(event.target as Node)) back(event.nativeEvent)
