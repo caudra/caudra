@@ -3263,6 +3263,7 @@ impl EventPump {
             | AgentEvent::LearnerActivity(_)
             | AgentEvent::PromptProgress { .. }
             | AgentEvent::RequestWait { .. }
+            | AgentEvent::ProviderStall(_)
             | AgentEvent::CommissionSpan(_) => {}
             AgentEvent::Learned(notice) => self
                 .writer

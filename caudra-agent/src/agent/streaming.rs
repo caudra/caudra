@@ -1,12 +1,12 @@
 use std::collections::HashMap;
 use std::mem;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use caudra_providers::provider::Provider;
-use caudra_providers::provider_accounts::{Failover, Reroute};
+use caudra_providers::provider_accounts::{Failover, ProviderAccountExhaustion, Reroute};
 use caudra_providers::retry::{Budget, MAX_RETRIES, RetryDecision, RetryState};
 use caudra_providers::{
     Billing, CacheKey, ContentBlock, MAX_TOOL_INPUT_BYTES, Message, Model, ProviderEvent,
@@ -14,6 +14,7 @@ use caudra_providers::{
 };
 use caudra_storage::log::target;
 use caudra_storage::usage_ledger::LedgerPurpose;
+use caudra_terminal_host::status::StallCause;
 use serde_json::Value;
 use smol::Timer;
 use tracing::{info, warn};
@@ -28,9 +29,10 @@ use super::tool_roster::RosterStream;
 use super::tool_todos::TodoStream;
 use crate::cancel::CancelToken;
 use crate::nudge::Nudge;
+use crate::provider_stall::{STALL_AFTER, outlasts_a_hiccup};
 use crate::speed::{SLOW_WITHOUT_HISTORY, SpeedModels};
 use crate::tools::native::{batch, todo_write};
-use crate::types::{BatchToolEntry, Delegation, PatchedFile, RequestWait, TodoItem};
+use crate::types::{BatchToolEntry, Delegation, PatchedFile, ProviderStall, RequestWait, TodoItem};
 use crate::{AgentError, AgentEvent, EventSender};
 
 const FUNCTIONS_PREFIX: &str = "functions.";
@@ -333,10 +335,11 @@ struct SilentRequest {
     wait: RequestWait,
     sent_at: Instant,
     answered: Arc<AtomicBool>,
+    stall: StallWatch,
 }
 
 impl SilentRequest {
-    async fn new(model: &Model) -> Self {
+    async fn new(model: &Model, stall: StallWatch) -> Self {
         let slow_after = match SpeedModels::installed() {
             Some(models) => {
                 let (provider, id) = (model.provider.clone(), model.id.clone());
@@ -354,6 +357,7 @@ impl SilentRequest {
             },
             sent_at: Instant::now(),
             answered: Arc::default(),
+            stall,
         }
     }
 
@@ -532,6 +536,7 @@ async fn forward_provider_events(
             {
                 break;
             }
+            silent.stall.over(event_tx);
         }
         if let ProviderEvent::ThinkingDelta { text } = &pe {
             run_started.get_or_insert_with(Instant::now);
@@ -818,8 +823,11 @@ enum Recovery {
     Switched,
     /// Another provider's model takes it, which the agent switches to.
     Rerouted(Box<Reroute>),
-    /// The same provider account, after the usual wait if the error is retryable.
-    Stay,
+    /// The same provider account, after the usual wait if the error is retryable. Spent when no
+    /// other could take over.
+    Stay {
+        spent: Option<ProviderAccountExhaustion>,
+    },
 }
 
 /// Lets a provider with several provider accounts move the conversation off one that
@@ -835,10 +843,65 @@ async fn fail_over(
         Failover::Switched => Recovery::Switched,
         Failover::Reroute(reroute) => Recovery::Rerouted(reroute),
         Failover::Stay { exhausted } => {
-            if let (Some(exhaustion), Some(event_tx)) = (exhausted, event_tx) {
-                let _ = event_tx.send(AgentEvent::ProviderAccountExhausted(Box::new(exhaustion)));
+            if let (Some(exhaustion), Some(event_tx)) = (&exhausted, event_tx) {
+                let _ = event_tx.send(AgentEvent::ProviderAccountExhausted(Box::new(
+                    exhaustion.clone(),
+                )));
             }
-            Recovery::Stay
+            Recovery::Stay { spent: exhausted }
+        }
+    }
+}
+
+/// Whether the request's provider stalls it, and since when it fails.
+#[derive(Default)]
+struct StallState {
+    failing_since: Option<Instant>,
+    told: bool,
+}
+
+/// Follows a request over all its attempts. Shared with the task that forwards an attempt's
+/// output, which ends the stall.
+#[derive(Clone, Default)]
+struct StallWatch(Arc<Mutex<StallState>>);
+
+impl StallWatch {
+    fn state(&self) -> MutexGuard<'_, StallState> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The stall to tell of once an attempt failed at `now` and the next waits `delay`.
+    fn failed(
+        &self,
+        error: &AgentError,
+        spent: Option<&ProviderAccountExhaustion>,
+        model: &Model,
+        now: Instant,
+        delay: Duration,
+    ) -> Option<ProviderStall> {
+        let mut state = self.state();
+        let failing_since = *state.failing_since.get_or_insert(now);
+        let cause = match spent {
+            Some(spent) if spent.until_ms.is_none_or(outlasts_a_hiccup) => StallCause::Spent,
+            _ if now.duration_since(failing_since) + delay >= STALL_AFTER => StallCause::Failing,
+            _ => return None,
+        };
+        (!mem::replace(&mut state.told, true)).then(|| ProviderStall {
+            provider: model.provider_display_name(),
+            model: model.spec(),
+            cause,
+            message: error.retry_message(),
+            until_ms: spent
+                .filter(|_| cause == StallCause::Spent)
+                .and_then(|spent| spent.until_ms),
+        })
+    }
+
+    fn over(&self, event_tx: Option<&EventSender>) {
+        if mem::take(&mut *self.state()).told
+            && let Some(event_tx) = event_tx
+        {
+            let _ = event_tx.send(AgentEvent::ProviderStall(None));
         }
     }
 }
@@ -847,12 +910,14 @@ async fn fail_over(
 pub(crate) struct StreamRetry {
     state: RetryState,
     first_attempt_at: Option<Instant>,
+    stall: StallWatch,
 }
 
 impl StreamRetry {
     pub(crate) async fn wait(
         &mut self,
         error: AgentError,
+        spent: Option<&ProviderAccountExhaustion>,
         model: &Model,
         event_tx: Option<&EventSender>,
         cancel: &CancelToken,
@@ -933,6 +998,12 @@ impl StreamRetry {
         );
         let nudged = retry_now.listen();
         if let Some(event_tx) = event_tx {
+            if let Some(stall) = self
+                .stall
+                .failed(&error, spent, model, Instant::now(), delay)
+            {
+                event_tx.send(AgentEvent::ProviderStall(Some(Box::new(stall))))?;
+            }
             event_tx.send(AgentEvent::Retry {
                 attempt,
                 message: error.retry_message(),
@@ -963,6 +1034,7 @@ impl StreamRetry {
             if let Some(event_tx) = event_tx {
                 let _ = event_tx.send(AgentEvent::RequestWait { wait: None });
             }
+            self.stall.over(event_tx);
             return Err(AgentError::Cancelled);
         }
         Ok(())
@@ -981,6 +1053,11 @@ impl StreamRetry {
                 "request succeeded after retrying"
             );
         }
+        *self = Self::default();
+    }
+
+    pub(crate) fn reset(&mut self, event_tx: &EventSender) {
+        self.stall.over(Some(event_tx));
         *self = Self::default();
     }
 }
@@ -1072,6 +1149,49 @@ async fn stream_with_retry_inner(
     opts: RequestOptions,
     cache_key: Option<&CacheKey>,
     speculative: Option<&Arc<SpeculativeRuns>>,
+    call_ids: CallIds,
+    retry: &mut StreamRetry,
+    live: Option<&LiveSwitch>,
+    root: Option<&Path>,
+) -> Result<StreamResponse, StreamError> {
+    let stall = retry.stall.clone();
+    let result = attempt_until_answered(
+        provider,
+        messages,
+        model,
+        system,
+        tools,
+        event_tx,
+        progress_only,
+        cancel,
+        retry_now,
+        opts,
+        cache_key,
+        speculative,
+        call_ids,
+        retry,
+        live,
+        root,
+    )
+    .await;
+    stall.over(event_tx);
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn attempt_until_answered(
+    provider: &dyn Provider,
+    messages: &[Message],
+    model: &Model,
+    system: &str,
+    tools: &Value,
+    event_tx: Option<&EventSender>,
+    progress_only: bool,
+    cancel: &CancelToken,
+    retry_now: Option<&Nudge>,
+    opts: RequestOptions,
+    cache_key: Option<&CacheKey>,
+    speculative: Option<&Arc<SpeculativeRuns>>,
     mut call_ids: CallIds,
     retry: &mut StreamRetry,
     live: Option<&LiveSwitch>,
@@ -1087,7 +1207,7 @@ async fn stream_with_retry_inner(
     retry.first_attempt_at.get_or_insert_with(Instant::now);
     // Only a request the user can send again says that it waits.
     let request = match event_tx.and(retry_now) {
-        Some(_) => Some(SilentRequest::new(model).await),
+        Some(_) => Some(SilentRequest::new(model, retry.stall.clone()).await),
         None => None,
     };
     let unheard = Nudge::default();
@@ -1259,15 +1379,15 @@ async fn stream_with_retry_inner(
             }
             Err(e) => {
                 emit_api_error(model, &e, retry.state.attempts() + 1, started.elapsed());
-                let switched = match fail_over(provider, &e, cache_key, event_tx).await {
+                let (switched, spent) = match fail_over(provider, &e, cache_key, event_tx).await {
                     Recovery::Rerouted(reroute) => {
                         if let Some(runs) = speculative {
                             runs.abandon_unfinished();
                         }
                         return Err(StreamError::Reroute { reroute, forwarded });
                     }
-                    Recovery::Switched => true,
-                    Recovery::Stay => false,
+                    Recovery::Switched => (true, None),
+                    Recovery::Stay { spent } => (false, spent),
                 };
                 if switched || e.is_retryable() {
                     // The attempt's children outlive their ids: the message they
@@ -1285,7 +1405,7 @@ async fn stream_with_retry_inner(
                         continue;
                     }
                     retry
-                        .wait(e, model, event_tx, cancel, retry_now, live)
+                        .wait(e, spent.as_ref(), model, event_tx, cancel, retry_now, live)
                         .await
                         .map_err(|error| match error {
                             AgentError::Cancelled => StreamError::Cancelled {
@@ -1384,12 +1504,14 @@ fn error_description(error: &AgentError) -> String {
 
 #[cfg(test)]
 mod tests {
+    use crate::Envelope;
     use crate::agent::live_switch::SettingsChange;
     use crate::agent::tool_dispatch::{ResponseObservations, ToolOutcome};
     use crate::tools::{ToolLive, ToolSource};
     use crate::types::TodoStatus;
     use caudra_providers::Role;
     use caudra_providers::provider::BoxFuture;
+    use caudra_providers::provider_accounts::SelectionMode;
     use caudra_providers::{
         InvalidToolInput, ModelInfo, OutputControls, ThinkingConfig, invalid_tool_input,
     };
@@ -1398,7 +1520,6 @@ mod tests {
     use std::collections::VecDeque;
     use std::future::pending;
     use std::pin::pin;
-    use std::sync::Mutex;
     use std::sync::atomic::AtomicUsize;
     use test_case::test_case;
 
@@ -1425,6 +1546,7 @@ mod tests {
     const PROMPT: u32 = 1_000;
     const ANSWER: &str = "answer";
     const PREFILL_RUN: u64 = 1;
+    const RESETS_AT_MS: u64 = 4_000_000_000_000;
 
     struct RetryProvider {
         calls: AtomicUsize,
@@ -1485,6 +1607,7 @@ mod tests {
             retry
                 .wait(
                     provider.error(),
+                    None,
                     &model,
                     Some(&sender),
                     &cancel,
@@ -1530,7 +1653,7 @@ mod tests {
                 assert_eq!(retry.state.attempts(), 0);
                 assert_eq!(retry.first_attempt_at, None);
                 retry
-                    .wait(provider.error(), &model, None, &cancel, &nudge, None)
+                    .wait(provider.error(), None, &model, None, &cancel, &nudge, None)
                     .await
                     .unwrap();
                 assert_eq!(retry.state.attempts(), 1);
@@ -1545,6 +1668,7 @@ mod tests {
                 let error = retry
                     .wait(
                         provider.error(),
+                        None,
                         &model,
                         Some(&sender),
                         &cancel,
@@ -1735,6 +1859,7 @@ mod tests {
             },
             sent_at: Instant::now(),
             answered: Arc::new(AtomicBool::new(answered)),
+            stall: StallWatch::default(),
         }
     }
 
@@ -1840,6 +1965,133 @@ mod tests {
         ));
     }
 
+    fn told_stalls(events: &flume::Receiver<Envelope>) -> Vec<Option<StallCause>> {
+        events
+            .drain()
+            .filter_map(|envelope| match envelope.event {
+                AgentEvent::ProviderStall(stall) => Some(stall.map(|stall| stall.cause)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn spent() -> ProviderAccountExhaustion {
+        ProviderAccountExhaustion {
+            provider: "anthropic".into(),
+            provider_account: "work".into(),
+            mode: SelectionMode::Auto,
+            until_ms: Some(RESETS_AT_MS),
+            alternatives: Vec::new(),
+        }
+    }
+
+    #[test_case(Duration::ZERO, STALL_AFTER => vec![false, true, false] ; "after_failing_for_long")]
+    #[test_case(STALL_AFTER, Duration::ZERO => vec![true, false, false] ; "a_long_wait_counts_at_once")]
+    #[test_case(Duration::ZERO, STALL_AFTER / 4 => vec![false, false, false] ; "a_hiccup_does_not")]
+    fn a_failing_provider_is_told_once_it_stalls(delay: Duration, apart: Duration) -> Vec<bool> {
+        let model = Model::from_spec(RETRY_MODEL).unwrap();
+        let error = overloaded().unwrap_err();
+        let (watch, start) = (StallWatch::default(), Instant::now());
+        (0..3)
+            .map(|attempt| {
+                let stall = watch.failed(&error, None, &model, start + apart * attempt, delay);
+                assert!(stall.as_ref().is_none_or(|stall| {
+                    stall.cause == StallCause::Failing && stall.until_ms.is_none()
+                }));
+                stall.is_some()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_spent_provider_is_told_at_once_and_again_only_after_it_answered() {
+        let model = Model::from_spec(RETRY_MODEL).unwrap();
+        let error = overloaded().unwrap_err();
+        let watch = StallWatch::default();
+        let failed = || watch.failed(&error, Some(&spent()), &model, Instant::now(), AT_ONCE);
+
+        let stall = failed().unwrap();
+        assert_eq!(stall.cause, StallCause::Spent);
+        assert_eq!(stall.until_ms, Some(RESETS_AT_MS));
+        assert_eq!(stall.provider, model.provider_display_name());
+        assert_eq!(failed(), None);
+        watch.over(None);
+        assert!(failed().is_some());
+    }
+
+    #[derive(Clone, Copy)]
+    enum StallEnd {
+        Output,
+        Error,
+        Cancel,
+        Settings,
+    }
+
+    #[test_case(StallEnd::Output ; "output")]
+    #[test_case(StallEnd::Error ; "error")]
+    #[test_case(StallEnd::Cancel ; "cancel")]
+    #[test_case(StallEnd::Settings ; "settings")]
+    fn a_stall_is_over_however_its_request_ends(end: StallEnd) {
+        let model = Model::from_spec(RETRY_MODEL).unwrap();
+        let (events, rx) = flume::unbounded();
+        let sender = EventSender::new(events, 0);
+        let (live, nudge) = (LiveSwitch::default(), Nudge::default());
+        let (trigger, cancel) = CancelToken::new();
+        let quota = AgentError::Api {
+            status: RETRY_STATUS,
+            message: TRANSPORT_FAILURE.into(),
+            retry_after: Some(QUOTA_RESET),
+        };
+        let last = match end {
+            StallEnd::Error => (
+                Vec::new(),
+                Err(AgentError::Config {
+                    message: TRANSPORT_FAILURE.into(),
+                }),
+            ),
+            _ => (vec![head(), text()], Ok(())),
+        };
+        let provider = ScriptedProvider(Mutex::new(
+            vec![(Vec::new(), Err(quota)), (Vec::new(), overloaded()), last].into(),
+        ));
+        let mut retry = StreamRetry::default();
+        let tools = json!([]);
+        let request = stream_with_retry(
+            &provider,
+            &model,
+            &[],
+            "",
+            &tools,
+            &sender,
+            &cancel,
+            &nudge,
+            RequestOptions::default(),
+            None,
+            None,
+            CallIds::default(),
+            &mut retry,
+            Some(&live),
+            None,
+        );
+        let _ = smol::block_on(futures_lite::future::zip(request, async {
+            loop {
+                if let AgentEvent::ProviderStall(stall) = rx.recv_async().await.unwrap().event {
+                    assert_eq!(stall.unwrap().cause, StallCause::Failing);
+                    break;
+                }
+            }
+            match end {
+                StallEnd::Output | StallEnd::Error => nudge.notify(),
+                StallEnd::Cancel => trigger.cancel(),
+                StallEnd::Settings => {
+                    live.request(other_model());
+                }
+            }
+        }));
+
+        assert_eq!(told_stalls(&rx), [None]);
+    }
+
     #[test_case(false ; "nudge")]
     #[test_case(true ; "cancellation")]
     fn shared_retry_wait_preserves_hint_and_can_be_interrupted(cancelled: bool) {
@@ -1858,6 +2110,7 @@ mod tests {
             let mut retry = StreamRetry::default();
             let wait = retry.wait(
                 provider.error(),
+                None,
                 &model,
                 Some(&sender),
                 &cancel,
@@ -1865,6 +2118,8 @@ mod tests {
                 None,
             );
             let (result, ()) = futures_lite::future::zip(wait, async {
+                let stalled = rx.recv_async().await.unwrap();
+                assert!(matches!(stalled.event, AgentEvent::ProviderStall(Some(_))));
                 let envelope = rx.recv_async().await.unwrap();
                 assert!(matches!(envelope.event, AgentEvent::Retry {
                     attempt: 1,

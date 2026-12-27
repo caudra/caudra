@@ -32,6 +32,7 @@ pub use caudra_storage::tool_calls::{AbandonReason, Abandonment, Provenance};
 use caudra_storage::tool_ledger::ToolOutcome;
 use caudra_storage::tool_outputs::ToolOutputRef;
 use caudra_storage::usage_ledger::LedgerPurpose;
+use caudra_terminal_host::status::StallCause;
 use caudra_terminal_host::todos::{TodoState, TodoSummary};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -4060,6 +4061,9 @@ pub enum AgentEvent {
     RequestWait {
         wait: Option<Box<RequestWait>>,
     },
+    /// The request gets nowhere until its provider recovers or the user steps in, and `None` once
+    /// it does or the request ended. Told once per stall, however often the request is sent again.
+    ProviderStall(Option<Box<ProviderStall>>),
     /// The session started or stopped working on a commission: every event
     /// published from an opening marker to the one that ends it is that
     /// commission's. For display alone, never the model.
@@ -4078,6 +4082,29 @@ pub struct RequestWait {
     pub elapsed_ms: u64,
     /// How long after it was sent the request is unusually slow.
     pub slow_after_ms: u64,
+}
+
+/// A provider that keeps a request from an answer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderStall {
+    /// The provider as the user knows it, such as `Anthropic`.
+    pub provider: String,
+    pub model: String,
+    pub cause: StallCause,
+    pub message: String,
+    /// When quota comes back, where the provider said so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until_ms: Option<u64>,
+}
+
+impl ProviderStall {
+    pub fn headline(&self) -> String {
+        let trouble = match self.cause {
+            StallCause::Spent => "has no quota left",
+            StallCause::Failing => "keeps failing",
+        };
+        format!("{} {trouble}", self.provider)
+    }
 }
 
 impl From<AutopilotEvent> for AgentEvent {

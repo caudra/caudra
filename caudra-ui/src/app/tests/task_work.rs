@@ -1,4 +1,6 @@
 use super::*;
+use caudra_agent::ProviderStall;
+use caudra_terminal_host::status::StallCause;
 use test_case::test_case;
 
 const TODO_NEXT_CALL: &str = "sticky-todo-next-call";
@@ -2872,6 +2874,49 @@ fn pane_status_background_lifecycle_work(retrying: bool) {
         PaneState::Working,
         "{PROGRAM_STATUS_AUTOMATIC}"
     );
+}
+
+#[test]
+fn a_stalled_provider_blocks_the_pane_until_it_answers() {
+    let stalled = |provider: &str| {
+        AgentEvent::ProviderStall(Some(Box::new(ProviderStall {
+            provider: provider.into(),
+            model: String::new(),
+            cause: StallCause::Spent,
+            message: String::new(),
+            until_ms: None,
+        })))
+    };
+    let mut app = app_with_active_subagent();
+    let status = |app: &App| {
+        let status = app.pane_status();
+        (status.state, status.label.map(Cow::into_owned))
+    };
+    let blocked = |label: &str| {
+        (
+            PaneState::Blocked(Some(BlockKind::Provider)),
+            Some(label.to_owned()),
+        )
+    };
+
+    app.update(subagent_msg(stalled(OTHER_PROVIDER), TASK_ID, None));
+    let name = app.chats[1].name.clone();
+    let subagent_label = format!("{name}: {OTHER_PROVIDER} has no quota left");
+    assert_eq!(status(&app), blocked(&subagent_label));
+
+    app.update(agent_msg(stalled(TEST_PROVIDER)));
+    assert_eq!(
+        status(&app),
+        blocked(&format!("{TEST_PROVIDER} has no quota left"))
+    );
+
+    app.update(agent_msg(AgentEvent::ProviderStall(None)));
+    assert_eq!(status(&app), blocked(&subagent_label));
+    assert_eq!(app.lifecycle_blocker(), None);
+
+    app.last_esc = Some(Instant::now());
+    app.update(Msg::Key(key(KeyCode::Esc)));
+    assert_eq!(status(&app), (PaneState::Working, None));
 }
 
 /// A crash takes the screen without exit's settle: storage holds the last

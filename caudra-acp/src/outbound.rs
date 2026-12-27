@@ -24,7 +24,7 @@ use caudra_agent::session::control::Controller;
 use caudra_agent::task_guidance::{GuidancePresence, TaskGuidance, TaskGuidanceChange};
 use caudra_agent::tools::native::plan::PlanWriteResult;
 use caudra_agent::types::{TodoItem, ToolDoneEvent, ToolOutput, todo_summary};
-use caudra_agent::{HistorySnapshot, stored_todos};
+use caudra_agent::{HistorySnapshot, ProviderStall, stored_todos};
 use caudra_link::todos::TodoSummary;
 use caudra_storage::commission_spans::CommissionSpan;
 use caudra_storage::id::ControllerId;
@@ -905,7 +905,12 @@ impl Audience {
             || !self.shells.is_empty()
             || self.work_owed;
         activity.tell(
-            session_state(waiting, busy, self.ready_plan.is_some()),
+            session_state(
+                waiting,
+                activity.is_stalled(),
+                busy,
+                self.ready_plan.is_some(),
+            ),
             &self.shells,
             self.todos.as_ref(),
             self.mode,
@@ -913,6 +918,14 @@ impl Audience {
                 .as_ref()
                 .and_then(|wait| wait.delay.clone()),
         );
+    }
+
+    /// The main agent waits for no answer, as its run ended.
+    fn request_over(&mut self) {
+        self.request_wait = None;
+        if let Some(activity) = self.activity.as_mut() {
+            activity.stalled(None, None);
+        }
     }
 
     fn set_todos(&mut self, todos: Option<&[TodoItem]>) {
@@ -1680,7 +1693,7 @@ impl Outbound {
             buffer.runs_ended_before(next);
         }
         if audience.running.take_if(|run| *run < next).is_some() {
-            audience.request_wait = None;
+            audience.request_over();
             audience.tell_activity();
         }
     }
@@ -2477,6 +2490,15 @@ impl Outbound {
         audience.tell_activity();
     }
 
+    /// What stalls the main agent, or `subagent`, `None` once its provider answers again.
+    pub(crate) fn provider_stalled(&self, subagent: Option<&str>, stall: Option<&ProviderStall>) {
+        let mut audience = locked(&self.0);
+        if let Some(activity) = audience.activity.as_mut() {
+            activity.stalled(subagent, stall);
+            audience.tell_activity();
+        }
+    }
+
     pub(crate) fn notify_structured(&self, method: &str, params: Value) {
         let Some(line) = frame(Notification {
             method: Arc::from(method),
@@ -3100,7 +3122,7 @@ impl Outbound {
     pub(crate) fn turn_ended(&self, end: &Result<StopReason, AcpError>) {
         let mut audience = locked(&self.0);
         audience.told_unshown.clear();
-        audience.request_wait = None;
+        audience.request_over();
         let Some(turn) = audience.turn.take() else {
             return;
         };

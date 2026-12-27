@@ -506,6 +506,7 @@ struct RunNotificationState {
     pending_completion: Option<PendingCompletion>,
     outcome: Option<PaneState>,
     last_attention: Option<Notification>,
+    last_stall: Option<Notification>,
     /// The newest `notify()` text since the last reconcile.
     pending_notice: Option<Notification>,
 }
@@ -577,7 +578,7 @@ impl RunNotificationState {
     /// every completion is let go of.
     fn reconcile_notices(&mut self, terminal_focused: bool) -> Option<Notification> {
         let notice = self.pending_notice.take();
-        self.reconcile(None, SessionStatus::Idle, true, true);
+        self.reconcile(None, None, SessionStatus::Idle, true, true);
         (!terminal_focused).then_some(notice).flatten()
     }
 
@@ -606,6 +607,7 @@ impl RunNotificationState {
     fn reconcile(
         &mut self,
         attention: Option<Notification>,
+        stall: Option<Notification>,
         status: SessionStatus,
         queue_empty: bool,
         terminal_focused: bool,
@@ -615,6 +617,8 @@ impl RunNotificationState {
             .then(|| attention.clone())
             .flatten();
         self.last_attention = attention;
+        let stalled = stall.clone().filter(|_| stall != self.last_stall);
+        self.last_stall = stall;
 
         // A due completion is decided on its first reconcile: fire if the
         // session settled, otherwise drop it for good.
@@ -627,7 +631,7 @@ impl RunNotificationState {
         };
         let notice = self.pending_notice.take();
         (!terminal_focused)
-            .then(|| prompt.or(notice).or(completion))
+            .then(|| prompt.or(stalled).or(notice).or(completion))
             .flatten()
     }
 }
@@ -3739,6 +3743,7 @@ impl<'t> EventLoop<'t> {
             let candidate = if alerts_turns {
                 rt.notifications.reconcile(
                     rt.app.attention(),
+                    rt.app.provider_stalled(),
                     rt.last_status,
                     rt.handles.queue.sender().is_empty(),
                     self.terminal_focused,
@@ -7433,7 +7438,7 @@ mod tests {
             PaneState::Working
         );
         state.on_drain();
-        state.reconcile(None, SessionStatus::Idle, true, true);
+        state.reconcile(None, None, SessionStatus::Idle, true, true);
         assert_eq!(
             state
                 .pane_status(PaneStatus::new(PaneState::Idle), false)
@@ -7635,14 +7640,14 @@ mod tests {
         state.on_done(&done_event());
         assert!(state.waiting_for_drain());
         assert_eq!(
-            state.reconcile(None, SessionStatus::Idle, true, false),
+            state.reconcile(None, None, SessionStatus::Idle, true, false),
             None
         );
 
         state.on_drain();
         assert!(!state.waiting_for_drain());
         assert_eq!(
-            state.reconcile(None, SessionStatus::Idle, true, false),
+            state.reconcile(None, None, SessionStatus::Idle, true, false),
             Some(Notification::TurnComplete {
                 response: Some("done".into())
             })
@@ -7661,10 +7666,10 @@ mod tests {
     ) {
         let mut state = due_completion();
 
-        let first = state.reconcile(None, status, queue_empty, terminal_focused);
+        let first = state.reconcile(None, None, status, queue_empty, terminal_focused);
         assert_eq!(first.is_some(), fires);
         assert_eq!(
-            state.reconcile(None, SessionStatus::Idle, true, false),
+            state.reconcile(None, None, SessionStatus::Idle, true, false),
             None
         );
     }
@@ -7675,17 +7680,41 @@ mod tests {
         let mut state = due_completion();
 
         assert_eq!(
-            state.reconcile(Some(prompt.clone()), SessionStatus::Idle, true, false),
+            state.reconcile(Some(prompt.clone()), None, SessionStatus::Idle, true, false),
             Some(prompt.clone())
         );
         assert_eq!(
-            state.reconcile(Some(prompt), SessionStatus::NeedsInput, true, false),
+            state.reconcile(Some(prompt), None, SessionStatus::NeedsInput, true, false),
             None
         );
         assert_eq!(
-            state.reconcile(None, SessionStatus::Idle, true, false),
+            state.reconcile(None, None, SessionStatus::Idle, true, false),
             None
         );
+    }
+
+    #[test]
+    fn a_stall_alerts_once_whatever_is_asked_meanwhile() {
+        let stall = Notification::ProviderStalled {
+            summary: NOTICE_TEXT.into(),
+        };
+        let prompt = Notification::QuestionRequested;
+        let mut state = RunNotificationState::default();
+        let mut alert = |attention: Option<&Notification>, stall: Option<&Notification>| {
+            state.reconcile(
+                attention.cloned(),
+                stall.cloned(),
+                SessionStatus::Working,
+                true,
+                false,
+            )
+        };
+
+        assert_eq!(alert(None, Some(&stall)), Some(stall.clone()));
+        assert_eq!(alert(Some(&prompt), Some(&stall)), Some(prompt.clone()));
+        assert_eq!(alert(None, Some(&stall)), None);
+        assert_eq!(alert(None, None), None);
+        assert_eq!(alert(None, Some(&stall)), Some(stall.clone()));
     }
 
     fn hook_notice() -> Notification {
@@ -7714,7 +7743,7 @@ mod tests {
         state.on_hook_event(&event);
 
         assert_eq!(
-            state.reconcile(None, SessionStatus::Working, true, false),
+            state.reconcile(None, None, SessionStatus::Working, true, false),
             expected
         );
     }
@@ -7725,10 +7754,10 @@ mod tests {
         let mut state = RunNotificationState::default();
         state.on_hook_event(&notice_event(Some(NOTICE_FIRE_ID)));
 
-        let first = state.reconcile(None, SessionStatus::Working, true, terminal_focused);
+        let first = state.reconcile(None, None, SessionStatus::Working, true, terminal_focused);
         assert_eq!(first, fires.then(hook_notice));
         assert_eq!(
-            state.reconcile(None, SessionStatus::Working, true, false),
+            state.reconcile(None, None, SessionStatus::Working, true, false),
             None
         );
     }
@@ -7743,7 +7772,7 @@ mod tests {
         state.on_hook_event(&notice_event(Some(NOTICE_FIRE_ID)));
 
         assert_eq!(
-            state.reconcile(attention, SessionStatus::Idle, true, false),
+            state.reconcile(attention, None, SessionStatus::Idle, true, false),
             Some(expected)
         );
     }

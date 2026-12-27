@@ -465,6 +465,7 @@ impl AsideRun {
             | AgentEvent::DecisionSettled(_)
             | AgentEvent::PromptProgress { .. }
             | AgentEvent::RequestWait { .. }
+            | AgentEvent::ProviderStall(_)
             | AgentEvent::Retry { .. }
             | AgentEvent::ToolAnnotation { .. }
             | AgentEvent::ToolOutput { .. } => {

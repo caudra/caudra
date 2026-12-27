@@ -5483,6 +5483,7 @@ mod tests {
                 todos: None,
                 mode: PaneMode::Build,
                 request: None,
+                stall: None,
             })
             .into_iter()
             .map(|activity| (activity.session.clone(), activity))

@@ -3271,6 +3271,7 @@ impl<'h> Agent<'h> {
             self.stream_retry
                 .wait(
                     error,
+                    None,
                     &self.model,
                     Some(&self.event_tx),
                     &self.cancel,
@@ -4808,7 +4809,7 @@ impl<'h> Agent<'h> {
             self.opts.thinking = thinking.clone();
             self.live_thinking = Some(thinking.clone());
         }
-        self.stream_retry = StreamRetry::default();
+        self.stream_retry.reset(&self.event_tx);
         if let Some(warmer) = &self.cache_warmer {
             warmer.stop(WarmStop::PrefixChanged);
         }
