@@ -806,7 +806,7 @@ impl Decisions {
     /// The space whose content alone the engine may read, once there is
     /// another one.
     pub(crate) fn own_space(&self) -> Option<SpaceId> {
-        let view = self.1.as_ref()?.held();
+        let view = self.1.as_ref()?.shown();
         view.tree().is_divided().then(|| view.space())
     }
 

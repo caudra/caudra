@@ -10,7 +10,7 @@ use caudra_storage::sessions::StoredMode;
 use caudra_storage::thinking::StoredThinking;
 
 use crate::AgentMode;
-use crate::agent::SettingsChange;
+use crate::agent::{SettingsChange, reread_limits};
 use crate::tools::native::plan::PlanTarget;
 
 pub const INVALID_MODEL: &str = "Invalid model";
@@ -31,6 +31,7 @@ impl ModelChoice {
     }
 
     pub fn resolve(&self, spec: &str) -> Result<Model, String> {
+        reread_limits(&self.policy);
         self.policy
             .check(spec)
             .map_err(|refusal| refusal.to_string())?;

@@ -541,20 +541,22 @@ mod tests {
     }
 
     #[test_case(true; "its_own")]
-    #[test_case(false; "one_of_another_space")]
+    #[test_case(false; "one_of_the_space_it_left")]
     fn the_engine_reads_only_sessions_of_its_space(own: bool) {
         let fixture = fixture(3);
         let state = StateDir::from_path(fixture.state.path().into());
-        let client = SessionDatabase::open_state(&state)
-            .unwrap()
-            .spaces()
-            .made(SPACE);
-        let space = if own { GENERAL } else { client };
+        let database = SessionDatabase::open_state(&state).unwrap();
+        let client = database.spaces().made(SPACE);
         let engine = NoteEngine::scoring(&[]);
         let calls = Arc::clone(&engine.calls);
         let mut judge = judge(fixture.state.path(), FeatureMode::Enforce, engine);
-        let space = SpaceContext::enter(&state, None, space).unwrap();
+        let asking = seed(fixture.state.path(), PROJECT, &[]);
+        let space = SpaceContext::enter(&state, Some(asking), GENERAL).unwrap();
         judge.decisions = judge.decisions.in_space(&space);
+        if !own {
+            let moved = database.spaces().move_sessions(&[asking], client, SPACE);
+            moved.unwrap();
+        }
 
         let results = run(&fixture, HistorySort::Relevance, true, Some(&judge));
 
