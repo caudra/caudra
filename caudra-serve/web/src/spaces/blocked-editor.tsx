@@ -15,7 +15,8 @@ const BLOCKED = "Blocked so far"
 const NOTHING_BLOCKED_HERE = "Nothing is blocked here yet."
 const COMMAND = "Command"
 const COMMAND_EXAMPLE = "git push *"
-const CALL_EXAMPLE = "src/*"
+const CALL_EXAMPLE = "src/**"
+const URL_SCHEME = /^[a-z][a-z\d+.-]*:\/\//i
 const NOTHING_RAN = "No command ran here yet. Type one."
 const ONLY_COMMANDS_LISTED = "Only shell commands are listed here."
 const HOW_MUCH = "How much to block"
@@ -27,6 +28,10 @@ const TARGET = "pointer-coarse:min-h-11"
 function sayCall(tool: string, text: string, names: string[]): { said: Said; name: string | null } {
   const pattern = text.trim()
   if (pattern === "") return { said: { text: `Write what ${tool} must not be called with. ${CALL_EXAMPLE} stands for every file in src.` }, name: null }
+  if (pattern.endsWith("/*") && !URL_SCHEME.test(pattern)) {
+    const subtree = `${pattern}*`
+    return { said: { text: "This pattern matches no files. Use /** to include everything in the folder.", wrong: true, fixes: [{ label: `Use ${subtree}`, take: subtree }] }, name: null }
+  }
   if (names.includes(pattern)) return { said: { text: "This is blocked here already." }, name: null }
   return { said: { text: `Blocks ${tool} with ${pattern}. Not added yet.` }, name: pattern }
 }

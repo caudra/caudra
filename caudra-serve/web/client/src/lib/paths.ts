@@ -83,7 +83,7 @@ export function throughDotFolder(path: string): boolean {
 
 /** Whether `path` starts at the top of a POSIX or a Windows file system. */
 export function isAbsolute(path: string): boolean {
-  return path.startsWith("/") || /^[A-Za-z]:\\/.test(path)
+  return path.startsWith("/") || path.startsWith("\\\\") || /^[A-Za-z]:[\\/]/.test(path)
 }
 
 /** The absolute POSIX path `path` names, a relative one resolved against `cwd`, with `.` and `..`

@@ -1,6 +1,7 @@
 import { modelsOf } from "@/chat/machine/selectors"
 import type { Connection } from "@/integrations/schema"
 import { SELF_NODE, type NodeId } from "@/lib/node"
+import { isWholeReference } from "@/providers/form"
 import type { SpaceChoices } from "@/spaces/api"
 import type { Part } from "@/spaces/model"
 import type { AppState } from "@/store"
@@ -87,7 +88,8 @@ export async function choicesFor(part: Part, read: () => AppState, node: NodeId 
     case "models.decisions":
     case "models.embeddings": {
       const { decisions, embeddings } = await state.modelsClient.read(SELF_NODE)
-      return ungrouped((part === "models.decisions" ? decisions : embeddings).endpoints.map(({ name, model }) => `${name}/${model}`))
+      const { endpoints } = part === "models.decisions" ? decisions : embeddings
+      return ungrouped(endpoints.filter(({ model }) => !isWholeReference(model)).map(({ name, model }) => `${name}/${model}`))
     }
     case "provider_accounts": {
       const { provider_accounts } = await state.hubProviderAccountsClient.fleet()

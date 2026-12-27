@@ -2,15 +2,15 @@ import { act } from "react"
 import { afterEach, expect, test } from "bun:test"
 
 import { LimitsPage } from "#web/spaces/limits-page"
-import { choose, click, mount, pause, press, saveButton, shows, testId, testIds, type, unmount } from "#web/test/spaces"
+import { choose, click, mount, pause, press, saveButton, shows, testId, testIds, toastsSaid, type, unmount } from "#web/test/spaces"
 import { SELF_NODE } from "@/lib/node"
 import { imageModelsPath } from "@/models/api"
 import { ALL_SPACES, SPACE_ACCESS_PATH, SPACE_CHOICES_PATH } from "@/spaces/api"
 import type { Part } from "@/spaces/model"
 import { blockedBy, LIST_FAILED, READING_LIST, sessionsText } from "@/spaces/text"
-import { activityPath, CLIENT, NOTHING_DONE, saves, spacesHub, TEST_SPACES, withSpace, type SpacesHub } from "@/test/spaces"
+import { activityPath, CLIENT, NOTHING_DONE, ONLY_GENERAL, saves, spacesHub, TEST_SPACES, withSpace, type SpacesHub } from "@/test/spaces"
 
-const CHOICES = { tools: [{ group: "", names: ["file_read", "shell"] }], efforts: [], computers_only: null }
+const CHOICES = { tools: [{ group: "", names: ["file_read", "file_write", "shell"] }], efforts: [], computers_only: null }
 const IMAGE = { model: "local/draw", label: "Studio Pencil", backend: "Local", login_hint: null, price: null }
 const FIRST = { id: "s", title: "Drawing", at: 1 }
 const USED = { ...NOTHING_DONE, used: [{ part: "models.images" as const, item: IMAGE.model, sessions: 2, first: FIRST }] }
@@ -66,7 +66,7 @@ test.each(["slow", "failed"])("a %s list leaves the used options and hand-writte
 
 test("a failed activity read still leaves choices and picked names visible", async () => {
   await open("tools", { down: [activityPath(CLIENT)], view: withSpace(TEST_SPACES, CLIENT, { limits: { tools: { only: ["removed"] } } }) })
-  expect(testIds("set-filter-option").map(({ dataset }) => dataset.id)).toEqual(["removed", "file_read", "shell"])
+  expect(testIds("set-filter-option").map(({ dataset }) => dataset.id)).toEqual(["removed", "file_read", "file_write", "shell"])
   expect(testId("set-filter-list")?.textContent).toContain(LIST_FAILED)
 })
 
@@ -98,14 +98,20 @@ test("a command and its reach only fill the field until Add, then Save also keep
   await click(testId("blocked-command-add"))
   await type(field("blocked-command"), "git push *")
   expect(field("blocked-command-add").disabled).toBe(true)
-  await choose(testId("blocked-tool"), "file_read")
+  await choose(testId("blocked-tool"), "file_write")
+  expect(field("blocked-command").placeholder).toBe("src/**")
+  expect(testId("blocked-command-said")?.textContent).toContain("src/**")
+  await type(field("blocked-command"), "https://example.com/src/*")
+  expect(field("blocked-command-add").disabled).toBe(false)
   await type(field("blocked-command"), "  src/* ")
   await pause()
-  expect(saveButton().disabled).toBe(true)
+  expect([saveButton().disabled, field("blocked-command-add").disabled]).toEqual([true, true])
+  await click(testId("blocked-command-fix"))
+  expect([field("blocked-command").value, testIds("blocked-row").length]).toEqual(["src/**", 1])
   await press(field("blocked-command"), "Enter")
   await pause()
   await click(saveButton())
-  expect(actual(hub)).toEqual([{ limits: { blocked: [{ tool: "shell", scope: "git push *" }, { tool: "file_read", scope: "src/*" }] } }])
+  expect(actual(hub)).toEqual([{ limits: { blocked: [{ tool: "shell", scope: "git push *" }, { tool: "file_write", scope: "src/**" }] } }])
 })
 
 test("without a tool list, the keyboard can still pick and then add a command from activity", async () => {
@@ -116,6 +122,26 @@ test("without a tool list, the keyboard can still pick and then add a command fr
   expect([field("blocked-command").value, shows("blocked-row"), hub.sent]).toEqual(["bun test", false, []])
   await press(field("blocked-command"), "Enter")
   expect([testId("blocked-pattern")?.textContent, actual(hub)]).toEqual(["bun test", []])
+})
+
+test.each(["budget", "websites"])("with only General the %s dialog names no space", async (part) => {
+  const said = toastsSaid()
+  await mount(spacesHub({ view: ONLY_GENERAL, write: saves(ALL_SPACES) }), <LimitsPage />, { at: `/spaces/${ALL_SPACES}/limits?edit=${part}` })
+  if (part === "budget") await type(field("budget-usd"), "20")
+  else await click(testId("set-form-only"))
+  await pause()
+  expect(testId("space-limit")!.textContent).not.toMatch(/space/i)
+  await click(saveButton())
+  expect(said()).toEqual([["Saved the limits.", true]])
+})
+
+test("changing the budget period keeps the saved fraction of a cent", async () => {
+  const hub = await open("budget", { view: withSpace(TEST_SPACES, CLIENT, { limits: { budget: { usd: 0.125, per: "day" } } }) })
+  expect([field("budget-usd").value, shows("budget-fix")]).toEqual(["0.125", false])
+  await choose(testId("budget-per"), "Week")
+  await pause()
+  await click(saveButton())
+  expect(actual(hub)).toEqual([{ limits: { budget: { usd: 0.125, per: "week" } } }])
 })
 
 test("budget corrections and spending suggestions fill the fields, and only Save sends both caps", async () => {

@@ -38,6 +38,22 @@ test("arrow keys skip disabled rows, Enter toggles several options and focus sta
   expect([picked(), document.activeElement === input()]).toEqual([["one"], true])
 })
 
+test("moving the pointer across a row leaves Enter to add the typed text", async () => {
+  await mount(spacesHub(), <Choices />)
+  await type(input(), "th")
+  const row = testId("choice-option")!
+  for (const event of ["pointermove", "pointerout"]) await act(async () => void row.dispatchEvent(new PointerEvent(event, { bubbles: true })))
+  await press(input(), "Enter")
+  expect(document.querySelector("output")?.textContent).toBe("th")
+})
+
+test("the Enter that finishes a composition in Safari does not add the text", async () => {
+  await mount(spacesHub(), <Choices />)
+  await type(input(), "東京")
+  await act(async () => void input().dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", keyCode: 229, bubbles: true })))
+  expect([input().value, document.querySelector("output")?.textContent]).toEqual(["東京", ""])
+})
+
 test("a single search result stays unpicked until the user chooses it, and Escape leaves the popup", async () => {
   await mount(spacesHub(), <Choices over />)
   await type(input(), "Third")

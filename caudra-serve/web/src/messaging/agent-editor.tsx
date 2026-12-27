@@ -159,12 +159,11 @@ const draftOf = (definition: AgentDefinition | undefined): Draft => ({
   handovers: definition?.budget ? written(definition.budget.max_hops) : DEFAULTS.handovers,
 })
 const required = (read: Amount): Amount => (read.amount === undefined ? { amount: null, said: { text: "Write a whole number, such as 20.", wrong: true } } : read)
-const dollars = (text: string, current?: number): Amount => text === written(current) ? { amount: current, said: null } : readDollars(text)
 const numbersOf = (draft: Draft, budget: AgentDefinition["budget"] | undefined): Record<NumberField, Amount> => ({
   atOnce: required(readWhole(draft.atOnce)),
   perHour: required(readWhole(draft.perHour)),
-  daily: dollars(draft.daily, budget?.daily_usd),
-  chain: dollars(draft.chain, budget?.chain_usd),
+  daily: readDollars(draft.daily, budget?.daily_usd),
+  chain: readDollars(draft.chain, budget?.chain_usd),
   turns: readWhole(draft.turns),
   handovers: required(readWhole(draft.handovers, MOST_HANDOVERS)),
 })
@@ -185,8 +184,7 @@ function AgentForm({ data, search, refresh, close, go, agent }: MessagingProps &
   const selected = data.machines.find(({ node }) => node === machine)
   const target = machine === hub ? SELF_NODE : nodeIdSchema.safeParse(machine).data
   const node = target && selected?.online ? target : null
-  const tree = useApp((state) => node && (!view || followsSpaces(state, node)) ? projectsOf(state, projectNode(state, node)) : null)
-  const projects = tree ?? []
+  const projects = useApp((state) => node && (!view || followsSpaces(state, node)) ? projectsOf(state, projectNode(state, node)) : null)
   const items = useApp((state) => state.spaceItems?.items) ?? []
   const agents = useApp((state) => state.messaging.data?.agents) ?? data.agents
   const catalog = useApp((state) => node && modelsOf(state, { node }))
@@ -203,7 +201,7 @@ function AgentForm({ data, search, refresh, close, go, agent }: MessagingProps &
   const profiles = useAgentChoices("profiles", view && into, node, activity)
   const folders: Lists = [{
     title: view ? `${PROJECTS} in ${nameOf(into)}` : PROJECTS,
-    entries: projects.filter((project) => !view || (project.spaces ?? [GENERAL]).includes(into)).map(({ name, root }) => ({ id: root, name })),
+    entries: (projects ?? []).filter((project) => !view || (project.spaces ?? [GENERAL]).includes(into)).map(({ name, root }) => ({ id: root, name })),
   }]
   const topics = view ? items.filter(({ kind, home, shared }) => kind === "topic" && (home === into || shared.some(({ space }) => space === into)))
     .sort((a, b) => Number(b.home === into) - Number(a.home === into))
@@ -251,11 +249,12 @@ function AgentForm({ data, search, refresh, close, go, agent }: MessagingProps &
     try {
       const saved = agent
         ? await request<AgentView>(`/api/agents/${encodeURIComponent(agent.agent.id)}`, { revision: agent.revision?.revision, definition: next }, "PATCH")
-        : await request<AgentView>("/api/agents", { alias: draft.name.trim().replace(/^@/, "") || null, node: machine, ...(view && { space: into }), definition: next })
+        : await request<AgentView>("/api/agents", { alias: draft.name.trim().replace(/^@/, "") || null, node: machine, ...(view && projects && { space: into }), definition: next })
       refresh()
       close()
-      if (shown === null || into === shown.id) go({ view: "participants", participant: saved.agent.id, session: undefined, node: search.node && saved.agent.node })
-      else void router.navigate({ to: pageAddress(pageNamed("agents"), into), search: { view: "participants", participant: saved.agent.id } })
+      const destination = saved.space ?? into
+      if (shown === null || destination === shown.id) go({ view: "participants", participant: saved.agent.id, session: undefined, node: search.node && saved.agent.node })
+      else void router.navigate({ to: pageAddress(pageNamed("agents"), destination), search: { view: "participants", participant: saved.agent.id } })
     } catch (error) {
       setFailure(errorMessage(error))
       refresh()
@@ -303,7 +302,7 @@ function AgentForm({ data, search, refresh, close, go, agent }: MessagingProps &
                 <FieldSaid id={`${id}-name-said`} said={name.said} change={(text) => set({ name: text })} focus={() => moveKeyboardTo(document.getElementById(`${id}-name`))} testId="agent-name" />
               </div>
             )}
-            <EntryField label="Folder" value={draft.folder} onChange={(text) => set({ folder: text })} lists={folders} pick={(entry) => set({ folder: entry.id })} said={folder.said} none={tree ? "No project here yet. Paste the path of a folder." : "Projects aren't available. Paste the path of a folder."} over testId="agent-folder" />
+            <EntryField label="Folder" value={draft.folder} onChange={(text) => set({ folder: text })} lists={folders} pick={(entry) => set({ folder: entry.id })} said={folder.said} none={projects ? "No project here yet. Paste the path of a folder." : "Projects aren't available. Paste the path of a folder."} over testId="agent-folder" />
             <EntryField label="Model" value={draft.model} onChange={(text) => set({ model: text })} lists={models.lists} status={models.status} pick={(entry) => set({ model: entry.id })} said={model.said} placeholder="Default" over testId="agent-model" />
             <EntryField label="Prompt profile" value={draft.profile} onChange={(text) => set({ profile: text })} lists={profiles.lists} status={profiles.status} pick={(entry) => set({ profile: entry.id })} said={profile.said} placeholder="None" over testId="agent-profile" />
             <EntryField

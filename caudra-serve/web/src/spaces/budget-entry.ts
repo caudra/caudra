@@ -26,7 +26,7 @@ const written = (text: string) => text.trim().replace(/^\$\s*/, "").replace(/\s*
 /** The number that "200k" or "1.5m" is short for. */
 const longOf = (text: string): number | null => {
   const [, amount, unit] = SHORT.exec(text) ?? []
-  if (!amount || !unit) return null
+  if (!amount || !unit || TWO_READINGS.test(amount)) return null
   const count = Number(amount.replace(",", ".")) * TIMES[unit.toLowerCase()]!
   return Number.isSafeInteger(count) ? count : null
 }
@@ -38,7 +38,8 @@ export interface Amount {
   said: Said | null
 }
 
-export function readDollars(text: string): Amount {
+export function readDollars(text: string, saved?: number): Amount {
+  if (saved !== undefined && text === String(saved)) return { amount: saved, said: null }
   const dollars = written(text)
   if (!text.trim()) return { amount: undefined, said: null }
   if (DOLLARS.test(dollars) && Number.isFinite(Number(dollars))) return { amount: Number(dollars), said: null }

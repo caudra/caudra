@@ -22,7 +22,7 @@ const DEFINITION = {
   limits: { tools: { except: ["shell"] } },
 }
 const AGENT: AgentView = {
-  agent: { id: "agt_qa", node: REMOTE.id, lifecycle: "active", seen_ms: 0 }, alias: { alias: "qa", requires_agent_id: false },
+  agent: { id: "agt_qa", node: REMOTE.id, lifecycle: "active", seen_ms: 0 }, alias: { alias: "peer_qa", requires_agent_id: false },
   conversation: null, space: CLIENT, revision: { revision: 3, definition: scopedMemberships(DEFINITION, CLIENT) },
 }
 const DATA: Snapshot = {
@@ -92,6 +92,17 @@ test("an agent starts in the open space, with the chosen topic pattern and run s
   } })
 })
 
+test("the server prefix on a name neither hides a duplicate nor becomes part of the suggested name", async () => {
+  const { sent } = await open({ at: `/spaces/${CLIENT}/agents` })
+  await type(input("folder"), "C:/repo")
+  await type(input("name"), "qa")
+  expect([save().disabled, testId("agent-name-said")?.textContent]).toEqual([true, "Another agent is called @qa."])
+  await type(input("name"), "@peer_new")
+  await click(testId("agent-name-fix"))
+  await click(save())
+  expect(sent[0]?.body).toMatchObject({ alias: "new", space: CLIENT, definition: { cwd: "C:/repo" } })
+})
+
 test("a project in another space offers both corrections, and moving changes the destination without saving", async () => {
   const { sent } = await open()
   await type(input("folder"), OTHER.root)
@@ -103,6 +114,21 @@ test("a project in another space offers both corrections, and moving changes the
   expect(sent).toHaveLength(0)
   await click(save())
   expect(sent[0]?.body).toMatchObject({ space: CAUDRA, definition: { cwd: OTHER.root } })
+})
+
+test.each(["offline", "not following", "unread"])("the hub picks the space of a linked project when its list is unavailable: %s", async (reason) => {
+  const machines = DATA.machines.map((machine) => machine.node === REMOTE.id ? { ...machine, online: reason !== "offline" } : machine)
+  const { store, sent, router } = await open({ search: { node: REMOTE.id }, data: { ...DATA, machines } })
+  await act(async () => store.setState({
+    nodeProjects: reason === "unread" ? {} : { [REMOTE.id]: [{ ...OTHER, node: REMOTE.id, spaces: [CLIENT] }] },
+    nodeListing: { kind: "listed", nodes: [reason === "not following" ? testMachine([]) : REMOTE] },
+  }))
+  await type(input("folder"), OTHER.root)
+  expect(testId("agent-folder-said")?.textContent).toContain("which space this folder belongs to")
+  await click(save())
+  expect(sent[0]?.body).toMatchObject({ node: REMOTE.id, definition: { cwd: OTHER.root } })
+  expect(sent[0]?.body).not.toHaveProperty("space")
+  expect(router.history.location.pathname).toBe(`/spaces/${CLIENT}/agents`)
 })
 
 test.each([true, false])("a new agent uses the selected machine's lists and defaults, selected on the page: %s", async (onPage) => {

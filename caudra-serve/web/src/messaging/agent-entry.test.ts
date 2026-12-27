@@ -8,9 +8,10 @@ const folder = { projects: [PROJECT], into: RELEASE, nameOf: (id: string) => id 
 
 test.each<[string, boolean, string | undefined]>([
   ["", true, undefined], [" @notes ", true, undefined], ["@taken", false, undefined],
-  ["Release Notes", false, "release-notes"], ["z".repeat(33), false, undefined],
+  ["@peer_taken", false, undefined], ["@peer_new", false, "new"], ["a--b", false, "a-b"], ["a-", false, "a"],
+  ["Release Notes", false, "release-notes"], ["a2-b3", true, undefined], ["z".repeat(32), true, undefined], ["z".repeat(33), false, undefined],
 ])("the name %s and its suggested spelling", (text, ready, fix) => {
-  const result = sayAgentName(text, ["taken"])
+  const result = sayAgentName(text, ["peer_taken"])
   expect([result.ready, result.said.fixes?.[0]?.take]).toEqual([ready, fix])
 })
 

@@ -55,6 +55,10 @@ test("a name matching only regardless of case completes as far as those names sh
 test.each([
   { path: "/srv", absolute: true },
   { path: "C:\\Users", absolute: true },
+  { path: "C:/repo", absolute: true },
+  { path: "\\\\server\\share", absolute: true },
+  { path: "C:repo", absolute: false },
+  { path: "\\repo", absolute: false },
   { path: "srv/app", absolute: false },
   { path: "", absolute: false },
 ])("only a path from the top is absolute: $path", ({ path, absolute }) => {

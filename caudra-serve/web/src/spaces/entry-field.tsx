@@ -4,6 +4,7 @@ import { CheckIcon, ChevronDownIcon } from "lucide-react"
 
 import { Button } from "#web/components/ui/button"
 import { Input } from "#web/components/ui/input"
+import { composing } from "#web/composer/paste-field"
 import { moveKeyboardTo, useAutoFocus } from "#web/lib/soft-keyboard"
 import { LIST_FAILED, READING_LIST, TYPE_INSTEAD } from "@/spaces/text"
 
@@ -143,8 +144,8 @@ export function EntryField({ label, value, onChange, lists, status, ticked, pick
     const at = active === null && by < 0 ? free.length - 1 : free.findIndex((entry) => entry.id === active) + by
     setActive(free[Math.min(at, free.length - 1)]?.id ?? null)
   }
-  const press = (event: KeyboardEvent) => {
-    if (event.nativeEvent.isComposing) return
+  const press = (event: KeyboardEvent<HTMLInputElement>) => {
+    if (event.nativeEvent.isComposing || composing(event.nativeEvent, event.currentTarget)) return
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault()
       step(event.key === "ArrowDown" ? 1 : -1)
@@ -188,9 +189,8 @@ export function EntryField({ label, value, onChange, lists, status, ticked, pick
                 role="option"
                 aria-selected={ticked ? ticked.includes(key) : key === value}
                 aria-disabled={off || undefined}
-                className="flex min-h-7.5 cursor-pointer items-center gap-2 rounded-md px-2 py-1 aria-disabled:cursor-default aria-disabled:opacity-60 data-active:bg-accent pointer-coarse:min-h-11"
+                className="flex min-h-7.5 cursor-pointer items-center gap-2 rounded-md px-2 py-1 not-aria-disabled:hover:bg-accent aria-disabled:cursor-default aria-disabled:opacity-60 data-active:bg-accent pointer-coarse:min-h-11"
                 onPointerDown={(event) => event.preventDefault()}
-                onPointerMove={() => { if (!off) setActive(key) }}
                 onClick={() => take(entry)}
                 data-active={current === entry || undefined}
                 data-testid={`${testId}-option`}
