@@ -174,7 +174,7 @@ The global `[browser] webgl` setting in `caudra.toml` chooses what renders WebGL
 
 Chromium [advises against SwiftShader](https://chromium.googlesource.com/chromium/src/+/main/docs/gpu/swiftshader.md) for untrusted pages, because it runs generated code in the GPU process. Choose `software` only when you trust every page that you and the agent open.
 
-`browser.status()` returns `webgl: { mode, renderer }` while the browser runs. `mode` is `hardware`, `software`, or `off`, and `renderer` names the graphics driver.
+`browser.status()` returns `webgl: { mode, renderer }` while the browser runs. `mode` is `hardware`, `software`, or `off`, and `renderer` names the graphics driver, or is `null` when `mode` is `off`.
 
 If `mode` is `off` on a Linux machine with a GPU, check that:
 

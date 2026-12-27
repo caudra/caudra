@@ -23,7 +23,7 @@ pub enum WebglMode {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Webgl {
     pub mode: WebglMode,
-    /// The graphics driver as Chromium names it, `None` without one.
+    /// The graphics driver as Chromium names it, `None` when nothing renders WebGL.
     pub renderer: Option<String>,
 }
 
@@ -46,7 +46,7 @@ fn read(gpu: &Value) -> Option<Webgl> {
     };
     let renderer = gpu["auxAttributes"]["glRenderer"]
         .as_str()
-        .filter(|renderer| !renderer.is_empty())
+        .filter(|renderer| mode != WebglMode::Off && !renderer.is_empty())
         .map(str::to_owned);
     Some(Webgl { mode, renderer })
 }
@@ -69,6 +69,7 @@ mod tests {
     #[test_case(gpu("enabled_readback", NVIDIA), Some((WebglMode::Hardware, Some(NVIDIA))) ; "gpu_read_back")]
     #[test_case(gpu("unavailable_software", SWIFTSHADER), Some((WebglMode::Software, Some(SWIFTSHADER))) ; "swiftshader")]
     #[test_case(gpu("disabled_off", ""), Some((WebglMode::Off, None)) ; "no_driver")]
+    #[test_case(gpu("disabled_off", "Disabled"), Some((WebglMode::Off, None)) ; "turned_off")]
     #[test_case(json!({}), None ; "no_feature_status")]
     fn chromiums_answer_says_what_renders_webgl(
         gpu: Value,
