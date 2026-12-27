@@ -559,9 +559,11 @@ impl Run {
                     id: job.id,
                 },
                 Err(AgentError::Cancelled) => return,
-                // Every row was checked before the first was sent, so these are about the account.
+                // Every row was checked before the first was sent, so these are about the account or
+                // the space.
                 Err(error)
-                    if error.is_auth_error() || matches!(error, AgentError::Config { .. }) =>
+                    if error.is_auth_error()
+                        || matches!(error, AgentError::Config { .. } | AgentError::Refused(_)) =>
                 {
                     return self.fail(error.user_message());
                 }
@@ -664,13 +666,18 @@ impl Run {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
+    use std::sync::Once;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use caudra_providers::provider::{BoxFuture, Provider};
+    use caudra_providers::timing::timed_for_tests;
     use caudra_providers::{
         ContentBlock, Model, ModelInfo, ProviderEvent, RequestOptions, StopReason, StreamResponse,
     };
     use caudra_storage::StateDir;
+    use caudra_storage::sessions::SessionDatabase;
+    use caudra_storage::spaces::limits::Limits;
+    use caudra_storage::spaces::{GENERAL, Space};
     use caudra_storage::usage_ledger::UsageLedger;
     use serde_json::json;
     use tempfile::TempDir;
@@ -678,6 +685,7 @@ mod tests {
 
     use super::*;
 
+    const PROVIDER: &str = "anthropic";
     const HAIKU: &str = "anthropic/claude-haiku-5-5";
     const OPUS: &str = "anthropic/claude-opus-5-6";
     const UNKNOWN_MODEL: &str = "no such model";
@@ -769,6 +777,10 @@ mod tests {
             "properties": { "label": { "type": "string" } },
             "required": ["label"],
         })
+    }
+
+    fn limits(limits: Value) -> Limits {
+        serde_json::from_value(limits).unwrap()
     }
 
     fn defaults() -> Defaults {
@@ -955,6 +967,38 @@ mod tests {
         );
         assert!(provider.calls.load(Ordering::SeqCst) <= CONCURRENCY);
         assert!(fixture.rows().is_empty());
+    }
+
+    /// The first request changes the space, and those already under way still get their answers.
+    #[test_case(|space| space.paused = true ; "a_paused_space")]
+    #[test_case(|space| space.limits = limits(json!({ "budget": { "tokens": 1, "per": "day" } })) ; "a_budget_it_spends")]
+    #[test_case(|space| space.limits = limits(json!({ "models": { "chat": { "except": [HAIKU] } } })) ; "a_model_it_blocks")]
+    fn a_run_its_space_refuses_stops_and_says_why(change: fn(&mut Space)) {
+        let fixture = Fixture::new();
+        let state = fixture.ledger().state;
+        let space = SpaceContext::enter(&state, None, GENERAL).unwrap();
+        let changed = Once::new();
+        let provider = FakeProvider::new(move |_| {
+            changed.call_once(|| {
+                let database = SessionDatabase::open_state(&state).unwrap();
+                database.spaces().changed(GENERAL, change);
+            });
+            Ok(ANSWER)
+        });
+        let provider = Box::new(Arc::into_inner(provider).unwrap());
+        let gated = Arc::<dyn Provider>::from(timed_for_tests(PROVIDER, provider));
+        let mut jobs = jobs(ROWS, &FakeProvider::new(|_| Ok(ANSWER)));
+        for job in &mut jobs {
+            job.target.provider = Arc::clone(&gated);
+        }
+        let run = Run::new(fixture.ledger(), space.clone(), CONCURRENCY, false);
+
+        let error = fixture.send(&run, jobs).err().unwrap().to_string();
+
+        assert!(space.refusal_in(&error).is_some(), "{error}");
+        let rows = fixture.rows();
+        assert!((1..=CONCURRENCY).contains(&rows.len()), "{}", rows.len());
+        assert!(rows.iter().all(|row| row["outcome"] == "ok"));
     }
 
     #[test]
