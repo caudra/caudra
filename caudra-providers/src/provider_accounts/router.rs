@@ -348,9 +348,15 @@ impl RoutedProvider {
         self.resolve(snapshot, decision, model_id, limits)
     }
 
-    fn preferred_instance(&self, model_id: &str) -> Result<Arc<dyn Provider>, AgentError> {
+    fn preferred_instance(
+        &self,
+        model_id: &str,
+        space: Option<&SpaceContext>,
+    ) -> Result<Arc<dyn Provider>, AgentError> {
         let snapshot = self.state.snapshot();
-        let routed = self.preferred(&snapshot, model_id, None)?;
+        let view = space.map(SpaceContext::held);
+        let limits = view.as_deref().map(SpaceView::limits);
+        let routed = self.preferred(&snapshot, model_id, limits)?;
         self.state
             .instance(&routed.provider_account, self.timeouts, &self.model_data)
     }
@@ -933,7 +939,7 @@ impl Provider for RoutedProvider {
     /// Without an account to ask, the send fails with what to sign in to.
     fn refuses(&self, model: &Model, opts: &RequestOptions) -> Option<String> {
         opts.output.as_ref()?;
-        self.preferred_instance(&model.id)
+        self.preferred_instance(&model.id, opts.space.as_ref())
             .ok()?
             .refuses(model, opts)
     }
@@ -958,19 +964,20 @@ impl Provider for RoutedProvider {
                 .map(|lineage| lineage.provider_account.clone())
         });
         let snapshot = self.state.snapshot();
-        let provider_account = match lineage_name
+        let instance = match lineage_name
             .and_then(|name| snapshot.position(&name))
             .and_then(|index| {
                 snapshot.provider_accounts[index]
                     .local_provider_account()
                     .cloned()
             }) {
-            Some(provider_account) => provider_account,
-            None => self.preferred(&snapshot, &model.id, None)?.provider_account,
+            Some(provider_account) => {
+                self.state
+                    .instance(&provider_account, self.timeouts, &self.model_data)?
+            }
+            None => self.preferred_instance(&model.id, opts.space.as_ref())?,
         };
-        self.state
-            .instance(&provider_account, self.timeouts, &self.model_data)?
-            .wire_request(model, messages, system, tools, opts, cache_key)
+        instance.wire_request(model, messages, system, tools, opts, cache_key)
     }
 
     /// Warms only the provider account the lineage is on, and only while it has quota
@@ -1336,14 +1343,14 @@ impl Provider for RoutedProvider {
     }
 
     fn reasoning_transport(&self, model: &Model) -> ReasoningTransport {
-        self.preferred_instance(&model.id)
+        self.preferred_instance(&model.id, None)
             .map_or(ReasoningTransport::Other, |instance| {
                 instance.reasoning_transport(model)
             })
     }
 
     fn prompt_cache_ttl(&self, model: &Model) -> Option<Duration> {
-        self.preferred_instance(&model.id)
+        self.preferred_instance(&model.id, None)
             .ok()
             .and_then(|instance| instance.prompt_cache_ttl(model))
     }

@@ -436,7 +436,7 @@ impl Provider for Timed {
     }
 
     fn refuses(&self, model: &Model, opts: &RequestOptions) -> Option<String> {
-        self.inner.refuses(model, opts)
+        self.inner.refuses(model, &as_sent(model, opts))
     }
 
     fn wire_request(

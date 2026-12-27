@@ -116,6 +116,23 @@ impl Provider for FakeProviderAccount {
         })
     }
 
+    /// Says which provider account was asked, as its [`Self::wire_request`] does.
+    fn refuses(&self, _model: &Model, _opts: &RequestOptions) -> Option<String> {
+        Some(self.name.clone())
+    }
+
+    fn wire_request(
+        &self,
+        _model: &Model,
+        _messages: &[Message],
+        _system: &str,
+        _tools: &Value,
+        _opts: &RequestOptions,
+        _cache_key: Option<&CacheKey>,
+    ) -> Result<WireRequest, AgentError> {
+        Ok(WireRequest::post(self.name.clone(), Value::Null))
+    }
+
     fn cache_warmer(
         &self,
         _model: &Model,
@@ -653,6 +670,18 @@ fn limits_that_block_the_pinned_account_leave_the_others_to_choose_from() {
     harness.block(PRIMARY);
     harness.send(SESSION).unwrap();
     assert_eq!(harness.served(), vec![SECONDARY]);
+}
+
+/// The accounts of one provider may take different controls.
+#[test]
+fn a_request_is_checked_and_shown_as_an_account_the_space_allows_sends_it() {
+    let mut harness = Harness::new(&[PRIMARY, SECONDARY], ProviderAccountSelection::Auto);
+    harness.block(PRIMARY);
+    harness.opts.output = Some(Arc::default());
+    let (router, model, opts) = (&harness.router, &harness.model, &harness.opts);
+    assert_eq!(router.refuses(model, opts).as_deref(), Some(SECONDARY));
+    let shown = router.wire_request(model, &[], "", &Value::Null, opts, None);
+    assert_eq!(shown.unwrap().url, SECONDARY);
 }
 
 #[test]

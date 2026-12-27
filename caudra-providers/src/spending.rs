@@ -359,6 +359,11 @@ mod tests {
         fn list_models(&self) -> BoxFuture<'_, Result<Vec<ModelInfo>, AgentError>> {
             Box::pin(async { Ok(Vec::new()) })
         }
+
+        /// Refuses what a provider may refuse only while the model reasons.
+        fn refuses(&self, _model: &Model, opts: &RequestOptions) -> Option<String> {
+            opts.thinking.is_enabled().then(String::new)
+        }
     }
 
     struct Fixture {
@@ -508,6 +513,15 @@ mod tests {
         let low = ThinkingConfig::Effort("low".into());
         let sent = fixture.sent.lock().unwrap()[0].thinking.clone();
         assert_eq!(sent.resolve(&model), low.resolve(&model));
+    }
+
+    #[test_case("{}", true; "that_reasons")]
+    #[test_case(r#"{"effort":"none"}"#, false; "whose_reasoning_the_space_turns_off")]
+    fn a_provider_judges_the_request_that_goes_out(limits: &str, refused: bool) {
+        let fixture = Fixture::new(limits, Reply::Uses(USAGE));
+        let model = Model::from_spec(SPEC).unwrap();
+        let refusal = fixture.provider.refuses(&model, &fixture.opts());
+        assert_eq!(refusal.is_some(), refused);
     }
 
     #[test_case(SPEC, true; "listed_price")]
