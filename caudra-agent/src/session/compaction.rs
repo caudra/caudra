@@ -7,7 +7,9 @@ use super::turn::{TurnAssembler, TurnRoute};
 use crate::agent::cache_warming::{CacheWarmer, WarmStop};
 use crate::agent::{self, ActiveContext, CachePrefix, StandingState};
 use crate::cancel::CancelToken;
+use crate::embeddings::script::is_active_now;
 use crate::hooks::handle::HookHandle;
+use crate::mcp::code::catalog::Helpers;
 use crate::nudge::Nudge;
 use crate::permissions::PermissionManager;
 use crate::tools::native::plan::PlanTarget;
@@ -206,7 +208,10 @@ async fn compact(
         favorites: base.config.task_model_choice && refreshed.tool_filter.matches(TASK_TOOL_NAME),
         model_policy: &base.model_policy,
         mcp: mcp.as_ref(),
-        decisions: base.permissions.decisions().is_some(),
+        helpers: Helpers {
+            decisions: base.permissions.decisions().is_some(),
+            embeddings: is_active_now().await,
+        },
         tools: &refreshed.tool_filter,
     }
     .collect_with_favorites(prepared.history.as_slice(), listed);

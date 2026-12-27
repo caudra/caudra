@@ -25,11 +25,11 @@ use crate::model_data::current;
 use crate::provider::{BoxFuture, Provider, WireRequest};
 use crate::provider_accounts::ResolvedProviderAccount;
 use crate::providers::anthropic::{self, shared};
-use crate::providers::openai_compat::{OpenAiCompatConfig, OpenAiCompatProvider};
-use crate::providers::{ResolvedAuth, Timeouts};
-use crate::{
-    AgentError, CacheKey, Message, ProviderEvent, RequestOptions, StreamResponse, ThinkingConfig,
+use crate::providers::openai_compat::{
+    OpenAiCompatConfig, OpenAiCompatProvider, apply_output_controls,
 };
+use crate::providers::{ResolvedAuth, Timeouts};
+use crate::{AgentError, CacheKey, Message, ProviderEvent, RequestOptions, StreamResponse};
 
 const MESSAGES_PATH: &str = "/messages";
 
@@ -498,21 +498,45 @@ pub(crate) fn catalog_request(
     messages: &[Message],
     system: &str,
     tools: &Value,
-    thinking: &ThinkingConfig,
+    opts: &RequestOptions,
 ) -> WireRequest {
     match api_format {
         EndpointType::ChatCompletions => {
             let mut body = chat_compat.build_body(model, messages, system, tools);
-            thinking.apply_reasoning_effort(&mut body, model);
+            opts.thinking.apply_reasoning_effort(&mut body, model);
+            apply_output_controls(&mut body, opts);
             WireRequest::post(chat_compat.chat_url(auth), body)
         }
-        EndpointType::Messages => WireRequest::post(
-            format!(
-                "{}{MESSAGES_PATH}",
-                auth.base_url.as_deref().unwrap_or_default()
-            ),
-            shared::messages_body(model, &model.id, messages, None, system, tools, thinking),
-        ),
+        EndpointType::Messages => {
+            let mut body = shared::messages_body(
+                model,
+                &model.id,
+                messages,
+                None,
+                system,
+                tools,
+                &opts.thinking,
+            );
+            anthropic::apply_output_controls(&mut body, opts);
+            WireRequest::post(
+                format!(
+                    "{}{MESSAGES_PATH}",
+                    auth.base_url.as_deref().unwrap_or_default()
+                ),
+                body,
+            )
+        }
+    }
+}
+
+pub(crate) fn catalog_refuses(
+    api_format: EndpointType,
+    model: &Model,
+    opts: &RequestOptions,
+) -> Option<String> {
+    match api_format {
+        EndpointType::ChatCompletions => None,
+        EndpointType::Messages => anthropic::refuses_controls(model, opts),
     }
 }
 
@@ -632,7 +656,7 @@ impl CatalogProvider {
             messages,
             system,
             tools,
-            &opts.thinking,
+            opts,
         );
         Ok((auth, wire))
     }
@@ -661,6 +685,10 @@ impl Provider for CatalogProvider {
             )
             .await
         })
+    }
+
+    fn refuses(&self, model: &Model, opts: &RequestOptions) -> Option<String> {
+        catalog_refuses(self.data.api_format, model, opts)
     }
 
     fn wire_request(
@@ -799,11 +827,13 @@ mod tests {
     };
     use crate::model::Model;
     use crate::provider::Provider;
+    use crate::provider::{CONTROL_SCHEMA, CONTROL_SEED, CONTROL_TEMPERATURE};
     use crate::provider_accounts::resolved::test_support::{
         api_key_provider_account, keyless_provider_account,
     };
     use crate::providers::Timeouts;
     use crate::providers::test_support::CREDENTIAL_IN_URL;
+    use crate::providers::test_support::sent_controls;
     use crate::{AgentError, ModelFamily, RequestOptions};
     use test_case::test_case;
 
@@ -1092,6 +1122,23 @@ mod tests {
         assert_eq!(wire.body.pointer(system_at), Some(&json!(SYSTEM_PROMPT)));
         assert_eq!(wire.body["model"], PAID_MODEL);
         assert_eq!(wire.body["max_tokens"], MODEL_OUTPUT);
+    }
+
+    #[test_case(EndpointType::ChatCompletions, &[CONTROL_SCHEMA, CONTROL_TEMPERATURE, CONTROL_SEED] ; "chat_completions")]
+    #[test_case(EndpointType::Messages, &[CONTROL_SCHEMA, CONTROL_TEMPERATURE] ; "messages_has_no_seed")]
+    fn controls_are_sent_or_refused(api_format: EndpointType, sent: &[&str]) {
+        let provider = super::CatalogProvider::new(
+            ProviderData {
+                api_format,
+                ..opencode_go_provider_data(UNSET_KEY_ENV)
+            },
+            &api_key_provider_account(OPENCODE_GO, PROVIDER_ACCOUNT, CATALOG_CREDENTIAL),
+            Timeouts::default(),
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(sent_controls(&provider, &catalog_model(PAID_MODEL)), sent);
     }
 
     #[test]

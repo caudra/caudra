@@ -1021,7 +1021,7 @@ Accepted calls count toward session spend, run budgets, and [`/usage`](/docs/tok
 
 ### Embedding endpoints
 
-An embedding endpoint converts text to vectors, and only explicit tests send requests.
+An embedding endpoint turns text into vectors that place similar meanings close together. The `code` tool's [`embeddings` module](/docs/code/#embeddings) and [apps](/docs/apps/#embeddings) use the active one. Nothing else sends it text except the tests you start.
 
 `providers.toml` supports one active `[embeddings.<name>]` at a time. Version 2 reserved `embeddings`. Include `version = 2` or newer when writing these tables. Without `version`, Caudra assumes version 1.
 
@@ -1070,17 +1070,38 @@ model = "embeddinggemma"
 | `protocol` | string | required | - | - | Embedding wire protocol. `openai` covers OpenAI's `/embeddings` and every server compatible with it, such as Gemini, Mistral, Voyage AI, Jina AI, Ollama, vLLM, llama.cpp or LM Studio. |
 | `base_url` | string | required | - | - | Versioned API base URL, such as `https://api.openai.com/v1`. Caudra appends `/embeddings`, and a full endpoint is rejected. HTTPS is required, except for numeric loopback HTTP or with `allow_http`. No credentials, query, fragment, whitespace, or control characters. |
 | `model` | string | required | - | - | Embedding model identifier, nonblank and without control characters. |
-| `dimensions` | integer | unset | 1 | 65536 | Vector width to ask for, sent as `dimensions` and checked against each answer. Unset takes the model's own width. Set it only for a model that takes it, such as `text-embedding-3-small`. An endpoint at Voyage AI's address refuses it, because Voyage AI reads its width from a field Caudra does not send. |
+| `dimensions` | integer | unset | 1 | 65536 | Vector width to ask for, checked against each answer. Unset takes the model's own width. Set it only for a model trained for shorter vectors (Matryoshka), such as `text-embedding-3-small`. When a server ignores the width, Caudra shortens the vectors of models it knows to be trained for it, and refuses the answer of any other. |
 | `api_key` | string | unset | - | - | The API key, as plain text or as text holding `{env:NAME}` or `{file:PATH}` references. Caudra reads the references each time it needs the key. An unset variable or a missing file anywhere in it gives no key, and so does one that holds only whitespace. Caudra uses a key saved by `caudra auth login` first, then this one. Without this key, Caudra reads the variable the table falls back to, if any, such as `OPENAI_API_KEY`. A built-in provider reads its own variable beside this key too. `""` turns off this key and that variable |
 | `allow_http` | boolean | `false` | - | - | Opt-in for plain HTTP to a non-loopback host. Use only with transport protection you control, such as a trusted encrypted tunnel. |
 | `usage_provider` | string | the provider of the preset at the same address, else a provider in this file whose `base_url` has the same host and port | - | - | Slug of the provider whose usage this endpoint's spend counts under. Usage views list the endpoint beneath that provider, and the provider's total includes it. A slug that names no built-in or configured provider logs a warning, and the endpoint then counts under no provider. A hub lends an endpoint without it, because the slug may name no provider on the node that borrows it, so that node infers the provider from its own. |
 
-`protocol = "openai"` appends `/embeddings` to a versioned `base_url` and sends the model, text, and optional `dimensions`. A full endpoint URL fails validation.
+`protocol = "openai"` appends `/embeddings` to a versioned `base_url` and sends the model, the texts, and any vector width or role. A full endpoint URL fails validation.
 
 - Use the model ID your OpenAI-compatible server serves, including Ollama, llama.cpp, or vLLM. `/login`, `/model`, and the web UI [list them](#listed-endpoint-models).
-- Set `dimensions` only for models that support shorter vectors, such as `text-embedding-3`. Voyage AI rejects `dimensions` and uses the model's width.
 - [Decision endpoint rules](#decision-endpoints) govern proxies and HTTP. Outside numeric loopback, HTTP requires `allow_http = true`.
 - A saved key in `auth/embeddings/<name>.json` under the state directory overrides `api_key`, which overrides the preset variable. Without a key, requests send none.
+
+#### Shorter vectors
+
+Models trained for shorter vectors, also called Matryoshka models, keep most of a text's meaning in the first values of its vector. Set `dimensions` to use a shorter vector for every call, or pass it to a single [`embeddings` call](/docs/code/#embeddings). Shorter vectors take less space and rank slightly less precisely.
+
+- Caudra sends the width as `dimensions`, or as `output_dimension` to Voyage AI and Mistral.
+- When a server ignores the width, Caudra shortens the vectors itself for these models: `gemini-embedding`, `embeddinggemma`, `text-embedding-3`, `voyage-4`, `jina-embeddings-v3` to `v5`, `codestral-embed`, `qwen3-embedding`, `nomic-embed-text-v1.5`, and `mxbai-embed-large`.
+- For any other model, an answer of another width fails with an error naming both widths. Cutting such a vector would lose its meaning.
+- Every vector has length 1 again after shortening.
+
+#### Queries and documents
+
+Many models embed a search query and the documents it searches differently. Caudra tells these apart where it knows how:
+
+| Endpoint or model | What Caudra sends |
+| --- | --- |
+| Voyage AI | `input_type` of `query` or `document` |
+| Jina AI | `task` of `retrieval.query` or `retrieval.passage` |
+| `gemini-embedding-2`, `embeddinggemma` on any server | The prompt the model's makers put before each text |
+| Any other | The text as it is |
+
+#### Manage embedding endpoints
 
 The web UI's [`Models` tab](/docs/serve/node-settings/#node-models) offers the same endpoint controls.
 

@@ -61,7 +61,7 @@ const NO_WIRE_BODY: &str = "this provider does not describe its wire body";
 pub(crate) const CONTROL_SCHEMA: &str = "a JSON schema";
 pub(crate) const CONTROL_TEMPERATURE: &str = "a temperature";
 pub(crate) const CONTROL_SEED: &str = "a seed";
-const SUPPORTED_PROVIDERS: &str = "Caudra sends these only to Anthropic and OpenAI models";
+const NOT_SENT: &str = "Caudra cannot send one to this provider";
 const POST: &str = "POST";
 const SETUP_THINKING_EFFORT: &str = "medium";
 /// What usage views call the row of endpoints that count under no provider.
@@ -606,7 +606,7 @@ pub trait Provider: Send + Sync {
         } else {
             return None;
         };
-        Some(refusal(model, control, SUPPORTED_PROVIDERS))
+        Some(refusal(model, control, NOT_SENT))
     }
 
     /// The request [`Self::stream_message`] just sent for the same inputs,
@@ -1203,7 +1203,12 @@ mod tests {
     use crate::OutputControls;
     use crate::model::ModelPricing;
     use crate::model_registry::Binding;
+    use crate::provider_accounts::resolved::test_support::api_key_provider_account;
+    use crate::providers::test_support::sent_controls;
 
+    const EVERY_CONTROL: &[&str] = &[CONTROL_SCHEMA, CONTROL_TEMPERATURE, CONTROL_SEED];
+    const TEST_ACCOUNT: &str = "main";
+    const TEST_KEY: &str = "test-key";
     const LISTED_ONCE: &str =
         "a model both declared and discovered must reach the picker once, not twice";
     const FALLBACK_ENV: &str = "FALLBACK_KEY";
@@ -1421,9 +1426,32 @@ mod tests {
         };
         assert_eq!(
             SendOnly.refuses(&model, &opts),
-            Some(refusal(&model, control, SUPPORTED_PROVIDERS))
+            Some(refusal(&model, control, NOT_SENT))
         );
         assert_eq!(SendOnly.refuses(&model, &RequestOptions::default()), None);
+    }
+
+    #[test_case("google/gemini-4-argon", EVERY_CONTROL ; "google")]
+    #[test_case("mistral/mistral-medium-latest", EVERY_CONTROL ; "mistral")]
+    #[test_case("synthetic/hf:moonshotai/Kimi-K3", EVERY_CONTROL ; "synthetic")]
+    #[test_case("tensorx/z-ai/glm-5.2", EVERY_CONTROL ; "tensorx")]
+    #[test_case("xai/grok-4.7", EVERY_CONTROL ; "xai")]
+    #[test_case("openrouter/openai/gpt-5.5", EVERY_CONTROL ; "openrouter")]
+    #[test_case("ollama/qwen3", EVERY_CONTROL ; "ollama")]
+    #[test_case("deepseek/deepseek-flash", &[] ; "deepseek_takes_no_schema")]
+    #[test_case("zai/glm-5.3", &[] ; "zai_ignores_a_schema")]
+    fn controls_are_sent_or_refused(spec: &str, sent: &[&str]) {
+        let model = Model::from_spec(spec).unwrap();
+        let slug = model.provider.as_ref();
+        let provider = ProviderKind::from_str(slug)
+            .unwrap()
+            .create(
+                &api_key_provider_account(slug, TEST_ACCOUNT, TEST_KEY),
+                Timeouts::default(),
+            )
+            .unwrap();
+
+        assert_eq!(sent_controls(provider.as_ref(), &model), sent);
     }
 
     /// A `providers.toml` entry and the `/models` response that also lists it

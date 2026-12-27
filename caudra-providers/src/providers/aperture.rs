@@ -18,7 +18,7 @@ use super::deepseek::DeepSeek;
 use super::google::Google;
 use super::local::{LLAMACPP, LocalEndpoint, OLLAMA};
 use super::mistral::Mistral;
-use super::openai_compat::{OpenAiCompatConfig, OpenAiCompatProvider};
+use super::openai_compat::{OpenAiCompatConfig, OpenAiCompatProvider, apply_output_controls};
 use super::openrouter::OpenRouter;
 use super::synthetic::Synthetic;
 use super::tensorx::TensorX;
@@ -342,13 +342,13 @@ impl Aperture {
         messages: &[Message],
         system: &str,
         tools: &Value,
+        opts: &RequestOptions,
     ) -> WireRequest {
         let mut buf = String::new();
         let system = super::with_prefix(&self.system_prefix, system, &mut buf);
-        WireRequest::post(
-            self.compat.chat_url(auth),
-            self.compat.build_body(model, messages, system, tools),
-        )
+        let mut body = self.compat.build_body(model, messages, system, tools);
+        apply_output_controls(&mut body, opts);
+        WireRequest::post(self.compat.chat_url(auth), body)
     }
 }
 
@@ -517,13 +517,20 @@ impl Provider for Aperture {
                         .await
                 }
                 Route::Gateway(auth) => {
-                    let wire = self.gateway_request(&auth, model, messages, system, tools);
+                    let wire = self.gateway_request(&auth, model, messages, system, tools, &opts);
                     self.compat
                         .do_stream(model, &[], &wire, event_tx, &auth)
                         .await
                 }
             }
         })
+    }
+
+    fn refuses(&self, model: &Model, opts: &RequestOptions) -> Option<String> {
+        match self.route(model) {
+            Route::Native { provider, model } => provider.refuses(&model, opts),
+            Route::Gateway(_) => None,
+        }
     }
 
     fn wire_request(
@@ -540,7 +547,9 @@ impl Provider for Aperture {
                 provider,
                 model: routed_model,
             } => provider.wire_request(&routed_model, messages, system, tools, opts, cache_key),
-            Route::Gateway(auth) => Ok(self.gateway_request(&auth, model, messages, system, tools)),
+            Route::Gateway(auth) => {
+                Ok(self.gateway_request(&auth, model, messages, system, tools, opts))
+            }
         }
     }
 
@@ -594,6 +603,8 @@ mod tests {
     use crate::ReasoningTransport;
     use crate::model::ModelFamily;
     use crate::model_data::edit_model;
+    use crate::provider::{CONTROL_SCHEMA, CONTROL_SEED, CONTROL_TEMPERATURE};
+    use crate::providers::test_support::sent_controls;
     use serde_json::json;
     use test_case::test_case;
 
@@ -752,6 +763,15 @@ mod tests {
             .unwrap();
 
         assert_eq!(wire.url, expected_url);
+    }
+
+    #[test_case("aperture/ikora-openai/some-model" ; "gateway")]
+    #[test_case("aperture/gemini/gemini-pro-latest" ; "native")]
+    fn both_routes_send_every_control(spec: &str) {
+        assert_eq!(
+            sent_controls(&remapping_aperture(), &Model::from_spec(spec).unwrap()),
+            [CONTROL_SCHEMA, CONTROL_TEMPERATURE, CONTROL_SEED]
+        );
     }
 
     #[test_case("aperture/ikora-openai/some-model", ReasoningTransport::Other ; "the_gateway_reasons_generically")]

@@ -59,9 +59,9 @@ use caudra_apps::sessions::framed_prompt;
 use caudra_apps::webhook::{Delivery, MAX_BODY_BYTES, has_envelope};
 use caudra_apps::{
     AppHost, Apps, CommissionFailure, CommissionOutcome, CommissionRequest, ConnectionAnswer,
-    ConnectionCall, DecisionCall, DecisionFailure, FailureKind, Fired, HostFailure, HttpAnswer,
-    McpAnswer, McpCall, McpFailure, MessageRequest, NotifyRequest, OutboundRequest, Received,
-    Reply, Revision, Secret, ToolSpec, TriggerPolicy, Unreceived,
+    ConnectionCall, DecisionCall, EmbeddingCall, EndpointFailure, FailureKind, Fired, HostFailure,
+    HttpAnswer, McpAnswer, McpCall, McpFailure, MessageRequest, NotifyRequest, OutboundRequest,
+    Received, Reply, Revision, Secret, ToolSpec, TriggerPolicy, Unreceived,
 };
 use caudra_config::load_global_permissions;
 use caudra_storage::StateDir;
@@ -679,10 +679,14 @@ impl AppHost for TriggerHost<'_> {
     }
 
     /// Logged under the trigger that fired, `on_commission_finished` included.
-    fn decide(&self, mut call: DecisionCall) -> Result<Value, DecisionFailure> {
+    fn decide(&self, mut call: DecisionCall) -> Result<Value, EndpointFailure> {
         call.origin.runner = self.trigger.to_owned();
         call.origin.handler = true;
         self.host.decide(call)
+    }
+
+    fn embed(&self, call: EmbeddingCall) -> Result<Value, EndpointFailure> {
+        self.host.embed(call)
     }
 
     fn mcp(&self, call: McpCall) -> Result<McpAnswer, McpFailure> {

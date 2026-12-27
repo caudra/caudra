@@ -9,7 +9,7 @@ use crate::model_data::{Current, current};
 use crate::provider::{BoxFuture, Provider, WireRequest};
 use crate::provider_accounts::ResolvedProviderAccount;
 use crate::providers::catalog::{
-    CatalogData, EndpointType, catalog_provider, catalog_request, config_error,
+    CatalogData, EndpointType, catalog_provider, catalog_refuses, catalog_request, config_error,
     free_fallback_allowed, send_catalog_request,
 };
 use crate::providers::openai_compat::{OpenAiCompatConfig, OpenAiCompatProvider};
@@ -156,7 +156,7 @@ impl Opencode {
             messages,
             system,
             tools,
-            &opts.thinking,
+            opts,
         )
     }
 }
@@ -185,6 +185,12 @@ impl Provider for Opencode {
             )
             .await
         })
+    }
+
+    /// An unroutable model is left for the send, which says why.
+    fn refuses(&self, model: &Model, opts: &RequestOptions) -> Option<String> {
+        let route = self.lookup(model).ok()?;
+        catalog_refuses(route.api_format, model, opts)
     }
 
     fn wire_request(

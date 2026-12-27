@@ -131,12 +131,15 @@ export function reasonText(reason: HealthReason): { title: string; advice: strin
       return { title: `Role ${reason.role} cannot use MCP server ${reason.server}: ${MCP_UNUSABLE[reason.cause].title}`, advice: MCP_UNUSABLE[reason.cause].advice }
     case "decisions_unavailable":
       return { title: `The app cannot ask the decision engine: ${DECISIONS[reason.cause].title}`, advice: DECISIONS[reason.cause].advice }
+    case "embeddings_unavailable":
+      return { title: `The app cannot ask the embedding endpoint: ${EMBEDDINGS[reason.cause].title}`, advice: EMBEDDINGS[reason.cause].advice }
   }
 }
 
 type McpGoneCause = Extract<HealthReason, { kind: "mcp_server_gone" }>["cause"]
 type McpUnusableCause = Extract<HealthReason, { kind: "mcp_unusable" }>["cause"]
 type DecisionsCause = Extract<HealthReason, { kind: "decisions_unavailable" }>["cause"]
+type EmbeddingsCause = Extract<HealthReason, { kind: "embeddings_unavailable" }>["cause"]
 type Explained = { title: string; advice: string }
 
 const MCP_GONE: Record<McpGoneCause, string> = {
@@ -158,6 +161,12 @@ const DECISIONS: Record<DecisionsCause, Explained> = {
   not_configured: { title: "none is configured", advice: "Set up a decision engine on the Models page." },
   credential: { title: "its key is missing", advice: "Save the decision engine's key on the Models page." },
   refused: { title: "it refused its key", advice: "Replace the decision engine's key on the Models page." },
+}
+
+const EMBEDDINGS: Record<EmbeddingsCause, Explained> = {
+  not_configured: { title: "none is configured", advice: "Set up an embedding endpoint on the Models page." },
+  credential: { title: "its key is missing", advice: "Save the embedding endpoint's key on the Models page." },
+  refused: { title: "it refused its key", advice: "Replace the embedding endpoint's key on the Models page." },
 }
 
 type Bound = { service: string; connection: string; label: string; identity: string; methods: string[] }

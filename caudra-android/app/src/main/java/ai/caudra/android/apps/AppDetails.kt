@@ -283,6 +283,14 @@ private fun reason(row: JSONObject, now: Long): Reason = with(row) {
             }
             Reason("The app cannot ask the decision engine: $problem", advice)
         }
+        "embeddings_unavailable" -> {
+            val (problem, advice) = when (text("cause")) {
+                "not_configured" -> "none is configured" to "Set up an embedding endpoint under Models $ON_WEB."
+                "credential" -> "its key is missing" to "Save the embedding endpoint’s key under Models $ON_WEB."
+                else -> "it refused its key" to "Replace the embedding endpoint’s key under Models $ON_WEB."
+            }
+            Reason("The app cannot ask the embedding endpoint: $problem", advice)
+        }
         else -> Reason("Something needs attention", "Update Caudra on this device to see the details.")
     }
 }

@@ -15,7 +15,7 @@ Snippets and apps make the same bare request with [`models.structured`](/docs/co
 
 ## Schemas
 
-`--json-schema` takes a file or the JSON Schema itself. The provider constrains the answer to the schema while the model writes it, and Caudra checks the answer again when it arrives.
+`--json-schema` takes a file or the JSON Schema itself. The provider constrains the answer to the schema while the model writes it, and Caudra checks the answer again when it arrives. [Provider support](#provider-support) lists the providers that take one.
 
 ```json
 {
@@ -30,7 +30,7 @@ Snippets and apps make the same bare request with [`models.structured`](/docs/co
 ```
 
 - The root must have `"type": "object"`.
-- Set `additionalProperties` to `false` on every object, and list every property under `required`. OpenAI refuses a schema without them, and Anthropic refuses one without `additionalProperties`.
+- Set `additionalProperties` to `false` on every object, and list every property under `required`. OpenAI refuses a schema without them, and Anthropic refuses one without `additionalProperties`. Other servers can be less strict.
 - Caudra sends the schema unchanged. When the provider does not support part of it, the command fails with the provider's message.
 - Caudra never downloads what a `$ref` names.
 
@@ -116,20 +116,47 @@ Without either flag, `always_thinking` applies, and thinking is off when that is
 
 ## Provider support
 
-Schemas, `temperature`, and `seed` work only on Anthropic and OpenAI models. For every other provider, Caudra fails before it sends anything and names the model and the setting.
+Caudra sends a schema, `temperature`, and `seed` to the providers below. When it cannot send one, it fails before the request and names the model and the setting.
 
-| Provider account | Schema | `temperature` | `seed` |
+| Provider | Schema | `temperature` | `seed` |
 | --- | --- | --- | --- |
 | Anthropic API key or Claude subscription | yes | only with thinking off | no |
 | OpenAI API key, models on the Responses API | yes | yes | no |
 | OpenAI API key, models on Chat Completions | yes | yes | yes |
 | ChatGPT subscription | yes | no | no |
-| Any other provider | no | no | no |
+| Google | yes | yes, but Gemini 3.6 Flash and newer ignore it | yes |
+| OpenRouter, Mistral, Synthetic, xAI API key | yes | yes | yes |
+| TensorX | best effort | yes | yes |
+| xAI login | yes | yes | no |
+| [Custom provider](#custom-and-local-providers), Ollama, llama.cpp, Aperture, OpenCode, and catalog providers | when the server supports it | by protocol | by protocol |
+| DeepSeek, Z.AI | no, their APIs have no JSON Schema mode | no | no |
+| GitHub Copilot, Amazon Bedrock | no | no | no |
 
 - `temperature` and `seed` exist in [`caudra batch`](#caudra-batch), `models.structured`, and `ctx.models`. `--bare` has no flags for them.
 - Some models refuse a setting that their API accepts. `claude-sonnet-5` and `claude-haiku-5-5` refuse `temperature`, for example. The request then fails with the provider's message.
-- A custom provider with `protocol = "anthropic"` gets the same request as Anthropic. Whether it enforces the schema depends on its server.
+- On OpenRouter, a request with any of these settings goes only to upstream providers that support everything it asks for. When none does, it fails.
+- A [dynamic provider](/docs/providers/#dynamic-providers) supports what the provider it is based on supports.
 - Anthropic's terms limit Pro and Max subscriptions to official clients. See [Anthropic](/docs/providers/#anthropic).
+
+### Custom and local providers
+
+Schemas work with your own server, such as vLLM, once it is a [custom provider](/docs/providers/#providers-toml):
+
+```bash
+caudra -p --bare -m my-server/my-model --json-schema schema.json \
+  --output-format json --prompt "$ITEM"
+```
+
+The provider's `protocol` decides which fields Caudra sends:
+
+| `protocol` | Schema | `temperature` | `seed` |
+| --- | --- | --- | --- |
+| `openai` | `response_format` | yes | yes |
+| `openai-responses` | `text.format` | yes | no |
+| `anthropic` | `output_config.format` | only with thinking off | no |
+| `google` | `generationConfig.responseJsonSchema` | yes | yes |
+
+Not every server enforces a schema, and some ignore it without an error. Caudra checks every answer, so one that does not match is reported as a schema failure. Some servers take a schema only [without tools](#answers-from-the-full-agent).
 
 ## Answers from the full agent
 
@@ -141,6 +168,7 @@ caudra -p --json-schema schema.json --output-format json \
 ```
 
 - The JSON result has `structured_output` beside the [other fields](/docs/headless/#output-formats). It is `null` when the final answer does not match, and the run then ends with `is_error: true` and exit code `1`.
+- Some servers and models refuse a schema in a request that also offers tools. The run then fails with the server's message. Use [`--bare`](#bare-mode) or [`caudra batch`](#caudra-batch) with them.
 - Subagents and compaction summaries do not get the schema.
 - The run saves a session unless you pass `--ephemeral`.
 

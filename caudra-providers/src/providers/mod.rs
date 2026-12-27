@@ -257,18 +257,20 @@ pub(crate) mod test_support {
     use std::time::Duration;
 
     use crate::history::{HistoryItem, expand_message, project_messages};
+    use crate::model::Model;
+    use crate::provider::{CONTROL_SCHEMA, CONTROL_SEED, CONTROL_TEMPERATURE, Provider};
     use crate::types::{
         PeerAssignment, PeerAudience, PeerCommission, PeerMessageOrigin, PeerScreening,
         PeerScreeningKind,
     };
     use crate::{
-        ContentBlock, DocumentSource, HookEventOrigin, ImageMediaType, ImageSource, Message, Role,
-        TaskEventOrigin,
+        ContentBlock, DocumentSource, HookEventOrigin, ImageMediaType, ImageSource, Message,
+        OutputControls, RequestOptions, Role, TaskEventOrigin,
     };
     use caudra_storage::StateDir;
     use caudra_storage::media::MediaStore;
     use caudra_storage::tool_outputs::ToolOutputRef;
-    use serde_json::json;
+    use serde_json::{Number, Value, json};
 
     /// `hello`, as base64.
     const IMAGE_DATA: &str = "aGVsbG8=";
@@ -276,6 +278,66 @@ pub(crate) mod test_support {
 
     const SERVE_TIMEOUT: Duration = Duration::from_secs(5);
     const FETCH_TOOL: &str = "web_fetch";
+
+    /// The controls `provider` puts in the request for `model`. Any other must
+    /// be refused, so that none is dropped unseen.
+    pub(crate) fn sent_controls(provider: &dyn Provider, model: &Model) -> Vec<&'static str> {
+        let schema = json!({"type": "object", "title": "a schema to look for"});
+        let temperature = Number::from_f64(0.625).unwrap();
+        let seed = 4_242_u64;
+        [
+            (
+                CONTROL_SCHEMA,
+                schema.clone(),
+                OutputControls {
+                    schema: Some(schema),
+                    ..OutputControls::default()
+                },
+            ),
+            (
+                CONTROL_TEMPERATURE,
+                json!(temperature),
+                OutputControls {
+                    temperature: Some(temperature),
+                    ..OutputControls::default()
+                },
+            ),
+            (
+                CONTROL_SEED,
+                json!(seed),
+                OutputControls {
+                    seed: Some(seed),
+                    ..OutputControls::default()
+                },
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(control, value, output)| {
+            let opts = RequestOptions {
+                output: Some(Arc::new(output)),
+                ..RequestOptions::default()
+            };
+            if provider.refuses(model, &opts).is_some() {
+                return None;
+            }
+            let body = provider
+                .wire_request(model, &[], "", &Value::Null, &opts, None)
+                .unwrap()
+                .body;
+            assert!(holds(&body, &value), "{control} was dropped: {body}");
+            Some(control)
+        })
+        .collect()
+    }
+
+    fn holds(body: &Value, value: &Value) -> bool {
+        body == value
+            || match body {
+                Value::Object(fields) => fields.values().any(|field| holds(field, value)),
+                Value::Array(items) => items.iter().any(|item| holds(item, value)),
+                _ => false,
+            }
+    }
 
     pub(crate) struct Restored {
         pub(crate) live: Vec<Message>,

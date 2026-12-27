@@ -2094,7 +2094,7 @@ fn code_suggestion_eval_candidates() {
         }
         assert!(names.iter().all(|&name| !case.unavailable.contains(name)
             && !case.used.contains(name)
-            && !matches!(name, "mcp" | "decisions")));
+            && !matches!(name, "mcp" | "decisions" | "embeddings")));
     }
 }
 

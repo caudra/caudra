@@ -256,7 +256,7 @@ mod tests {
 
     use caudra_agent::apps::shared;
     use caudra_apps::Bundle;
-    use caudra_apps::health::{DecisionsCause, McpGoneCause};
+    use caudra_apps::health::{EndpointProblem, McpGoneCause};
     use caudra_storage::apps::{AppBinding, OccurrenceStatus, RunStatus};
     use caudra_storage::integrations::{
         ConnectionRecord, StoredSource, new_connection_id, save_connections,
@@ -306,7 +306,7 @@ mod tests {
                 cause: McpGoneCause::Disabled,
             }],
             State::NoEngine => vec![Reason::DecisionsUnavailable {
-                cause: DecisionsCause::NotConfigured,
+                cause: EndpointProblem::NotConfigured,
             }],
             State::RunFailed => vec![Reason::RunFailed {
                 run: String::new(),

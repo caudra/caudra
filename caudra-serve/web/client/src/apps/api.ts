@@ -36,6 +36,7 @@ const reasonSchema = z.discriminatedUnion("kind", [
     cause: z.enum(["sign_in", "refused", "start_failed", "tool_gone", "grant_changed", "config_unreadable"]),
   }),
   z.object({ kind: z.literal("decisions_unavailable"), cause: z.enum(["not_configured", "credential", "refused"]) }),
+  z.object({ kind: z.literal("embeddings_unavailable"), cause: z.enum(["not_configured", "credential", "refused"]) }),
 ])
 const runSummarySchema = z.object({
   run: z.string(),

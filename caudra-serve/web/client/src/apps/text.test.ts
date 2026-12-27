@@ -87,6 +87,7 @@ test.each([
   [{ kind: "mcp_server_gone", role: "tracker", server: "linear", cause: "disabled" }, "Role tracker uses MCP server linear, which is disabled"],
   [{ kind: "mcp_unusable", role: "tracker", server: "linear", cause: "sign_in" }, "Role tracker cannot use MCP server linear: it needs you to sign in"],
   [{ kind: "decisions_unavailable", cause: "credential" }, "The app cannot ask the decision engine: its key is missing"],
+  [{ kind: "embeddings_unavailable", cause: "refused" }, "The app cannot ask the embedding endpoint: it refused its key"],
 ] as const)("%o reads %p and is not fixed on Integrations", (reason, title) => {
   expect(reasonText(reason).title).toBe(title)
   expect(needsIntegrations(reason)).toBe(false)

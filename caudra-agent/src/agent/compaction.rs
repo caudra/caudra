@@ -1143,6 +1143,7 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+    use crate::mcp::code::catalog::Helpers;
     use crate::tools::test_support::{SERVING_ACCOUNT, api_key_account, subscription_account};
     use crate::{AgentConfig, AgentMode};
 
@@ -1772,7 +1773,7 @@ mod tests {
                 favorites: false,
                 model_policy: &policy,
                 mcp: None,
-                decisions: false,
+                helpers: Helpers::default(),
                 tools: &tools,
             };
             let notices = state.collect(prepared.history.as_slice()).await;

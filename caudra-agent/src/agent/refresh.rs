@@ -10,7 +10,7 @@ use serde_json::Value;
 use super::run::{host_contract_notice, mode_switch_notice_with_tools, relocation_notice};
 use super::{History, LoadedInstructions, favorites, standing_notice};
 use crate::mcp::McpSession;
-use crate::mcp::code::catalog;
+use crate::mcp::code::catalog::{self, Helpers};
 use crate::memory::collections::SharedStore;
 use crate::memory::store::MemoryStore;
 use crate::prompt::{self, HostContract};
@@ -62,7 +62,7 @@ pub struct StandingState<'a> {
     pub favorites: bool,
     pub model_policy: &'a ModelPolicy,
     pub mcp: Option<&'a McpSession>,
-    pub decisions: bool,
+    pub helpers: Helpers,
     pub tools: &'a ToolFilter,
 }
 
@@ -125,7 +125,11 @@ impl StandingState<'_> {
         notices.extend(catalog::notice(
             history,
             self.mcp.filter(|_| code),
-            code && self.decisions,
+            if code {
+                self.helpers
+            } else {
+                Helpers::default()
+            },
         ));
         notices.extend(mode_switch_notice_with_tools(history, self.mode, available));
         notices

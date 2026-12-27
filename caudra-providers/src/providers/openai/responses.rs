@@ -12,18 +12,20 @@ use tracing::{debug, warn};
 
 use super::diagnostics::Attempt;
 use crate::model::Model;
-use crate::provider::WireRequest;
+use crate::provider::{CONTROL_SEED, WireRequest, refusal};
 use crate::provider_accounts::quota;
 use crate::providers::ResolvedAuth;
+use crate::providers::openai_compat::json_schema_format;
 use crate::types::{HarnessNotice, append_tool_input, parse_tool_input};
 use crate::{
-    AgentError, CacheKey, ContentBlock, DocumentSource, Message, ProviderEvent, ResponsesReasoning,
-    Role, StopReason, StreamResponse, ThinkingConfig, TokenUsage,
+    AgentError, CacheKey, ContentBlock, DocumentSource, Message, ProviderEvent, RequestOptions,
+    ResponsesReasoning, Role, StopReason, StreamResponse, ThinkingConfig, TokenUsage,
 };
 
 pub(crate) const RESPONSES_PATH: &str = "/responses";
 /// The API wants a name beside inline file data, and a fetched PDF may have none.
 const UNNAMED_PDF: &str = "document.pdf";
+pub(super) const NO_SEED: &str = "the Responses API has no such field";
 const NO_BASE_URL: &str = "Responses API requires a base_url in auth";
 pub(crate) const ENCRYPTED_REASONING: &str = "reasoning.encrypted_content";
 pub(crate) const PROMPT_CACHE_KEY_FIELD: &str = "prompt_cache_key";
@@ -324,6 +326,23 @@ pub(crate) fn convert_tools(anthropic_tools: &Value) -> Value {
 }
 
 /// Where a Responses turn posts, for the send and the dry run alike.
+pub(crate) fn apply_output_controls(body: &mut Value, opts: &RequestOptions) {
+    if let Some(schema) = opts.schema() {
+        let mut format = json_schema_format(schema);
+        format["type"] = json!("json_schema");
+        body["text"]["format"] = format;
+    }
+    if let Some(temperature) = opts.temperature() {
+        body["temperature"] = json!(temperature);
+    }
+}
+
+pub(crate) fn refuses(model: &Model, opts: &RequestOptions) -> Option<String> {
+    opts.seed()
+        .is_some()
+        .then(|| refusal(model, CONTROL_SEED, NO_SEED))
+}
+
 pub(crate) fn responses_url(auth: &ResolvedAuth) -> Result<String, AgentError> {
     let base = auth.base_url.as_deref().ok_or_else(|| AgentError::Config {
         message: NO_BASE_URL.into(),

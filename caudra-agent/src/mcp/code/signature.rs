@@ -452,7 +452,7 @@ fn property_key(name: &str) -> String {
 }
 
 /// `text` on one line, cut to `max_chars` with an ellipsis.
-pub(super) fn one_line(text: &str, max_chars: usize) -> String {
+pub(crate) fn one_line(text: &str, max_chars: usize) -> String {
     cap(&collapse(text), max_chars)
 }
 

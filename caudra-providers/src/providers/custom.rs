@@ -12,7 +12,9 @@ use caudra_config::providers::{
 
 use super::ResolvedAuth;
 use super::openai::responses::{self, RESPONSES_PATH};
-use super::openai_compat::{CHAT_COMPLETIONS_PATH, OpenAiCompatConfig, OpenAiCompatProvider};
+use super::openai_compat::{
+    CHAT_COMPLETIONS_PATH, OpenAiCompatConfig, OpenAiCompatProvider, apply_output_controls,
+};
 use super::serves_endpoint;
 use crate::manifest::ManifestRegistry;
 use crate::model::{
@@ -318,18 +320,19 @@ fn build_responses_body(
     messages: &[Message],
     system: &str,
     tools: &Value,
-    thinking: &ThinkingConfig,
+    opts: &RequestOptions,
     cache_key: Option<&CacheKey>,
 ) -> Value {
     let mut body = responses::build_body(model, messages, system, tools);
     if model.supports_cache_breakpoints() {
         responses::apply_system_breakpoint(&mut body);
     }
-    responses::apply_responses_reasoning(&mut body, thinking, model);
+    responses::apply_responses_reasoning(&mut body, &opts.thinking, model);
     if let Some(max_output_tokens) = model.max_output_tokens {
         body["max_output_tokens"] = Value::from(max_output_tokens);
     }
     responses::apply_prompt_cache_key(&mut body, cache_key);
+    responses::apply_output_controls(&mut body, opts);
     body
 }
 
@@ -339,12 +342,13 @@ fn build_chat_body(
     messages: &[Message],
     system: &str,
     tools: &Value,
-    thinking: &ThinkingConfig,
+    opts: &RequestOptions,
     cache_key: Option<&CacheKey>,
 ) -> Value {
     let mut body = compat.build_body(model, messages, system, tools);
-    apply_declared_effort(thinking, &mut body, model);
+    apply_declared_effort(&opts.thinking, &mut body, model);
     responses::apply_prompt_cache_key(&mut body, cache_key);
+    apply_output_controls(&mut body, opts);
     body
 }
 
@@ -469,11 +473,11 @@ impl CustomOpenAiProvider {
         messages: &[Message],
         system: &str,
         tools: &Value,
-        thinking: &ThinkingConfig,
+        opts: &RequestOptions,
         cache_key: Option<&CacheKey>,
     ) -> Result<WireRequest, AgentError> {
         if self.protocol == Protocol::OpenaiResponses {
-            let body = build_responses_body(model, messages, system, tools, thinking, cache_key);
+            let body = build_responses_body(model, messages, system, tools, opts, cache_key);
             return Ok(WireRequest::post(responses::responses_url(auth)?, body));
         }
         let body = build_chat_body(
@@ -482,7 +486,7 @@ impl CustomOpenAiProvider {
             messages,
             system,
             tools,
-            thinking,
+            opts,
             cache_key,
         );
         Ok(WireRequest::post(self.compat.chat_url(auth), body))
@@ -502,15 +506,7 @@ impl Provider for CustomOpenAiProvider {
     ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
         Box::pin(async move {
             let auth = self.auth.lock().unwrap().clone();
-            let wire = self.request(
-                &auth,
-                model,
-                messages,
-                system,
-                tools,
-                &opts.thinking,
-                cache_key,
-            )?;
+            let wire = self.request(&auth, model, messages, system, tools, &opts, cache_key)?;
 
             if self.protocol == Protocol::OpenaiResponses {
                 return responses::do_stream(
@@ -530,6 +526,12 @@ impl Provider for CustomOpenAiProvider {
         })
     }
 
+    fn refuses(&self, model: &Model, opts: &RequestOptions) -> Option<String> {
+        (self.protocol == Protocol::OpenaiResponses)
+            .then(|| responses::refuses(model, opts))
+            .flatten()
+    }
+
     fn wire_request(
         &self,
         model: &Model,
@@ -540,15 +542,7 @@ impl Provider for CustomOpenAiProvider {
         cache_key: Option<&CacheKey>,
     ) -> Result<WireRequest, AgentError> {
         let auth = self.auth.lock().unwrap().clone();
-        self.request(
-            &auth,
-            model,
-            messages,
-            system,
-            tools,
-            &opts.thinking,
-            cache_key,
-        )
+        self.request(&auth, model, messages, system, tools, opts, cache_key)
     }
 
     fn list_models(&self) -> BoxFuture<'_, Result<Vec<crate::model::ModelInfo>, AgentError>> {
@@ -582,8 +576,9 @@ impl Provider for CustomOpenAiProvider {
 mod tests {
     use super::*;
     use crate::model::{ModelInfo, ModelMarker};
+    use crate::provider::{CONTROL_SCHEMA, CONTROL_SEED, CONTROL_TEMPERATURE};
     use crate::providers::anthropic::Anthropic;
-    use crate::providers::test_support::{CREDENTIAL_IN_URL, serve};
+    use crate::providers::test_support::{CREDENTIAL_IN_URL, sent_controls, serve};
     use crate::types::ThinkingConfig;
     use serde_json::json;
 
@@ -1084,5 +1079,26 @@ mod tests {
             developer["content"][0][responses::CACHE_BREAKPOINT_FIELD].is_object(),
             marked
         );
+    }
+
+    #[test_case::test_case(Protocol::Openai, &[CONTROL_SCHEMA, CONTROL_TEMPERATURE, CONTROL_SEED] ; "chat_completions")]
+    #[test_case::test_case(Protocol::OpenaiResponses, &[CONTROL_SCHEMA, CONTROL_TEMPERATURE] ; "responses_has_no_seed")]
+    fn controls_are_sent_or_refused(protocol: Protocol, sent: &[&str]) {
+        let provider = CustomOpenAiProvider {
+            compat: OpenAiCompatProvider::new(&CUSTOM_OPENAI_CONFIG, Timeouts::default()),
+            auth: Arc::new(Mutex::new(ResolvedAuth {
+                base_url: Some(TEST_BASE_URL.into()),
+                ..ResolvedAuth::bearer(TEST_API_KEY)
+            })),
+            protocol,
+        };
+        let model = model_from_def(
+            &ProviderDef::default(),
+            ProviderKind::OpenAi,
+            "local",
+            CHAT_ID,
+        );
+
+        assert_eq!(sent_controls(&provider, &model), sent);
     }
 }

@@ -12,9 +12,7 @@ use tracing::{debug, info, warn};
 
 use crate::manifest::{ManifestRegistry, ProviderManifest};
 use crate::model::{Model, ModelInfo};
-use crate::provider::{
-    BoxFuture, CONTROL_SEED, CONTROL_TEMPERATURE, Provider, WireRequest, refusal,
-};
+use crate::provider::{BoxFuture, CONTROL_TEMPERATURE, Provider, WireRequest, refusal};
 use crate::provider_accounts::{ResolvedProviderAccount, WindowKind};
 use crate::{
     AgentError, CacheKey, Message, ProviderEvent, ProviderUsage, RequestOptions, StreamResponse,
@@ -23,14 +21,12 @@ use crate::{
 
 use super::auth;
 use super::diagnostics::Diagnostics;
-use super::responses::apply_prompt_cache_key;
+use super::responses::{self, apply_prompt_cache_key};
 use crate::providers::oauth::ProviderAccountStore;
-use crate::providers::openai_compat::{OpenAiCompatConfig, OpenAiCompatProvider};
+use crate::providers::openai_compat::{self, OpenAiCompatConfig, OpenAiCompatProvider};
 use crate::providers::{ResolvedAuth, Timeouts, catalog, grouped};
 
 /// The name the API wants beside a schema, which the model sees.
-const SCHEMA_NAME: &str = "answer";
-const NO_SEED: &str = "the Responses API has no such field";
 const NO_PLAN_TEMPERATURE: &str = "a ChatGPT subscription does not accept one";
 
 static CONFIG: OpenAiCompatConfig = OpenAiCompatConfig {
@@ -491,7 +487,7 @@ impl OpenAi {
         let system = super::super::with_prefix(&self.system_prefix, system, &mut buf);
         if uses_responses(model) {
             return Ok(WireRequest::post(
-                super::responses::responses_url(auth)?,
+                responses::responses_url(auth)?,
                 responses_body(
                     SystemPlacement::for_request(auth, oauth, model),
                     model,
@@ -507,37 +503,8 @@ impl OpenAi {
         opts.thinking.apply_reasoning_effort(&mut body, model);
         apply_prompt_cache_key(&mut body, cache_key);
         apply_fast_mode(&mut body, model, opts);
-        apply_chat_output_controls(&mut body, opts);
+        openai_compat::apply_output_controls(&mut body, opts);
         Ok(WireRequest::post(self.compat.chat_url(auth), body))
-    }
-}
-
-fn json_schema_format(schema: &Value) -> Value {
-    json!({"name": SCHEMA_NAME, "strict": true, "schema": schema})
-}
-
-/// Chat Completions nests the schema one level deeper than Responses does.
-fn apply_chat_output_controls(body: &mut Value, opts: &RequestOptions) {
-    if let Some(schema) = opts.schema() {
-        body["response_format"] =
-            json!({"type": "json_schema", "json_schema": json_schema_format(schema)});
-    }
-    if let Some(temperature) = opts.temperature() {
-        body["temperature"] = json!(temperature);
-    }
-    if let Some(seed) = opts.seed() {
-        body["seed"] = json!(seed);
-    }
-}
-
-fn apply_responses_output_controls(body: &mut Value, opts: &RequestOptions) {
-    if let Some(schema) = opts.schema() {
-        let mut format = json_schema_format(schema);
-        format["type"] = json!("json_schema");
-        body["text"]["format"] = format;
-    }
-    if let Some(temperature) = opts.temperature() {
-        body["temperature"] = json!(temperature);
     }
 }
 
@@ -572,20 +539,19 @@ fn responses_body(
     opts: &RequestOptions,
     cache_key: Option<&CacheKey>,
 ) -> Value {
-    let input =
-        super::responses::project_input(messages, matches!(placement, SystemPlacement::Developer));
-    let mut body = super::responses::body_with_input(model, input, system, tools);
+    let input = responses::project_input(messages, matches!(placement, SystemPlacement::Developer));
+    let mut body = responses::body_with_input(model, input, system, tools);
     match placement {
         SystemPlacement::Instructions => {}
         SystemPlacement::Developer => {
-            super::responses::prepend_system_message(&mut body);
+            responses::prepend_system_message(&mut body);
         }
-        SystemPlacement::Breakpoint => super::responses::apply_system_breakpoint(&mut body),
+        SystemPlacement::Breakpoint => responses::apply_system_breakpoint(&mut body),
     }
-    super::responses::apply_responses_reasoning(&mut body, &opts.thinking, model);
+    responses::apply_responses_reasoning(&mut body, &opts.thinking, model);
     apply_prompt_cache_key(&mut body, cache_key);
     apply_fast_mode(&mut body, model, opts);
-    apply_responses_output_controls(&mut body, opts);
+    responses::apply_output_controls(&mut body, opts);
     body
 }
 
@@ -752,7 +718,7 @@ impl Provider for OpenAi {
                     } else {
                         None
                     };
-                    super::responses::stream_with_diagnostics(
+                    responses::stream_with_diagnostics(
                         self.compat.client(),
                         model,
                         &wire,
@@ -772,13 +738,12 @@ impl Provider for OpenAi {
         if !uses_responses(model) {
             return None;
         }
-        if opts.seed().is_some() {
-            return Some(refusal(model, CONTROL_SEED, NO_SEED));
-        }
-        let auth = self.request_auth(&self.auth_snapshot(), true);
-        (opts.temperature().is_some()
-            && auth.base_url.as_deref() == Some(auth::CODING_PLAN_BASE_URL))
-        .then(|| refusal(model, CONTROL_TEMPERATURE, NO_PLAN_TEMPERATURE))
+        responses::refuses(model, opts).or_else(|| {
+            let auth = self.request_auth(&self.auth_snapshot(), true);
+            (opts.temperature().is_some()
+                && auth.base_url.as_deref() == Some(auth::CODING_PLAN_BASE_URL))
+            .then(|| refusal(model, CONTROL_TEMPERATURE, NO_PLAN_TEMPERATURE))
+        })
     }
 
     fn wire_request(
@@ -916,7 +881,7 @@ mod tests {
 
     use test_case::test_case;
 
-    use super::super::responses::{self, RESPONSES_PATH};
+    use super::responses::{self, RESPONSES_PATH};
     use super::*;
     use crate::model::ModelError;
     use crate::model_data::edit_model;
@@ -1273,13 +1238,13 @@ mod tests {
 
     #[test_case(CHAT_MODEL, false, Some(0), Some(SEED), "/response_format", json!({
         "type": "json_schema",
-        "json_schema": {"name": SCHEMA_NAME, "strict": true, "schema": {"type": "object"}},
+        "json_schema": {"name": openai_compat::SCHEMA_NAME, "strict": true, "schema": {"type": "object"}},
     }) ; "chat_completions")]
     #[test_case(CODEX_MODEL, false, Some(0), None, "/text/format", json!({
-        "type": "json_schema", "name": SCHEMA_NAME, "strict": true, "schema": {"type": "object"},
+        "type": "json_schema", "name": openai_compat::SCHEMA_NAME, "strict": true, "schema": {"type": "object"},
     }) ; "responses_with_a_key")]
     #[test_case(CODEX_MODEL, true, None, None, "/text/format", json!({
-        "type": "json_schema", "name": SCHEMA_NAME, "strict": true, "schema": {"type": "object"},
+        "type": "json_schema", "name": openai_compat::SCHEMA_NAME, "strict": true, "schema": {"type": "object"},
     }) ; "responses_with_a_login")]
     fn output_controls_reach_the_wire(
         spec: &str,
@@ -1303,7 +1268,7 @@ mod tests {
         assert_eq!(body.get("seed").and_then(Value::as_u64), seed);
     }
 
-    #[test_case(false, controlled(None, Some(SEED)), NO_SEED ; "seed_on_the_responses_api")]
+    #[test_case(false, controlled(None, Some(SEED)), responses::NO_SEED ; "seed_on_the_responses_api")]
     #[test_case(true, controlled(Some(0), None), NO_PLAN_TEMPERATURE ; "temperature_on_a_subscription")]
     fn refuses_what_the_endpoint_cannot_take(oauth: bool, opts: RequestOptions, reason: &str) {
         let model = Model::from_spec(CODEX_MODEL).unwrap();

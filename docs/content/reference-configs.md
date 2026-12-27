@@ -2553,11 +2553,11 @@ version = 6
 # Type: string. Required.
 # model = "text-embedding-3-small"
 
-# Vector width to ask for, sent as `dimensions` and checked against each
-# answer. Unset takes the model's own width. Set it only for a model that takes
-# it, such as `text-embedding-3-small`. An endpoint at Voyage AI's address
-# refuses it, because Voyage AI reads its width from a field Caudra does not
-# send.
+# Vector width to ask for, checked against each answer. Unset takes the model's
+# own width. Set it only for a model trained for shorter vectors (Matryoshka),
+# such as `text-embedding-3-small`. When a server ignores the width, Caudra
+# shortens the vectors of models it knows to be trained for it, and refuses the
+# answer of any other.
 # Type: integer, 1 to 65536. Default: unset.
 # dimensions = <integer>
 

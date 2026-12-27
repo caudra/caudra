@@ -15,7 +15,9 @@ use crate::provider::{BoxFuture, Provider, WireRequest};
 use crate::provider_accounts::{ProviderAccountSecret, ResolvedProviderAccount};
 use crate::providers::oauth::{ProviderAccountStore, jwt_claims};
 use crate::providers::openai::responses;
-use crate::providers::openai_compat::{OpenAiCompatConfig, OpenAiCompatProvider};
+use crate::providers::openai_compat::{
+    OpenAiCompatConfig, OpenAiCompatProvider, apply_output_controls,
+};
 use crate::providers::{ResolvedAuth, Timeouts};
 use crate::{
     AgentError, CacheKey, Message, ProviderEvent, ProviderUsage, RequestOptions, StreamResponse,
@@ -247,11 +249,13 @@ impl Xai {
         if !oauth {
             let mut body = self.compat.build_body(model, messages, system, tools);
             opts.thinking.apply_reasoning_effort(&mut body, model);
+            apply_output_controls(&mut body, opts);
             return Ok(WireRequest::post(self.compat.chat_url(auth), body));
         }
         let mut body = responses::build_body(model, messages, system, tools);
         apply_grok_reasoning(&mut body, opts, model);
         responses::apply_prompt_cache_key(&mut body, cache_key);
+        responses::apply_output_controls(&mut body, opts);
         Ok(WireRequest::post(responses::responses_url(auth)?, body))
     }
 }
@@ -364,6 +368,12 @@ impl Provider for Xai {
             })
             .await
         })
+    }
+
+    fn refuses(&self, model: &Model, opts: &RequestOptions) -> Option<String> {
+        self.is_oauth()
+            .then(|| responses::refuses(model, opts))
+            .flatten()
     }
 
     fn wire_request(

@@ -36,6 +36,9 @@
 //! `ctx.models` asks no model: each call takes the next of the test's `models`, in order, in the
 //! same form as `decisions`.
 //!
+//! `ctx.embeddings` sends no text: each `embed` or `rank` takes the next of the test's
+//! `embeddings`, which are written as `decisions` are and fail the test as they do.
+//!
 //! `ctx.mcp` reaches no server: each call takes the next of the test's `mcp`, in order, which
 //! names its `role` and `tool`, optionally the `arguments` it must send, and answers
 //! `{ "text": ..., "structured": ..., "is_error": false }`, each optional, or fails with
@@ -57,7 +60,9 @@ use url::Url;
 
 use crate::bindings::stand_ins;
 use crate::bundle::{Bundle, BundleError};
-use crate::decisions::{DecisionCall, DecisionFailure};
+use crate::decisions::DecisionCall;
+use crate::embeddings::EmbeddingCall;
+use crate::endpoints::EndpointFailure;
 use crate::engine::{
     AppLimits, Call, EngineError, ErrorKind, Execution, Program, ToolError, execute,
 };
@@ -112,6 +117,9 @@ pub const SCRIPTED_DECISION_FAILURE: &str = "the test fails this decision";
 pub const UNSCRIPTED_MODEL_CALL: &str = "the call asked a model the test does not script:";
 pub const UNASKED_MODELS: &str = "the test scripts model answers the call never asked for:";
 pub const SCRIPTED_MODEL_FAILURE: &str = "the test fails this model call";
+pub const UNSCRIPTED_EMBEDDING: &str = "the call asked for embeddings the test does not script:";
+pub const UNASKED_EMBEDDINGS: &str = "the test scripts embeddings the call never asked for:";
+pub const SCRIPTED_EMBEDDING_FAILURE: &str = "the test fails this embedding call";
 pub const UNSCRIPTED_MCP: &str = "the call made an MCP call the test does not script:";
 pub const UNMADE_MCP: &str = "the test scripts an MCP call the call never made:";
 pub const SCRIPTED_MCP_FAILURE: &str = "the test fails this MCP call";
@@ -159,6 +167,9 @@ pub struct TestCase {
     /// How the models answer the call's `ctx.models` calls, in order.
     #[serde(default)]
     pub models: Vec<ScriptedAnswer>,
+    /// How the endpoint answers the call's `ctx.embeddings` calls, in order.
+    #[serde(default)]
+    pub embeddings: Vec<ScriptedAnswer>,
     /// The call's `ctx.mcp` calls, in order, with their answers.
     #[serde(default)]
     pub mcp: Vec<ScriptedMcp>,
@@ -182,7 +193,7 @@ pub struct ScriptedMcp {
     pub error: Option<FailureKind>,
 }
 
-/// One decision or model call's answer, or a failure of `error`'s kind.
+/// One decision, model or embedding call's answer, or a failure of `error`'s kind.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScriptedAnswer {
@@ -299,6 +310,7 @@ struct ScriptedHost {
     messages: Mutex<VecDeque<ScriptedMessage>>,
     decisions: Mutex<VecDeque<ScriptedAnswer>>,
     models: Mutex<VecDeque<ScriptedAnswer>>,
+    embeddings: Mutex<VecDeque<ScriptedAnswer>>,
     mcp: Mutex<VecDeque<ScriptedMcp>>,
     notifications: Mutex<Vec<Value>>,
     commissioned: Mutex<Vec<Value>>,
@@ -431,6 +443,7 @@ fn run_case(program: &Program, case: TestCase, limits: &AppLimits) -> Vec<String
         messages: Mutex::new(case.messages.into()),
         decisions: Mutex::new(case.decisions.into()),
         models: Mutex::new(case.models.into()),
+        embeddings: Mutex::new(case.embeddings.into()),
         mcp: Mutex::new(case.mcp.into()),
         notifications: Mutex::default(),
         commissioned: Mutex::default(),
@@ -498,6 +511,7 @@ fn run_case(program: &Program, case: TestCase, limits: &AppLimits) -> Vec<String
     for (script, problem) in [
         (host.decisions, UNASKED_DECISIONS),
         (host.models, UNASKED_MODELS),
+        (host.embeddings, UNASKED_EMBEDDINGS),
     ] {
         let unasked = script
             .into_inner()
@@ -636,6 +650,25 @@ fn mismatch(what: &str, expected: &Value, found: &Value) -> String {
     format!("{what} differs\n  expected: {expected}\n  found:    {found}")
 }
 
+impl ScriptedHost {
+    /// The next of `answers`, or `unscripted` as a problem when none is left.
+    fn scripted(
+        &self,
+        answers: &Mutex<VecDeque<ScriptedAnswer>>,
+        unscripted: String,
+        failure: &str,
+    ) -> Result<Value, EndpointFailure> {
+        let Some(scripted) = lock(answers).pop_front() else {
+            lock(&self.problems).push(unscripted.clone());
+            return Err(HostFailure::new(FailureKind::Refused, unscripted).into());
+        };
+        match scripted.error {
+            Some(kind) => Err(HostFailure::new(kind, failure).into()),
+            None => Ok(scripted.answer.unwrap_or(Value::Null)),
+        }
+    }
+}
+
 impl AppHost for ScriptedHost {
     fn now_ms(&self) -> u64 {
         TEST_NOW_MS
@@ -754,28 +787,29 @@ impl AppHost for ScriptedHost {
         Ok(TEST_NOTIFY_STATUS.to_owned())
     }
 
-    fn decide(&self, call: DecisionCall) -> Result<Value, DecisionFailure> {
-        let Some(scripted) = lock(&self.decisions).pop_front() else {
-            let problem = format!("{UNSCRIPTED_DECISION} {}", call.kind.as_str());
-            lock(&self.problems).push(problem.clone());
-            return Err(HostFailure::new(FailureKind::Refused, problem).into());
-        };
-        match (scripted.error, scripted.answer) {
-            (Some(kind), _) => Err(HostFailure::new(kind, SCRIPTED_DECISION_FAILURE).into()),
-            (None, answer) => Ok(answer.unwrap_or(Value::Null)),
-        }
+    fn decide(&self, call: DecisionCall) -> Result<Value, EndpointFailure> {
+        self.scripted(
+            &self.decisions,
+            format!("{UNSCRIPTED_DECISION} {}", call.kind.as_str()),
+            SCRIPTED_DECISION_FAILURE,
+        )
+    }
+
+    fn embed(&self, call: EmbeddingCall) -> Result<Value, EndpointFailure> {
+        self.scripted(
+            &self.embeddings,
+            format!("{UNSCRIPTED_EMBEDDING} {}", call.kind.as_str()),
+            SCRIPTED_EMBEDDING_FAILURE,
+        )
     }
 
     fn structured(&self, call: ModelCall) -> Result<Value, HostFailure> {
-        let Some(scripted) = lock(&self.models).pop_front() else {
-            let problem = format!("{UNSCRIPTED_MODEL_CALL} {}", call.model);
-            lock(&self.problems).push(problem.clone());
-            return Err(HostFailure::new(FailureKind::Refused, problem));
-        };
-        match (scripted.error, scripted.answer) {
-            (Some(kind), _) => Err(HostFailure::new(kind, SCRIPTED_MODEL_FAILURE)),
-            (None, answer) => Ok(answer.unwrap_or(Value::Null)),
-        }
+        self.scripted(
+            &self.models,
+            format!("{UNSCRIPTED_MODEL_CALL} {}", call.model),
+            SCRIPTED_MODEL_FAILURE,
+        )
+        .map_err(|failure| failure.failure)
     }
 
     fn mcp(&self, call: McpCall) -> Result<McpAnswer, McpFailure> {
