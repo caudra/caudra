@@ -330,7 +330,7 @@ fn home_relative(path: &str) -> Option<&str> {
 
 /// Its contents, trimmed. Only a regular file is opened, so a FIFO cannot
 /// hold up loading config.
-fn read_referenced_file(path: &Path) -> Result<String, FileProblem> {
+pub fn read_referenced_file(path: &Path) -> Result<String, FileProblem> {
     if !fs::metadata(path)?.is_file() {
         return Err(FileProblem::NotAFile);
     }

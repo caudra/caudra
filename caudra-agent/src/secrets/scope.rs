@@ -10,7 +10,7 @@ use std::fs;
 use std::path::Path;
 use std::time::SystemTime;
 
-use caudra_config::interpolation::FILE_OPEN;
+use caudra_config::interpolation::{FILE_OPEN, FileProblem, read_referenced_file};
 use caudra_config::shell_env::{GlobalShellEnvFile, ShellEnvConfig, ShellEnvEdit};
 use caudra_config::spaces::SpaceContext;
 use caudra_storage::StateDir;
@@ -113,16 +113,18 @@ impl SpaceShellEnv {
         env
     }
 
-    /// Reads the remembered secret `key`, trimmed as a `{file:<path>}` of the config is.
+    /// Reads the remembered secret `key` as the config reads a `{file:<path>}`.
     fn add(&mut self, state: &StateDir, key: &str) {
         let (_, name) = split_scoped(key);
-        match load_remembered_secret(state, key) {
-            Ok(Some(value)) => {
-                let value = value.trim().to_owned();
+        let Ok(path) = remembered_path(state, key) else {
+            return;
+        };
+        match read_referenced_file(&path) {
+            Ok(value) => {
                 self.config.set.insert(name.to_owned(), value);
                 self.secrets.insert(name.to_owned());
             }
-            Ok(None) => {}
+            Err(FileProblem::Missing) => {}
             Err(error) => warn!(name, %error, "a remembered secret did not load"),
         }
     }
@@ -509,6 +511,10 @@ fn copy_remembered(
 #[cfg(test)]
 mod tests {
     use std::fs;
+    #[cfg(unix)]
+    use std::fs::Permissions;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
 
     use caudra_config::config_file::{CONFIG_FILE, CONFIG_VERSION, load_global_config};
@@ -529,6 +535,8 @@ mod tests {
     const FOREIGN: &str = "configured-elsewhere";
     const BORROWER: &str = "Client";
     const LENDER: &str = "Company";
+    #[cfg(unix)]
+    const READABLE_BY_ALL: u32 = 0o644;
 
     struct Fixture {
         _temp: TempDir,
@@ -1115,6 +1123,17 @@ mod tests {
         });
         let expected = [REPLACED, REPLACED, VALUE].map(|value| Some(value.to_owned()));
         assert_eq!(received, expected);
+    }
+
+    /// A state directory copied by hand may lose the modes of its files.
+    #[cfg(unix)]
+    #[test]
+    fn a_secret_that_others_may_read_still_arrives() {
+        let fixture = Fixture::new(None);
+        fixture.remember(NAME, VALUE);
+        let path = remembered_path(fixture.state_dir(), NAME).unwrap();
+        fs::set_permissions(path, Permissions::from_mode(READABLE_BY_ALL)).unwrap();
+        assert_eq!(fixture.values(GENERAL), [entry(NAME, VALUE)]);
     }
 
     #[test]
