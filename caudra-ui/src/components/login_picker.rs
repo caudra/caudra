@@ -367,6 +367,14 @@ impl EndpointDraft {
         }
     }
 
+    /// Whether [`Self::model`] is its own rather than its protocol's default.
+    fn names_model(&self) -> bool {
+        match &self.def {
+            EndpointDef::Decision(def) => def.model.is_some(),
+            EndpointDef::Embedding(_) => true,
+        }
+    }
+
     fn with_model(mut self, model: &ListedModel) -> Self {
         match &mut self.def {
             EndpointDef::Decision(def) => DecisionEndpoints::use_model(def, model),
@@ -600,7 +608,7 @@ enum Step {
         draft: EndpointDraft,
     },
     EndpointModel {
-        step: ModelStep,
+        step: Box<ModelStep>,
         draft: EndpointDraft,
         api_key: String,
     },
@@ -1369,7 +1377,7 @@ impl LoginPicker {
     ) -> StepAction {
         match action {
             PickerAction::Select(item) => StepAction::SaveEndpoint {
-                draft: if item.is_current() {
+                draft: if item.changes_nothing() {
                     draft.clone()
                 } else {
                     draft.clone().with_model(&item.model)
@@ -1462,11 +1470,12 @@ impl LoginPicker {
                 };
                 let listing = (self.discover)(storage, draft.clone(), api_key.clone());
                 self.step = Step::EndpointModel {
-                    step: ModelStep::open(
+                    step: Box::new(ModelStep::open(
                         format!(" {} model ", draft.name),
                         draft.model(),
+                        draft.names_model(),
                         listing,
-                    ),
+                    )),
                     draft,
                     api_key,
                 };

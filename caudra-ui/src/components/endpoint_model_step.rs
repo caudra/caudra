@@ -12,6 +12,7 @@ use crate::components::tooltip::Tip;
 use crate::repaint::Dirty;
 
 const CURRENT_DETAIL: &str = "current";
+const DEFAULT_DETAIL: &str = "default";
 const OTHER_SECTION: &str = "Other models";
 const TYPED_SECTION: &str = "As typed";
 const LOOKING: &str = "Asking the server for its models. You can also type a name.";
@@ -27,6 +28,8 @@ pub(super) type Listing = Result<Vec<ListedModel>, String>;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Origin {
     Current,
+    /// The protocol's own model, for an endpoint that has none yet.
+    Default,
     Listed,
     Typed,
 }
@@ -41,7 +44,7 @@ impl ModelItem {
     fn new(model: ListedModel, origin: Origin) -> Self {
         let label = match origin {
             Origin::Typed => format!("Use \"{}\"", model.id),
-            Origin::Current | Origin::Listed => model.id.clone(),
+            Origin::Current | Origin::Default | Origin::Listed => model.id.clone(),
         };
         Self {
             model,
@@ -50,8 +53,9 @@ impl ModelItem {
         }
     }
 
-    pub fn is_current(&self) -> bool {
-        self.origin == Origin::Current
+    /// Whether choosing it leaves the endpoint as it is.
+    pub fn changes_nothing(&self) -> bool {
+        matches!(self.origin, Origin::Current | Origin::Default)
     }
 }
 
@@ -65,14 +69,18 @@ impl PickerItem for ModelItem {
     }
 
     fn detail(&self) -> Option<&str> {
-        self.is_current().then_some(CURRENT_DETAIL)
+        match self.origin {
+            Origin::Current => Some(CURRENT_DETAIL),
+            Origin::Default => Some(DEFAULT_DETAIL),
+            Origin::Listed | Origin::Typed => None,
+        }
     }
 
     fn section(&self) -> Option<&str> {
         match self.origin {
             Origin::Typed => Some(TYPED_SECTION),
             Origin::Listed if !self.model.suggested => Some(OTHER_SECTION),
-            Origin::Current | Origin::Listed => None,
+            Origin::Current | Origin::Default | Origin::Listed => None,
         }
     }
 }
@@ -80,16 +88,24 @@ impl PickerItem for ModelItem {
 pub(super) struct ModelStep {
     picker: ListPicker<ModelItem>,
     current: String,
+    origin: Origin,
     models: Vec<ListedModel>,
     listing: Option<Receiver<Listing>>,
     query: String,
 }
 
 impl ModelStep {
-    pub fn open(title: String, current: &str, listing: Receiver<Listing>) -> Self {
+    /// `chosen` says `current` is the endpoint's own model rather than its
+    /// protocol's default.
+    pub fn open(title: String, current: &str, chosen: bool, listing: Receiver<Listing>) -> Self {
         let mut step = Self {
             picker: ListPicker::new(),
             current: current.to_owned(),
+            origin: if chosen {
+                Origin::Current
+            } else {
+                Origin::Default
+            },
             models: Vec::new(),
             listing: Some(listing),
             query: String::new(),
@@ -135,15 +151,19 @@ impl ModelStep {
     }
 
     /// The model it has now, the suggested ones, the others, then the typed
-    /// name unless a row has it already.
+    /// name unless a row has it already. A default the server does not list
+    /// makes way for the models that fit.
     fn items(&self) -> Vec<ModelItem> {
         let named = |id: &str| ListedModel {
             id: id.to_owned(),
             suggested: false,
             widths: Vec::new(),
         };
-        let current = (!self.current.is_empty())
-            .then(|| ModelItem::new(named(&self.current), Origin::Current));
+        let replaced = self.origin == Origin::Default
+            && self.models.iter().any(|model| model.suggested)
+            && self.models.iter().all(|model| model.id != self.current);
+        let current = (!self.current.is_empty() && !replaced)
+            .then(|| ModelItem::new(named(&self.current), self.origin));
         let listed = self
             .models
             .iter()
@@ -237,6 +257,7 @@ mod tests {
     const SUGGESTED: &str = "embed-large";
     const OTHER: &str = "chat";
     const TYPED: &str = "embed-l";
+    const UNLISTED: &str = "elsewhere";
     const REFUSED: &str = "the key was refused";
 
     fn models() -> Vec<ListedModel> {
@@ -273,7 +294,7 @@ mod tests {
     #[test]
     fn the_current_model_leads_and_a_typed_name_comes_last() {
         let (sent, listing) = bounded(1);
-        let mut step = ModelStep::open(String::new(), CURRENT, listing);
+        let mut step = ModelStep::open(String::new(), CURRENT, true, listing);
         assert_eq!(rows(&step), [(CURRENT.to_owned(), None)]);
 
         sent.send(Ok(models())).unwrap();
@@ -295,7 +316,7 @@ mod tests {
     #[test]
     fn a_list_that_arrives_late_keeps_the_typed_name_chosen() {
         let (sent, listing) = bounded(1);
-        let mut step = ModelStep::open(String::new(), CURRENT, listing);
+        let mut step = ModelStep::open(String::new(), CURRENT, true, listing);
         step.handle_text(TYPED, false);
         assert_eq!(step.selected(), Some(TYPED));
 
@@ -305,11 +326,29 @@ mod tests {
         assert_eq!(enter(&mut step), TYPED);
     }
 
+    #[test_case(true, UNLISTED, UNLISTED; "its_own_model_stays")]
+    #[test_case(false, CURRENT, CURRENT; "a_listed_default_stays")]
+    #[test_case(false, UNLISTED, CURRENT; "an_unlisted_default_goes")]
+    fn enter_never_takes_a_default_the_server_does_not_list(
+        chosen: bool,
+        current: &str,
+        taken: &str,
+    ) {
+        let (sent, listing) = bounded(1);
+        let mut step = ModelStep::open(String::new(), current, chosen, listing);
+        assert_eq!(step.selected(), Some(current));
+
+        sent.send(Ok(models())).unwrap();
+        assert_eq!(step.refresh(), Dirty::YES);
+
+        assert_eq!(enter(&mut step), taken);
+    }
+
     #[test_case(Ok(Vec::new()), NONE_LISTED; "empty")]
     #[test_case(Err(REFUSED.to_owned()), REFUSED; "refused")]
     fn a_name_can_be_typed_when_nothing_is_listed(listed: Listing, shown: &str) {
         let (sent, listing) = bounded(1);
-        let mut step = ModelStep::open(String::new(), "", listing);
+        let mut step = ModelStep::open(String::new(), "", true, listing);
         sent.send(listed).unwrap();
         assert_eq!(step.refresh(), Dirty::YES);
 
