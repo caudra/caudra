@@ -72,6 +72,14 @@ export const limitsSaved = (space: string) => `Saved the limits of ${space}.`
 
 export const ALLOW = "Allow"
 export const BLOCK = "Block"
+export const ALLOWED = "Allowed"
+export const BLOCKED_HERE = "Blocked here"
+export const ACCESS_FAILED = "Caudra could not check which spaces have access."
+export const CHAT_MODELS_FAILED = "The chat models could not be loaded."
+export function allowedIn(count: number, spaces: number): string {
+  if (count === spaces) return "Allowed in every space"
+  return count === 0 ? "Blocked in every space" : `Allowed in ${count} of ${spaces} spaces`
+}
 export const FOR_EVERY_SESSION = "This changes the limits for every session in this space and its inner spaces."
 export const allowIn = (space: string) => `${ALLOW} in ${space}`
 export const blockIn = (space: string) => `${BLOCK} in ${space}`

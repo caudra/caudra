@@ -16,7 +16,7 @@ Branch switches and worktrees added or removed through Git or `/worktree` appear
 
 ## The projects list
 
-Select `All projects` or the current name beside `Graph` in the sidebar to see each project's checkouts. When two projects share a name, each row adds the name of the folder that holds it.
+Select `All projects` or the current name beside `Graph` in the sidebar to see each project's checkouts. The [space switcher](/docs/spaces/web/#switch-spaces) above the list filters projects too. When two projects share a name, each row adds the name of the folder that holds it.
 
 - A project with one checkout shows its branch beside the project name. If the project and checkout have separate saved tabs, use `Show project tabs` or `Show checkout tabs` in the row menu to switch.
 - For several checkouts, the number beside the branch icon counts them all. Expand the project to see the primary checkout and linked worktrees. Inactive projects start folded. This browser remembers which ones you open or fold.

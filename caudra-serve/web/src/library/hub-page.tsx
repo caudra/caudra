@@ -17,7 +17,7 @@ import { BulkDialog } from "#web/library/bulk-dialog"
 import { ImportWizard } from "#web/library/import-wizard"
 import { EntryEditor } from "#web/library/node-library-page"
 import { UploadWizard } from "#web/library/upload-wizard"
-import { ItemAccess } from "#web/spaces/item-access"
+import { AccessFailure, ItemAccess, useItemAccess, type AccessList } from "#web/spaces/item-access"
 import { useHubLibrary, type HubLibrary } from "@/headless/use-hub-library"
 import { useLibraryBulk, type LibraryBulk } from "@/headless/use-library-bulk"
 import { hubSource, type EditorSource } from "@/headless/use-library-editor"
@@ -94,7 +94,7 @@ function Holders({ entry, label }: { entry: HubLibraryEntry; label: (holder: str
   )
 }
 
-function EntryRow({ library, bulk, kind, entry, label, onEdit, onDelete }: { library: HubLibrary; bulk: LibraryBulk; kind: LibraryKind; entry: HubLibraryEntry; label: (holder: string) => string; onEdit: () => void; onDelete: () => void }) {
+function EntryRow({ library, bulk, kind, entry, access, label, onEdit, onDelete }: { library: HubLibrary; bulk: LibraryBulk; kind: LibraryKind; entry: HubLibraryEntry; access: AccessList | null; label: (holder: string) => string; onEdit: () => void; onDelete: () => void }) {
   const id = useId()
   const own = entry.source === "own"
   const [confirmShare, setConfirmShare] = useState(false)
@@ -144,7 +144,7 @@ function EntryRow({ library, bulk, kind, entry, label, onEdit, onDelete }: { lib
           )}
         </div>
         <Holders entry={entry} label={label} />
-        {entry.kind !== "command" && <ItemAccess part={entry.kind} item={entry.name} />}
+        {access && <ItemAccess access={access} item={entry.name} />}
         {entry.holders.filter((holder) => holder.error).map((holder) => (
           <p key={holder.holder} className="text-xs text-destructive" data-testid="hub-library-holder-error">{holderText(label(holder.holder), holder)}</p>
         ))}
@@ -200,6 +200,9 @@ function SelectionBar({ bulk, switching }: { bulk: LibraryBulk; switching: boole
  * nodes, or uploaded. */
 export function HubLibraryPage() {
   const library = useHubLibrary()
+  const skills = useItemAccess("skill", library.groups.skills.map(({ name }) => name))
+  const profiles = useItemAccess("profile", library.groups.profiles.map(({ name }) => name))
+  const access = { skills, profiles, commands: null }
   const bulk = useLibraryBulk(library)
   const nodeLabel = useNodeLabel()
   const label = (holder: string) => (holder === SELF_NODE ? THIS_HUB : nodeLabel(holder))
@@ -234,6 +237,7 @@ export function HubLibraryPage() {
       />
       {library.notice && <p role="status" className="text-sm text-muted-foreground" data-testid="hub-library-notice">{library.notice}</p>}
       {library.failure && <Notice tone="danger" role="alert" data-testid="hub-library-failed">{library.failure}</Notice>}
+      <AccessFailure lists={[skills, profiles]} />
       {library.sameNames.length > 0 && (
         <Notice tone="warning" data-testid="hub-library-same-name">
           {library.sameNames.flatMap((same) => same.nodes.map((node) => <p key={`${same.id}-${node}`}>{sameNameWarning(label(node), same.name)}</p>))}
@@ -260,7 +264,7 @@ export function HubLibraryPage() {
               {library.groups[kind].length === 0 ? <p className="text-sm text-muted-foreground">{NO_HUB_ENTRIES}</p> : (
                 <ul className="flex flex-col divide-y">
                   {library.groups[kind].map((entry) => (
-                    <EntryRow key={entry.id} library={library} bulk={bulk} kind={kind} entry={entry} label={label} onEdit={() => setEditing({ kind, entry })} onDelete={() => setDeleting(entry)} />
+                    <EntryRow key={entry.id} library={library} bulk={bulk} kind={kind} entry={entry} access={access[kind]} label={label} onEdit={() => setEditing({ kind, entry })} onDelete={() => setDeleting(entry)} />
                   ))}
                 </ul>
               )}

@@ -4,6 +4,12 @@ import { act, type ReactNode, StrictMode, useState } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { TooltipProvider } from "#web/components/ui/tooltip"
+import { LimitQuestion } from "#web/spaces/refusal-card"
+import { buttonNamed, click as clickButton, saveButton, testIds } from "#web/test/spaces"
+import { NO_MATCHING_MODELS } from "@/controls/model"
+import { SPACE_ACCESS_PATH, SPACES_PATH } from "@/spaces/api"
+import { ACCESS_FAILED, allowedIn, CHAT_MODELS_FAILED, partTitle, TRY_AGAIN } from "@/spaces/text"
+import { ONLY_GENERAL, RELEASE, TEST_SPACES, WITHOUT_CLIENT, written } from "@/test/spaces"
 import { HubProvidersPage, LOADING_HUB_PROVIDER_ACCOUNTS } from "#web/hub-provider-accounts/providers-page"
 import { NodeHubProviderAccounts, NOT_MANAGED_NOTICE, NOT_PAIRED_NOTICE } from "#web/hub-provider-accounts/node-assignment"
 import { providerAccountsPath } from "@/provider-accounts/api"
@@ -70,6 +76,11 @@ const REFRESH_FAILED = "The hub could not start a read."
 const FAILED_READING = "The provider refused the account's sign-in. Sign in to it again on this server."
 
 const OTHER_ACCOUNT = "That is another account than work, so nothing was saved."
+const MODEL = { id: "anthropic/fast-v2", provider: "anthropic", name: "Fast Model", efforts: [], fast: false, contextWindow: 1000 }
+const SECOND = { ...MODEL, id: "anthropic/long-v3", name: "Long Model" }
+const CATALOG = { defaultModel: MODEL.id, models: [MODEL, SECOND, { ...MODEL, id: "local/dev", name: "Local Model", provider: "local" }] }
+const CHAT_ACCESS = { part: { model: "chat" }, items: [MODEL.id, SECOND.id] }
+const ACCOUNT_ACCESS = { part: "provider_account", items: ["anthropic:work", "anthropic:home"] }
 const AUTHORIZE_URL = "https://example.invalid/authorize"
 const REFUSED_ACCOUNT: FleetHubProviderAccount = { ...FLEET[0]!, hub_reading: { state: "failed", reading: false, reason: FAILED_READING, sign_in_refused: true } }
 
@@ -131,7 +142,7 @@ async function mount(page: ReactNode, answer: (sent: Sent) => Response | Promise
     </RouterContextProvider>,
   ))
   await settled()
-  return { sent, refreshes, stored }
+  return { sent, refreshes, stored, store }
 }
 
 const testId = (id: string) => document.querySelector<HTMLElement>(`[data-testid="${id}"]`)
@@ -150,6 +161,87 @@ async function type(text: string, id = "login-secret") {
 }
 
 const nodeReadingTexts = () => [...document.querySelectorAll('[data-testid="hub-provider-account-reading"]')].map((reading) => reading.textContent)
+
+async function providers(access: () => Response = () => Response.json({ blocked: { [MODEL.id]: { [RELEASE]: RELEASE } } })) {
+  const { sent, store } = await mount(<><HubProvidersPage /><LimitQuestion /></>, ({ path }) => {
+    if (path === FLEET_HUB_PROVIDER_ACCOUNTS_PATH) return Response.json(fleetReply([...FLEET, { ...FLEET[0]!, provider_account: "home" }]))
+    if (path === SPACE_ACCESS_PATH) return access()
+    if (path.startsWith(`${SPACES_PATH}/${RELEASE}/allow`)) return Response.json(written())
+  })
+  return { store, sent, requests: () => sent.filter(({ path }) => path === SPACE_ACCESS_PATH).map(({ body }) => body) }
+}
+
+test("Providers asks only for accounts until a model list opens and searches names and ids without reading again", async () => {
+  const { store, sent, requests } = await providers()
+  await act(async () => store.setState({ spaces: TEST_SPACES, modelCatalog: CATALOG }))
+  expect(requests()).toEqual([ACCOUNT_ACCESS])
+  expect(testIds("chat-models-fold").map(({ textContent }) => textContent)).toEqual([`${partTitle("models.chat")} · 2`, `${partTitle("models.chat")} · 1`])
+  expect(testIds("chat-model").length).toBe(0)
+  await click("chat-models-fold")
+  expect(testIds("chat-model").length).toBe(2)
+  const model = testId("chat-model")!
+  expect(model.textContent).toContain(MODEL.name)
+  expect(model.textContent).toContain(allowedIn(4, 5))
+  await type(" LONG MODEL ", "chat-models-search")
+  expect(testId("chat-models")?.textContent).not.toContain(MODEL.name)
+  expect(testId("chat-model")?.textContent).toContain(SECOND.name)
+  await type("absent", "chat-models-search")
+  expect(testId("chat-models")?.textContent).toContain(NO_MATCHING_MODELS)
+  await type("v2", "chat-models-search")
+  await clickButton(testId("chat-model")!.querySelector('[data-testid="item-access-fold"]'))
+  await clickButton(testId("chat-model")!.querySelector(`[data-space="${RELEASE}"] button`))
+  expect(requests()).toEqual([ACCOUNT_ACCESS, CHAT_ACCESS])
+  expect(sent.at(-1)?.body).toEqual({ part: CHAT_ACCESS.part, item: MODEL.id })
+  expect(saveButton().disabled).toBe(false)
+})
+
+test("the open providers share a single model access read, including a provider with no account", async () => {
+  const { store, requests } = await providers()
+  await act(async () => store.setState({ spaces: TEST_SPACES, modelCatalog: CATALOG }))
+  const [accounts, local] = testIds("chat-models-fold")
+  await clickButton(accounts!)
+  await clickButton(local!)
+  expect(requests()).toEqual([ACCOUNT_ACCESS, CHAT_ACCESS, { part: CHAT_ACCESS.part, items: CATALOG.models.map(({ id }) => id) }])
+  await clickButton(accounts!)
+  expect(requests().at(-1)).toEqual({ part: CHAT_ACCESS.part, items: ["local/dev"] })
+  expect(testId("chat-model")?.textContent).toContain("Local Model")
+})
+
+test("a failed model access read retries without reloading accounts and a closed fold stops following space changes", async () => {
+  let down = false
+  const { store, requests } = await providers(() => down ? new Response(null, { status: SERVER_ERROR }) : Response.json({ blocked: {} }))
+  await act(async () => store.setState({ spaces: TEST_SPACES, modelCatalog: CATALOG }))
+  down = true
+  await click("chat-models-fold")
+  expect(document.body.textContent).toContain(ACCESS_FAILED)
+  down = false
+  await clickButton(buttonNamed(TRY_AGAIN))
+  expect(testId("chat-model")?.textContent).toContain(allowedIn(5, 5))
+  await click("chat-models-fold")
+  await act(async () => store.setState({ spaces: WITHOUT_CLIENT }))
+  expect(requests()).toEqual([ACCOUNT_ACCESS, CHAT_ACCESS, CHAT_ACCESS, ACCOUNT_ACCESS])
+})
+
+test("when the model catalog has not arrived the fold offers a retry only after it opens", async () => {
+  const { store, requests } = await providers()
+  let calls = 0
+  const refreshModels = async () => { if (++calls > 1) store.setState({ modelCatalog: CATALOG }) }
+  await act(async () => store.setState({ spaces: TEST_SPACES, refreshModels }))
+  expect(calls).toBe(0)
+  await click("chat-models-fold")
+  expect(document.body.textContent).toContain(CHAT_MODELS_FAILED)
+  await clickButton(buttonNamed(TRY_AGAIN))
+  expect(testId("chat-model")?.textContent).toContain(MODEL.name)
+  expect(requests()).toEqual([ACCOUNT_ACCESS, CHAT_ACCESS])
+})
+
+test("with only General, Providers shows no model fold or account access and makes no access request", async () => {
+  const { store, requests } = await providers()
+  await act(async () => store.setState({ spaces: ONLY_GENERAL, modelCatalog: CATALOG }))
+  expect(testIds("chat-models-fold").length).toBe(0)
+  expect(testIds("item-access").length).toBe(0)
+  expect(requests()).toEqual([])
+})
 
 test("the vault shows an account lent to several nodes with only the newest node's quota reading", async () => {
   const account = { ...FLEET[0]!, readings: [{ node: GPU, ...READING, observed_at_ms: READING.observed_at_ms - HOUR_MS }, FLEET[0]!.readings[1]!] }
@@ -196,7 +288,15 @@ test("the vault lists the hub's models with the nodes each is lent to, and why i
     { class: "decisions", name: "judge", protocol: "openai", model: "gpt-judge", base_url: "https://judge.example/v1", keyed: true, lendable: true, nodes: [GPU] },
     { class: "embeddings", name: "secret-embed", protocol: "openai", model: "embed", keyed: false, lendable: false, unlendable: "reference", reason, nodes: [] },
   ]
-  await mount(<HubProvidersPage />, ({ path }) => (path === FLEET_HUB_MODELS_PATH ? Response.json({ endpoints }) : undefined))
+  const { sent, store } = await mount(<HubProvidersPage />, ({ path }) => {
+    if (path === FLEET_HUB_MODELS_PATH) return Response.json({ endpoints })
+    if (path === SPACE_ACCESS_PATH) return Response.json({ blocked: {} })
+  })
+  await act(async () => store.setState({ spaces: TEST_SPACES }))
+  expect(sent.filter(({ path }) => path === SPACE_ACCESS_PATH).map(({ body }) => body)).toEqual([
+    { part: { model: "decision" }, items: ["judge/gpt-judge"] },
+    { part: { model: "embedding" }, items: ["secret-embed/embed"] },
+  ])
 
   const card = (endpoint: string) => document.querySelector<HTMLElement>(`[data-testid="hub-model"][data-endpoint="${endpoint}"]`)!
   expect(card("decisions/judge").textContent).toContain(usedBy(false, ["gpu"]))
