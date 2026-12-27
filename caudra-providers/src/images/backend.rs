@@ -541,6 +541,8 @@ mod tests {
     const STATUS_UNAVAILABLE: u16 = 503;
     const CONFIGURED: &str = "openai/gpt-image-2.5-flare";
     const LOCAL: &str = "[images.local]\nwire = \"openai\"\nbase_url = \"http://127.0.0.1:8080/v1/\"\nmodels = [\"sd-turbo\"]\n";
+    const DECLARED: &str = "local/sd-turbo";
+    const DISCOVERED: &str = "local/flux-new";
 
     fn held_to(limits: Value) -> EffectiveLimits {
         let limits = serde_json::from_value(limits).unwrap();
@@ -606,15 +608,17 @@ mod tests {
         assert!(error.to_string().contains(UNKNOWN_BACKEND), "{error}");
     }
 
-    #[test_case("local/*", "local/sd-turbo", SelectionSource::Automatic; "another_is_allowed")]
-    #[test_case("nobody/*", PICKED, SelectionSource::Picked; "none_is_allowed")]
+    #[test_case(PICKED, "local/*", DECLARED, SelectionSource::Automatic; "another_is_allowed")]
+    #[test_case(DISCOVERED, DECLARED, DECLARED, SelectionSource::Automatic; "only_its_backend_lists_it")]
+    #[test_case(PICKED, "nobody/*", PICKED, SelectionSource::Picked; "none_is_allowed")]
     fn a_blocked_choice_gives_way_to_an_allowed_model(
+        picked: &str,
         allowed: &str,
         expected: &str,
         source: SelectionSource,
     ) {
         let (_tmp, dir) = state();
-        persist_selected_image_model(&dir, Some(PICKED)).unwrap();
+        persist_selected_image_model(&dir, Some(picked)).unwrap();
         let limits = held_to(json!({"models": {"images": {"only": [allowed]}}}));
         let selection = select(&dir, None, &providers(LOCAL), &limits).unwrap();
         assert_eq!(selection.spec.to_string(), expected);
@@ -680,7 +684,6 @@ mod tests {
 
     #[test]
     fn a_picked_model_only_its_backend_lists_stays_a_choice() {
-        const DISCOVERED: &str = "local/flux-new";
         let (_tmp, dir) = state();
         let providers = providers(
             "[images.local]\nwire = \"openai\"\nbase_url = \"http://127.0.0.1:9/v1\"\nmodels = [\"sd-turbo\"]\n",
