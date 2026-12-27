@@ -5160,6 +5160,7 @@ fn running_prompt(items: &[HistoryItem]) -> Option<BeforePrompt> {
         } => true,
         HistoryItemKind::User {
             origin: UserOrigin::Observation,
+            standing_reminder: None,
             text,
             ..
         } => !standing_reminder(text),
@@ -5901,7 +5902,7 @@ mod tests {
     use caudra_hooks::request::GoalClaim;
     use caudra_hooks::snapshot::FiringStatus;
     use caudra_providers::{ContentBlock, Role};
-    use caudra_providers::{HistoryItemKind, TokenUsage};
+    use caudra_providers::{HistoryItemKind, StandingReminderKind, TokenUsage};
     use caudra_storage::autopilot::{AutopilotBudget, AutopilotStopper};
     use caudra_storage::background::{JobKind, JobOwner};
     use caudra_storage::engine_decisions::StoredDecisionAnchor;
@@ -5945,7 +5946,7 @@ mod tests {
     use crate::hooks::manager::{GOAL_OWNED_BY_AUTOPILOT, HookRuntime};
     use crate::hooks::testing::HookFixture;
     use crate::permissions::{PermissionAnswer, PermissionLifetime, PermissionRequest};
-    use crate::prompt::ResolvedSlots;
+    use crate::prompt::{ResolvedSlots, TODO_LIST_PROMPT};
     use crate::restart::{RestoredInterruption, RestoredWork, StopCause};
 
     use crate::code::output::{
@@ -7638,14 +7639,13 @@ mod tests {
     /// A fork asked during a run drafts the prompt the run started on and cuts before it,
     /// past the standing reminders the run announced after it, and still takes an
     /// observation that started the run.
-    #[test_case(STANDING_REMINDER => (PROMPT.to_owned(), Some(0)) ; "past_a_reminder")]
-    #[test_case(TASK_OBSERVATION => (TASK_OBSERVATION.to_owned(), Some(1)) ; "woken_by_a_task")]
-    fn the_running_prompt_is_the_one_the_run_started_on(observed: &str) -> (String, Option<usize>) {
-        let items = History::new(vec![
-            Message::user(PROMPT.into()),
-            Message::observation(observed.into()),
-        ])
-        .into_items();
+    #[test_case(Message::observation(STANDING_REMINDER.into()) => (PROMPT.to_owned(), Some(0)) ; "past_a_reminder")]
+    #[test_case(Message::standing_reminder(TODO_LIST_PROMPT.into(), StandingReminderKind::OpenTodos) => (PROMPT.to_owned(), Some(0)) ; "past_the_todo_list_a_compaction_left")]
+    #[test_case(Message::observation(TASK_OBSERVATION.into()) => (TASK_OBSERVATION.to_owned(), Some(1)) ; "woken_by_a_task")]
+    fn the_running_prompt_is_the_one_the_run_started_on(
+        observed: Message,
+    ) -> (String, Option<usize>) {
+        let items = History::new(vec![Message::user(PROMPT.into()), observed]).into_items();
 
         let running = running_prompt(&items).unwrap();
         let cut = items

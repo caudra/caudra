@@ -110,12 +110,14 @@ use crate::session::prompt_submit::{
 use crate::skill_pack;
 use crate::template::Vars;
 use crate::tools::ToolFilter;
+use crate::tools::native::batch;
 use crate::tools::native::drawing;
 use crate::tools::native::peers::WORK_NAME;
 use crate::tools::native::plan::{self, PlanTarget};
 use crate::tools::native::report_to_parent::GUIDANCE_PREFIX;
 use crate::tools::native::sheet::{self, ComparedSheets};
 use crate::tools::native::skill::{self, SkillInventoryEntry, SkillScope};
+use crate::tools::native::todo_write;
 use crate::tools::{
     BATCH_TOOL_NAME, CODE_TOOL_NAME, MEMORY_TOOL_NAME, QUESTION_TOOL_NAME, SKILL_TOOL_NAME,
     TASK_TOOL_NAME, TODOWRITE_TOOL_NAME,
@@ -376,8 +378,8 @@ const RESUME_PROMPT: &str =
 /// Reported in place of a spec when nothing is bound to the goal evaluator.
 const UNBOUND_EVALUATOR: &str = "default";
 const REQUEST_CONTEXT_TOO_LARGE: &str = "The decorated request exceeds the model context window after context maintenance. Reduce the retained context or use a model with a larger context window.";
-/// The open-todos reminder quotes the list one item per row, in the shape
-/// `todo_write` takes, so the model can answer with the list it read.
+/// Reminders quote the todo list one item per row, in the shape `todo_write`
+/// takes, so the model can answer with the list it read.
 const TODOS_OPEN: &str = "{\"todos\": [\n  ";
 const TODOS_ROW_SEPARATOR: &str = ",\n  ";
 const TODOS_CLOSE: &str = "\n]}";
@@ -5468,6 +5470,7 @@ impl<'h> Agent<'h> {
         let mut compacted = compaction::prepare_compaction(
             &*compact_provider,
             &compact_model,
+            &self.model,
             self.history,
             &self.event_tx,
             &self.config,
@@ -6729,22 +6732,57 @@ fn open_todos_reminder(todos: &[TodoItem]) -> Option<Message> {
     if open == 0 {
         return None;
     }
+    Some(Message::standing_reminder(
+        crate::prompt::OPEN_TODOS_PROMPT
+            .replace(crate::prompt::OPEN_TODOS_SLOT, &open.to_string())
+            .replace(crate::prompt::TOTAL_TODOS_SLOT, &todos.len().to_string())
+            .replace(crate::prompt::TODOS_SLOT, &quoted_todos(todos)?),
+        StandingReminderKind::OpenTodos,
+    ))
+}
+
+/// The todo list to show after a compaction, whose summary leaves it out, or
+/// `None` when there is none or `kept` still shows it as it stands.
+pub(super) fn restated_todos(todos: &[TodoItem], kept: &[Message]) -> Option<Message> {
+    if todos.is_empty() {
+        return None;
+    }
+    let quoted = quoted_todos(todos)?;
+    let sets_it =
+        |input: &Value| todo_write::parse_list(input).is_ok_and(|list| list.as_slice() == todos);
+    let shown = kept
+        .iter()
+        .flat_map(|message| &message.content)
+        .any(|block| match block {
+            ContentBlock::Text { text } => text.contains(&quoted),
+            ContentBlock::ToolUse { input, .. } => {
+                sets_it(input)
+                    || batch::child_calls(input)
+                        .iter()
+                        .any(|(_, params)| sets_it(params))
+            }
+            _ => false,
+        });
+    (!shown).then(|| {
+        Message::standing_reminder(
+            crate::prompt::TODO_LIST_PROMPT.replace(crate::prompt::TODOS_SLOT, &quoted),
+            StandingReminderKind::OpenTodos,
+        )
+    })
+}
+
+fn quoted_todos(todos: &[TodoItem]) -> Option<String> {
     let rows = todos
         .iter()
         .map(serde_json::to_string)
         .collect::<Result<Vec<_>, _>>()
         .ok()?;
-    let list = [TODOS_OPEN, &rows.join(TODOS_ROW_SEPARATOR), TODOS_CLOSE]
-        .concat()
-        .replace('<', ESCAPED_OPEN_ANGLE)
-        .replace('>', ESCAPED_CLOSE_ANGLE);
-    Some(Message::standing_reminder(
-        crate::prompt::OPEN_TODOS_PROMPT
-            .replace(crate::prompt::OPEN_TODOS_SLOT, &open.to_string())
-            .replace(crate::prompt::TOTAL_TODOS_SLOT, &todos.len().to_string())
-            .replace(crate::prompt::TODOS_SLOT, &list),
-        StandingReminderKind::OpenTodos,
-    ))
+    Some(
+        [TODOS_OPEN, &rows.join(TODOS_ROW_SEPARATOR), TODOS_CLOSE]
+            .concat()
+            .replace('<', ESCAPED_OPEN_ANGLE)
+            .replace('>', ESCAPED_CLOSE_ANGLE),
+    )
 }
 
 fn working_directory(environment: &str) -> Option<&str> {
@@ -14243,6 +14281,32 @@ mod tests {
     }
 
     #[test]
+    fn the_request_after_an_automatic_compaction_shows_the_todo_list_once() {
+        smol::block_on(async {
+            let provider = compacting_provider(vec![Ok(summary_response())]);
+            let requests = Arc::clone(&provider.captured_messages);
+            let mut history = History::new(vec![Message::user(GO.into()); PRIOR_TURNS])
+                .with_todos(Some(mixed_todos()));
+            let (mut agent, _events) = make_agent(provider, &mut history);
+            arm_compaction(&mut agent);
+            agent.run(compacting_input()).await.unwrap();
+            drop(agent);
+            assert_summarized(&history);
+
+            let quoted = quoted_todos(&mixed_todos()).unwrap();
+            let requests = requests.lock().unwrap();
+            let showing = requests
+                .last()
+                .expect(EXPECTED_REQUEST)
+                .iter()
+                .filter_map(Message::user_text)
+                .filter(|text| text.contains(&quoted))
+                .count();
+            assert_eq!(showing, 1);
+        });
+    }
+
+    #[test]
     fn a_compaction_summary_is_not_held_to_the_answers_schema() {
         smol::block_on(async {
             let provider = compacting_provider(vec![Ok(summary_response())]);
@@ -14985,7 +15049,7 @@ mod tests {
         smol::block_on(async {
             let mut history = History::new(vec![
                 Message::user("go".into()),
-                Message::synthetic(compaction::CONTINUE_AFTER_COMPACT.into()),
+                Message::synthetic(compaction::continue_message(&AgentConfig::default())),
             ]);
             let (mut agent, event_rx) = make_agent(
                 MockProvider::new(vec![text_response(StopReason::EndTurn)]),
@@ -15009,7 +15073,7 @@ mod tests {
             assert_eq!(shown, nudged, "{NUDGE_SHOWN}");
             if nudged {
                 assert!(
-                    texts[1].starts_with(compaction::CONTINUE_AFTER_COMPACT),
+                    texts[1].starts_with(compaction::CONTINUE_OPENING),
                     "{NUDGE_AFTER_CONTINUATION}"
                 );
             }
@@ -17461,10 +17525,10 @@ mod tests {
             .unwrap();
     }
 
-    #[test]
-    fn the_todo_reminder_quotes_the_whole_list_as_data() {
-        let todos = mixed_todos();
-        let reminder = open_todos_reminder(&todos).expect("open items must be reminded");
+    #[test_case(open_todos_reminder(&mixed_todos()) ; "before_a_handoff")]
+    #[test_case(restated_todos(&mixed_todos(), &[]) ; "after_a_compaction")]
+    fn the_todo_reminder_quotes_the_whole_list_as_data(reminder: Option<Message>) {
+        let reminder = reminder.expect("open items must be reminded");
         let text = reminder.user_text().expect("the reminder is text");
 
         assert!(reminder.is_observation(), "the reminder is not a user turn");
@@ -17481,7 +17545,30 @@ mod tests {
         let end = text.rfind(REMINDER_CLOSE).unwrap();
         let quoted: Value = serde_json::from_str(&text[start..end]).unwrap();
         let quoted: Vec<TodoItem> = serde_json::from_value(quoted["todos"].clone()).unwrap();
-        assert_eq!(quoted, todos, "every item comes back verbatim and in order");
+        assert_eq!(
+            quoted,
+            mixed_todos(),
+            "every item comes back verbatim and in order"
+        );
+    }
+
+    fn todo_call(tool: &str, input: Value) -> Message {
+        tool_use_response(tool, input).message
+    }
+
+    #[test_case(mixed_todos(), vec![] => true ; "nothing_is_kept")]
+    #[test_case(closed_todos(), vec![] => true ; "every_item_is_closed")]
+    #[test_case(Vec::new(), vec![] => false ; "the_list_is_empty")]
+    #[test_case(mixed_todos(), vec![todo_call(TODOWRITE_TOOL_NAME, json!({ "todos": closed_todos() }))] => true ; "a_kept_call_set_an_older_list")]
+    #[test_case(mixed_todos(), vec![todo_call(TODOWRITE_TOOL_NAME, json!({ "todos": mixed_todos() }))] => false ; "a_kept_call_set_it")]
+    #[test_case(mixed_todos(), vec![todo_call(TODOWRITE_TOOL_NAME, json!({ "todos": json!(mixed_todos()).to_string() }))] => false ; "a_kept_call_set_it_as_a_string")]
+    #[test_case(mixed_todos(), vec![todo_call(BATCH_TOOL_NAME, json!({ "tool_calls": [{ "tool": TODOWRITE_TOOL_NAME, "parameters": { "todos": mixed_todos() } }] }))] => false ; "a_kept_batch_set_it")]
+    #[test_case(mixed_todos(), vec![open_todos_reminder(&mixed_todos()).unwrap()] => false ; "a_kept_reminder_quotes_it")]
+    fn a_compaction_restates_a_todo_list_it_took_out_of_view(
+        todos: Vec<TodoItem>,
+        kept: Vec<Message>,
+    ) -> bool {
+        restated_todos(&todos, &kept).is_some()
     }
 
     #[test]

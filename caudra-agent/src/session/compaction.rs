@@ -141,6 +141,7 @@ async fn compact(
     let mut prepared = agent::prepare_compaction(
         &*provider,
         &model,
+        &effective.model,
         history,
         event_tx,
         &base.config,
