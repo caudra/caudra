@@ -10,6 +10,7 @@ use caudra_apps::{
 use caudra_config::embeddings::EmbeddingEndpoint;
 use caudra_config::named_endpoint::ApiKey;
 use caudra_config::providers::ProvidersConfig;
+use caudra_config::spaces::SpaceContext;
 use caudra_providers::embeddings::EmbeddingError;
 use caudra_storage::StateDir;
 use caudra_storage::endpoint_usage::UsageClass;
@@ -53,17 +54,19 @@ pub fn readiness(state: &StateDir) -> EndpointReadiness {
     endpoints::readiness(state, UsageClass::Embeddings, resolved)
 }
 
-/// Asks `call` of the endpoint active in `state`, remembering whether it refused its key. Blocks.
+/// Asks `call` in `space` of the endpoint active in `state`, remembering whether it refused its
+/// key. Blocks.
 pub(crate) fn embed(
     state: &StateDir,
+    space: &SpaceContext,
     call: EmbeddingCall,
     cancel: &CancelToken,
 ) -> Result<Value, EndpointFailure> {
     let (endpoint, key) = script::active_endpoint(state, ProvidersConfig::load)
         .map_err(|error| refused(error.into()))?;
     let print = print(&endpoint, key.as_ref());
-    let embedder =
-        Embedder::new(endpoint, key.as_ref()).map_err(|error| refused(CallError::Failed(error)))?;
+    let embedder = Embedder::new(endpoint, key.as_ref(), space)
+        .map_err(|error| refused(CallError::Failed(error)))?;
     let spent = Mutex::default();
     let answer = ask(&embedder, &call, &spent, cancel);
     book(
@@ -137,7 +140,8 @@ fn book(state: &StateDir, spent: Vec<Spent>) {
 
 fn refused(error: CallError) -> EndpointFailure {
     let message = error.to_string();
-    let status = match &error {
+    let status = match error {
+        CallError::Refused(refusal) => return super::refused(refusal).into(),
         CallError::Type(_) | CallError::Value(_) => {
             return HostFailure::new(FailureKind::InvalidArgument, message).into();
         }
@@ -150,7 +154,7 @@ fn refused(error: CallError) -> EndpointFailure {
         CallError::Failed(EmbeddingError::Timeout(_)) => {
             return HostFailure::new(FailureKind::Timeout, message).into();
         }
-        CallError::Failed(EmbeddingError::Http { status, .. }) => *status,
+        CallError::Failed(EmbeddingError::Http { status, .. }) => status,
         CallError::Setup(_) | CallError::Failed(_) | CallError::Cancelled => {
             return HostFailure::new(FailureKind::Unavailable, message).into();
         }
@@ -192,7 +196,8 @@ mod tests {
     fn asked(call: &EmbeddingCall) -> (Result<Value, EndpointFailure>, Vec<Spent>) {
         let server = Server::start(by_length);
         let (_dir, state) = active_state();
-        let embedder = Embedder::active(&state, || server.providers()).unwrap();
+        let space = SpaceContext::detached();
+        let embedder = Embedder::active(&state, || server.providers(), &space).unwrap();
         let spent = Mutex::default();
         let answer = ask(&embedder, call, &spent, &CancelToken::none());
         (answer, spent.into_inner().unwrap())

@@ -195,7 +195,7 @@ impl AppHost for AgentAppHost {
     /// Asks no permission: the app declared `embeddings`, and the user approved that at publish.
     fn embed(&self, call: EmbeddingCall) -> Result<Value, EndpointFailure> {
         let state = self.state.as_ref().ok_or_else(embeddings::stateless)?;
-        embeddings::embed(state, call, &self.cancel)
+        embeddings::embed(state, &self.space, call, &self.cancel)
     }
 
     /// Asks no permission: the user granted the tools at publish or bind.

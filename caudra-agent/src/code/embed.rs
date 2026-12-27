@@ -117,6 +117,7 @@ impl From<CallError> for ScriptError {
         let kind = match &error {
             CallError::Type(_) => ScriptErrorKind::Type,
             CallError::Value(_) => ScriptErrorKind::Value,
+            CallError::Refused(_) => ScriptErrorKind::Permission,
             CallError::Setup(_) | CallError::Failed(_) | CallError::Cancelled => {
                 ScriptErrorKind::Runtime
             }
@@ -154,12 +155,12 @@ impl HostModule for EmbeddingsModule {
 
     /// A call shown as a row like any other. It asks no permission: setting an endpoint up is the
     /// user's consent to send it text, and an answer is numbers that grant nothing.
-    fn prepare(&self, _ctx: &ToolContext, call: ScriptCall) -> Prepared {
+    fn prepare(&self, ctx: &ToolContext, call: ScriptCall) -> Prepared {
         let Some(state) = self.state.clone() else {
             return Prepared::Plan(Err(CallError::from(EmbeddingsError::NotConfigured).into()));
         };
-        let providers = Arc::clone(&self.providers);
-        let open = move || Embedder::active(&state, || providers());
+        let (providers, space) = (Arc::clone(&self.providers), ctx.space.clone());
+        let open = move || Embedder::active(&state, || providers(), &space);
         Prepared::Plan(
             pending(&call).map(|(pending, arguments)| Box::new(pending.plan(arguments, open))),
         )
@@ -271,6 +272,7 @@ impl Pending {
 fn failed(error: &CallError) -> CallFailure {
     let failure = match error {
         CallError::Cancelled => ToolFailure::Cancelled,
+        CallError::Refused(_) => ToolFailure::Denied,
         CallError::Failed(EmbeddingError::Timeout(_)) => ToolFailure::Timeout,
         _ => ToolFailure::Other,
     };

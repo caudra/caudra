@@ -71,10 +71,9 @@ use jiff::Timestamp;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
-use url::{Host, Url};
+use url::Host;
 
-use crate::mcp::config::risky_ip;
-use crate::named_endpoints::EndpointsError;
+use crate::named_endpoints::{EndpointsError, endpoint_price};
 
 pub use active::{
     RemovedDecisionEndpoint, SavedDecisionEndpoint, endpoint_api_key, remove_decision_endpoint,
@@ -115,8 +114,6 @@ const STATE_REJECTED: &str = "state exceeds the bounded redacted context";
 const DEADLINE_REJECTED: &str = "timeout exceeds the supported clock range";
 const NO_SPACE: &str = "a decision request needs a space to be sent for";
 const UNKNOWN_USAGE_PROVIDER: &str = "decision";
-/// How names that only the user's own network answers for end.
-const OWN_NETWORK_SUFFIXES: [&str; 3] = [".internal", ".local", ".localhost"];
 /// What a price is asked for to see whether a model costs anything.
 const ONE_TOKEN_EACH: TokenUsage = TokenUsage {
     input: 1,
@@ -483,22 +480,6 @@ pub fn endpoint_kind(config: &DecisionsConfig) -> EndpointKind {
     match loopback {
         true => EndpointKind::Local,
         false => EndpointKind::Remote,
-    }
-}
-
-/// Whether `url` leads to the user's own network, where nobody bills for a
-/// model.
-fn on_own_network(url: &Url) -> bool {
-    match url.host() {
-        Some(Host::Domain(name)) => {
-            !name.contains('.')
-                || OWN_NETWORK_SUFFIXES
-                    .iter()
-                    .any(|suffix| name.ends_with(suffix))
-        }
-        Some(Host::Ipv4(address)) => risky_ip(address.into()),
-        Some(Host::Ipv6(address)) => risky_ip(address.into()),
-        None => false,
     }
 }
 
@@ -963,12 +944,8 @@ impl Decisions {
             return Price::Unknown;
         };
         let now = Timestamp::now();
-        match decision_cost(&endpoint.protocol, &[model], &ONE_TOKEN_EACH, now) {
-            Some(cost) if cost > 0.0 => Price::Known,
-            Some(_) => Price::Free,
-            None if on_own_network(&endpoint.base_url) => Price::Free,
-            None => Price::Unknown,
-        }
+        let cost = decision_cost(&endpoint.protocol, &[model], &ONE_TOKEN_EACH, now);
+        endpoint_price(cost, &endpoint.base_url)
     }
 
     pub fn status(&self) -> DecisionStatus {

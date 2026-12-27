@@ -6,15 +6,19 @@ use std::time::Duration;
 
 use caudra_apps::embeddings::{MAX_EMBED_TEXTS, MAX_RANK_TEXTS};
 use caudra_config::embeddings::{EmbeddingEndpoint, EmbeddingRole, MAX_DIMENSIONS};
+use caudra_config::limits::{ModelUse, Refusal};
 use caudra_config::named_endpoint::ApiKey;
 use caudra_config::providers::ProvidersConfig;
+use caudra_config::spaces::SpaceContext;
 use caudra_providers::embedding_pricing::{EmbeddingModel, embedding_cost, embedding_entry};
 use caudra_providers::embeddings::{
     EmbedOptions, EmbeddingClient, EmbeddingError, Embeddings, UNEVEN_WIDTHS,
 };
+use caudra_providers::spending;
 use caudra_storage::StateDir;
 use caudra_storage::embeddings::ACTIVE_EMBEDDING_ENDPOINT;
 use caudra_storage::endpoint_usage::UsageClass;
+use caudra_storage::spaces::SpaceSpend;
 use jiff::Timestamp;
 use serde_json::{Map, Value, json};
 use thiserror::Error;
@@ -22,6 +26,7 @@ use thiserror::Error;
 use super::{EmbeddingsError, embedding_api_key, resolve_active_embedding_endpoint};
 use crate::CancelToken;
 use crate::decisions::join_answered;
+use crate::named_endpoints::endpoint_price;
 
 pub const TEXTS_PARAM: &str = "texts";
 pub const QUERY_PARAM: &str = "query";
@@ -79,6 +84,9 @@ pub enum CallError {
     Setup(#[from] EmbeddingsError),
     #[error(transparent)]
     Failed(#[from] EmbeddingError),
+    /// The space the call is made in let no request out.
+    #[error(transparent)]
+    Refused(#[from] Refusal),
     #[error("the run was cancelled")]
     Cancelled,
 }
@@ -122,6 +130,8 @@ pub struct Embedder {
     client: EmbeddingClient,
     /// The model's catalog entry, `None` without a known price.
     priced: Option<EmbeddingModel>,
+    /// Asked before each request, which it pays for.
+    space: SpaceContext,
 }
 
 /// Texts one request embeds alike.
@@ -189,23 +199,29 @@ pub fn rank_request(arguments: &Map<String, Value>) -> Result<RankRequest, CallE
 }
 
 impl Embedder {
-    /// The endpoint active in `state` with the key it takes now. Blocks.
+    /// The endpoint active in `state` with the key it takes now, for calls made in `space`. Blocks.
     pub fn active(
         state: &StateDir,
         providers: impl FnOnce() -> ProvidersConfig,
+        space: &SpaceContext,
     ) -> Result<Self, EmbeddingsError> {
         let (endpoint, key) = active_endpoint(state, providers)?;
-        Ok(Self::new(endpoint, key.as_ref())?)
+        Ok(Self::new(endpoint, key.as_ref(), space)?)
     }
 
     /// Reads the model catalog, which its first reader builds. Blocks.
-    pub fn new(endpoint: EmbeddingEndpoint, key: Option<&ApiKey>) -> Result<Self, EmbeddingError> {
+    pub fn new(
+        endpoint: EmbeddingEndpoint,
+        key: Option<&ApiKey>,
+        space: &SpaceContext,
+    ) -> Result<Self, EmbeddingError> {
         Ok(Self {
             client: EmbeddingClient::new(endpoint.clone(), key.map(|key| key.value.as_str()))?,
             priced: endpoint
                 .preset()
                 .and_then(|preset| embedding_entry(preset.name, &endpoint.model)),
             endpoint,
+            space: space.clone(),
         })
     }
 
@@ -286,6 +302,7 @@ impl Embedder {
         let mut vectors: Vec<Vec<f32>> = Vec::new();
         for window in batches.chunks(MAX_REQUESTS_INFLIGHT) {
             let answered = join_answered(window.iter().map(|batch| async move {
+                self.let_out().await?;
                 let options = EmbedOptions {
                     role: batch.role,
                     dimensions: limits.dimensions,
@@ -295,7 +312,10 @@ impl Embedder {
                     .race(self.client.embed(&batch.texts, options))
                     .await
                     .map_err(|_| CallError::Cancelled)??;
-                book(self.spent(tokens));
+                let spent = self.spent(tokens);
+                let spend = SpaceSpend::new(spent.cost.unwrap_or_default(), tokens);
+                book(spent);
+                spending::charge(&self.space, spend).settled().await;
                 Ok::<_, CallError>(vectors)
             }))
             .await?;
@@ -310,15 +330,31 @@ impl Embedder {
         Ok(vectors)
     }
 
+    /// Asks the space whether a request may be sent now.
+    async fn let_out(&self) -> Result<(), Refusal> {
+        let space = self.space.clone();
+        let spec = format!("{}/{}", self.endpoint.name, self.endpoint.model);
+        let price = endpoint_price(self.cost(1), &self.endpoint.base_url);
+        smol::unblock(move || {
+            space
+                .check_request(ModelUse::Embedding, &spec, price)
+                .map(drop)
+        })
+        .await
+    }
+
+    fn cost(&self, tokens: u64) -> Option<f64> {
+        self.priced
+            .as_ref()
+            .map(|entry| embedding_cost(entry, tokens, Timestamp::now()))
+    }
+
     fn spent(&self, tokens: u64) -> Spent {
         Spent {
             provider: UsageClass::Embeddings.usage_provider(&self.endpoint.name),
             model: self.endpoint.model.clone(),
             tokens,
-            cost: self
-                .priced
-                .as_ref()
-                .map(|entry| embedding_cost(entry, tokens, Timestamp::now())),
+            cost: self.cost(tokens),
         }
     }
 }
@@ -447,9 +483,9 @@ mod tests {
     use super::{
         CallError, DIMENSIONS_FIELD, DIMENSIONS_TYPE, EmbedRequest, Embedder, EmbeddingError,
         EmbeddingRole, MAX_CALL_BYTES, MAX_EMBED_TEXTS, MAX_RANK_TEXTS, MAX_REQUEST_BYTES,
-        MAX_REQUEST_TEXTS, MAX_TEXT_BYTES, MODEL_FIELD, ROLE_TYPE, Spent, TIMEOUT_TYPE,
-        TOO_MANY_BYTES, TOO_MANY_EMBED_TEXTS, TOO_MANY_RANK_TEXTS, TOP_K_TYPE, VECTORS_FIELD,
-        batches, embed_request, rank_request,
+        MAX_REQUEST_TEXTS, MAX_TEXT_BYTES, MODEL_FIELD, ROLE_TYPE, SpaceContext, Spent,
+        TIMEOUT_TYPE, TOO_MANY_BYTES, TOO_MANY_EMBED_TEXTS, TOO_MANY_RANK_TEXTS, TOP_K_TYPE,
+        VECTORS_FIELD, batches, embed_request, rank_request,
     };
     use crate::CancelToken;
     use crate::embeddings::EmbeddingsError;
@@ -478,7 +514,7 @@ mod tests {
 
     fn embedder(server: &Server) -> Embedder {
         let (_dir, state) = active_state();
-        Embedder::active(&state, || server.providers()).unwrap()
+        Embedder::active(&state, || server.providers(), &SpaceContext::detached()).unwrap()
     }
 
     fn rank(server: &Server, value: Value, booked: &Mutex<Vec<Spent>>) -> Result<Value, CallError> {
@@ -694,7 +730,7 @@ mod tests {
         let state = StateDir::from_path(dir.path().to_path_buf());
         let server = Server::start(compass);
         assert!(matches!(
-            Embedder::active(&state, || server.providers()),
+            Embedder::active(&state, || server.providers(), &SpaceContext::detached()),
             Err(EmbeddingsError::NotConfigured)
         ));
     }
