@@ -16,6 +16,7 @@ mod command_sources;
 pub(crate) mod decisions;
 mod delegation;
 mod embeddings;
+mod endpoint_models;
 mod env;
 mod extract;
 pub(crate) mod file_revert;
@@ -1099,7 +1100,15 @@ impl App {
                         let prefs = Arc::clone(&prefs);
                         move || images::picked_image_model(&prefs)
                     },
-                ),
+                )
+                .with_discovered_images({
+                    let storage = storage.clone();
+                    move || images::discover_images(storage.clone())
+                })
+                .with_models_source({
+                    let storage = storage.clone();
+                    move |class, names| endpoint_models::list(&storage, class, names)
+                }),
             login_picker: LoginPicker::new(),
             mcp_picker: McpPicker::new(mcp_reader, mcp_config_errors),
             env_modal: EnvModal::new(),
@@ -3445,6 +3454,13 @@ impl App {
             ModelPickerAction::SelectDecision(name) => vec![Action::SetDecisionEndpoint(name)],
             ModelPickerAction::SelectImage(spec) => {
                 self.select_image_model(spec);
+                vec![]
+            }
+            ModelPickerAction::SelectDecisionModel { endpoint, model } => {
+                self.select_decision_model(endpoint, &model)
+            }
+            ModelPickerAction::SelectEmbeddingModel { endpoint, model } => {
+                self.select_embedding_model(endpoint, &model);
                 vec![]
             }
             ModelPickerAction::AddDecisionEndpoint => {
@@ -7566,6 +7582,7 @@ impl App {
             | self.poll_env()
             | self.poll_settings()
             | self.model_picker.refresh()
+            | self.login_picker.refresh()
             | self.poll_usage()
             | self.storage_modal.poll(&self.storage_slot)
             | self.computers_modal.poll()

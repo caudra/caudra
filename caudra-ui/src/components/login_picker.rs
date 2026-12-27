@@ -6,10 +6,15 @@ use ratatui::layout::{Position, Rect};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
+use flume::Receiver;
+
 use caudra_agent::decisions::{
     DecisionsError, SavedDecisionEndpoint, preset_def, save_decision_endpoint,
 };
 use caudra_agent::embeddings::{EmbeddingsError, SavedEmbeddingEndpoint, save_embedding_endpoint};
+use caudra_agent::named_endpoints::{
+    DecisionEndpoints, EmbeddingEndpoints, EndpointClass as _, KeyInput, available_models,
+};
 use caudra_config::api_key::env_key;
 use caudra_config::decisions::{
     DECISION_PRESETS, DecisionEndpointDef, DecisionPreset, DecisionProtocol, DecisionsConfigError,
@@ -26,6 +31,7 @@ use caudra_grab::grab_scope;
 use caudra_providers::catalog_providers;
 use caudra_providers::copilot_auth::{self, CopilotIdentity};
 use caudra_providers::copilot_decisions::decision_sign_in;
+use caudra_providers::endpoint_models::ListedModel;
 use caudra_providers::provider_accounts::{LoginCredential, save_login};
 use caudra_storage::StateDir;
 use caudra_storage::auth::{
@@ -42,12 +48,14 @@ use caudra_workbench::text_field::{FieldKind, TextField, TextKey};
 
 use crate::app::prefs::Prefs;
 use crate::components::docs_link::DocsTopic;
+use crate::components::endpoint_model_step::{Listing, ModelItem, ModelStep};
 use crate::components::list_picker::{ListPicker, PickerAction, PickerItem};
 use crate::components::modal::Modal;
 use crate::components::tooltip::Tip;
 use crate::components::{
     Overlay, SubscriptionProvider, chevron_span, field_styles, input_text_style,
 };
+use crate::repaint::Dirty;
 use crate::theme;
 
 const TITLE: &str = " Login ";
@@ -60,7 +68,6 @@ const DETAIL_SIGNED_IN: &str = "signed in";
 const COPILOT_PROTOCOL_DETAIL: &str = "GitHub Copilot · /v1/decisions or /v1/systemone, by model";
 const ENDPOINT_NAME_HINT: &str = "Lowercase letters, digits, - and _, then Enter";
 const DECISION_PROTOCOL_TITLE: &str = " Decision protocol ";
-const ENDPOINT_MODEL_HINT: &str = "Edit the model, then Enter";
 const PLAIN_HTTP_TITLE: &str = " Plain HTTP ";
 const PLAIN_HTTP_PROMPT: &str = "Allow plain HTTP? Enter to allow, Esc to edit";
 const DECISION_LABELS: EndpointLabels = EndpointLabels {
@@ -229,6 +236,18 @@ enum EndpointDef {
     Embedding(EmbeddingEndpointDef),
 }
 
+/// Starts asking a draft's server for its models, signed with the key given.
+type Discover = fn(StateDir, EndpointDraft, String) -> Receiver<Listing>;
+
+fn discover_models(storage: StateDir, draft: EndpointDraft, api_key: String) -> Receiver<Listing> {
+    let (listed, listing) = flume::bounded(1);
+    smol::unblock(move || {
+        let _ = listed.send(draft.listed_models(&storage, &api_key));
+    })
+    .detach();
+    listing
+}
+
 /// A decision or embedding endpoint on its way to `providers.toml`.
 #[derive(Clone)]
 struct EndpointDraft {
@@ -348,33 +367,29 @@ impl EndpointDraft {
         }
     }
 
-    /// The draft with `model`, or `None` while it is blank and the class
-    /// has no default to fall back on.
-    fn with_model(&self, model: &str) -> Option<Self> {
-        let model = model.trim();
-        let mut draft = self.clone();
-        match &mut draft.def {
-            EndpointDef::Decision(def) => def.model = (!model.is_empty()).then(|| model.into()),
-            EndpointDef::Embedding(_) if model.is_empty() => return None,
-            EndpointDef::Embedding(def) => def.model = model.into(),
+    fn with_model(mut self, model: &ListedModel) -> Self {
+        match &mut self.def {
+            EndpointDef::Decision(def) => DecisionEndpoints::use_model(def, model),
+            EndpointDef::Embedding(def) => EmbeddingEndpoints::use_model(def, model),
         }
-        Some(draft)
+        self
     }
 
-    /// Why the draft would not save.
-    fn error(&self) -> Option<String> {
-        match &self.def {
-            EndpointDef::Decision(def) => def
-                .resolve(&self.name)
-                .err()
-                .as_ref()
-                .map(ToString::to_string),
-            EndpointDef::Embedding(def) => def
-                .resolve(&self.name)
-                .err()
-                .as_ref()
-                .map(ToString::to_string),
+    /// The models its server lists, signed with `api_key`, or as a blank
+    /// key would save it.
+    fn listed_models(self, storage: &StateDir, api_key: &str) -> Listing {
+        let file = ProvidersFile::load().map_err(|error| error.to_string())?;
+        let key = KeyInput::typed(Some(api_key));
+        match self.def {
+            EndpointDef::Decision(def) => {
+                available_models::<DecisionEndpoints>(&file, storage, &self.name, Some((def, key)))
+            }
+            EndpointDef::Embedding(def) => {
+                available_models::<EmbeddingEndpoints>(&file, storage, &self.name, Some((def, key)))
+            }
         }
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())
     }
 
     /// Why `base_url` would never save, or `None` while it might: blank, valid,
@@ -585,8 +600,9 @@ enum Step {
         draft: EndpointDraft,
     },
     EndpointModel {
-        input: TextField,
+        step: ModelStep,
         draft: EndpointDraft,
+        api_key: String,
     },
     EnterKey {
         input: TextField,
@@ -633,7 +649,14 @@ enum StepAction {
     },
     GoEndpointUrl(EndpointDraft),
     GoEndpointHttp(EndpointDraft),
-    GoEndpointModel(EndpointDraft),
+    GoEndpointModel {
+        draft: EndpointDraft,
+        api_key: String,
+    },
+    SaveEndpoint {
+        draft: EndpointDraft,
+        api_key: String,
+    },
     GoDone {
         message: String,
         model_spec: Option<String>,
@@ -657,6 +680,7 @@ pub struct LoginPicker {
     storage: Option<caudra_storage::StateDir>,
     save_decision: SaveDecision,
     save_embedding: SaveEmbedding,
+    discover: Discover,
     /// The provider account this sign-in refreshes; `None` adds one.
     provider_account: Option<ProviderAccountName>,
 }
@@ -669,6 +693,7 @@ impl LoginPicker {
             storage: None,
             save_decision: save_decision_endpoint,
             save_embedding: save_embedding_endpoint,
+            discover: discover_models,
             provider_account: None,
         }
     }
@@ -836,13 +861,13 @@ impl LoginPicker {
             Step::PickPlan { picker, .. } => picker.handle_text(text, paste),
             Step::CustomProtocol { picker, .. } => picker.handle_text(text, paste),
             Step::DecisionProtocol { picker, .. } => picker.handle_text(text, paste),
+            Step::EndpointModel { step, .. } => step.handle_text(text, paste),
             Step::EnterKey { input, .. }
             | Step::CustomName { input }
             | Step::CustomUrl { input, .. }
             | Step::BuiltinUrl { input, .. }
             | Step::EndpointName { input, .. }
-            | Step::EndpointUrl { input, .. }
-            | Step::EndpointModel { input, .. } => {
+            | Step::EndpointUrl { input, .. } => {
                 input.handle_text(text, paste);
                 true
             }
@@ -858,7 +883,6 @@ impl LoginPicker {
                 | Step::BuiltinUrl { .. }
                 | Step::EndpointName { .. }
                 | Step::EndpointUrl { .. }
-                | Step::EndpointModel { .. }
                 | Step::EnterKey { .. }
         )
     }
@@ -959,34 +983,24 @@ impl LoginPicker {
                     if draft.needs_allow_http() {
                         StepAction::GoEndpointHttp(draft)
                     } else {
-                        StepAction::GoEndpointModel(draft)
+                        StepAction::GoEnterKey(KeyTarget::Endpoint(draft))
                     }
                 }
                 KeyCode::Esc => StepAction::Back,
                 _ => return Self::edit(input, key),
             },
             Step::EndpointHttp { draft } => match key.code {
-                KeyCode::Enter => {
-                    StepAction::GoEndpointModel(draft.at(draft.base_url(), Some(true)))
-                }
+                KeyCode::Enter => StepAction::GoEnterKey(KeyTarget::Endpoint(
+                    draft.at(draft.base_url(), Some(true)),
+                )),
                 KeyCode::Esc => StepAction::GoEndpointUrl(draft.clone()),
                 _ => StepAction::None,
             },
-            Step::EndpointModel { input, draft } => match key.code {
-                KeyCode::Enter => {
-                    let Some(draft) = draft.with_model(&input.text()) else {
-                        return LoginPickerAction::Consumed;
-                    };
-                    match draft.error() {
-                        None => StepAction::GoEnterKey(KeyTarget::Endpoint(draft)),
-                        Some(error) => StepAction::GoError {
-                            message: format!("Error: {error}"),
-                        },
-                    }
-                }
-                KeyCode::Esc => StepAction::Back,
-                _ => return Self::edit(input, key),
-            },
+            Step::EndpointModel {
+                step,
+                draft,
+                api_key,
+            } => Self::map_model_action(step.handle_key(key), draft, api_key),
             Step::EnterKey { input, target, .. } => match key.code {
                 KeyCode::Enter => {
                     let api_key = input.text().trim().to_string();
@@ -1007,7 +1021,9 @@ impl LoginPicker {
                             api_key,
                             self.provider_account.as_ref(),
                         ),
-                        KeyTarget::Endpoint(draft) => self.save_endpoint(&storage, draft, &api_key),
+                        KeyTarget::Endpoint(draft) => {
+                            StepAction::GoEndpointModel { draft, api_key }
+                        }
                     }
                 }
                 KeyCode::Esc => StepAction::Back,
@@ -1084,6 +1100,11 @@ impl LoginPicker {
             Step::DecisionProtocol { picker, name } => {
                 Self::map_decision_protocol_action(picker.handle_mouse(event), name)
             }
+            Step::EndpointModel {
+                step,
+                draft,
+                api_key,
+            } => Self::map_model_action(step.handle_mouse(event), draft, api_key),
             Step::Closed
             | Step::CustomName { .. }
             | Step::CustomUrl { .. }
@@ -1091,7 +1112,6 @@ impl LoginPicker {
             | Step::EndpointName { .. }
             | Step::EndpointUrl { .. }
             | Step::EndpointHttp { .. }
-            | Step::EndpointModel { .. }
             | Step::EnterKey { .. }
             | Step::Done { .. } => return LoginPickerAction::Consumed,
         };
@@ -1109,6 +1129,7 @@ impl LoginPicker {
             Step::PickPlan { picker, .. } => picker.contains(pos),
             Step::CustomProtocol { picker, .. } => picker.contains(pos),
             Step::DecisionProtocol { picker, .. } => picker.contains(pos),
+            Step::EndpointModel { step, .. } => step.contains(pos),
             Step::Closed
             | Step::CustomName { .. }
             | Step::CustomUrl { .. }
@@ -1116,7 +1137,6 @@ impl LoginPicker {
             | Step::EndpointName { .. }
             | Step::EndpointUrl { .. }
             | Step::EndpointHttp { .. }
-            | Step::EndpointModel { .. }
             | Step::EnterKey { .. }
             | Step::Done { .. } => false,
         }
@@ -1130,6 +1150,7 @@ impl LoginPicker {
             Step::PickPlan { picker, .. } => picker.scroll(delta),
             Step::CustomProtocol { picker, .. } => picker.scroll(delta),
             Step::DecisionProtocol { picker, .. } => picker.scroll(delta),
+            Step::EndpointModel { step, .. } => step.scroll(delta),
             Step::Closed
             | Step::CustomName { .. }
             | Step::CustomUrl { .. }
@@ -1137,7 +1158,6 @@ impl LoginPicker {
             | Step::EndpointName { .. }
             | Step::EndpointUrl { .. }
             | Step::EndpointHttp { .. }
-            | Step::EndpointModel { .. }
             | Step::EnterKey { .. }
             | Step::Done { .. } => {}
         }
@@ -1185,12 +1205,9 @@ impl LoginPicker {
         }
     }
 
-    /// Saves an endpoint that takes no key, the Copilot Enterprise preset at
-    /// the API of the signed-in account.
-    fn save_signed_in(&mut self, mut draft: EndpointDraft) -> StepAction {
-        let Some(storage) = self.storage.clone() else {
-            return StepAction::Close;
-        };
+    /// An endpoint that takes no key goes on to its model, the Copilot
+    /// Enterprise preset at the API of the signed-in account.
+    fn signed_in_model(mut draft: EndpointDraft) -> StepAction {
         if let Some(preset) = DecisionPreset::find(&draft.name)
             && draft.base_url().is_empty()
         {
@@ -1203,7 +1220,10 @@ impl LoginPicker {
                 }
             }
         }
-        self.save_endpoint(&storage, draft, "")
+        StepAction::GoEndpointModel {
+            draft,
+            api_key: String::new(),
+        }
     }
 
     /// A provider that already has provider accounts asks which one the sign-in is
@@ -1342,12 +1362,41 @@ impl LoginPicker {
         }
     }
 
+    fn map_model_action(
+        action: PickerAction<ModelItem>,
+        draft: &EndpointDraft,
+        api_key: &str,
+    ) -> StepAction {
+        match action {
+            PickerAction::Select(item) => StepAction::SaveEndpoint {
+                draft: if item.is_current() {
+                    draft.clone()
+                } else {
+                    draft.clone().with_model(&item.model)
+                },
+                api_key: api_key.to_owned(),
+            },
+            PickerAction::Close => StepAction::Back,
+            PickerAction::Copy(text) => StepAction::Copy(text),
+            PickerAction::Consumed | PickerAction::Toggle(..) | PickerAction::Key(_) => {
+                StepAction::None
+            }
+        }
+    }
+
+    /// Takes in the models an endpoint's server listed, which wakes nothing.
+    pub fn refresh(&mut self) -> Dirty {
+        match &mut self.step {
+            Step::EndpointModel { step, .. } => step.refresh(),
+            _ => Dirty::NO,
+        }
+    }
+
     fn transition(&mut self, action: StepAction) -> LoginPickerAction {
         match action {
             StepAction::None => LoginPickerAction::Consumed,
             StepAction::GoEnterKey(KeyTarget::Endpoint(draft)) if draft.signs_in() => {
-                let action = self.save_signed_in(draft);
-                self.transition(action)
+                self.transition(Self::signed_in_model(draft))
             }
             StepAction::GoEnterKey(target) => {
                 let hint = match &target {
@@ -1407,12 +1456,28 @@ impl LoginPicker {
                 self.step = Step::EndpointHttp { draft };
                 LoginPickerAction::Consumed
             }
-            StepAction::GoEndpointModel(draft) => {
+            StepAction::GoEndpointModel { draft, api_key } => {
+                let Some(storage) = self.storage.clone() else {
+                    return self.transition(StepAction::Close);
+                };
+                let listing = (self.discover)(storage, draft.clone(), api_key.clone());
                 self.step = Step::EndpointModel {
-                    input: TextField::with_text(FieldKind::Line, draft.model()),
+                    step: ModelStep::open(
+                        format!(" {} model ", draft.name),
+                        draft.model(),
+                        listing,
+                    ),
                     draft,
+                    api_key,
                 };
                 LoginPickerAction::Consumed
+            }
+            StepAction::SaveEndpoint { draft, api_key } => {
+                let Some(storage) = self.storage.clone() else {
+                    return self.transition(StepAction::Close);
+                };
+                let action = self.save_endpoint(&storage, draft, &api_key);
+                self.transition(action)
             }
             StepAction::GoEndpointDone { message, action } => {
                 self.step = Step::Done { message };
@@ -1621,13 +1686,7 @@ impl LoginPicker {
                     draft.class().labels().plain_http_warning
                 ),
             ),
-            Step::EndpointModel { input, draft } => render_prompt(
-                frame,
-                area,
-                &format!(" {} model ", draft.name),
-                ENDPOINT_MODEL_HINT,
-                input,
-            ),
+            Step::EndpointModel { step, .. } => step.view(frame, area),
             Step::EnterKey {
                 input,
                 target,
@@ -1719,6 +1778,7 @@ impl Overlay for LoginPicker {
             Step::PickPlan { picker, .. } => picker.tooltip(),
             Step::CustomProtocol { picker, .. } => picker.tooltip(),
             Step::DecisionProtocol { picker, .. } => picker.tooltip(),
+            Step::EndpointModel { step, .. } => step.tooltip(),
             _ => None,
         }
     }
@@ -2351,6 +2411,7 @@ mod tests {
     const TUNNEL: &str = "tunnel";
     const TYPED_TUNNEL: &str = " Tunnel ";
     const EMBEDDING_MODEL: &str = "embed-small";
+    const LISTED_MODEL: &str = "listed-model";
     const REMOTE_HTTP_URL: &str = "http://100.64.0.2:8080/v1";
     const LOOPBACK_HTTP_URL: &str = "http://127.0.0.1:8080/v1";
     const REMOTE_HTTPS_URL: &str = "https://models.example.test/v1";
@@ -2359,6 +2420,7 @@ mod tests {
     const NOT_A_URL: &str = "decisions example";
     const SHOWN_ERROR_CHARS: usize = 24;
     const NOT_ON_URL: &str = "the flow left the base URL step";
+    const NOT_ON_MODEL: &str = "the flow never reached the model step";
     const NO_ERROR: &str = "the URL was accepted";
     const NOT_LISTED: &str = "the provider list did not open";
 
@@ -2392,6 +2454,22 @@ mod tests {
         })
     }
 
+    fn nothing_listed(_: StateDir, _: EndpointDraft, _: String) -> Receiver<Listing> {
+        flume::bounded(1).1
+    }
+
+    /// One model, only for the key typed.
+    fn listed_for_the_key(_: StateDir, _: EndpointDraft, api_key: String) -> Receiver<Listing> {
+        let (listed, listing) = flume::bounded(1);
+        let models = (api_key == API_KEY).then(|| ListedModel {
+            id: LISTED_MODEL.into(),
+            suggested: true,
+            widths: Vec::new(),
+        });
+        listed.send(Ok(models.into_iter().collect())).unwrap();
+        listing
+    }
+
     /// The endpoint rows of an empty `providers.toml`, saving in memory.
     fn endpoint_picker() -> (TempDir, LoginPicker) {
         let tmp = TempDir::new().unwrap();
@@ -2401,6 +2479,7 @@ mod tests {
         let mut picker = LoginPicker::new();
         picker.save_decision = saved_in_memory;
         picker.save_embedding = saved_embedding_in_memory;
+        picker.discover = nothing_listed;
         picker.storage = Some(storage);
         picker.step = Step::PickProvider(list);
         (tmp, picker)
@@ -2467,6 +2546,11 @@ mod tests {
                 if draft.name == name && hint.contains(key_url)
         ));
         picker.handle_paste(API_KEY);
+        picker.handle_key(enter());
+        assert!(matches!(
+            &picker.step,
+            Step::EndpointModel { step, draft, .. } if step.selected() == Some(draft.model())
+        ));
 
         let action = configured(picker.handle_key(enter()));
         let expected = (class == EndpointClass::Decision).then(|| (name.to_owned(), true));
@@ -2481,6 +2565,8 @@ mod tests {
     fn a_copilot_preset_saves_without_a_key() {
         let (_tmp, mut picker) = endpoint_picker();
         select(&mut picker, |item| item.slug == COPILOT_PRESET);
+        picker.handle_key(enter());
+        assert!(matches!(picker.step, Step::EndpointModel { .. }));
 
         let action = configured(picker.handle_key(enter()));
         assert_eq!(action, Some((COPILOT_PRESET.to_owned(), true)));
@@ -2505,27 +2591,34 @@ mod tests {
             picker.handle_key(enter());
         }
 
-        let Step::EndpointModel { input, draft } = &picker.step else {
+        let Step::EnterKey {
+            target: KeyTarget::Endpoint(draft),
+            ..
+        } = &picker.step
+        else {
             panic!("{NOT_ON_URL}");
         };
+        assert_eq!(draft.name, TUNNEL);
         assert_eq!(draft.base_url(), url);
         assert_eq!(allow_http(draft), plain_http.then_some(true));
+        picker.handle_key(enter());
+        let Step::EndpointModel { step, .. } = &picker.step else {
+            panic!("{NOT_ON_MODEL}");
+        };
         match class {
             EndpointClass::Decision => {
-                assert_eq!(input.text(), DecisionProtocol::OpenAI.default_model());
+                assert_eq!(
+                    step.selected(),
+                    Some(DecisionProtocol::OpenAI.default_model())
+                );
             }
             EndpointClass::Embedding => {
-                assert!(input.text().is_empty());
+                assert_eq!(step.selected(), None);
                 picker.handle_key(enter());
                 assert!(matches!(picker.step, Step::EndpointModel { .. }));
                 picker.handle_paste(EMBEDDING_MODEL);
             }
         }
-        picker.handle_key(enter());
-        assert!(matches!(
-            &picker.step,
-            Step::EnterKey { target: KeyTarget::Endpoint(draft), .. } if draft.name == TUNNEL
-        ));
 
         let action = configured(picker.handle_key(enter()));
         let expected = (class == EndpointClass::Decision).then(|| (TUNNEL.to_owned(), true));
@@ -2534,6 +2627,26 @@ mod tests {
         assert!(matches!(
             &picker.step,
             Step::Done { message } if message.contains(warning) == plain_http
+        ));
+    }
+
+    #[test_case(EndpointClass::Decision; "decision")]
+    #[test_case(EndpointClass::Embedding; "embedding")]
+    fn a_model_the_server_lists_for_the_typed_key_is_saved(class: EndpointClass) {
+        let (_tmp, mut picker) = at_custom_url(class);
+        picker.discover = listed_for_the_key;
+        picker.handle_paste(REMOTE_HTTPS_URL);
+        picker.handle_key(enter());
+        picker.handle_paste(API_KEY);
+        picker.handle_key(enter());
+
+        assert_eq!(picker.refresh(), Dirty::YES);
+        picker.handle_paste(LISTED_MODEL);
+        picker.handle_key(enter());
+
+        assert!(matches!(
+            &picker.step,
+            Step::Done { message } if message.contains(LISTED_MODEL)
         ));
     }
 

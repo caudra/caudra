@@ -3,7 +3,9 @@
 
 use caudra_config::images::ImageSpec;
 use caudra_config::providers::ProvidersConfig;
-use caudra_providers::images::{BackendStatus, backend_status};
+use caudra_providers::images::{BackendStatus, DiscoveredImages, backend_status, discover};
+use caudra_storage::StateDir;
+use flume::Receiver;
 use tracing::warn;
 
 use super::App;
@@ -22,6 +24,17 @@ pub(super) fn picked_image_model(prefs: &Prefs) -> Option<ImageSpec> {
         .parse()
         .inspect_err(|error| warn!(%error, "ignoring the picked image model"))
         .ok()
+}
+
+/// Asks the signed-in backends for the image models they list.
+pub(super) fn discover_images(storage: StateDir) -> Receiver<DiscoveredImages> {
+    let (listed, listing) = flume::bounded(1);
+    smol::unblock(move || {
+        let discovered = smol::block_on(discover(&storage, &ProvidersConfig::load()));
+        let _ = listed.send(discovered);
+    })
+    .detach();
+    listing
 }
 
 /// What the footer says after a pick: the model, and what to do when its
@@ -63,7 +76,6 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use caudra_storage::StateDir;
     use caudra_storage::images::persist_selected_image_model;
     use tempfile::TempDir;
     use test_case::test_case;
