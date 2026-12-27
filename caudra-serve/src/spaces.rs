@@ -77,8 +77,9 @@ pub(crate) const ACTIVITY_PATH: &str = "/api/spaces/{id}/activity";
 
 const DEVICES_ONLY: &str = "Only you can change spaces, from a signed-in browser or phone, or with `caudra space` in your own terminal.";
 const REVISION_REQUIRED: &str = "Send the revision you read the spaces at in If-Match.";
+const UNKNOWN_SPACE: &str = "This machine does not know this space. A linked machine gets its spaces from the hub that manages it.";
 const DEVICES_ONLY_KIND: &str = "devices_only";
-const UNKNOWN_SPACE_KIND: &str = "unknown_space";
+pub(crate) const UNKNOWN_SPACE_KIND: &str = "unknown_space";
 const FIXED_KIND: &str = "fixed";
 const NAME_CLASH_KIND: &str = "name_clash";
 const UNDO_REFUSED_KIND: &str = "undo_refused";
@@ -164,6 +165,15 @@ impl From<QueryRejection> for Refusal {
 impl From<serde_json::Error> for Refusal {
     fn from(error: serde_json::Error) -> Self {
         Self::new(StatusCode::BAD_REQUEST, INVALID_BODY_KIND, &error)
+    }
+}
+
+/// Why nothing new can go to the space that a request names, if `error` says that.
+pub(crate) fn unknown_space(error: &SpaceError) -> Option<String> {
+    match error {
+        SpaceError::NotFound(_) => Some(UNKNOWN_SPACE.to_owned()),
+        SpaceError::Baseline => Some(sentence(error)),
+        _ => None,
     }
 }
 

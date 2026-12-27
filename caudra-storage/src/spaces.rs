@@ -977,6 +977,11 @@ impl Spaces<'_> {
         Ok(tree(&transaction)?)
     }
 
+    /// Checks that things may live in `space`.
+    pub fn check_holder(&self, space: SpaceId) -> Result<(), SpaceError> {
+        check_holder(self.connection, space)
+    }
+
     /// The tree with what became of each deleted space. Unlike
     /// [`Self::tree_for`], it has no rows for what belongs to General and names
     /// no moves.

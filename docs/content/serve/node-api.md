@@ -669,10 +669,11 @@ The `/api/memory` routes manage every memory collection on the server. While the
 
 ### Create a memory collection
 
-`POST /api/memory/collections` creates a shared collection from `{"name", "description", "belongs", "excludes", "sensitive", "everywhere", "targets": [{"project": "prj_…", "subpath": "…"}]}`. It answers `201 Created` with the collection, its revision in the `ETag`.
+`POST /api/memory/collections` creates a shared collection from `{"name", "description", "belongs", "excludes", "sensitive", "everywhere", "targets": [{"project": "prj_…", "subpath": "…"}], "space": "spc_…"}`. `space` is the ID of the [space](/docs/spaces/) it belongs to, `General` when it is left out. It answers `201 Created` with the collection, its revision in the `ETag`.
 
 | Status | `kind` | When |
 |---|---|---|
+| `404` | `unknown_space` | A space this server does not have |
 | `409` | `name_taken` | A name in use |
 | `409` | `cap_reached` | The server already has 32 shared collections |
 | `422` | `invalid` | An invalid draft, with the `field` at fault |
