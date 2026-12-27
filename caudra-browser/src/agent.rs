@@ -738,7 +738,8 @@ pub async fn run(
         .then(|| browser.resolve(project, request.tab()).ok())
         .flatten();
     let watcher = Arc::clone(&browser);
-    let answered = dispatch(supervisor, browser, project, session, request);
+    // The calls of every op together outgrow a thread's stack.
+    let answered = Box::pin(dispatch(supervisor, browser, project, session, request));
     let Some(tab) = watched else {
         return answered.await;
     };
@@ -803,8 +804,8 @@ async fn dispatch(
             run,
         } => {
             let admitted = readable(&browser, project, session, tab.as_deref())?;
-            let mut observation =
-                admitted.kept(observe::observe(&browser, &admitted.tab, marks, &crops).await)?;
+            let mut observation = admitted
+                .kept(observe::observe(&browser, &admitted.tab, marks, &crops, None).await)?;
             observation.run = browser.run_control(&admitted.tab, run.as_deref());
             Ok(json!(observation))
         }
@@ -1292,7 +1293,7 @@ pub fn listed(tabs: &[TabSummary]) -> Vec<Value> {
 
 /// A tab the agent of `session` may use, and the user's takeovers of it by then.
 struct Admitted<'a> {
-    browser: &'a Browser,
+    browser: &'a Arc<Browser>,
     session: Option<&'a str>,
     tab: String,
     takeovers: u64,
@@ -1450,7 +1451,8 @@ impl Admitted<'_> {
         let mut outcome = self
             .acting(async {
                 self.browser.admit_action(tab)?;
-                let outcome = perform::perform(self.browser, tab, project, action).await?;
+                let outcome =
+                    Box::pin(perform::perform(self.browser, tab, project, action)).await?;
                 self.browser.co_drive(tab, CoDrive::stepped)?;
                 Ok(json!(outcome))
             })
@@ -1539,7 +1541,7 @@ impl Drop for Withdraw<'_> {
 
 /// A tab of project `project` the agent of `session` may read: any but one the user controls.
 fn readable<'a>(
-    browser: &'a Browser,
+    browser: &'a Arc<Browser>,
     project: &str,
     session: Option<&'a str>,
     tab: Option<&str>,
@@ -1556,7 +1558,7 @@ fn readable<'a>(
 
 /// A tab of project `project` the agent of `session` may change, which it controls from then on.
 fn agents<'a>(
-    browser: &'a Browser,
+    browser: &'a Arc<Browser>,
     project: &str,
     session: Option<&'a str>,
     tab: Option<&str>,

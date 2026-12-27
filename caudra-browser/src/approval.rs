@@ -327,7 +327,7 @@ impl Browser {
     /// Runs `action` as the agent's actions run: once the action under way finished, with its
     /// guard checked again.
     async fn run_op(
-        &self,
+        self: &Arc<Self>,
         id: &str,
         approval: &Approval,
         project: &str,

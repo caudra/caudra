@@ -2928,6 +2928,7 @@ fn tab_summary() -> TabSummary {
         }),
         file_chooser: Some(FileChooser {
             mode: "selectMultiple".to_owned(),
+            session: String::new(),
             backend_node_id: 0,
         }),
         driving: None,

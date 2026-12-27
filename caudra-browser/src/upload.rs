@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 
 use crate::BrowserError;
 use crate::agent::{DIALOG_OPEN, NO_MATCH, page_exception};
+use crate::frames::{self, Locus};
 use crate::observe::{self, Op};
 use crate::perform::{self, Action};
 use crate::tabs::{Browser, Settled};
@@ -77,10 +78,9 @@ pub(crate) async fn upload(
     if browser.dialog_open(tab) {
         return Err(BrowserError::Refused(DIALOG_OPEN.to_owned()));
     }
-    let session = browser.session_of(tab)?;
     let chooser = target.element.is_none() && target.label.is_none() && target.selector.is_none();
-    let input = match chooser {
-        true => chooser_input(browser, tab, &session).await?,
+    let (session, input) = match chooser {
+        true => chooser_input(browser, tab).await?,
         false => named_input(browser, tab, target).await?,
     };
     if files.len() > 1 && !described(browser, &session, &input).await?.multiple {
@@ -116,8 +116,8 @@ pub(crate) async fn upload(
     })
 }
 
-/// The remote object of the file input whose chooser is open on tab `tab`.
-async fn chooser_input(browser: &Browser, tab: &str, session: &str) -> Result<Value, BrowserError> {
+/// The session of the file input whose chooser is open on tab `tab`, and its remote object there.
+async fn chooser_input(browser: &Browser, tab: &str) -> Result<(String, Value), BrowserError> {
     let chooser = browser
         .with_tab(tab, |tab| tab.file_chooser.clone())
         .flatten()
@@ -127,14 +127,18 @@ async fn chooser_input(browser: &Browser, tab: &str, session: &str) -> Result<Va
         .call(
             "DOM.resolveNode",
             json!({ "backendNodeId": chooser.backend_node_id }),
-            Some(session),
+            Some(&chooser.session),
         )
         .await?;
-    Ok(resolved["object"]["objectId"].take())
+    Ok((chooser.session, resolved["object"]["objectId"].take()))
 }
 
-/// The remote object of the file input `target` names on tab `tab`.
-async fn named_input(browser: &Browser, tab: &str, target: Target) -> Result<Value, BrowserError> {
+/// The session of the file input `target` names on tab `tab`, and its remote object there.
+async fn named_input(
+    browser: &Browser,
+    tab: &str,
+    target: Target,
+) -> Result<(String, Value), BrowserError> {
     let named = [&target.element, &target.label, &target.selector]
         .into_iter()
         .filter(|named| named.is_some())
@@ -142,15 +146,18 @@ async fn named_input(browser: &Browser, tab: &str, target: Target) -> Result<Val
     if named > 1 {
         return Err(BrowserError::Refused(ONE_TARGET.to_owned()));
     }
-    let element = match target.selector.is_some() {
-        true => None,
-        false => Some(element_id(browser, tab, target.clone()).await?),
+    let (element, locus) = match target.selector.is_some() {
+        true => (None, Locus::page(browser, tab)?),
+        false => {
+            let (id, locus) = element_of(browser, tab, target.clone()).await?;
+            (Some(id), locus)
+        }
     };
-    let mut found =
-        observe::call_for_object(browser, tab, FILE_INPUT, json!([element, target.selector]))
-            .await?;
+    let own = element.as_deref().map(|id| frames::parted(id).1);
+    let args = json!([own, target.selector]);
+    let mut found = observe::call_for_object(browser, &locus, FILE_INPUT, args).await?;
     if found["subtype"] == NODE {
-        return Ok(found["objectId"].take());
+        return Ok((locus.session, found["objectId"].take()));
     }
     let why = match found["value"].as_str() {
         Some(MISSING) => observe::STALE_ELEMENT,
@@ -164,8 +171,13 @@ async fn named_input(browser: &Browser, tab: &str, target: Target) -> Result<Val
     }))
 }
 
-/// The id of the element `target` names by id and guard, checked against the page, or by label.
-async fn element_id(browser: &Browser, tab: &str, target: Target) -> Result<String, BrowserError> {
+/// The id of the element `target` names by id and guard, checked against the page, or by label,
+/// and the document that holds it.
+async fn element_of(
+    browser: &Browser,
+    tab: &str,
+    target: Target,
+) -> Result<(String, Locus), BrowserError> {
     let action = Action {
         op: Op::Click,
         element: target.element,
@@ -176,8 +188,8 @@ async fn element_id(browser: &Browser, tab: &str, target: Target) -> Result<Stri
     };
     let (action, _) = perform::named(browser, tab, action).await?;
     let id = action.element.unwrap_or_default();
-    perform::check_guard(browser, tab, &id, action.guard.as_deref()).await?;
-    Ok(id)
+    let locus = perform::check_guard(browser, tab, &id, action.guard.as_deref()).await?;
+    Ok((id, locus))
 }
 
 /// Whether file input `input` takes more than one file, and the files it holds.

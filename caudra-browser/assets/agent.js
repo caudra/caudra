@@ -1,6 +1,7 @@
 // The agent's view of a page. It runs in an isolated world the page cannot reach, which keeps an
 // id for each element it reports for as long as the document lives, and it reads the elements a
-// driver may act on and the text in view, through open shadow roots and same-origin frames.
+// driver may act on and the text in view, through open shadow roots and same-origin frames. A frame
+// of another origin gets a script of its own, which works in that frame's coordinates.
 (() => {
   const doc = Array.from(crypto.getRandomValues(new Uint8Array(8)), (byte) => byte.toString(16).padStart(2, '0')).join('');
   const ids = new WeakMap();
@@ -28,6 +29,10 @@
   const CHALLENGE_FRAMES = /challenges\.cloudflare\.com|recaptcha|hcaptcha\.com|arkoselabs|funcaptcha/i;
   const CHALLENGE_TITLES = /just a moment|attention required|verify you are (a )?human|are you a robot|security check/i;
   const CHALLENGE_WIDGETS = '.cf-turnstile, .g-recaptcha, .h-captcha, #challenge-form';
+  // Whether the page around this document is of another origin, or none is.
+  const embedded = window !== window.top;
+  // A frame smaller than this holds nothing to read, such as a tracking pixel.
+  const MIN_FRAME = 24;
   const MAX_LABEL = 100;
   const MAX_VALUE = 200;
   const MAX_NEARBY = 80;
@@ -67,7 +72,15 @@
     return null;
   }
 
+  // The element that scrolls a whole document, which nothing outside a frame can.
+  const isDocument = (element) => embedded && element === document.scrollingElement;
+
+  const isFrame = (element) => element.localName === 'iframe' || element.localName === 'frame';
+
+  const boxOf = (element) => (isDocument(element) ? new DOMRect(0, 0, innerWidth, innerHeight) : element.getBoundingClientRect());
+
   function roleOf(element) {
+    if (isDocument(element)) return 'document';
     const explicit = element.getAttribute('role')?.trim().split(/\s+/)[0];
     if (explicit) return explicit;
     switch (element.localName) {
@@ -113,6 +126,7 @@
   }
 
   function labelOf(element) {
+    if (isDocument(element)) return squash(document.title, MAX_LABEL);
     const aria = element.getAttribute('aria-label');
     if (aria?.trim()) return squash(aria, MAX_LABEL);
     const by = element.getAttribute('aria-labelledby');
@@ -148,8 +162,9 @@
 
   function scrollable(element, style) {
     const overflow = style.overflowY;
-    const document = element.ownerDocument;
-    return element !== document.documentElement && element !== document.body && (overflow === 'auto' || overflow === 'scroll' || overflow === 'overlay') && element.scrollHeight > element.clientHeight + 1;
+    const { documentElement, body } = element.ownerDocument;
+    if (isDocument(element)) return overflow !== 'hidden' && (!body || styleOf(body).overflowY !== 'hidden') && element.scrollHeight > innerHeight + 1;
+    return element !== documentElement && element !== body && (overflow === 'auto' || overflow === 'scroll' || overflow === 'overlay') && element.scrollHeight > element.clientHeight + 1;
   }
 
   // Whether an element with `role`, styled `style`, under a parent with cursor `parentCursor`, is
@@ -171,16 +186,23 @@
     return { ops, disabled };
   }
 
-  // The element's row, with its box in the top viewport: `dx` and `dy` are the offsets of the
-  // frame it is in.
-  function entry(element, rect, dx, dy, style, parentCursor, viewport) {
+  // What shows of the document: its viewport, within the edges `view` that the documents around it
+  // leave of it.
+  function visible(view) {
+    const [left, top, right, bottom] = view ?? [0, 0, innerWidth, innerHeight];
+    return { left: Math.max(left, 0), top: Math.max(top, 0), right: Math.min(right, innerWidth), bottom: Math.min(bottom, innerHeight) };
+  }
+
+  const inView = (rect, dx, dy, view) => rect.right + dx > view.left && rect.bottom + dy > view.top && rect.left + dx < view.right && rect.top + dy < view.bottom;
+
+  // The element's row, with its box in the document's viewport: `dx` and `dy` are the offsets of
+  // the same-origin frame it is in.
+  function entry(element, rect, dx, dy, style, parentCursor, view) {
     const role = roleOf(element) ?? 'generic';
     const interactive = actionable(element, role, style, parentCursor);
     const { ops, disabled } = opsOf(element, role, interactive, scrollable(element, style));
     const field = fieldOf(element);
     const hidden = secret(field);
-    const x = rect.left + dx;
-    const y = rect.top + dy;
     const row = {
       role,
       label: labelOf(element),
@@ -191,8 +213,8 @@
       selected: element.localName === 'option' ? element.selected : ariaBool(element, 'aria-selected'),
       disabled,
       ops,
-      bbox: [round(x), round(y), round(rect.width), round(rect.height)],
-      in_viewport: x + rect.width > 0 && y + rect.height > 0 && x < viewport.width && y < viewport.height,
+      bbox: [round(rect.left + dx), round(rect.top + dy), round(rect.width), round(rect.height)],
+      in_viewport: inView(rect, dx, dy, view),
       nearby: squash((element.parentElement ?? element.getRootNode().host)?.textContent, MAX_NEARBY),
     };
     if (hidden) row.filled = field.value.length > 0;
@@ -224,12 +246,15 @@
   // What the page lets the agent act on and reads in view, within `config`'s bounds. Every element
   // whose label starts with `config.label` is kept past the bound on elements. Against an earlier
   // observation, scan `config.since` that listed `config.known`, it names the known elements still
-  // on the page that it leaves out, and the ones it lists that the page already had then.
+  // on the page that it leaves out, and the ones it lists that the page already had then. `frames`
+  // are those of another origin that show, for a script of their own to read, except a captcha's:
+  // nothing reads what a person has to answer.
   function observe(config) {
     const scan = ++scans;
-    const viewport = { width: innerWidth, height: innerHeight };
+    const view = visible(config.view);
     const candidates = [];
     const frames = [];
+    const unread = [];
     const text = [];
     const parents = new Map();
     let textChars = 0;
@@ -238,8 +263,6 @@
     let scanCut = false;
     let lastParent = null;
 
-    const inView = (rect, dx, dy) => rect.right + dx > 0 && rect.bottom + dy > 0 && rect.left + dx < viewport.width && rect.top + dy < viewport.height;
-
     const readText = (node, dx, dy) => {
       const parent = node.parentElement;
       const value = node.data.replace(/\s+/g, ' ').trim();
@@ -247,7 +270,7 @@
       let block = parents.get(parent);
       if (block === undefined) {
         const rect = parent.getBoundingClientRect();
-        block = shown(parent, rect) && inView(rect, dx, dy) ? !styleOf(parent).display.startsWith('inline') : null;
+        block = shown(parent, rect) && inView(rect, dx, dy, view) ? !styleOf(parent).display.startsWith('inline') : null;
         parents.set(parent, block);
       }
       if (block === null || textChars >= config.maxText) {
@@ -277,19 +300,21 @@
       if (SKIP.has(element.localName) || element.getAttribute('aria-hidden') === 'true' || element.hasAttribute('inert')) return;
       const style = styleOf(element);
       if (style.display === 'none') return;
-      const rect = element.getBoundingClientRect();
+      const rect = boxOf(element);
       const role = roleOf(element) ?? 'generic';
       if ((actionable(element, role, style, parentCursor) || scrollable(element, style)) && shown(element, rect)) {
         candidates.push({ element, rect, dx, dy, style, parentCursor });
         if (!firstSeen.has(element)) firstSeen.set(element, scan);
       }
-      if (element.localName === 'iframe' || element.localName === 'frame') {
+      if (isFrame(element)) {
         let inner = null;
         try {
           inner = element.contentDocument;
         } catch {}
         if (inner?.documentElement) visit(inner, ...frameOffset(element, rect, dx, dy), 'auto');
-        else if (element.src) frames.push(originOf(element.src));
+        else if (rect.width >= MIN_FRAME && rect.height >= MIN_FRAME && shown(element, rect) && !captcha(element)) {
+          frames.push({ id: idOf(element), origin: originOf(element.src), area: rect.width * rect.height, in_viewport: inView(rect, dx, dy, view) });
+        } else if (element.src) unread.push(originOf(element.src));
         return;
       }
       if (element.localName === 'select') return;
@@ -298,8 +323,8 @@
     };
 
     const modal = Array.from(document.querySelectorAll(MODALS)).filter((element) => element.getClientRects().length).pop();
-    visit(modal ?? document, 0, 0, 'auto');
-    const inViewport = candidates.filter((candidate) => inView(candidate.rect, candidate.dx, candidate.dy));
+    if (!barred()) visit(modal ?? document, 0, 0, 'auto');
+    const inViewport = candidates.filter((candidate) => inView(candidate.rect, candidate.dx, candidate.dy, view));
     const kept = new Set(inViewport.slice(0, config.maxElements));
     for (const candidate of candidates) {
       if (kept.size >= config.maxElements) break;
@@ -308,7 +333,7 @@
     const wanted = config.label?.trim().toLowerCase();
     if (wanted) for (const candidate of candidates) if (labelOf(candidate.element).toLowerCase().startsWith(wanted)) kept.add(candidate);
     const listed = candidates.filter((candidate) => kept.has(candidate));
-    const rows = listed.map(({ element, rect, dx, dy, style, parentCursor }) => ({ id: idOf(element), ...entry(element, rect, dx, dy, style, parentCursor, viewport) }));
+    const rows = listed.map(({ element, rect, dx, dy, style, parentCursor }) => ({ id: idOf(element), ...entry(element, rect, dx, dy, style, parentCursor, view) }));
     const present = new Set(candidates.map((candidate) => candidate.element));
     const listedNow = new Set(listed.map((candidate) => candidate.element));
     const unlisted = (config.known ?? []).filter((id) => {
@@ -320,25 +345,35 @@
     return {
       doc,
       url: location.href,
+      origin: location.origin,
       title: document.title,
-      viewport: { ...viewport, scroll_x: round(scrollX), scroll_y: round(scrollY), page_width: root.scrollWidth, page_height: root.scrollHeight },
+      viewport: { width: innerWidth, height: innerHeight, scroll_x: round(scrollX), scroll_y: round(scrollY), page_width: root.scrollWidth, page_height: root.scrollHeight },
       elements: rows,
       text: text.join(''),
-      left_out: { elements: candidates.length - kept.size, text_chars: textLeftOut, frames: [...new Set(frames)], scan_cut: scanCut, behind_modal: !!modal },
+      left_out: { elements: candidates.length - kept.size, text_chars: textLeftOut, frames: [...new Set(unread)], scan_cut: scanCut, behind_modal: !!modal },
       challenge: challenge(),
+      frames,
+      barred: barred(),
       scan,
       unlisted,
       seen,
     };
   }
 
+  // Whether `element`, or the widget it is part of, is a captcha's.
+  const captcha = (element) => (isFrame(element) && CHALLENGE_FRAMES.test(element.src)) || !!element.closest(CHALLENGE_WIDGETS);
+
+  // Whether the document itself is a captcha's.
+  const barred = () => embedded && CHALLENGE_FRAMES.test(location.href);
+
   function challenge() {
+    if (barred()) return 'captcha';
     if (CHALLENGE_TITLES.test(document.title)) return 'interstitial';
     const framed = Array.from(document.querySelectorAll('iframe'), (frame) => frame.src).some((src) => CHALLENGE_FRAMES.test(src));
     return framed || document.querySelector(CHALLENGE_WIDGETS) ? 'captcha' : null;
   }
 
-  // The offset of the frame `element` is in, from the top viewport.
+  // The offset of the same-origin frame `element` is in, from the document's viewport.
   function offsetOf(element) {
     let [dx, dy] = [0, 0];
     for (let frame = element.ownerDocument.defaultView?.frameElement; frame; frame = frame.ownerDocument.defaultView?.frameElement) {
@@ -347,7 +382,7 @@
     return [dx, dy];
   }
 
-  // The element on top at `x`, `y` of the top viewport, through open shadow roots and
+  // The element on top at `x`, `y` of the document's viewport, through open shadow roots and
   // same-origin frames.
   function hitAt(x, y) {
     let [dx, dy] = [0, 0];
@@ -358,7 +393,7 @@
         hit = inner;
         continue;
       }
-      if ((hit.localName === 'iframe' || hit.localName === 'frame') && hit.contentDocument) {
+      if (isFrame(hit) && hit.contentDocument) {
         [dx, dy] = frameOffset(hit, hit.getBoundingClientRect(), dx, dy);
         const framed = hit.contentDocument.elementFromPoint(x - dx, y - dy);
         if (framed) {
@@ -388,25 +423,51 @@
     const id = ids.get(element);
     const name = element.localName + (element.id ? `#${element.id}` : '') + (element.classList?.length ? `.${element.classList[0]}` : '');
     const label = squash(labelOf(element), MAX_DESCRIBED);
-    return `${name}${label ? ` "${label}"` : ''}${id ? ` (${id})` : ''}`;
+    return { what: `${name}${label ? ` "${label}"` : ''}`, id: id ?? null };
   }
 
-  // Element `id` as it stands now, brought into view when `reveal`: its row, its centre, and
-  // what covers that centre, if anything else does.
-  function resolve(id, reveal) {
+  // What lies over frame element `id` at `x`, `y` of the document's viewport, null when nothing
+  // does.
+  function covering(id, x, y) {
+    const hit = hitAt(x, y);
+    return hit && hit === find(id) ? null : hit ? describe(hit) : { what: null, id: null };
+  }
+
+  // What a pointer at `x`, `y` of the document's viewport meets: the frame of another origin
+  // there, whether it is a captcha's, and the element's role and label.
+  function pointed(x, y) {
+    const hit = hitAt(x, y);
+    if (!hit) return { frame: null, captcha: false, role: null, label: '' };
+    return { frame: isFrame(hit) ? idOf(hit) : null, captcha: captcha(hit) || barred(), role: roleOf(hit) ?? hit.localName, label: labelOf(hit) };
+  }
+
+  // Resolves with whether a pointer reaches the document at `x`, `y` of its viewport within
+  // `limit` ms.
+  function reached(x, y, limit) {
+    const view = hitAt(x, y)?.ownerDocument.defaultView ?? window;
+    return new Promise((resolve) => {
+      const done = (arrived) => {
+        clearTimeout(timer);
+        view.removeEventListener('pointermove', arrive, true);
+        resolve(arrived);
+      };
+      const arrive = () => done(true);
+      const timer = setTimeout(() => done(false), limit);
+      view.addEventListener('pointermove', arrive, true);
+    });
+  }
+
+  // Element `id` as it stands now, brought into view when `reveal`: its row, its centre, whether
+  // that shows within `edges`, and what covers it, if anything else does.
+  function resolve(id, reveal, edges) {
     const element = find(id);
     if (!element) return null;
-    const viewport = { width: innerWidth, height: innerHeight };
-    let [dx, dy] = offsetOf(element);
-    let rect = element.getBoundingClientRect();
-    const outside = rect.right + dx <= 0 || rect.bottom + dy <= 0 || rect.left + dx >= viewport.width || rect.top + dy >= viewport.height;
-    if (reveal && outside) {
-      element.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
-      [dx, dy] = offsetOf(element);
-      rect = element.getBoundingClientRect();
-    }
+    const view = visible(edges);
+    if (reveal) element.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+    const [dx, dy] = offsetOf(element);
+    const rect = boxOf(element);
     const parent = element.parentElement ?? element.getRootNode().host;
-    const row = entry(element, rect, dx, dy, styleOf(element), parent ? styleOf(parent).cursor : 'auto', viewport);
+    const row = entry(element, rect, dx, dy, styleOf(element), parent ? styleOf(parent).cursor : 'auto', view);
     const center = [rect.left + dx + rect.width / 2, rect.top + dy + rect.height / 2];
     const hit = hitAt(center[0], center[1]);
     const field = fieldOf(element);
@@ -416,6 +477,7 @@
       doc,
       url: location.href,
       center,
+      shows: center[0] >= view.left && center[1] >= view.top && center[0] < view.right && center[1] < view.bottom,
       covered: hit && !reaches(element, hit) ? describe(hit) : null,
       editable: editable(field),
       rich: field.isContentEditable,
@@ -555,8 +617,8 @@
     });
   }
 
-  // The document and URL an observation names, to tell whether its captures span a navigation.
-  const page = () => ({ doc, url: location.href });
+  // What an observation names the document by, its URL and what it shows of itself.
+  const page = () => ({ doc, url: location.href, width: innerWidth, height: innerHeight, scroll_x: round(scrollX), scroll_y: round(scrollY) });
 
   const isFileInput = (element) => element?.localName === 'input' && element.type === 'file';
 
@@ -572,5 +634,5 @@
     return held.length === 1 ? held[0] : 'other';
   }
 
-  return { observe, page, resolve, focusForTyping, focus, setValue, choose, scroll, settle, challenge, fileInput };
+  return { observe, page, element: find, covering, pointed, reached, resolve, focusForTyping, focus, setValue, choose, scroll, settle, challenge, fileInput };
 })

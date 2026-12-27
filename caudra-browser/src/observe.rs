@@ -1,17 +1,23 @@
 //! What the agent sees of a page: the elements it may act on, each with an id that names it for as
 //! long as its document lives and a guard that tells whether it still is what the agent saw, the
 //! text in view, and optionally the viewport with numbered boxes on those elements. One call into
-//! the agent script, which runs in an isolated world the page cannot reach.
+//! the agent script, which runs in an isolated world the page cannot reach, and one into each frame
+//! of another origin.
 
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use futures_util::future;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::task;
+use tokio::time::{self, Instant};
 
 use crate::codrive::RunControl;
+use crate::frames::{self, Frame, Locus, Page, allowed_origin};
 use crate::marks::{self, Image};
 use crate::tabs::Browser;
 use crate::wire::Dialog;
@@ -34,6 +40,12 @@ const CALL: &str = concat!(
 const MAX_TEXT_CHARS: usize = 4000;
 const MAX_NODES: usize = 30_000;
 const MAX_ELEMENTS: usize = 200;
+/// Most frames of other origins one observation reads.
+const MAX_FRAMES: usize = 16;
+/// How long the frames of one observation may take, all together.
+const FRAMES_WITHIN: Duration = Duration::from_secs(2);
+/// The origin of a document that has none of its own, such as `about:srcdoc`.
+const NO_ORIGIN: &str = "null";
 /// CSS pixels of the page around an element that its crop shows too.
 const CROP_MARGIN: i64 = 8;
 
@@ -63,7 +75,8 @@ pub struct SelectOption {
 /// One element the agent may act on or scroll.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Element {
-    /// `e<N>`, the same for the same element in every observation of its document.
+    /// `e<N>`, or `f<N>e<N>` in a frame of another origin, the same for the same element in every
+    /// observation of its document.
     pub id: String,
     /// What [`Op`]s on the element pass back, so one on an element that changed is refused.
     #[serde(default)]
@@ -108,7 +121,8 @@ pub struct Viewport {
 pub struct LeftOut {
     pub elements: usize,
     pub text_chars: usize,
-    /// Origins of frames from another site, whose content the observation cannot reach.
+    /// Origins of the frames it did not read: hidden, tiny, a captcha's, one that did not answer
+    /// in time, or past the most it reads.
     pub frames: Vec<String>,
     /// Whether the scan stopped before the end of a very large page.
     pub scan_cut: bool,
@@ -141,9 +155,17 @@ pub struct Observation {
     /// another URL of its own.
     pub page_key: String,
     pub viewport: Viewport,
+    /// What an op at a point of the viewport passes back, so one on a page that navigated,
+    /// scrolled or changed its size is refused.
+    #[serde(default)]
+    pub view_guard: String,
     pub elements: Vec<Element>,
-    /// The text in view, in reading order and within a budget.
+    /// The text in view, in reading order and within a budget, then that of each frame of
+    /// another origin after a line that names it.
     pub text: String,
+    /// The frames of other origins it read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub frames: Vec<Frame>,
     pub left_out: LeftOut,
     pub challenge: Option<Challenge>,
     /// A JavaScript dialog that pauses the page: the observation then holds nothing else of it.
@@ -159,6 +181,9 @@ pub struct Observation {
     pub untrusted: bool,
 }
 
+/// The last scan of the page and of each frame by its number.
+pub(crate) type Scans = HashMap<Option<u64>, u64>;
+
 /// What an observation keeps past its bound on elements, and what it tells of an earlier
 /// observation of the same document.
 #[derive(Default)]
@@ -166,20 +191,41 @@ pub(crate) struct Lens<'a> {
     /// Keeps every element whose label starts with this, ignoring case, so a match by label sees
     /// them all.
     pub label: Option<&'a str>,
-    /// An earlier observation's [`Membership::scan`] and elements.
-    pub since: Option<(u64, &'a [Element])>,
+    /// An earlier observation's [`Membership::scans`] and elements.
+    pub since: Option<(&'a Scans, &'a [Element])>,
+    /// The origins a frame may be of for the observation to read it, any when `None`.
+    pub origins: Option<&'a [String]>,
 }
 
 /// How an observation's elements stand against an earlier one's, which its bound on elements
 /// alone does not tell.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default)]
 pub(crate) struct Membership {
-    /// Numbers the observation among its document's.
-    pub scan: u64,
-    /// The earlier observation's elements still on the page that this one left out.
+    /// Numbers the observation among those of the page, and of each frame by its number.
+    pub scans: Scans,
+    /// The earlier observation's elements still on the page that this one left out, or in a frame
+    /// it did not read.
     pub unlisted: Vec<String>,
     /// This observation's elements the page already had at the earlier one.
     pub seen: Vec<String>,
+}
+
+/// An observation, how it stands against an earlier one, and the documents it read.
+pub(crate) struct Observed {
+    pub observation: Observation,
+    pub membership: Membership,
+    pub loci: Vec<Locus>,
+}
+
+/// A frame of another origin the agent script found, for a script of its own to read.
+#[derive(Debug, Clone, Deserialize)]
+struct Inner {
+    /// Its element's id.
+    id: String,
+    /// The origin its element names, which its document may have left.
+    origin: String,
+    area: f64,
+    in_viewport: bool,
 }
 
 /// What the agent script's `observe` answers.
@@ -187,25 +233,70 @@ pub(crate) struct Membership {
 struct Scan {
     doc: String,
     url: String,
+    origin: String,
     title: String,
     viewport: Viewport,
     elements: Vec<Element>,
     text: String,
     left_out: LeftOut,
     challenge: Option<Challenge>,
-    #[serde(flatten)]
-    membership: Membership,
+    frames: Vec<Inner>,
+    /// Whether the document is a captcha's, which nothing reads.
+    barred: bool,
+    scan: u64,
+    unlisted: Vec<String>,
+    seen: Vec<String>,
 }
 
-/// Calls `method` of the agent script in tab `tab`'s main frame with `args`, awaiting a promise.
-/// The world, and with it every id, lasts until the document goes.
+impl Scan {
+    fn page(&self) -> Page {
+        Page {
+            doc: self.doc.clone(),
+            url: self.url.clone(),
+            width: self.viewport.width,
+            height: self.viewport.height,
+            scroll_x: self.viewport.scroll_x,
+            scroll_y: self.viewport.scroll_y,
+        }
+    }
+}
+
+/// A document and what its scan found.
+struct Reading {
+    locus: Locus,
+    scan: Scan,
+}
+
+/// Why an observation leaves a frame out.
+enum Unread {
+    /// It is a captcha's, or of an origin the observation may not read.
+    Barred {
+        origin: String,
+        challenge: Option<Challenge>,
+    },
+    /// It went, or its script failed.
+    Failed,
+}
+
+/// The documents of a page an observation read, the page first.
+struct Read {
+    readings: Vec<Reading>,
+    /// The frames it left out though they show: each the number of the frame it is in and its
+    /// element's id there.
+    unread: Vec<(Option<u64>, String)>,
+    /// The origins of every frame it left out.
+    left_out: Vec<String>,
+}
+
+/// Calls `method` of the agent script in document `locus` with `args`, awaiting a promise. The
+/// world, and with it every id, lasts until the document goes.
 pub(crate) async fn call(
     browser: &Browser,
-    tab: &str,
+    locus: &Locus,
     method: &str,
     args: Value,
 ) -> Result<Value, BrowserError> {
-    invoke(browser, tab, method, args, true)
+    invoke(browser, locus, method, args, true)
         .await
         .map(|mut result| result["value"].take())
 }
@@ -213,28 +304,27 @@ pub(crate) async fn call(
 /// What `method` of the agent script answers as a remote object, such as the element it found.
 pub(crate) async fn call_for_object(
     browser: &Browser,
-    tab: &str,
+    locus: &Locus,
     method: &str,
     args: Value,
 ) -> Result<Value, BrowserError> {
-    invoke(browser, tab, method, args, false).await
+    invoke(browser, locus, method, args, false).await
 }
 
 async fn invoke(
     browser: &Browser,
-    tab: &str,
+    locus: &Locus,
     method: &str,
     args: Value,
     by_value: bool,
 ) -> Result<Value, BrowserError> {
-    let session = browser.session_of(tab)?;
-    let frame = browser.target_of(tab)?;
+    let session = Some(locus.session.as_str());
     let world = browser
         .cdp
         .call(
             "Page.createIsolatedWorld",
-            json!({ "frameId": frame, "worldName": WORLD }),
-            Some(&session),
+            json!({ "frameId": locus.frame, "worldName": WORLD }),
+            session,
         )
         .await?;
     let mut reply = browser
@@ -248,7 +338,7 @@ async fn invoke(
                 "returnByValue": by_value,
                 "awaitPromise": true,
             }),
-            Some(&session),
+            session,
         )
         .await?;
     agent::page_exception(&reply)?;
@@ -280,17 +370,38 @@ fn page_key(doc: &str, url: &str) -> String {
     format!("{:016x}", hasher.finish())
 }
 
+/// The guard of what document `doc` at `url` shows: it changes when the page navigates, scrolls
+/// or changes its size, which moves what lies at a point of the viewport.
+pub(crate) fn view_guard(page: &Page) -> String {
+    let mut hasher = DefaultHasher::new();
+    (
+        &page.doc,
+        &page.url,
+        page.width,
+        page.height,
+        page.scroll_x,
+        page.scroll_y,
+    )
+        .hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
+}
+
 /// Observes tab `tab`, with the marked viewport when `marks` and a crop of each element `crops`
-/// names.
+/// names, reading only frames of `origins` when given.
 pub(crate) async fn observe(
     browser: &Browser,
     tab: &str,
     marks: bool,
     crops: &[String],
+    origins: Option<&[String]>,
 ) -> Result<Observation, BrowserError> {
-    observing(browser, tab, marks, crops, &Lens::default())
+    let lens = Lens {
+        origins,
+        ..Lens::default()
+    };
+    observing(browser, tab, marks, crops, &lens)
         .await
-        .map(|(observation, _)| observation)
+        .map(|observed| observed.observation)
 }
 
 /// Observes tab `tab` through `lens`.
@@ -298,27 +409,25 @@ pub(crate) async fn observe_through(
     browser: &Browser,
     tab: &str,
     lens: &Lens<'_>,
-) -> Result<(Observation, Membership), BrowserError> {
+) -> Result<Observed, BrowserError> {
     observing(browser, tab, false, &[], lens).await
 }
 
-async fn observing(
+/// Runs the agent script's `observe` in document `locus`, last read as frame number `number`.
+async fn scan(
     browser: &Browser,
-    tab: &str,
-    marks: bool,
-    crops: &[String],
+    locus: &Locus,
+    number: Option<u64>,
     lens: &Lens<'_>,
-) -> Result<(Observation, Membership), BrowserError> {
-    if crops.len() > MAX_CROPS {
-        return Err(BrowserError::Refused(format!(
-            "{TOO_MANY_CROPS}: at most {MAX_CROPS}"
-        )));
-    }
-    let (since, known) = lens.since.map_or((None, Vec::new()), |(scan, elements)| {
-        (
-            Some(scan),
-            elements.iter().map(|element| &element.id).collect(),
-        )
+) -> Result<Scan, BrowserError> {
+    let (since, known) = lens.since.map_or((None, Vec::new()), |(scans, elements)| {
+        let known: Vec<&str> = elements
+            .iter()
+            .map(|element| frames::parted(&element.id))
+            .filter(|(within, _)| *within == number)
+            .map(|(_, id)| id)
+            .collect();
+        (scans.get(&number), known)
     });
     let config = json!({
         "maxText": MAX_TEXT_CHARS,
@@ -327,44 +436,267 @@ async fn observing(
         "label": lens.label,
         "since": since,
         "known": known,
+        "view": locus.view(),
     });
-    let scan = match browser
-        .unless_dialog(tab, call(browser, tab, "observe", json!([config])))
-        .await
-    {
-        Some(scan) => scan?,
-        None => return Ok((paused(browser, tab)?, Membership::default())),
+    let scan = call(browser, locus, "observe", json!([config])).await?;
+    serde_json::from_value(scan).map_err(|error| BrowserError::Page(error.to_string()))
+}
+
+/// Reads frame `inner` of the document `holder` read.
+async fn read_frame(
+    browser: &Browser,
+    tab: &str,
+    holder: &Reading,
+    inner: &Inner,
+    lens: &Lens<'_>,
+) -> Result<Reading, Unread> {
+    let read = async {
+        let mut locus = frames::enter(browser, tab, &holder.locus, &inner.id).await?;
+        let last = browser
+            .with_tab(tab, |tab| tab.read_frames.number_of(&locus.frame))
+            .flatten();
+        // A number no document has, so the script tells nothing of an earlier one.
+        let mut scan = scan(browser, &locus, Some(last.unwrap_or_default()), lens).await?;
+        if scan.origin == NO_ORIGIN {
+            scan.origin.clone_from(&holder.scan.origin);
+        }
+        let refused = lens
+            .origins
+            .is_some_and(|origins| !allowed_origin(&scan.origin, origins));
+        if scan.barred || refused {
+            return Ok(Err(Unread::Barred {
+                origin: scan.origin,
+                challenge: scan.challenge.filter(|_| scan.barred),
+            }));
+        }
+        locus.number = browser.with_tab(tab, |state| {
+            state
+                .read_frames
+                .number(&locus.frame, &scan.doc, holder.locus.number, &inner.id)
+        });
+        if locus.number != last {
+            scan.unlisted.clear();
+            scan.seen.clear();
+        }
+        Ok::<_, BrowserError>(Ok(Reading { locus, scan }))
     };
-    let Scan {
-        doc,
-        url,
-        title,
-        viewport,
-        mut elements,
-        text,
-        left_out,
-        challenge,
-        membership,
-    } = serde_json::from_value(scan).map_err(|error| BrowserError::Page(error.to_string()))?;
-    for element in &mut elements {
-        element.guard = guard(&doc, &url, element);
+    read.await.unwrap_or_else(|error| {
+        tracing::debug!(%error, tab, origin = inner.origin, "an observation leaves out a frame");
+        Err(Unread::Failed)
+    })
+}
+
+/// Reads the page of tab `tab` through `lens`, then its frames of other origins level by level,
+/// within [`FRAMES_WITHIN`]: those in view first, then the largest, at most [`MAX_FRAMES`].
+async fn read(browser: &Browser, tab: &str, lens: &Lens<'_>) -> Result<Read, BrowserError> {
+    let locus = Locus::page(browser, tab)?;
+    let scan = scan(browser, &locus, None, lens).await?;
+    let deadline = Instant::now() + FRAMES_WITHIN;
+    let mut read = Read {
+        left_out: scan.left_out.frames.clone(),
+        readings: vec![Reading { locus, scan }],
+        unread: Vec::new(),
+    };
+    let mut level = 0..1;
+    while !level.is_empty() {
+        let mut inners: Vec<(usize, Inner)> = level
+            .clone()
+            .flat_map(|holder| {
+                let inners = read.readings[holder].scan.frames.iter().cloned();
+                inners.map(move |inner| (holder, inner))
+            })
+            .collect();
+        inners.sort_by(|(_, a), (_, b)| {
+            (b.in_viewport.cmp(&a.in_viewport)).then(b.area.total_cmp(&a.area))
+        });
+        let room = MAX_FRAMES + 1 - read.readings.len();
+        let past = inners.split_off(room.min(inners.len()));
+        let answers = future::join_all(inners.iter().map(|(holder, inner)| {
+            let reading = read_frame(browser, tab, &read.readings[*holder], inner, lens);
+            time::timeout_at(deadline, reading)
+        }))
+        .await;
+        let answers = inners.into_iter().zip(answers.into_iter().map(Some));
+        let next = read.readings.len();
+        for ((holder, inner), answer) in answers.chain(past.into_iter().map(|inner| (inner, None)))
+        {
+            let origin = match answer {
+                Some(Ok(Ok(reading))) => {
+                    read.left_out
+                        .extend_from_slice(&reading.scan.left_out.frames);
+                    read.readings.push(reading);
+                    continue;
+                }
+                Some(Ok(Err(Unread::Barred { origin, challenge }))) => {
+                    let page = &mut read.readings[0].scan;
+                    page.challenge = page.challenge.or(challenge);
+                    origin
+                }
+                Some(Ok(Err(Unread::Failed)) | Err(_)) | None => inner.origin,
+            };
+            read.left_out.push(origin);
+            read.unread
+                .push((read.readings[holder].locus.number, inner.id));
+        }
+        level = next..read.readings.len();
     }
-    let mut observation = Observation {
-        tab: tab.to_owned(),
-        page_key: page_key(&doc, &url),
-        url,
-        title,
-        viewport,
-        elements,
-        text,
+    Ok(read)
+}
+
+/// The first `room` of `elements`, those of each document in turn, with the ones in view before
+/// the others and every one whose label starts with `label` kept past it: the kept ones in their
+/// order, and the ids of the others.
+fn keep(elements: Vec<Element>, room: usize, label: Option<&str>) -> (Vec<Element>, Vec<String>) {
+    let wanted = label
+        .map(|label| label.trim().to_lowercase())
+        .filter(|label| !label.is_empty());
+    let mut order: Vec<usize> = (0..elements.len()).collect();
+    order.sort_by_key(|index| !elements[*index].in_viewport);
+    let first: HashSet<usize> = order.into_iter().take(room).collect();
+    let (kept, cut): (Vec<_>, Vec<_>) =
+        elements
+            .into_iter()
+            .enumerate()
+            .partition(|(index, element)| {
+                first.contains(index)
+                    || wanted
+                        .as_ref()
+                        .is_some_and(|wanted| element.label.to_lowercase().starts_with(wanted))
+            });
+    (
+        kept.into_iter().map(|(_, element)| element).collect(),
+        cut.into_iter().map(|(_, element)| element.id).collect(),
+    )
+}
+
+/// `text` within what `spent` leaves of the characters an observation reads, and how many it
+/// leaves out.
+fn within_budget(text: String, spent: usize) -> (String, usize) {
+    let length = text.chars().count();
+    let room = MAX_TEXT_CHARS.saturating_sub(spent);
+    match length <= room {
+        true => (text, 0),
+        false => (text.chars().take(room).collect(), length - room),
+    }
+}
+
+/// One observation of tab `tab` out of the documents `read` of it.
+fn merged(
+    browser: &Browser,
+    tab: &str,
+    read: Read,
+    lens: &Lens<'_>,
+) -> Result<Observed, BrowserError> {
+    let Read {
+        readings,
+        unread,
         left_out,
-        challenge,
-        dialog: None,
-        marks: None,
-        crops: Vec::new(),
-        run: None,
-        untrusted: true,
+    } = read;
+    let mut membership = Membership::default();
+    let mut loci = Vec::with_capacity(readings.len());
+    let mut elements = Vec::new();
+    let mut observation = blank(browser, tab)?;
+    let mut spent = 0;
+    for Reading { locus, scan } in readings {
+        let page = scan.page();
+        membership.scans.insert(locus.number, scan.scan);
+        let own = |ids: Vec<String>| ids.into_iter().map(|id| locus.qualified(&id));
+        membership.unlisted.extend(own(scan.unlisted));
+        membership.seen.extend(own(scan.seen));
+        for mut element in scan.elements {
+            element.id = locus.qualified(&element.id);
+            element.guard = guard(&scan.doc, &scan.url, &element);
+            element.bbox = locus.place.boxed(element.bbox);
+            elements.push(element);
+        }
+        let (text, cut) = within_budget(scan.text, spent);
+        spent += text.chars().count();
+        observation.left_out.elements += scan.left_out.elements;
+        observation.left_out.text_chars += scan.left_out.text_chars + cut;
+        observation.left_out.scan_cut |= scan.left_out.scan_cut;
+        observation.challenge = observation.challenge.or(scan.challenge);
+        match locus.number {
+            Some(number) => {
+                let frame = Frame {
+                    id: frames::frame_id(number),
+                    url: scan.url,
+                    origin: scan.origin,
+                };
+                if !text.is_empty() {
+                    if !observation.text.is_empty() {
+                        observation.text.push('\n');
+                    }
+                    let line = format!("[frame {} {}]\n{text}", frame.id, frame.origin);
+                    observation.text.push_str(&line);
+                }
+                observation.frames.push(frame);
+            }
+            None => {
+                observation.page_key = page_key(&page.doc, &page.url);
+                observation.view_guard = view_guard(&page);
+                observation.url = scan.url;
+                observation.title = scan.title;
+                observation.viewport = scan.viewport;
+                observation.left_out.behind_modal = scan.left_out.behind_modal;
+                observation.text = text;
+            }
+        }
+        loci.push(locus);
+    }
+    let (kept, cut) = keep(elements, MAX_ELEMENTS, lens.label);
+    observation.elements = kept;
+    observation.left_out.elements += cut.len();
+    observation.left_out.frames = left_out
+        .into_iter()
+        .filter(|origin| !origin.is_empty())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    membership.unlisted.extend(cut);
+    if let Some((_, earlier)) = lens.since.filter(|_| !unread.is_empty()) {
+        let hidden = browser.with_tab(tab, |tab| {
+            let under = |id: &str| {
+                frames::parted(id)
+                    .0
+                    .is_some_and(|number| tab.read_frames.under(number, &unread))
+            };
+            let hidden = earlier.iter().filter(|element| under(&element.id));
+            hidden.map(|element| element.id.clone()).collect::<Vec<_>>()
+        });
+        membership.unlisted.extend(hidden.unwrap_or_default());
+    }
+    Ok(Observed {
+        observation,
+        membership,
+        loci,
+    })
+}
+
+async fn observing(
+    browser: &Browser,
+    tab: &str,
+    marks: bool,
+    crops: &[String],
+    lens: &Lens<'_>,
+) -> Result<Observed, BrowserError> {
+    if crops.len() > MAX_CROPS {
+        return Err(BrowserError::Refused(format!(
+            "{TOO_MANY_CROPS}: at most {MAX_CROPS}"
+        )));
+    }
+    let Some(read) = browser
+        .unless_dialog(tab, Box::pin(read(browser, tab, lens)))
+        .await
+    else {
+        return Ok(Observed {
+            observation: blank(browser, tab)?,
+            membership: Membership::default(),
+            loci: Vec::new(),
+        });
     };
+    let mut observed = merged(browser, tab, read?, lens)?;
+    let observation = &mut observed.observation;
+    let viewport = observation.viewport;
     if marks {
         let shot = capture(browser, tab, json!({ "format": "png" })).await?;
         let boxes: Vec<_> = observation
@@ -410,20 +742,21 @@ async fn observing(
         observation.marks = None;
         observation.crops.clear();
     }
-    Ok((observation, membership))
+    Ok(observed)
 }
 
 /// Whether tab `tab` still shows the page `key` names, so the captures before show that page.
 async fn same_page(browser: &Browser, tab: &str, key: &str) -> bool {
-    let Ok(page) = call(browser, tab, "page", json!([])).await else {
+    let Ok(locus) = Locus::page(browser, tab) else {
         return false;
     };
-    let field = |name: &str| page[name].as_str().unwrap_or_default().to_owned();
-    page_key(&field("doc"), &field("url")) == key
+    frames::page(browser, &locus)
+        .await
+        .is_ok_and(|page| page_key(&page.doc, &page.url) == key)
 }
 
-/// The observation of a tab a JavaScript dialog pauses: the dialog, and what the tab last showed.
-fn paused(browser: &Browser, tab: &str) -> Result<Observation, BrowserError> {
+/// An observation of tab `tab` that read nothing: where it is, and the dialog that pauses it.
+fn blank(browser: &Browser, tab: &str) -> Result<Observation, BrowserError> {
     browser
         .with_tab(tab, |state| Observation {
             tab: tab.to_owned(),
@@ -431,6 +764,8 @@ fn paused(browser: &Browser, tab: &str) -> Result<Observation, BrowserError> {
             title: state.title.clone(),
             page_key: String::new(),
             viewport: Viewport::default(),
+            view_guard: String::new(),
+            frames: Vec::new(),
             elements: Vec::new(),
             text: String::new(),
             left_out: LeftOut::default(),
@@ -453,6 +788,8 @@ async fn capture(browser: &Browser, tab: &str, params: Value) -> Result<Vec<u8>,
 
 #[cfg(test)]
 mod tests {
+    use test_case::test_case;
+
     use super::*;
 
     const URL: &str = "https://shop.test/cart";
@@ -509,5 +846,45 @@ mod tests {
             original
         );
         assert_ne!(guard(RELOADED_DOC, URL, &element()), original);
+    }
+
+    fn listed(id: &str, label: &str, in_viewport: bool) -> Element {
+        Element {
+            id: id.to_owned(),
+            label: label.to_owned(),
+            in_viewport,
+            ..element()
+        }
+    }
+
+    #[test_case(3, None, &["e1", "f1e1", "f2e1"] ; "those_in_view_before_the_others")]
+    #[test_case(4, None, &["e1", "e2", "f1e1", "f2e1"] ; "the_page_before_its_frames")]
+    #[test_case(1, Some(" clo"), &["e1", "f1e2"] ; "every_match_of_a_label")]
+    fn elements_past_the_bound_are_left_out(room: usize, label: Option<&str>, kept: &[&str]) {
+        let elements = vec![
+            listed("e1", "Save", true),
+            listed("e2", "Send", false),
+            listed("f1e1", "Buy", true),
+            listed("f1e2", "Close", false),
+            listed("f2e1", "Play", true),
+        ];
+        let all: BTreeSet<_> = elements.iter().map(|element| element.id.clone()).collect();
+
+        let (listed, cut) = keep(elements, room, label);
+
+        let listed: Vec<_> = listed.into_iter().map(|element| element.id).collect();
+        assert_eq!(listed, kept);
+        assert_eq!(listed.into_iter().chain(cut).collect::<BTreeSet<_>>(), all);
+    }
+
+    #[test_case(0, MAX_TEXT_CHARS, 1 ; "the_page_alone")]
+    #[test_case(MAX_TEXT_CHARS - 5, 5, MAX_TEXT_CHARS - 4 ; "after_what_the_page_spent")]
+    #[test_case(MAX_TEXT_CHARS, 0, MAX_TEXT_CHARS + 1 ; "nothing_left")]
+    fn text_stays_within_the_budget(spent: usize, read: usize, cut: usize) {
+        let text = "\u{e9}".repeat(MAX_TEXT_CHARS + 1);
+
+        let (kept, left_out) = within_budget(text, spent);
+
+        assert_eq!((kept.chars().count(), left_out), (read, cut));
     }
 }

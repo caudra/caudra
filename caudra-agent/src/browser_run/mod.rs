@@ -598,8 +598,10 @@ pub(crate) mod tests {
                 page_height: 600,
                 ..Viewport::default()
             },
+            view_guard: String::new(),
             elements: Vec::new(),
             text: String::new(),
+            frames: Vec::new(),
             left_out: LeftOut::default(),
             challenge: None,
             dialog: None,

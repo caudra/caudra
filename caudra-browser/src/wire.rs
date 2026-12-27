@@ -174,6 +174,9 @@ pub struct Dialog {
 pub struct FileChooser {
     /// `selectSingle` or `selectMultiple`.
     pub mode: String,
+    /// The session of the document that opened it, the tab's own or a frame's.
+    #[serde(skip)]
+    pub session: String,
     #[serde(skip)]
     pub backend_node_id: i64,
 }

@@ -39,11 +39,12 @@ use caudra_browser::dom::{self, ResourceError};
 use caudra_browser::emulation::{Cache, Emulation, NetworkSetting, PROCESS_WIDE, Preset};
 use caudra_browser::extensions::HEADLESS_SHELL;
 use caudra_browser::filters::{FilterEngine, FilterLists};
+use caudra_browser::frames::FRAME_GONE;
 use caudra_browser::hold::{HANDOFF_NEEDS_SESSION, HandBack, HandBackState, Held, NOT_WAITER};
 use caudra_browser::marks::PNG;
 use caudra_browser::names::TAB_ID_SHAPE;
 use caudra_browser::network::{Filter, NO_REQUEST, StatusClass, StatusFilter};
-use caudra_browser::observe::{Element, Observation, Op, STALE_ELEMENT};
+use caudra_browser::observe::{Challenge, Element, Observation, Op, STALE_ELEMENT};
 use caudra_browser::perform::{
     AMBIGUOUS_LABEL, ChangeKind, NO_SUCH_LABEL, NOT_EDITABLE, OCCLUDED, Outcome, Settle,
 };
@@ -244,6 +245,7 @@ const CROWDED_PAGE: &str = r#"<!doctype html><title>Crowded</title><style>button
 <button>Send</button><script>for (let i = 0; i < 300; i++) document.body.append(Object.assign(document.createElement('button'), { textContent: `Item ${i}` }));
 document.body.append(Object.assign(document.createElement('button'), { textContent: 'Send' }))</script>"#;
 const SEND: &str = "Send";
+const CROWDED_BUTTONS: usize = 302;
 const STACKED: &str = "/stacked";
 /// More buttons than an observation lists, stacked bottom up from the last, so the ones a scroll
 /// brings into view are not the next in the document.
@@ -783,6 +785,62 @@ const BURN_MESSAGE: &str = "burn";
 const IFRAME_TARGET: &str = "iframe";
 const TARGET_FIELD: &str = "target";
 const MS_FIELD: &str = "ms";
+/// Shows the page its `src` names in a frame of its own, styled by `style`, beside a button.
+const FRAMING: &str = "/framing";
+const FRAMING_PAGE: &str = r#"<!doctype html><title>Framing</title><style>body { margin: 0; height: 3000px }</style>
+<button style="position: absolute; left: 10px; top: 10px" onclick="document.title = 'saved'">Save</button>
+<script>
+const asked = new URLSearchParams(location.search);
+const inner = document.createElement('iframe');
+inner.style.cssText = 'position: absolute; ' + asked.get('style');
+inner.src = asked.get('src');
+document.body.append(inner);
+</script>"#;
+const FRAME_STYLE: &str =
+    "left: 100px; top: 50px; width: 400px; height: 300px; border: 5px solid; padding: 7px";
+/// Where [`FRAME_STYLE`] puts the frame's own viewport.
+const FRAME_AT: [i64; 2] = [112, 62];
+const NESTED_STYLE: &str = "left: 20px; top: 40px; width: 300px; height: 200px; border: 3px solid";
+const NESTED_AT: [i64; 2] = [23, 43];
+const BELOW_STYLE: &str = "left: 100px; top: 1500px; width: 400px; height: 300px; border: 0";
+const SCALED_STYLE: &str = "left: 100px; top: 50px; width: 400px; height: 300px; border: 0; transform: scale(1.5); transform-origin: 0 0";
+/// A page of controls a frame shows, which writes what it heard into its text.
+const FRAMED: &str = "/framed";
+const CONTROLS_PAGE: &str = r#"<!doctype html><title>Framed</title>
+<style>body { margin: 0; height: 2000px } p { position: absolute; left: 10px; margin: 0 } button, input, select { width: 120px; height: 20px; box-sizing: border-box; vertical-align: top }</style>
+<p style="position: fixed; left: 150px; top: 0"><output id="said">Words in the frame</output></p>
+<p style="top: 10px"><button onclick="say('bought')">Buy</button></p>
+<p style="top: 40px"><input aria-label="Name" oninput="say('name ' + this.value)" onkeydown="if (event.key === 'Enter') say('entered ' + this.value)"></p>
+<p style="top: 70px"><select aria-label="Size" onchange="say('size ' + this.value)"><option>S</option><option>L</option></select></p>
+<p style="top: 100px"><input aria-label="Secret" type="password" value="hunter2"></p>
+<p style="top: 130px"><input aria-label="Code" autocomplete="one-time-code" value="123456"></p>
+<p style="top: 160px"><span role="listbox" style="display: block; width: 120px; height: 40px; overflow: auto" aria-label="Log"><span style="display: block; height: 400px">Lines</span></span></p>
+<p style="top: 240px"><button onclick="picked.click()">Attach</button><input id="picked" type="file" hidden onchange="say('picked ' + this.files[0].name)"></p>
+<p style="top: 1500px"><button onclick="say('reached')">Deep</button></p>
+<script>const say = (words) => (said.textContent = words); onmessage = ({ data }) => eval(data);</script>"#;
+/// The same page under a URL a captcha's frame has.
+const CAPTCHA_PATH: &str = "/recaptcha/anchor";
+/// A canvas under a button, which writes what the pointer did there into its text.
+const CANVAS: &str = "/canvas";
+const CANVAS_PAGE: &str = r#"<!doctype html><title>Canvas</title><style>body { margin: 0; height: 2000px }</style>
+<button style="display: block; width: 120px; height: 20px" onclick="said.textContent = 'pressed'">Undo</button>
+<canvas width="300" height="200" aria-label="Room" style="display: block"></canvas>
+<output id="said">Nothing yet</output>
+<script>
+const canvas = document.querySelector('canvas');
+const at = (event) => event.offsetX + ',' + event.offsetY;
+let from = null;
+let moves = 0;
+canvas.onmousedown = (event) => { from = at(event); moves = 0; };
+canvas.onmousemove = (event) => { moves += event.buttons === 1 ? 1 : 0; };
+canvas.onmouseup = (event) => { said.textContent = from === at(event) ? 'clicked ' + from : 'dragged ' + from + ' to ' + at(event) + (moves > 1 ? ' smoothly' : ' at once'); };
+canvas.addEventListener('wheel', (event) => { event.preventDefault(); said.textContent = 'zoomed ' + event.deltaY + ' at ' + at(event); }, { passive: false });
+</script>"#;
+const FRAMED_TITLE: &str = "Framed";
+const FRAMED_TEXT: &str = "Words in the frame";
+/// Where [`CONTROLS_PAGE`] has its first button.
+const BUY_BOX: [i64; 4] = [10, 10, 120, 20];
+const LOCALHOST: &str = "localhost";
 const PLAYWRIGHT_SHELLS: &str = ".cache/ms-playwright";
 const SHELL_PREFIX: &str = "chromium_headless_shell-";
 const SHELL_LAYOUT: &str = "chrome-headless-shell-linux64/chrome-headless-shell";
@@ -981,6 +1039,9 @@ fn page(request: &str) -> (&'static str, &'static str) {
         CURSORS => (HTML, CURSORS_PAGE),
         ORIGIN => (HTML, ORIGIN_PAGE.as_str()),
         FORM => (HTML, FORM_PAGE),
+        framing if framing.starts_with(FRAMING) => (HTML, FRAMING_PAGE),
+        FRAMED | CAPTCHA_PATH => (HTML, CONTROLS_PAGE),
+        CANVAS => (HTML, CANVAS_PAGE),
         UPLOAD => (HTML, UPLOAD_PAGE),
         COMBO => (HTML, COMBO_PAGE),
         MODAL => (HTML, MODAL_PAGE),
@@ -1114,6 +1175,53 @@ fn element(observation: &Observation, label: &str) -> Element {
         .find(|element| element.label == label)
         .unwrap_or_else(|| panic!("no {label} in {:#?}", observation.elements))
         .clone()
+}
+
+/// `url` as a frame styled by `style` in a page of its own on `site`.
+fn framing(site: &str, url: &str, style: &str) -> String {
+    let mut framing = Url::parse(site).unwrap().join(FRAMING).unwrap();
+    framing
+        .query_pairs_mut()
+        .append_pair("src", url)
+        .append_pair("style", style);
+    framing.into()
+}
+
+/// The lab's site under a host name of another site.
+fn other_site(lab: &Lab) -> String {
+    lab.site.replace(LOOPBACK, LOCALHOST)
+}
+
+/// Opens [`FRAMED`] of `site` in a frame styled by `style`, once an observation reads it.
+async fn open_framed(lab: &Lab, site: &str, style: &str) -> (String, Observation) {
+    let page = framing(&lab.site, &format!("{site}{FRAMED}"), style);
+    let tab = open(lab, page.strip_prefix(&lab.site).unwrap()).await;
+    (tab, framed_observation(lab, 1).await)
+}
+
+/// The first observation that reads `frames` frames.
+async fn framed_observation(lab: &Lab, frames: usize) -> Observation {
+    observed_until(lab, |observed| observed.frames.len() == frames).await
+}
+
+/// The first observation that `shows` what it should.
+async fn observed_until(lab: &Lab, shows: impl Fn(&Observation) -> bool) -> Observation {
+    eventually(|| async {
+        let observed = observe(lab, false, &[]).await;
+        shows(&observed).then_some(observed)
+    })
+    .await
+}
+
+/// Waits until an observation reads `words`.
+async fn said(lab: &Lab, words: &str) {
+    observed_until(lab, |observed| observed.text.contains(words)).await;
+}
+
+/// Runs `script` in the framed page, which hears it from the page around it.
+async fn in_frame(lab: &Lab, tab: &str, script: &str) {
+    let message = format!("frames[0].postMessage({}, '*')", json!(script));
+    evaluate(lab, tab, &message).await;
 }
 
 /// Runs `op` on `element`, or on the page when `None`.
@@ -1352,6 +1460,283 @@ async fn an_observation_lists_a_forms_controls_through_shadow_roots_and_frames()
             .collect::<Vec<_>>(),
         "ids and guards hold while nothing changes"
     );
+}
+
+fn at([x, y]: [i64; 2], [left, top, width, height]: [i64; 4]) -> [i64; 4] {
+    [x + left, y + top, width, height]
+}
+
+/// A frame of another site runs in a renderer of its own; one on another port of the same host
+/// shares the page's.
+#[test_case(true ; "of_another_site")]
+#[test_case(false ; "of_another_origin_on_the_same_site")]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_observation_reads_a_frame_of_another_origin(cross_site: bool) {
+    let Some(lab) = lab() else { return };
+    let site = match cross_site {
+        true => other_site(&lab),
+        false => serve_site(),
+    };
+
+    let (tab, observed) = open_framed(&lab, &site, FRAME_STYLE).await;
+
+    let [frame] = observed.frames.as_slice() else {
+        panic!("one frame expected: {:?}", observed.frames);
+    };
+    assert_eq!((frame.id.as_str(), &frame.origin), ("f1", &site));
+    assert_eq!(frame.url, format!("{site}{FRAMED}"));
+    let buy = element(&observed, "Buy");
+    assert_eq!(buy.bbox, at(FRAME_AT, BUY_BOX));
+    assert!(buy.id.starts_with("f1e") && buy.in_viewport, "{buy:?}");
+    assert!(!element(&observed, "Save").id.starts_with('f'));
+    assert!(!element(&observed, "Deep").in_viewport);
+    assert_eq!(element(&observed, FRAMED_TITLE).role, "document");
+    assert!(
+        observed
+            .text
+            .contains(&format!("[frame f1 {site}]\n{FRAMED_TEXT}")),
+        "{}",
+        observed.text
+    );
+    for secret in ["Secret", "Code"] {
+        let field = element(&observed, secret);
+        assert_eq!((field.sensitive, field.value), (true, None));
+    }
+    assert_eq!(observed.left_out.frames, [""; 0]);
+
+    evaluate(&lab, &tab, "scrollTo(0, 30)").await;
+    let scrolled = observe(&lab, false, &[]).await;
+    let [x, y, ..] = buy.bbox;
+    assert_eq!(element(&scrolled, "Buy").bbox[..2], [x, y - 30]);
+    assert_eq!(element(&scrolled, "Buy").guard, buy.guard);
+    assert_ne!(scrolled.view_guard, observed.view_guard);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_nested_frame_and_a_scaled_one_lie_where_the_viewport_shows_them() {
+    let Some(lab) = lab() else { return };
+    let framed = format!("{}{FRAMED}", lab.site);
+    let nested = framing(&other_site(&lab), &framed, NESTED_STYLE);
+    let page = framing(&lab.site, &nested, FRAME_STYLE);
+    open(&lab, page.strip_prefix(&lab.site).unwrap()).await;
+    let observed = framed_observation(&lab, 2).await;
+    let [x, y] = NESTED_AT;
+    let buy = element(&observed, "Buy");
+    assert_eq!(buy.bbox, at(FRAME_AT, at([x, y], BUY_BOX)));
+
+    act(&lab, Op::Click, Some(&buy), None).await.unwrap();
+    said(&lab, "bought").await;
+
+    let (_, observed) = open_framed(&lab, &other_site(&lab), SCALED_STYLE).await;
+    let buy = element(&observed, "Buy");
+    assert_eq!(buy.bbox, [115, 65, 180, 30]);
+    act(&lab, Op::Click, Some(&buy), None).await.unwrap();
+    said(&lab, "bought").await;
+}
+
+#[test_case(true ; "of_another_site")]
+#[test_case(false ; "of_another_origin_on_the_same_site")]
+#[tokio::test(flavor = "multi_thread")]
+async fn every_op_works_in_a_frame_by_id_and_by_label(cross_site: bool) {
+    let Some(lab) = lab() else { return };
+    let site = match cross_site {
+        true => other_site(&lab),
+        false => serve_site(),
+    };
+    let (_, observed) = open_framed(&lab, &site, FRAME_STYLE).await;
+
+    let clicked = act(&lab, Op::Click, Some(&element(&observed, "Buy")), None)
+        .await
+        .unwrap();
+    said(&lab, "bought").await;
+    assert_eq!(clicked.at, Some([182.0, 82.0]));
+    let typed = act(
+        &lab,
+        Op::Type,
+        Some(&element(&observed, "Name")),
+        Some("Ada"),
+    )
+    .await
+    .unwrap();
+    said(&lab, "name Ada").await;
+    let changed: Vec<_> = typed
+        .changes
+        .iter()
+        .map(|change| {
+            (
+                change.change,
+                change.label.as_str(),
+                change.value.as_deref(),
+            )
+        })
+        .collect();
+    assert_eq!(changed, [(ChangeKind::Changed, "Name", Some("Ada"))]);
+    act_on(&lab, Op::Press, "Name", None, None).await.unwrap();
+    said(&lab, "entered Ada").await;
+    act_on(&lab, Op::Select, "Size", None, Some("L"))
+        .await
+        .unwrap();
+    said(&lab, "size L").await;
+    let log = act_on(&lab, Op::ScrollDown, "Log", None, None)
+        .await
+        .unwrap();
+    assert!(log.scrolled.is_some_and(|by| by.after > by.before));
+    act_on(&lab, Op::Click, "Deep", None, None).await.unwrap();
+    let document = act_on(&lab, Op::ScrollUp, FRAMED_TITLE, None, None)
+        .await
+        .unwrap();
+    assert!(document.scrolled.is_some_and(|by| by.after < by.before));
+    said(&lab, "reached").await;
+}
+
+/// What `click` on `element` is refused with, once an observation shows that `changed`.
+async fn refused_once(
+    lab: &Lab,
+    element: &Element,
+    changed: impl Fn(&Observation) -> bool,
+) -> String {
+    observed_until(lab, changed).await;
+    act(lab, Op::Click, Some(element), None)
+        .await
+        .unwrap_err()
+        .to_string()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_op_in_a_frame_is_refused_once_its_element_is_not_what_it_was() {
+    let Some(lab) = lab() else { return };
+    let (tab, observed) = open_framed(&lab, &other_site(&lab), FRAME_STYLE).await;
+    let buy = element(&observed, "Buy");
+    let lists = |label: &'static str| {
+        move |now: &Observation| now.elements.iter().any(|element| element.label == label)
+    };
+
+    let over = "document.body.insertAdjacentHTML('beforeend', '<div role=button style=\"position: fixed; inset: 0\">Veil</div>')";
+    in_frame(&lab, &tab, over).await;
+    let covered = refused_once(&lab, &buy, lists("Veil")).await;
+    assert!(
+        covered.contains(OCCLUDED) && covered.contains("Veil"),
+        "{covered}"
+    );
+    assert!(covered.contains("(f1e"), "{covered}");
+
+    evaluate(&lab, &tab, over).await;
+    in_frame(&lab, &tab, "document.body.lastElementChild.remove()").await;
+    let veiled =
+        |now: &Observation| lists("Veil")(now) && !element(now, "Veil").id.starts_with('f');
+    let covered = refused_once(&lab, &buy, veiled).await;
+    assert!(
+        covered.contains(OCCLUDED) && !covered.contains("(f1e"),
+        "{covered}"
+    );
+
+    evaluate(&lab, &tab, "document.body.lastElementChild.remove()").await;
+    in_frame(
+        &lab,
+        &tab,
+        "document.querySelector('button').textContent = 'Sell'",
+    )
+    .await;
+    let stale = refused_once(&lab, &buy, lists("Sell")).await;
+    assert!(stale.contains(STALE_ELEMENT), "{stale}");
+
+    in_frame(&lab, &tab, "location.reload()").await;
+    let reloaded = |now: &Observation| now.frames.first().is_some_and(|frame| frame.id == "f2");
+    let gone = refused_once(&lab, &buy, reloaded).await;
+    assert!(
+        gone.contains(FRAME_GONE) && gone.contains(&buy.id),
+        "{gone}"
+    );
+    said(&lab, FRAMED_TEXT).await;
+}
+
+/// Neither the captcha a frame names nor one it moved to is read.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_captchas_frame_is_reported_and_not_read() {
+    let Some(lab) = lab() else { return };
+    let site = other_site(&lab);
+    let captcha = format!("{site}{CAPTCHA_PATH}");
+    let unread = |now: Observation| {
+        assert_eq!(now.challenge, Some(Challenge::Captcha));
+        assert_eq!(now.left_out.frames, [site.as_str()]);
+        assert!(!now.text.contains(FRAMED_TEXT), "{}", now.text);
+        assert!(now.elements.iter().all(|element| element.label != "Buy"));
+    };
+
+    let page = framing(&lab.site, &captcha, FRAME_STYLE);
+    open(&lab, page.strip_prefix(&lab.site).unwrap()).await;
+    unread(observe(&lab, false, &[]).await);
+
+    let (tab, _) = open_framed(&lab, &site, FRAME_STYLE).await;
+    evaluate(&lab, &tab, &format!("frames[0].location = '{captcha}'")).await;
+    unread(observed_until(&lab, |now| now.challenge.is_some()).await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_crowded_frame_leaves_the_pages_elements_listed() {
+    let Some(lab) = lab() else { return };
+    let crowded = format!("{}{CROWDED}", other_site(&lab));
+    let page = framing(&lab.site, &crowded, FRAME_STYLE);
+    open(&lab, page.strip_prefix(&lab.site).unwrap()).await;
+
+    let observed = framed_observation(&lab, 1).await;
+
+    assert!(!element(&observed, "Save").id.starts_with('f'));
+    assert!(observed.elements.len() < CROWDED_BUTTONS);
+    let listed = observed.elements.len() + observed.left_out.elements;
+    assert!(listed > CROWDED_BUTTONS, "{listed}");
+    let refused = act_on(&lab, Op::Click, SEND, None, None).await.unwrap_err();
+    assert!(refused.to_string().contains(AMBIGUOUS_LABEL), "{refused}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_chooser_a_frame_opens_takes_the_upload() {
+    let Some(lab) = lab() else { return };
+    open_framed(&lab, &other_site(&lab), FRAME_STYLE).await;
+
+    act_on(&lab, Op::Click, "Attach", None, None).await.unwrap();
+    let uploaded = eventually(|| async {
+        upload(&lab, None, None, &[("plan.txt", b"walls")])
+            .await
+            .ok()
+    })
+    .await;
+
+    assert_eq!(uploaded.files[0].name, "plan.txt");
+    said(&lab, "picked plan.txt").await;
+}
+
+/// Chromium holds a move of the pointer back until the next frame where a page listens for it,
+/// which a window nobody watches draws none of.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_click_never_waits_for_a_window_nobody_watches() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, CANVAS).await;
+    assert_eq!(evaluate(&lab, &tab, VISIBILITY).await, HIDDEN);
+    let started = Instant::now();
+
+    act_on(&lab, Op::Click, "Undo", None, None).await.unwrap();
+
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
+    );
+    said(&lab, "pressed").await;
+}
+
+/// The page around the frame has to scroll before the click reaches the element.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_click_brings_a_frame_below_the_fold_into_view() {
+    let Some(lab) = lab() else { return };
+    let (tab, observed) = open_framed(&lab, &other_site(&lab), BELOW_STYLE).await;
+    let buy = element(&observed, "Buy");
+    assert!(!buy.in_viewport);
+
+    act(&lab, Op::Click, Some(&buy), None).await.unwrap();
+
+    assert!(evaluate(&lab, &tab, "scrollY").await.as_f64() > Some(0.0));
+    said(&lab, "bought").await;
 }
 
 /// Attaches `files` to the file input `label` or `selector` names, or with neither to the one
