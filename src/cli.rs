@@ -49,7 +49,7 @@ const DEFAULT_MESSAGE_LIMIT: u32 = 20;
 const MAX_MESSAGE_LIMIT: i64 = 1000;
 const PERMISSION_MODE_CONFLICT: &str = "--auto cannot be used with --yolo";
 const INCOGNITO_CONFLICT: &str =
-    "--incognito opens an interactive tab. Use it alone or with --model and --account.";
+    "--incognito opens an interactive tab. Use it alone or with --model, --account and --space.";
 const INCOGNITO_FLAGS: &[&str] = &["incognito", "model", "provider_accounts", "space"];
 const BARE_FLAGS: &[&str] = &[
     "bare",
