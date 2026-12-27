@@ -3346,6 +3346,7 @@ impl<'h> Agent<'h> {
             self.stream_retry
                 .wait(
                     error,
+                    None,
                     &self.model,
                     Some(&self.event_tx),
                     &self.cancel,
@@ -4892,7 +4893,7 @@ impl<'h> Agent<'h> {
             self.opts.thinking = thinking.clone();
             self.live_thinking = Some(thinking.clone());
         }
-        self.stream_retry = StreamRetry::default();
+        self.stream_retry.reset(&self.event_tx);
         if let Some(warmer) = &self.cache_warmer {
             warmer.stop(WarmStop::PrefixChanged);
         }
@@ -15157,6 +15158,37 @@ mod tests {
                 ),
                 "{texts:?}"
             );
+        });
+    }
+
+    #[test]
+    fn a_pause_ends_the_stall_of_its_run() {
+        smol::block_on(async {
+            let fixture = Fixture::new(DecidedBy::Operator);
+            let mut history = History::new(Vec::new());
+            let (mut agent, events) =
+                make_agent_configured(spent_then_answered(), &mut history, |params| {
+                    params.space = fixture.context(fixture.home);
+                });
+
+            let (ended, ()) = future::zip(agent.run(default_input()), async {
+                while !matches!(
+                    events.recv_async().await.unwrap().event,
+                    AgentEvent::ProviderStall(Some(_))
+                ) {}
+                pause(&fixture.state, fixture.home, true);
+            })
+            .await;
+
+            assert_paused(ended);
+            let stalls: Vec<_> = drain_events(&events)
+                .into_iter()
+                .filter_map(|envelope| match envelope.event {
+                    AgentEvent::ProviderStall(stall) => Some(stall),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(stalls, [None]);
         });
     }
 

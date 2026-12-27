@@ -12,6 +12,7 @@ import { nodeOf } from "@/lib/node"
 import type { ListedSession } from "@/sessions/api"
 import { useRevealInChat } from "#web/sessions/reveal"
 import { age, attentionLabel, JUST_NOW, planLine, sessionMode, type Attention } from "@/sessions/organization"
+import { stallText } from "@/sessions/stall"
 import { PlanLineage } from "#web/sessions/plan-line"
 import { Glyph, modelShortName, useSessionLabel } from "#web/sessions/session-row"
 import { moreSubagents, SessionHolder, shellsLabel, STOPPING, useSessionStatus } from "#web/status/session-status"
@@ -34,6 +35,7 @@ const PILL_TONES: Record<Attention, PillTone> = {
   secret: "warn",
   input: "warn",
   plan: "warn",
+  provider: "warn",
   failed: "error",
   working: "busy",
   unseen: "ok",
@@ -101,6 +103,7 @@ export function RailCard({ session, pill, onReveal }: { session: ListedSession; 
           />
         )}
       </div>
+      {pill === "provider" && !stopping && <p className="break-words" data-testid="card-stall">{stallText(status?.stall, now)}</p>}
       <div className="flex flex-col gap-1">
         <p className={DETAIL}>
           <FolderIcon aria-hidden />

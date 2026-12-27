@@ -40,7 +40,8 @@ use caudra_agent::tools::{
 use caudra_agent::types::{Answer, AnswerSheet, QuestionEvent, TodoItem};
 use caudra_agent::{
     AgentEvent, BatchToolEntry, BufferSnapshot, CallStage, CommitRef, ImageSource, Mention,
-    QueueConsumedItem, SubagentProgress, TaskCard, ToolDoneEvent, ToolOutput, ToolStartEvent,
+    ProviderStall, QueueConsumedItem, SubagentProgress, TaskCard, ToolDoneEvent, ToolOutput,
+    ToolStartEvent,
 };
 use caudra_config::{ToolOutputLines, UiConfig};
 use caudra_lua::WinView;
@@ -132,6 +133,8 @@ pub struct Chat {
     retry: Option<RetryInfo>,
     /// The request this chat's stream has no output for yet.
     request_wait: Option<RequestWaiting>,
+    /// The provider that gives this chat's stream no answers.
+    provider_stall: Option<Box<ProviderStall>>,
     /// Whether harness-injected messages get a row at all. They always start
     /// folded, so this is the switch for readers who want the transcript to
     /// hold nothing but the conversation.
@@ -178,6 +181,7 @@ impl Chat {
             parent_tool_use_id: None,
             retry: None,
             request_wait: None,
+            provider_stall: None,
             pages: None,
         };
         chat.set_cwd(cwd);
@@ -477,12 +481,14 @@ impl Chat {
             }
             AgentEvent::Done { .. } => {
                 self.request_wait = None;
+                self.provider_stall = None;
                 self.live_todos = None;
                 self.messages_panel.flush();
                 return ChatEventResult::Done;
             }
             AgentEvent::Error { message } => {
                 self.request_wait = None;
+                self.provider_stall = None;
                 self.live_todos = None;
                 self.messages_panel.flush();
                 return ChatEventResult::Error(message);
@@ -536,6 +542,7 @@ impl Chat {
             AgentEvent::RequestWait { wait } => {
                 self.request_wait = wait.map(|wait| RequestWaiting::new(*wait, Instant::now()));
             }
+            AgentEvent::ProviderStall(stall) => self.provider_stall = stall,
             AgentEvent::PromptProgress {
                 processed,
                 total,
@@ -973,6 +980,11 @@ impl Chat {
             .filter(|_| !self.messages_panel.shows_prompt_progress())
     }
 
+    /// What keeps this chat's stream from an answer, until it recovers or ends.
+    pub(crate) fn provider_stall(&self) -> Option<&ProviderStall> {
+        self.provider_stall.as_deref()
+    }
+
     pub fn stream_reset(&mut self) {
         self.retry = None;
         self.request_wait = None;
@@ -987,6 +999,7 @@ impl Chat {
 
     pub fn cancel_in_progress(&mut self) {
         self.request_wait = None;
+        self.provider_stall = None;
         self.live_todos = None;
         self.messages_panel.cancel_in_progress();
     }
@@ -1036,6 +1049,7 @@ impl Chat {
     /// got here first rewrites it in place. See [`TaskOutcome::refines`].
     pub(crate) fn mark_finished(&mut self, outcome: TaskOutcome, text: &str) {
         self.retry = None;
+        self.provider_stall = None;
         if let Some((previous, bubble)) = self.finish {
             if outcome.refines(previous) {
                 self.finish = Some((outcome, bubble));

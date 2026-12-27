@@ -16,6 +16,7 @@ class QuietAlertTest {
     val chats = mapOf(
       "question" to AlertChannel.Questions, "permission" to AlertChannel.Permissions,
       "plan" to AlertChannel.Plans, "secret" to AlertChannel.Secrets, "browser" to AlertChannel.Handoffs,
+      "provider" to AlertChannel.Providers,
       "finished" to AlertChannel.Finished, "failed" to AlertChannel.Failed, "digest" to AlertChannel.Summaries,
     )
     val other = mapOf("app" to AlertChannel.Apps, "review" to AlertChannel.Inbox)

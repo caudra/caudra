@@ -298,7 +298,7 @@ internal class SessionStates(private val now: () -> Long = System::currentTimeMi
         val state = row.opt("state")
         val blocker = if (!unavailable && state is JSONObject && state.has("blocked")) {
             when (val kind = state.textField("blocked")) {
-                "permission", "question", "auth", "secret", "plan" -> kind
+                "permission", "question", "auth", "secret", "plan", "provider" -> kind
                 else -> "unknown"
             }
         } else null

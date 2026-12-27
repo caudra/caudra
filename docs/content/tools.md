@@ -321,6 +321,7 @@ Tasks wait for a final result by default.
 - In the TUI, ACP, and persistent stream-JSON SDK, `background: true` returns a receipt for independent work. See [background tasks](/docs/sessions/background-tasks/) for continuation, inspection, and shutdown.
 - `--print` always waits and omits `background`. `batch` alone never returns waiting calls early.
 - Resume a task ID only after its current run ends.
+- A task does not start on a model without quota, and moves to the background when its provider [stops answering](/docs/sessions/background-tasks/#tasks-waiting-for-a-model-provider).
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|

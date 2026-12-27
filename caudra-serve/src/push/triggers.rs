@@ -1,5 +1,6 @@
 //! When the server pushes: a session asks for permission or an answer, which
-//! a plan choice also is, finishes its turn, or fails, and something waits in
+//! a plan choice also is, waits for a model provider that gives it none,
+//! finishes its turn, or fails, and something waits in
 //! the hub's inbox for the owner's review. It watches what the event streams
 //! show of the server's own sessions and of each linked node's, and what the
 //! inbox lists, and pushes to subscribed browsers and apps without an open
@@ -16,7 +17,7 @@ use std::time::{Duration, Instant};
 use caudra_browser::codrive::Waiting;
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::SessionName;
-use caudra_terminal_host::status::{BlockKind, PaneState};
+use caudra_terminal_host::status::{BlockKind, PaneState, StallCause};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -38,7 +39,7 @@ use crate::auth::Principal;
 use crate::browser::Browsers;
 use crate::device_sessions::DeviceSessions;
 use crate::devices::{DeviceId, Devices};
-use crate::events::StatusFeed;
+use crate::events::{StallTold, StatusFeed};
 use crate::link::LinkHub;
 use crate::node::SELF_NODE;
 use crate::notification_policy::Completions;
@@ -74,6 +75,8 @@ const QUESTION_BODY: &str = "Waits for your answer";
 /// The phone home's label for a session whose plan waits, in `triage.ts`.
 const PLAN_BODY: &str = "Plan ready for review";
 const SECRET_BODY: &str = "Asks for a secret";
+const PROVIDER_BODY: &str = "The model provider is not answering";
+const QUOTA_BODY: &str = "No quota left";
 pub(super) const FINISHED_BODY: &str = "Finished its turn";
 const FAILED_BODY: &str = "Stopped with an error";
 pub(super) const REVIEW_BODY: &str = "Waits for your review";
@@ -100,6 +103,11 @@ pub(crate) enum Alert {
     Plan,
     /// The agent's `request_secret` card waits for a token, key or password.
     Secret,
+    /// The model provider keeps failing.
+    Provider,
+    /// The model provider has no quota left. The apps show it as they show a failing one.
+    #[serde(rename(serialize = "provider"))]
+    Quota,
     Finished,
     Failed,
     /// Something waits in the hub's inbox for the owner's review.
@@ -128,6 +136,7 @@ impl Alert {
             PaneState::Blocked(Some(BlockKind::Question) | None) => Some(Self::Question),
             PaneState::Blocked(Some(BlockKind::Plan)) => Some(Self::Plan),
             PaneState::Blocked(Some(BlockKind::Secret)) => Some(Self::Secret),
+            PaneState::Blocked(Some(BlockKind::Provider)) => Some(Self::Provider),
             PaneState::Done | PaneState::Idle if turn_ended => Some(Self::Finished),
             PaneState::Error if turn_ended => Some(Self::Failed),
             PaneState::Blocked(Some(BlockKind::Auth))
@@ -138,12 +147,25 @@ impl Alert {
         }
     }
 
+    /// The alert once the session's `stall` is known: which kind it is, and
+    /// none for a stall its user was alerted of already. A terminal does not
+    /// say what stalls it.
+    fn of_stall(self, stall: StallTold) -> Option<Self> {
+        match self {
+            Self::Provider if stall.told => None,
+            Self::Provider if stall.cause == Some(StallCause::Spent) => Some(Self::Quota),
+            alert => Some(alert),
+        }
+    }
+
     pub(super) fn body(self) -> &'static str {
         match self {
             Self::Permission => PERMISSION_BODY,
             Self::Question => QUESTION_BODY,
             Self::Plan => PLAN_BODY,
             Self::Secret => SECRET_BODY,
+            Self::Provider => PROVIDER_BODY,
+            Self::Quota => QUOTA_BODY,
             Self::Finished => FINISHED_BODY,
             Self::Failed => FAILED_BODY,
             Self::Review => REVIEW_BODY,
@@ -253,6 +275,8 @@ impl Budget {
             | Alert::Question
             | Alert::Plan
             | Alert::Secret
+            | Alert::Provider
+            | Alert::Quota
             | Alert::Review
             | Alert::Browser
             | Alert::Desktop => Self::Ask,
@@ -388,6 +412,7 @@ struct Linked {
     state: PaneState,
     /// The subagents and shells it runs.
     background: usize,
+    stall: StallTold,
 }
 
 type Seen = HashMap<SessionId, Linked>;
@@ -646,7 +671,7 @@ impl Notifier {
     /// with no subagent or shell running. The inbox is read once it settles
     /// after a change. Apps' notifications go out as they arrive.
     async fn run(self: Arc<Self>, mut notices: Receiver<AppNotice>, stop: CancellationToken) {
-        let mut linked = self.linked();
+        let mut linked = self.linked(&Seen::default());
         let mut deferred = Deferred::default();
         let mut reviews = Reviews::new(Instant::now());
         let mut inbox = self.links.as_deref().map(LinkHub::inbox_changes);
@@ -672,7 +697,7 @@ impl Notifier {
                 () = wake_at(wake) => {}
                 () = self.device_sessions.notifications_changed() => {}
                 () = runs_changed(&mut tabs, &mut desktops) => {
-                    let hosts = self.linked();
+                    let hosts = self.linked(&linked);
                     let node = |session: &SessionId| hosts.get(session).map_or(SELF_NODE, |seen| seen.node.as_str());
                     let browser = self.browsers.waiting().into_iter().map(|wait| (wait, Alert::Browser));
                     let desktop = desktops
@@ -700,7 +725,7 @@ impl Notifier {
                 self.read_inbox(&mut reviews, &mut outbox, &stop).await;
             }
             let woke = Instant::now();
-            let now = self.linked();
+            let now = self.linked(&linked);
             let mut alerts = Vec::new();
             for transition in self.feed.take_transitions() {
                 if now.contains_key(&transition.session) {
@@ -720,6 +745,7 @@ impl Notifier {
                     transition.background,
                     woke,
                 );
+                let alert = alert.and_then(|alert| alert.of_stall(transition.stall));
                 alerts.extend(alert.map(|alert| {
                     let raised = self.raise(transition.session, SELF_NODE, alert);
                     (transition.session, SELF_NODE.to_owned(), alert, raised)
@@ -738,6 +764,7 @@ impl Notifier {
                     seen.background,
                     woke,
                 );
+                let alert = alert.and_then(|alert| alert.of_stall(seen.stall));
                 alerts.extend(alert.map(|alert| {
                     let raised = self.raise(*session, &seen.node, alert);
                     (*session, seen.node.clone(), alert, raised)
@@ -785,8 +812,8 @@ impl Notifier {
     }
 
     /// Each online linked node's sessions, which win over the server's own
-    /// as the event streams show them.
-    fn linked(&self) -> Seen {
+    /// as the event streams show them, where they were `before`.
+    fn linked(&self, before: &Seen) -> Seen {
         self.links
             .as_deref()
             .map(LinkHub::statuses)
@@ -799,12 +826,16 @@ impl Notifier {
                     .len()
                     .saturating_add(status.more)
                     .saturating_add(status.shells.unwrap_or_default());
+                let before = before
+                    .get(&status.session)
+                    .map(|before| (before.state, before.stall));
                 Some((
                     status.session,
                     Linked {
                         state: status.state?,
                         node: status.node,
                         background,
+                        stall: StallTold::after(status.stall.as_ref(), before),
                     },
                 ))
             })
@@ -1487,7 +1518,7 @@ mod tests {
     use caudra_browser::codrive::Waiting;
     use caudra_storage::id::SessionId;
     use caudra_storage::sessions::SessionName;
-    use caudra_terminal_host::status::{BlockKind, PaneState};
+    use caudra_terminal_host::status::{BlockKind, PaneState, SessionStall, StallCause};
     use http::StatusCode;
     use jiff::Timestamp;
     use serde_json::Value;
@@ -1506,6 +1537,7 @@ mod tests {
     };
     use crate::device_sessions::DeviceSessions;
     use crate::devices::{DEVICE_LIFETIME, DeviceId};
+    use crate::events::StallTold;
     use crate::node::SELF_NODE;
     use crate::notification_policy::SessionPolicy;
     use crate::push::ledger::wire::{ALERT_FIELD, AT, AT_FIELD, SEQ, SEQ_FIELD};
@@ -1521,6 +1553,7 @@ mod tests {
     const SIGN_IN: PaneState = PaneState::Blocked(Some(BlockKind::Auth));
     const PLAN: PaneState = PaneState::Blocked(Some(BlockKind::Plan));
     const SECRET: PaneState = PaneState::Blocked(Some(BlockKind::Secret));
+    const PROVIDER: PaneState = PaneState::Blocked(Some(BlockKind::Provider));
     const NODE: &str = "self";
     const LINKED_NODE: &str = "laptop";
     const TITLE: &str = "Fix the flaky test";
@@ -1903,6 +1936,8 @@ mod tests {
     #[test_case(Some(PaneState::Working), WAITING, Some(Alert::Question) ; "input_awaited")]
     #[test_case(Some(PaneState::Working), SECRET, Some(Alert::Secret) ; "secret_asked")]
     #[test_case(Some(QUESTION), SECRET, Some(Alert::Secret) ; "secret_after_question")]
+    #[test_case(Some(PaneState::Working), PROVIDER, Some(Alert::Provider) ; "provider_stalled")]
+    #[test_case(Some(PROVIDER), PaneState::Working, None ; "provider_recovered")]
     #[test_case(Some(PaneState::Working), PLAN, Some(Alert::Plan) ; "plan_ready")]
     #[test_case(Some(PERMISSION), QUESTION, Some(Alert::Question) ; "question_after_permission")]
     #[test_case(Some(PaneState::Working), PaneState::Done, Some(Alert::Finished) ; "turn_finished")]
@@ -1923,6 +1958,36 @@ mod tests {
         expected: Option<Alert>,
     ) {
         assert_eq!(Alert::of(before, now), expected);
+    }
+
+    fn stall(cause: StallCause) -> SessionStall {
+        SessionStall {
+            provider: String::new(),
+            cause,
+            until_ms: None,
+            subagent: None,
+            more: 0,
+        }
+    }
+
+    /// Follows a session that worked through each state and stall, and gives its alerts.
+    #[test_case(&[(PROVIDER, true), (PaneState::Working, true), (PROVIDER, true)] => vec![Alert::Quota] ; "work_beside_it")]
+    #[test_case(&[(PROVIDER, true), (PERMISSION, true), (PROVIDER, true)] => vec![Alert::Quota, Alert::Permission] ; "an_ask_meanwhile")]
+    #[test_case(&[(PERMISSION, true), (PROVIDER, true)] => vec![Alert::Permission, Alert::Quota] ; "a_stall_behind_an_ask")]
+    #[test_case(&[(PROVIDER, true), (PERMISSION, true), (PERMISSION, false), (PROVIDER, true)] => vec![Alert::Quota, Alert::Permission, Alert::Quota] ; "another_stall")]
+    #[test_case(&[(PROVIDER, false)] => vec![Alert::Provider] ; "a_terminal_tells_no_stall")]
+    fn a_stall_alerts_once(steps: &[(PaneState, bool)]) -> Vec<Alert> {
+        let spent = stall(StallCause::Spent);
+        let mut before = (PaneState::Working, StallTold::default());
+        steps
+            .iter()
+            .filter_map(|&(state, stalled)| {
+                let told = StallTold::after(stalled.then_some(&spent), Some(before));
+                let alert = Alert::of(Some(before.0), state);
+                before = (state, told);
+                alert?.of_stall(told)
+            })
+            .collect()
     }
 
     fn rests(_: &str, _: SessionId) -> Progress {

@@ -31,6 +31,7 @@ internal enum class AlertChannel(
   Handoffs("caudra.handoffs", "Browser and computer handoffs"),
   Finished("caudra.finished", "Finished turns"),
   Failed("caudra.failed", "Failed turns"),
+  Providers("caudra.providers", "Model provider problems"),
   Summaries("caudra.summaries", "Turn summaries"),
   Quiet("caudra.quiet", "Quiet session updates", importance = IMPORTANCE_LOW),
   Live(LIVE_CHANNEL, "Live progress", importance = IMPORTANCE_LOW),
@@ -70,6 +71,7 @@ internal fun alertChannel(payload: JSONObject): AlertChannel {
     "secret" -> AlertChannel.Secrets
     "plan" -> AlertChannel.Plans
     "browser" -> AlertChannel.Handoffs
+    "provider" -> AlertChannel.Providers
     "finished" -> AlertChannel.Finished
     "failed" -> AlertChannel.Failed
     "digest" -> AlertChannel.Summaries

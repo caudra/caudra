@@ -453,6 +453,9 @@ class ServerClientTest {
         states.accept("status", """{"session":"a","state":{"blocked":"secret"}}""")
         runCurrent()
         assertEquals(row.copy(status = "waiting", waitingSince = 1200, blocker = "secret"), feeds.last().rows?.single())
+        states.accept("status", """{"session":"a","state":{"blocked":"provider"}}""")
+        advanceTimeBy(500)
+        assertEquals("provider", feeds.last().rows?.single()?.blocker)
         for ((state, label) in listOf("working" to "working", "error" to "failed", "done" to "finished", "idle" to "idle")) {
             states.accept("status", """{"session":"a","state":"$state"}""")
             advanceTimeBy(500)

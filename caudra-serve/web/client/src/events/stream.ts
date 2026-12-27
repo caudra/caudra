@@ -47,7 +47,7 @@ const EVENT_FIELD = "event:"
 const DATA_FIELD = "data:"
 const EVENT_END = /\r?\n\r?\n/
 
-export type BlockKind = "permission" | "question" | "auth" | "plan" | "secret"
+export type BlockKind = "permission" | "question" | "auth" | "plan" | "secret" | "provider"
 /** What a session does, as the terminal around a TUI is told: `done` and
  * `error` are outcomes nobody looked at yet. */
 export type PaneState = "idle" | "working" | "done" | "error" | { blocked: BlockKind | null }
@@ -104,6 +104,21 @@ export interface RunningShell {
   started_at_ms?: number
 }
 
+/** The provider that gives a conversation of a session no answers: the main
+ * agent's, else the oldest stuck subagent's. */
+export interface SessionStall {
+  /** The provider as the user knows it, such as "Anthropic". */
+  provider: string
+  /** `spent` while no usable account has quota left, `failing` after a while of failed attempts. */
+  cause: "spent" | "failing"
+  /** When quota comes back in epoch ms, absent where the provider did not say. */
+  until_ms?: number
+  /** The stuck subagent, absent for the main agent. */
+  subagent?: { id: string; name: string }
+  /** How many more conversations of the session are stuck. */
+  more: number
+}
+
 export type AgentMode = "build" | "plan"
 
 /** One session as the server tells it. `holder` is null once the session
@@ -126,6 +141,9 @@ export interface SessionStatus {
   /** Whether the main agent builds or plans, absent where the holder does
    * not say, as a terminal or an older node. */
   mode?: AgentMode
+  /** Absent while no provider stalls the session, and where the holder does
+   * not say, as a terminal or an older node. */
+  stall?: SessionStall
   holder: Holder | null
   /** The server closed the session, which has not stopped yet. */
   stopping?: boolean

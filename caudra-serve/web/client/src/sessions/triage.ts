@@ -23,10 +23,11 @@ export const BLOCKERS: Partial<Record<Attention, string>> = {
   secret: "Waiting for a secret",
   input: "Waiting for an answer",
   plan: "Plan ready for review",
+  provider: "Model provider not answering",
   failed: "Failed",
 }
-/** What waits on a decision first, then what failed. */
-const WAITING_RANK: Partial<Record<Attention, number>> = { approval: 0, secret: 1, input: 1, plan: 2, failed: 3 }
+/** What waits on a decision first, then what its provider keeps waiting, then what failed. */
+const WAITING_RANK: Partial<Record<Attention, number>> = { approval: 0, secret: 1, input: 1, plan: 2, provider: 3, failed: 4 }
 
 /** The rows of each filter, each in the order the home lists it. */
 export type Triage = Record<TriageFilter, ListedSession[]>

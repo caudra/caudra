@@ -1789,6 +1789,15 @@ pub struct PoolStatus {
 
 /// Where every provider account of the slug stands, as of the latest readings.
 pub fn pool_status(provider: &str, model_id: Option<&str>) -> Result<PoolStatus, AgentError> {
+    pool_status_within(provider, model_id, None)
+}
+
+/// [`pool_status`], whose [`PoolStatus::next`] is a provider account `limits` allow.
+pub(crate) fn pool_status_within(
+    provider: &str,
+    model_id: Option<&str>,
+    limits: Option<&EffectiveLimits>,
+) -> Result<PoolStatus, AgentError> {
     let state = slug_state(provider)?;
     if let Some(storage) = state.storage.as_ref() {
         state.health.reload_if_due(storage);
@@ -1811,7 +1820,7 @@ pub fn pool_status(provider: &str, model_id: Option<&str>) -> Result<PoolStatus,
             fallback: slot.fallback,
             unusable: match login_ends_at(slot) {
                 Some(end) if end <= now_ms => Some(Unusable::SignedOut),
-                _ => state.unusable(slot, model_id, None),
+                _ => state.unusable(slot, model_id, limits),
             },
             windows: &health.windows,
             blocked_until: health.blocked_until,

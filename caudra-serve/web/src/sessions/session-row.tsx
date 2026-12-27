@@ -3,6 +3,7 @@ import {
   CircleAlertIcon,
   CircleIcon,
   ClipboardListIcon,
+  CloudOffIcon,
   KeyRoundIcon,
   LoaderCircleIcon,
   MessageCircleQuestionIcon,
@@ -106,6 +107,7 @@ export const TONES: Record<Attention, string> = {
   secret: "text-teal-600 dark:text-teal-400",
   input: "text-sky-600 dark:text-sky-400",
   plan: "text-fuchsia-600 dark:text-fuchsia-400",
+  provider: "text-orange-600 dark:text-orange-400",
   failed: "text-destructive",
   working: MODE_TONES.build,
   unseen: "text-emerald-700 dark:text-emerald-400",
@@ -143,6 +145,8 @@ export function Glyph({ pill, pinned, mode = "build" }: { pill: Attention | null
       return <MessageCircleQuestionIcon aria-hidden className={tone} />
     case "plan":
       return <ClipboardListIcon aria-hidden className={tone} />
+    case "provider":
+      return <CloudOffIcon aria-hidden className={tone} />
     case "failed":
       return <CircleAlertIcon aria-hidden className={tone} />
     case "working":

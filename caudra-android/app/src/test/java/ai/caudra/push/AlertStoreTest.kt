@@ -109,7 +109,7 @@ class AlertStoreTest {
   @Test fun catchUpPostsOnlyWhatStillMatters() {
     val missed = listOf(
       MissedAlert(alert(1, "permission"), resolved = true),
-      MissedAlert(alert(2, "question"), resolved = false),
+      MissedAlert(alert(2, "provider"), resolved = false),
       MissedAlert(alert(3, "finished"), resolved = false),
       MissedAlert(alert(4, "plan", OTHER), resolved = false),
       MissedAlert(alert(5, "finished", OTHER), resolved = false),

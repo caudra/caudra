@@ -63,7 +63,7 @@ export type RemovalState = Pick<
 /** A session that holds a turn, or waits on the user within one. */
 function busy(state: RemovalState, id: string): boolean {
   const pill = sessionAttention(state, id)
-  return pill === "working" || pill === "approval" || pill === "input"
+  return pill === "working" || pill === "approval" || pill === "input" || pill === "provider"
 }
 
 function tabName(tab: CenterTab): string {

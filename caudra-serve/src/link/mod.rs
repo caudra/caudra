@@ -128,7 +128,7 @@ use crate::auth::Auth;
 use crate::connect::{
     DirectCandidate, PUNCH_IN, Punches, offered_candidates, punch_targets, told_candidates,
 };
-use crate::events::{Changes, HeldBy, NodePresence, SessionStatus};
+use crate::events::{Changes, HeldBy, NodePresence, SessionStatus, listed_stall};
 use crate::inbox::SpentBudgets;
 use crate::instance::SERVE_DIRECTORY;
 use crate::interfaces::is_tailscale;
@@ -234,6 +234,7 @@ const BLOCKED_ON_QUESTION: &str = "blocked_on_question";
 const BLOCKED_ON_AUTH: &str = "blocked_on_auth";
 const BLOCKED_ON_PLAN: &str = "blocked_on_plan";
 const BLOCKED_ON_SECRET: &str = "blocked_on_secret";
+const BLOCKED_ON_PROVIDER: &str = "blocked_on_provider";
 const DONE: &str = "done";
 const ERROR: &str = "error";
 const FRAGMENT: char = '#';
@@ -1587,6 +1588,7 @@ impl LinkHub {
                     let status = match announced.activity.as_ref().filter(|_| !announced.offline) {
                         Some(activity) => SessionStatus {
                             request: activity.request.clone(),
+                            stall: activity.stall.clone().map(listed_stall),
                             ..status.running(
                                 activity.subagents.iter().map(pane_subagent).collect(),
                                 activity.more,
@@ -2574,6 +2576,7 @@ fn parse_state(name: &str) -> Option<PaneState> {
         BLOCKED_ON_AUTH => PaneState::Blocked(Some(BlockKind::Auth)),
         BLOCKED_ON_PLAN => PaneState::Blocked(Some(BlockKind::Plan)),
         BLOCKED_ON_SECRET => PaneState::Blocked(Some(BlockKind::Secret)),
+        BLOCKED_ON_PROVIDER => PaneState::Blocked(Some(BlockKind::Provider)),
         DONE => PaneState::Done,
         ERROR => PaneState::Error,
         _ => return None,

@@ -1,7 +1,9 @@
 use bytes::{Bytes, BytesMut};
 use caudra_storage::private_file::PrivateFileError;
 use caudra_storage::thinking::{ReasoningOption, ReasoningOptions};
-use caudra_terminal_host::status::{PaneMode, RequestDelay};
+use caudra_terminal_host::status::{
+    PaneMode, RequestDelay, SessionStall, StallCause, StalledSubagent,
+};
 use futures::{
     Future, FutureExt, Sink, SinkExt, Stream, StreamExt,
     channel::oneshot,
@@ -1240,6 +1242,16 @@ fn activity(todos: Option<TodoSummary>) -> StatusActivity {
         request: Some(RequestDelay::Slow {
             provider: "Anthropic".into(),
         }),
+        stall: Some(SessionStall {
+            provider: "OpenAI".into(),
+            cause: StallCause::Spent,
+            until_ms: Some(9),
+            subagent: Some(StalledSubagent {
+                id: "task".into(),
+                name: "Review".into(),
+            }),
+            more: 1,
+        }),
     }
 }
 
@@ -1268,10 +1280,11 @@ struct OlderActivity {
 }
 
 #[test]
-fn an_older_node_reads_a_status_with_todos_as_one_without() {
+fn an_older_node_reads_a_status_without_what_it_does_not_know() {
     let told = activity(Some(todo_summary()));
     let wire = serde_json::to_value(&told).unwrap();
     assert!(wire.get("todos").is_some());
+    assert!(wire.get("stall").is_some());
 
     let read: OlderActivity = serde_json::from_value(wire).unwrap();
 
@@ -1306,12 +1319,14 @@ fn a_status_from_a_node_that_lists_no_shells_reads_with_only_their_count() {
         todos: None,
         mode: None,
         request: None,
+        stall: None,
     }));
     let mut wire = serde_json::to_value(&message).unwrap();
     wire["v"] = WIRE_VERSION.into();
     assert!(wire["activity"].get("running_shells").is_none());
     assert!(wire["activity"].get("mode").is_none());
     assert!(wire["activity"].get("request").is_none());
+    assert!(wire["activity"].get("stall").is_none());
 
     let decoded = Message::decode(&serde_json::to_vec(&wire).unwrap()).unwrap();
 

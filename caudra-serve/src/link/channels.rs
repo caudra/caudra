@@ -55,8 +55,8 @@ use super::projects::keep_projects;
 use super::relay::relay;
 use super::revocations;
 use super::{
-    BLOCKED, BLOCKED_ON_AUTH, BLOCKED_ON_PERMISSION, BLOCKED_ON_PLAN, BLOCKED_ON_QUESTION,
-    BLOCKED_ON_SECRET, DONE, ERROR, IDLE, WORKING, blocking,
+    BLOCKED, BLOCKED_ON_AUTH, BLOCKED_ON_PERMISSION, BLOCKED_ON_PLAN, BLOCKED_ON_PROVIDER,
+    BLOCKED_ON_QUESTION, BLOCKED_ON_SECRET, DONE, ERROR, IDLE, WORKING, blocking,
 };
 use crate::SERVE_LIMITS;
 use crate::acp_socket::{AcpConnector, SOCKET_LIMITS};
@@ -1534,6 +1534,7 @@ fn told(activity: &Activity) -> Told {
             todos: activity.todos.clone(),
             mode: Some(activity.mode),
             request: activity.request.clone(),
+            stall: activity.stall.clone(),
         }),
     }
 }
@@ -1549,6 +1550,7 @@ pub(crate) fn state_name(state: PaneState) -> &'static str {
         PaneState::Blocked(Some(BlockKind::Auth)) => BLOCKED_ON_AUTH,
         PaneState::Blocked(Some(BlockKind::Plan)) => BLOCKED_ON_PLAN,
         PaneState::Blocked(Some(BlockKind::Secret)) => BLOCKED_ON_SECRET,
+        PaneState::Blocked(Some(BlockKind::Provider)) => BLOCKED_ON_PROVIDER,
         PaneState::Done => DONE,
         PaneState::Error => ERROR,
     }

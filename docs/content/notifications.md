@@ -42,7 +42,7 @@ With `auto` outside Herdr and Orca, a terminal that supports OSC 7501 gets one p
 
 | Priority | Status | Meaning |
 | --- | --- | --- |
-| 1 | `blocked` | You need to answer a permission prompt or question, approve a plan, review [held peer messages](/docs/messaging/#find-peers-and-review-messages), or finish signing in. |
+| 1 | `blocked` | You need to answer a permission prompt or question, approve a plan, review [held peer messages](/docs/messaging/#find-peers-and-review-messages), or finish signing in. Also when a [model provider](/docs/serve/chat/#model-provider-problems) has no quota left or has failed for two minutes. |
 | 2 | `working` | Caudra has work left, including saving a permission choice or waiting for [autopilot](/docs/autopilot/) to decide. |
 | 3 | `error` | A turn failed and you have not acknowledged it. |
 | 4 | `done` | A turn finished and you have not acknowledged it. |
@@ -50,7 +50,8 @@ With `auto` outside Herdr and Orca, a terminal that supports OSC 7501 gets one p
 
 - To acknowledge an outcome, interact with the session that produced it. Focus alone does not count.
 - An open login picker reports `blocked` with kind `auth`. When autopilot leaves a decision to you, the kind is `permission` for a permission prompt or `question` for a question or plan.
-- Status text is fixed. It excludes prompts, responses, tool arguments, and error details. [OSC 9 previews](#legacy-notifications) can contain response text.
+- A model provider that does not answer has kind `provider`.
+- Status text is fixed, except that it can name the model provider and the subagent waiting for it. It excludes prompts, responses, tool arguments, and error details. [OSC 9 previews](#legacy-notifications) can contain response text.
 - The receiver decides what to display and whether to send a desktop notification. A multiplexer must support OSC 7501 itself. Caudra never forwards status to the outer terminal.
 
 ## Legacy notifications
@@ -69,6 +70,7 @@ Caudra suppresses OSC 9 messages and bells when it knows the terminal has focus.
 | Authentication | `Authentication required` |
 | Question | `Question requested` |
 | Plan | `Plan ready` |
+| Model provider does not answer | `<provider> has no quota left` or `<provider> keeps failing`, after `<subagent>: ` when a subagent waits. Sent once per problem. |
 | [Hook](/docs/hooks/#handlers) calls `notify()` | `hook <name>: <text>` with up to 200 characters of text. The status bar flashes it too. |
 | [Autopilot](/docs/autopilot/) leaves a decision to you | `Autopilot needs you: <kind>` with `permission`, `question`, or `plan`. No alert while autopilot decides. |
 | Autopilot ends | `Autopilot ended: <reason>` with a reason such as `goal met` or `continuation limit reached`. Errors appear as `error`. |

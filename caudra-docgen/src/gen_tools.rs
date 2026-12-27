@@ -288,7 +288,8 @@ fn tool_notes(name: &str) -> &'static [&'static str] {
 
 - In the TUI, ACP, and persistent stream-JSON SDK, `background: true` returns a receipt for independent work. See [background tasks](/docs/sessions/background-tasks/) for continuation, inspection, and shutdown.
 - `--print` always waits and omits `background`. `batch` alone never returns waiting calls early.
-- Resume a task ID only after its current run ends."#],
+- Resume a task ID only after its current run ends.
+- A task does not start on a model without quota, and moves to the background when its provider [stops answering](/docs/sessions/background-tasks/#tasks-waiting-for-a-model-provider)."#],
         "file_edit" | "file_apply_patch" => &[
             "Each model gets one editor. GPT-5 and later GPT models, o3, o4, and Codex get `file_apply_patch`. Other models get `file_edit`.",
         ],

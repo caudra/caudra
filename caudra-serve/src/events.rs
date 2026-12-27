@@ -35,7 +35,9 @@ use caudra_storage::present;
 use caudra_storage::sessions::{SessionDatabase, SessionError, session_holders};
 use caudra_storage::spaces::{HubTree, SpaceTree, told_space};
 use caudra_storage::{StateDir, StorageError};
-use caudra_terminal_host::status::{PaneMode, PaneShell, PaneState, PaneSubagent, RequestDelay};
+use caudra_terminal_host::status::{
+    BlockKind, PaneMode, PaneShell, PaneState, PaneSubagent, RequestDelay, SessionStall, StallCause,
+};
 use futures_util::stream::{self, FuturesUnordered, StreamExt};
 use http::StatusCode;
 use http::header::CONNECTION;
@@ -142,6 +144,9 @@ pub struct Activity {
     /// Why the main agent's request takes unusually long, if it does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request: Option<RequestDelay>,
+    /// The provider that gives the session no answers, and who waits for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stall: Option<SessionStall>,
 }
 
 /// The first [`MAX_LISTED_SUBAGENTS`] of `subagents` under names cut to
@@ -153,6 +158,14 @@ fn listed(mut subagents: Vec<PaneSubagent>) -> (Vec<PaneSubagent>, usize) {
         bound_label(&mut subagent.name);
     }
     (subagents, more)
+}
+
+/// `stall` under a subagent's name cut to what a peer may list.
+pub fn listed_stall(mut stall: SessionStall) -> SessionStall {
+    if let Some(subagent) = &mut stall.subagent {
+        bound_label(&mut subagent.name);
+    }
+    stall
 }
 
 impl Activity {
@@ -175,6 +188,7 @@ impl Activity {
             todos: None,
             mode: PaneMode::Build,
             request: None,
+            stall: None,
         }
     }
 }
@@ -223,8 +237,31 @@ impl Changes {
     }
 }
 
+/// What stalls a session as it moved, and whether its user was alerted of
+/// that already, so an ask answered meanwhile repeats no alert.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct StallTold {
+    pub cause: Option<StallCause>,
+    pub told: bool,
+}
+
+impl StallTold {
+    /// The session's `stall` now, where it told `before` in the state it was
+    /// in then.
+    pub(crate) fn after(stall: Option<&SessionStall>, before: Option<(PaneState, Self)>) -> Self {
+        Self {
+            cause: stall.map(|stall| stall.cause),
+            told: stall.is_some()
+                && before.is_some_and(|(state, before)| {
+                    before.told || state == PaneState::Blocked(Some(BlockKind::Provider))
+                }),
+        }
+    }
+}
+
 struct Hosted {
     activity: Activity,
+    stall: StallTold,
     told_at: Instant,
 }
 
@@ -236,6 +273,7 @@ pub(crate) struct Transition {
     pub now: PaneState,
     /// The subagents and shells running as it moved.
     pub background: usize,
+    pub stall: StallTold,
 }
 
 impl StatusFeed {
@@ -244,17 +282,23 @@ impl StatusFeed {
     pub fn hosted(&self, session: SessionId, activity: Activity) {
         let now = activity.state;
         let background = activity.background();
-        let before = self
-            .hosted_sessions()
-            .insert(
+        let (before, stall) = {
+            let mut sessions = self.hosted_sessions();
+            let before = sessions
+                .get(&session)
+                .map(|hosted| (hosted.activity.state, hosted.stall));
+            let stall = StallTold::after(activity.stall.as_ref(), before);
+            sessions.insert(
                 session,
                 Hosted {
                     activity,
+                    stall,
                     told_at: Instant::now(),
                 },
-            )
-            .map(|hosted| hosted.activity.state);
-        self.transition(session, before, now, background);
+            );
+            (before.map(|(state, _)| state), stall)
+        };
+        self.transition(session, before, now, background, stall);
         self.0.changed.notify_one();
         self.0.sessions.send_replace(());
     }
@@ -265,6 +309,7 @@ impl StatusFeed {
         before: Option<PaneState>,
         now: PaneState,
         background: usize,
+        stall: StallTold,
     ) {
         if let Some(before) = before.filter(|&before| before != now) {
             let mut transitions = self.pending_transitions();
@@ -276,6 +321,7 @@ impl StatusFeed {
                 before,
                 now,
                 background,
+                stall,
             });
         }
     }
@@ -390,6 +436,10 @@ pub(crate) struct SessionStatus {
     /// says so.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request: Option<RequestDelay>,
+    /// The provider that gives the session no answers, and who waits for it,
+    /// where the holder says so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stall: Option<SessionStall>,
     /// `None` once the session is open nowhere.
     pub holder: Option<Holder>,
     /// The server closed the session, which has not stopped yet.
@@ -582,9 +632,19 @@ struct Listed {
 
 impl SessionStatus {
     fn new(session: SessionId, holder: Holder, activity: Option<Activity>) -> Self {
-        let (state, subagents, more, shells, running_shells, todos, mode, request) = activity
-            .map_or(
-                (None, Vec::new(), 0, None, Vec::new(), None, None, None),
+        let (state, subagents, more, shells, running_shells, todos, mode, request, stall) =
+            activity.map_or(
+                (
+                    None,
+                    Vec::new(),
+                    0,
+                    None,
+                    Vec::new(),
+                    None,
+                    None,
+                    None,
+                    None,
+                ),
                 |activity| {
                     (
                         Some(activity.state),
@@ -595,6 +655,7 @@ impl SessionStatus {
                         activity.todos,
                         Some(activity.mode),
                         activity.request,
+                        activity.stall,
                     )
                 },
             );
@@ -609,6 +670,7 @@ impl SessionStatus {
             todos,
             mode,
             request,
+            stall,
             holder: Some(holder),
             stopping: false,
             held_by: None,
@@ -641,6 +703,7 @@ impl SessionStatus {
             todos: None,
             mode: None,
             request: None,
+            stall: None,
             holder: Some(holder),
             stopping: false,
             held_by: Some(held_by),
@@ -699,6 +762,7 @@ impl SessionStatus {
             todos: None,
             mode: None,
             request: None,
+            stall: None,
             holder: None,
             stopping: false,
             held_by: None,

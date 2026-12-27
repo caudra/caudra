@@ -404,6 +404,9 @@ pub(crate) enum Notification {
     AuthenticationRequired,
     QuestionRequested,
     PlanReady,
+    ProviderStalled {
+        summary: String,
+    },
     /// What a hook's `notify()` asked to show.
     HookNotice {
         hook: String,
@@ -440,6 +443,7 @@ impl Notification {
             Self::AuthenticationRequired => AUTH_BLOCKER.into(),
             Self::QuestionRequested => QUESTION_BLOCKER.into(),
             Self::PlanReady => PLAN_BLOCKER.into(),
+            Self::ProviderStalled { summary } => summary.clone(),
             Self::HookNotice { hook, text } => {
                 format!("{HOOK_NOTICE_PREFIX} {hook}: {text}")
             }
@@ -7395,6 +7399,7 @@ impl App {
                 }
                 Notification::PermissionRequested { .. }
                 | Notification::AutopilotNeedsYou { .. }
+                | Notification::ProviderStalled { .. }
                 | Notification::TurnComplete { .. }
                 | Notification::HookNotice { .. }
                 | Notification::AutopilotEnded { .. } => return None,
@@ -7433,6 +7438,10 @@ impl App {
             ]
             .into_iter()
             .find_map(|(blocked, kind, label)| blocked.then_some((kind, Cow::Borrowed(label))))
+        });
+        let blocker = blocker.or_else(|| {
+            let stalled = self.provider_stalled()?;
+            Some((Some(BlockKind::Provider), Cow::Owned(stalled.message())))
         });
         if let Some((kind, label)) = blocker {
             return PaneStatus {
@@ -7518,6 +7527,19 @@ impl App {
         self.float_mgr
             .needs_input()
             .then_some(Notification::QuestionRequested)
+    }
+
+    /// The first conversation whose provider gives no answers, the main agent before its
+    /// subagents. Apart from [`Self::attention`], as closing the session needs no answer to it.
+    pub(crate) fn provider_stalled(&self) -> Option<Notification> {
+        self.chats.iter().find_map(|chat| {
+            let headline = chat.provider_stall()?.headline();
+            let summary = match chat.task_id() {
+                Some(_) => format!("{}: {headline}", chat.name),
+                None => headline,
+            };
+            Some(Notification::ProviderStalled { summary })
+        })
     }
 
     /// A resize moves every anchor, so a box drawn for the old layout would

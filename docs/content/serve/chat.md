@@ -49,7 +49,7 @@ flowchart TD
 
 | Section | Holds | Order |
 |---|---|---|
-| `Action required` | Sessions that wait for an approval, a secret, an answer, or a decision on a finished plan, and sessions whose last turn failed, from every project and linked process, whichever row you picked | Most pressing first |
+| `Action required` | Sessions that wait for an approval, a secret, an answer, or a decision on a finished plan, sessions whose [model provider does not answer](#model-provider-problems), and sessions whose last turn failed, from every project and linked process, whichever row you picked | Most pressing first |
 | `Pinned` | Pinned sessions, which stay there while they work | The order you gave them |
 | `Working` | Sessions with a [Working](/docs/serve/events/#session-status) status that need nothing from you, from every project and linked process | The session that started working last first. Each keeps its place while it works |
 | `Done` | Unpinned sessions with a [Done](/docs/serve/events/#session-status) status. `Mark all as read` at the heading clears that status from all of them, which moves them to `Recent` | |
@@ -459,6 +459,17 @@ When a request is slow or waits to be retried, these buttons appear above the me
 - `Switch model` opens the model picker. The model you pick takes over the request.
 
 `Send again` works only until the answer starts. Side questions and incognito chats show the status without the buttons.
+
+### Model provider problems
+
+A session moves to `Action required` and shows in `Needs you` when its model provider, or the provider of one of its subagents, stops answering:
+
+- No quota is left. The session moves at once.
+- Requests have failed for two minutes, or the next retry is due only after that. This covers outages, rate limits, and connection errors.
+
+`Needs you` names the subagent, the provider, and the time the quota resets, such as `Review auth · OpenAI has no quota left · resets Mon, 9:00 AM`. Open the row to go to the conversation that waits, then choose `Switch model` or `Retry now`. The session leaves both once the provider answers.
+
+For what the main agent does about a waiting subagent, see [Tasks waiting for a model provider](/docs/sessions/background-tasks/#tasks-waiting-for-a-model-provider).
 
 ## Connection
 

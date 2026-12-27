@@ -339,6 +339,8 @@ The TUI shows a choice card when the pinned provider account is spent or `Auto` 
 
 `Esc` puts the card away, and the request keeps waiting until the account's quota resets.
 
+A new subagent does not start on a model without quota. The agent gets the reset time instead, and [picks another model or asks you](/docs/sessions/background-tasks/#tasks-waiting-for-a-model-provider).
+
 ## In the web UI
 
 A machine's `Providers` tab under `Nodes` in [`caudra serve`](/docs/serve/nodes/#nodes-in-the-web-ui) makes the same changes as `/providers` in the TUI. It shows a card for each provider that has accounts, on this server or on a node it [manages](/docs/serve/nodes/#manage-a-node). The card lists the accounts beside the buttons that edit the provider's [definition](/docs/serve/node-settings/#node-providers).

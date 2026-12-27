@@ -256,6 +256,7 @@ test("items show under their kind's heading with sender, recipient, and why they
 test.each([
   ["plan", "Waits for a plan review"],
   ["secret", "Waits for a secret"],
+  ["provider", "Waits for its model provider"],
 ] as const)("an agent waiting on a %s says so", async (block, reason) => {
   const store = hubStore(fakeHub({ [INBOX_PATH]: page([{ ...APPROVAL, block }]) }).fetch)
   mount(store, <InboxList />)

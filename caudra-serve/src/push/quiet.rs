@@ -65,6 +65,8 @@ pub(super) fn verdict(
             | Alert::Question
             | Alert::Plan
             | Alert::Secret
+            | Alert::Provider
+            | Alert::Quota
             | Alert::Browser
             | Alert::Desktop
     ) {

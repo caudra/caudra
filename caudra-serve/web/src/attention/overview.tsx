@@ -3,6 +3,7 @@ import type { Issue } from "@/attention/issues"
 import { HEALTH, reasonText } from "@/apps/text"
 import { nodeOf } from "@/lib/node"
 import { ATTENTION_LABELS } from "@/sessions/organization"
+import { stallText, weekdayTime } from "@/sessions/stall"
 import { loginEndText } from "@/provider-accounts/usage"
 import { sessionSpace } from "@/spaces/scope"
 import { placeInSpace } from "@/spaces/text"
@@ -11,8 +12,7 @@ import { TONES, useAttention } from "#web/attention/context"
 import { groupLabel, HEADINGS, NEEDS_YOU, PRIORITIES, remaining } from "#web/attention/model"
 import { Sheet, SheetBody, SheetContent, SheetHeader, SheetTitle } from "#web/components/ui/sheet"
 
-const BLOCKS: Record<string, string> = { permission: "Permission", auth: "Sign in", question: "Question", secret: "Secret", plan: "Plan review" }
-const time = (ms: number) => new Date(ms).toLocaleString(undefined, { weekday: "short", hour: "numeric", minute: "2-digit" })
+const BLOCKS: Record<string, string> = { permission: "Permission", auth: "Sign in", question: "Question", secret: "Secret", plan: "Plan review", provider: "Provider" }
 
 function SessionTitle({ id }: { id: string }) {
   const known = useApp(state => state.known[id])
@@ -26,17 +26,17 @@ function SessionTitle({ id }: { id: string }) {
 
 function details(issue: Issue) {
   switch (issue.kind) {
-    case "session": return { title: <SessionTitle id={issue.id} />, action: BLOCKS[issue.block ?? ""] ?? ATTENTION_LABELS[issue.reason] }
+    case "session": return { title: <SessionTitle id={issue.id} />, detail: issue.reason === "provider" && stallText(issue.stall), action: BLOCKS[issue.block ?? ""] ?? ATTENTION_LABELS[issue.reason] }
     case "review": return { title: groupLabel(issue, issue.count), action: "Review" }
     case "app": return { title: issue.name, detail: issue.reason && reasonText(issue.reason).title, action: HEALTH[issue.health].label }
     case "login": {
       const { login } = issue
-      return { title: [login.providerName, login.account, login.machineLabel].filter(Boolean).join(" · "), detail: `${loginEndText(login)} · ${time(login.endsAt)}`, action: "Sign in again" }
+      return { title: [login.providerName, login.account, login.machineLabel].filter(Boolean).join(" · "), detail: `${loginEndText(login)} · ${weekdayTime(login.endsAt)}`, action: "Sign in again" }
     }
     case "quota": {
       const risk = issue.risk
-      const detail = [risk.window, risk.spent && "Below switch threshold", risk.resetsAt && `Resets ${time(risk.resetsAt)}`,
-        risk.observedAt && `${risk.stale ? "Last known" : "Checked"} ${time(risk.observedAt)}`].filter(Boolean).join(" · ")
+      const detail = [risk.window, risk.spent && "Below switch threshold", risk.resetsAt && `Resets ${weekdayTime(risk.resetsAt)}`,
+        risk.observedAt && `${risk.stale ? "Last known" : "Checked"} ${weekdayTime(risk.observedAt)}`].filter(Boolean).join(" · ")
       return { title: [risk.providerName, risk.account, risk.machineLabel].filter(Boolean).join(" · "), detail, action: remaining(risk) }
     }
   }

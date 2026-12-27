@@ -78,13 +78,15 @@ impl From<WirePaneState> for PaneState {
     }
 }
 
-/// v1 is frozen, so a plan or a secret waiting on the user reads as the question it is to an
-/// older reader.
+/// v1 is frozen, so a plan, a secret or a stalled provider waiting on the user reads as the
+/// question it is to an older reader.
 impl From<BlockKind> for WireBlockKind {
     fn from(kind: BlockKind) -> Self {
         match kind {
             BlockKind::Permission => Self::Permission,
-            BlockKind::Question | BlockKind::Plan | BlockKind::Secret => Self::Question,
+            BlockKind::Question | BlockKind::Plan | BlockKind::Secret | BlockKind::Provider => {
+                Self::Question
+            }
             BlockKind::Auth => Self::Auth,
         }
     }
@@ -108,6 +110,7 @@ mod tests {
 
     #[test_case(BlockKind::Plan ; "plan")]
     #[test_case(BlockKind::Secret ; "secret")]
+    #[test_case(BlockKind::Provider ; "provider")]
     fn a_newer_wait_crosses_v1_as_a_question(kind: BlockKind) {
         assert_eq!(
             WirePaneState::from(PaneState::Blocked(Some(kind))),

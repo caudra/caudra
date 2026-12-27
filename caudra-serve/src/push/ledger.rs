@@ -66,9 +66,13 @@ pub(super) enum Wait {
 impl Wait {
     fn of(alert: Alert) -> Option<Self> {
         match alert {
-            Alert::Permission | Alert::Question | Alert::Plan | Alert::Secret | Alert::Review => {
-                Some(Self::Answer)
-            }
+            Alert::Permission
+            | Alert::Question
+            | Alert::Plan
+            | Alert::Secret
+            | Alert::Provider
+            | Alert::Quota
+            | Alert::Review => Some(Self::Answer),
             Alert::Browser | Alert::Desktop => Some(Self::Browser),
             Alert::Finished | Alert::Failed | Alert::App => None,
         }
