@@ -7,7 +7,7 @@ import { NEEDS_YOU } from "#web/attention/model"
 import { SidebarMenu, SidebarMenuButton, SidebarMenuItem } from "#web/components/ui/sidebar"
 import { WORKING } from "#web/sessions/session-list"
 import { SessionRow } from "#web/sessions/session-row"
-import { SHELF_CLOSED, SHELF_KEY, SHELF_OPEN } from "#web/sessions/shelves"
+import { useShelf } from "#web/sessions/shelves"
 import { placeText } from "#web/spaces/switch"
 import { useOrganized } from "@/sessions/use-organized"
 import { useApp } from "@/store"
@@ -42,16 +42,11 @@ function OtherRow({ group }: { group: Group }) {
 }
 
 function Section({ name, label, count, tone, open: openAll, more, children }: { name: string; label: string; count: number; tone?: string; open?: () => void; more?: { label: string; run: () => void }; children: ReactNode }) {
-  const key = `${SHELF_KEY}${name}`
-  const [open, setOpen] = useState(() => localStorage.getItem(key) !== SHELF_CLOSED)
-  const fold = () => {
-    localStorage.setItem(key, open ? SHELF_CLOSED : SHELF_OPEN)
-    setOpen(!open)
-  }
+  const [open, toggle] = useShelf(name)
   return (
     <section aria-label={label} className="px-2 pb-1" data-testid={name}>
       <h3 className="flex items-center text-xs font-medium">
-        <button type="button" className="flex min-h-7 min-w-0 flex-1 items-center gap-1 rounded-md px-2 text-left pointer-coarse:min-h-11" aria-expanded={open} onClick={fold} data-testid={`${name}-toggle`}>
+        <button type="button" className="flex min-h-7 min-w-0 flex-1 items-center gap-1 rounded-md px-2 text-left pointer-coarse:min-h-11" aria-expanded={open} onClick={toggle} data-testid={`${name}-toggle`}>
           <ChevronDownIcon aria-hidden className={cn("size-3.5 text-muted-foreground", !open && "-rotate-90")} />
           {label}
           <span className={cn(COUNT, tone)} data-testid={`${name}-count`}>{count}</span>

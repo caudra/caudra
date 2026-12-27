@@ -3,7 +3,8 @@ import { afterEach, expect, test } from "bun:test"
 
 import { pageAddress, pageNamed, SPACE_PAGES } from "#web/spaces/space-pages"
 import { buttonNamed, changeElsewhere, click, flush, openPage, pause, pickFromMenu, saveButton, shows, testId, toastsSaid, unmount } from "#web/test/spaces"
-import { GENERAL, SPACES_PATH } from "@/spaces/api"
+import { projectGroup, type Project } from "@/projects/api"
+import { GENERAL, SPACES_PATH, type SpaceId } from "@/spaces/api"
 import { BACK_TO_SPACES, DELETE, deletedSpace, READING_SPACES, SPACE_GONE, SPACES_FAILED, TRY_AGAIN } from "@/spaces/text"
 import { CANARY, CAUDRA, CLIENT, NEW_SPACE, ONLY_GENERAL, RELEASE, saves, spacesHub, TEST_SPACES, unknownSpace, WITHOUT_CLIENT, type SpacesHub } from "@/test/spaces"
 
@@ -98,6 +99,21 @@ test("a page that lists things picks the space of its address, and so do Back an
   expect(picked).toEqual([RELEASE, CAUDRA, null, CLIENT, CLIENT, CLIENT])
   expect(await go(() => router.history.go(-4))).toBe(CAUDRA)
   expect(await go(() => router.history.forward())).toBeNull()
+})
+
+test.each<[string, SpaceId, string, SpaceId | null]>([
+  ["a project outside the picked space lets go of it, and the page shows every space", CLIENT, memoryOf(null), null],
+  ["a project in the picked space leaves the page and the space as they are", CANARY, memoryOf(RELEASE), RELEASE],
+])("%s", async (_, home, address, picked) => {
+  const { router, store } = await openPage(spacesHub(), memoryOf(RELEASE))
+  const project: Project = { id: "site", root: "/work/site", name: "Site", worktrees: null, sessions: [], spaces: [home] }
+  await act(async () => {
+    store.setState({ projectTree: [project] })
+    store.getState().pickProject(projectGroup(project))
+    await router.load()
+  })
+  await flush()
+  expect([router.state.location.pathname, store.getState().space, store.getState().group]).toEqual([address, picked, projectGroup(project)])
 })
 
 test("while there is only General no space is picked", async () => {
