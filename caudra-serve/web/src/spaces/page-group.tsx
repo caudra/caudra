@@ -1,4 +1,3 @@
-import { useState } from "react"
 import { Link } from "@tanstack/react-router"
 import { cn } from "cn"
 import { ChevronDownIcon } from "lucide-react"
@@ -8,7 +7,7 @@ import { Tipped } from "#web/components/shell"
 import { Button } from "#web/components/ui/button"
 import { SidebarMenu, SidebarMenuButton, SidebarMenuItem, useSidebar } from "#web/components/ui/sidebar"
 import { WORKSPACE } from "#web/fleet/navigation"
-import { SHELF_CLOSED, SHELF_KEY, SHELF_OPEN } from "#web/sessions/shelves"
+import { useShelf } from "#web/sessions/shelves"
 import { useHeld } from "#web/spaces/page-scope"
 import { NEARLY_SPENT } from "#web/spaces/space-tree"
 import { pageAddress, SPACE_PAGES, useSpaceAddress, type SpacePage, type SpacePageId } from "#web/spaces/space-pages"
@@ -17,9 +16,8 @@ import { divided, spaceOf, spentShare } from "@/spaces/model"
 import { spentShort } from "@/spaces/text"
 import { useApp } from "@/store"
 
-const IN_THIS_SPACE = "In this space"
-const IN_ALL_SPACES = "In all spaces"
-const FOLD_KEY = `${SHELF_KEY}space-pages`
+export const IN_THIS_SPACE = "In this space"
+export const IN_ALL_SPACES = "In all spaces"
 const OF = " of "
 
 /** What the shown space spent, of its budget where it has one. A narrow sidebar keeps the name of the page whole and
@@ -71,13 +69,15 @@ function PageLink({ page: { id, label, icon: Icon }, to, current, rail }: { page
   )
 }
 
-/** The pages of the picked space, or of every space while none is picked. */
+/** The pages of the picked space, or of every space while none is picked. On a phone they start folded, as the sessions
+ * would be out of sight below them. */
 export function PageGroup({ rail }: { rail: boolean }) {
+  const { isMobile } = useSidebar()
   const several = useApp((state) => state.spaces !== null && divided(state.spaces))
   const space = useApp((state) => state.space)
   const shown = useSpaceAddress()?.page?.id
-  const [open, setOpen] = useState(() => localStorage.getItem(FOLD_KEY) !== SHELF_CLOSED)
-  const heading = !several ? WORKSPACE : space === null ? IN_ALL_SPACES : IN_THIS_SPACE
+  const [open, toggle] = useShelf("space-pages", !isMobile)
+  const heading = space !== null ? IN_THIS_SPACE : several ? IN_ALL_SPACES : WORKSPACE
   const links = SPACE_PAGES.map((page) => <PageLink key={page.id} page={page} to={pageAddress(page, space)} current={page.id === shown} rail={rail} />)
   if (rail) return <nav aria-label={heading} className="mx-2 flex flex-col items-center gap-0.5 border-t py-1">{links}</nav>
   return (
@@ -86,10 +86,7 @@ export function PageGroup({ rail }: { rail: boolean }) {
         type="button"
         aria-expanded={open}
         className="flex min-h-7 w-full items-center gap-1 rounded-md px-2 text-left text-xs font-medium text-sidebar-foreground pointer-coarse:min-h-11"
-        onClick={() => {
-          localStorage.setItem(FOLD_KEY, open ? SHELF_CLOSED : SHELF_OPEN)
-          setOpen(!open)
-        }}
+        onClick={toggle}
         data-testid="space-pages-fold"
       >
         <ChevronDownIcon aria-hidden className={cn("size-3.5 text-muted-foreground", !open && "-rotate-90")} />
