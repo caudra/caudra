@@ -36,6 +36,8 @@ test.each<[string, Partial<TabApproval>, string]>([
   ["Enter pressed on the page", { op: "press", label: null, value: null }, "Press Enter"],
   ["a key pressed in an element", { op: "press", label: "Search", value: "Escape" }, 'Press Escape in "Search"'],
   ["a scroll of the page", { op: "scroll_down", label: null }, "Scroll down"],
+  ["a drag on an element", { op: "drag", label: "Room", value: null }, 'Drag across "Room"'],
+  ["a drag on the page", { op: "drag", label: null, value: null }, "Drag across the page"],
   ["the request a reveal shows", { op: "reveal", label: "POST https://shop.example/login", role: null, rect: null }, "Show the agent the unmasked headers, cookies and body of POST https://shop.example/login"],
 ])("the op shows %s", (_name, fields, text) => {
   expect(approvalOp({ ...ASKED, ...fields })).toBe(text)

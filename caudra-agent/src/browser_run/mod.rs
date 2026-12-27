@@ -504,6 +504,7 @@ impl Driver {
             marks: false,
             crops: Vec::new(),
             run: None,
+            origins: None,
         };
         match self.ask(request).await {
             Ok(observation) => {
@@ -550,6 +551,7 @@ pub(crate) fn op_name(op: Op) -> &'static str {
         Op::Press => "press",
         Op::ScrollUp => "scroll_up",
         Op::ScrollDown => "scroll_down",
+        Op::Drag => "drag",
         Op::Wait => "wait",
     }
 }

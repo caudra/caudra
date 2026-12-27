@@ -15,8 +15,8 @@ use crate::codrive::{self, CoDrive, MAX_REASON_CHARS, Waiting};
 use crate::hold::{self, HandBack, HandBackState, Held};
 use crate::names::MAX_NAME;
 use crate::network::Secrets;
-use crate::observe::{Element, Op};
-use crate::perform::{self, Action};
+use crate::observe::Op;
+use crate::perform::{self, Action, Subject};
 use crate::tabs::{Browser, now_millis};
 use crate::wire::{ApprovalOp, BrowserOp, TabApproval};
 
@@ -55,11 +55,11 @@ pub(crate) enum Decision {
 /// What an approval lets run.
 #[derive(Debug, Clone)]
 pub(crate) enum Gate {
-    /// An op, its element named by id and guard, and the element as it was when the agent asked,
-    /// `None` for an op on the page.
+    /// An op, its element named by id and guard, and what it works on as it was when the agent
+    /// asked, `None` for an op on the page.
     Op {
-        action: Action,
-        element: Option<Box<Element>>,
+        action: Box<Action>,
+        subject: Option<Subject>,
     },
     /// Showing the agent request `request` of the tab with its secrets, its response body too
     /// when `body`. `shown` is the request's method and URL with its secrets masked.
@@ -130,8 +130,8 @@ impl Approval {
             rect: None,
             since: self.since,
         };
-        let (action, element) = match &self.gate {
-            Gate::Op { action, element } => (action, element.as_deref()),
+        let (action, subject) = match &self.gate {
+            Gate::Op { action, subject } => (action, subject.as_ref()),
             Gate::Reveal { shown, .. } => {
                 return TabApproval {
                     label: Some(shown.clone()),
@@ -139,7 +139,7 @@ impl Approval {
                 };
             }
         };
-        let secret = element.is_none_or(|element| element.sensitive);
+        let secret = subject.is_none_or(|subject| subject.sensitive);
         let value = action.value.as_deref();
         let shown = match action.op {
             Op::Press => !secret || !value.is_some_and(perform::types_text),
@@ -149,11 +149,11 @@ impl Approval {
         let preview = value.filter(|_| shown);
         TabApproval {
             op: ApprovalOp::Page(action.op),
-            label: element.map(|element| element.label.clone()),
-            role: element.map(|element| element.role.clone()),
+            label: subject.and_then(|subject| subject.label.clone()),
+            role: subject.and_then(|subject| subject.role.clone()),
             value: preview.map(|value| value.chars().take(MAX_PREVIEW_CHARS).collect()),
             clipped: preview.is_some_and(|value| value.chars().nth(MAX_PREVIEW_CHARS).is_some()),
-            rect: element.map(|element| element.bbox),
+            rect: subject.map(|subject| subject.rect),
             ..asked
         }
     }
@@ -309,7 +309,7 @@ impl Browser {
     /// tab over meanwhile.
     async fn run_approved(self: Arc<Self>, id: String, approval: Approval, project: String) {
         let ran = match approval.gate.clone() {
-            Gate::Op { action, .. } => self.run_op(&id, &approval, &project, action).await,
+            Gate::Op { action, .. } => self.run_op(&id, &approval, &project, *action).await,
             Gate::Reveal { request, body, .. } => match self.approved_runs(&id, &approval) {
                 Ok(()) => {
                     let waiter = Some(approval.waiter.as_str());
@@ -359,15 +359,6 @@ mod tests {
     const SPACED: &str = "  indented\nlast line\n";
     const SHOWN_REQUEST: &str = "POST https://h/login?code=<redacted, 6 chars>";
 
-    fn element(sensitive: bool) -> Element {
-        serde_json::from_value(json!({
-            "id": "e4", "role": "textbox", "label": "Message", "value": "", "sensitive": sensitive,
-            "checked": null, "expanded": null, "selected": null, "disabled": false,
-            "ops": ["type"], "bbox": [10, 20, 300, 40], "in_viewport": true, "nearby": "",
-        }))
-        .unwrap()
-    }
-
     fn asked(op: Op, value: &str, sensitive: bool) -> Approval {
         let action = Action {
             op,
@@ -376,10 +367,18 @@ mod tests {
             value: Some(value.to_owned()),
             label: None,
             role: None,
+            at: None,
+            to: None,
+        };
+        let subject = Subject {
+            label: Some("Message".to_owned()),
+            role: Some("textbox".to_owned()),
+            sensitive,
+            rect: [10, 20, 300, 40],
         };
         let gate = Gate::Op {
-            action,
-            element: Some(Box::new(element(sensitive))),
+            action: Box::new(action),
+            subject: Some(subject),
         };
         Approval::new(WAITER, REASON, gate, 0)
     }

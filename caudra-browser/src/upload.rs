@@ -185,6 +185,8 @@ async fn element_of(
         value: None,
         label: target.label,
         role: target.role,
+        at: None,
+        to: None,
     };
     let (action, _) = perform::named(browser, tab, action).await?;
     let id = action.element.unwrap_or_default();

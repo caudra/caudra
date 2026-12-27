@@ -437,8 +437,10 @@
   // there, whether it is a captcha's, and the element's role and label.
   function pointed(x, y) {
     const hit = hitAt(x, y);
-    if (!hit) return { frame: null, captcha: false, role: null, label: '' };
-    return { frame: isFrame(hit) ? idOf(hit) : null, captcha: captcha(hit) || barred(), role: roleOf(hit) ?? hit.localName, label: labelOf(hit) };
+    if (!hit) return { frame: null, captcha: barred(), role: null, label: null };
+    const { documentElement, body } = hit.ownerDocument;
+    const label = hit === documentElement || hit === body ? null : labelOf(hit) || null;
+    return { frame: isFrame(hit) ? idOf(hit) : null, captcha: barred() || captcha(hit), role: roleOf(hit) ?? hit.localName, label };
   }
 
   // Resolves with whether a pointer reaches the document at `x`, `y` of its viewport within

@@ -5,12 +5,12 @@ use std::time::Duration;
 
 use caudra_browser::agent::{AgentError, AgentRequest};
 use caudra_browser::codrive::{Likely, MAX_LIKELY, RUN_PAUSED, RunEvent, RunStep, StepStatus};
+use caudra_browser::frames::allowed_origin;
 use caudra_browser::marks::{Image, JPEG};
 use caudra_browser::observe::{Element, Observation, Op, STALE_ELEMENT};
 use caudra_decision::{DecisionError, DecisionImage, DecisionResponse, QuestionSet};
 use caudra_storage::id::BrowserRunId;
 use serde_json::{Value, json};
-use url::Url;
 
 use super::ask::{self, Action, Plan, ValueFrom};
 use super::table;
@@ -302,6 +302,7 @@ impl<'a> Drive<'a> {
             marks,
             crops,
             run: Some(self.id.to_string()),
+            origins: self.run.allowed_origins.clone(),
         };
         let observed = self.driver.ask(request).await.map_err(Ending::refused)?;
         let mut observation: Observation =
@@ -507,6 +508,8 @@ impl<'a> Drive<'a> {
             label: None,
             role: None,
             approve: None,
+            at: None,
+            to: None,
         };
         let (outcome, took) = match self.driver.ask(request).await {
             Ok(reply) => {
@@ -689,23 +692,10 @@ fn decision_image(id: &str, image: &Image) -> Option<DecisionImage> {
     engine_run::decision_image(id, image.mime == JPEG, &image.data)
 }
 
-/// Whether `url` lies on one of `allowed`, each an origin such as `https://example.com`.
-fn allowed_origin(url: &str, allowed: &[String]) -> bool {
-    let origin = |url: &str| Url::parse(url).ok().map(|url| url.origin());
-    let Some(page) = origin(url).filter(|origin| origin.is_tuple()) else {
-        return false;
-    };
-    allowed
-        .iter()
-        .any(|allowed| origin(allowed).as_ref() == Some(&page))
-}
-
 fn field(observation: &Observation, element: &Element) -> Field {
     Field {
         tab: observation.tab.clone(),
-        origin: Url::parse(&observation.url)
-            .map(|url| url.origin().ascii_serialization())
-            .unwrap_or_default(),
+        origin: observation.origin_of(&element.id),
         page: observation.page_key.clone(),
         element: element.id.clone(),
         key: field_key(element),

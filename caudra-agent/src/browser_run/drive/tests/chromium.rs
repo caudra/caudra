@@ -206,6 +206,7 @@ fn a_run_fills_and_sends_a_form_in_chromium() {
             AgentRequest::Evaluate {
                 tab: None,
                 expression: "document.body.innerText".to_owned(),
+                frame: None,
             },
         ))
         .unwrap();
@@ -343,6 +344,7 @@ fn calibrate_against_the_live_engine() {
             AgentRequest::Evaluate {
                 tab: None,
                 expression: "document.body.innerText".to_owned(),
+                frame: None,
             },
         ))
         .unwrap();

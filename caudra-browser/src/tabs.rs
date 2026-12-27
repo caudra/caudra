@@ -4060,10 +4060,12 @@ mod tests {
             value: None,
             label: None,
             role: None,
+            at: None,
+            to: None,
         };
         let gate = Gate::Op {
-            action,
-            element: None,
+            action: Box::new(action),
+            subject: None,
         };
         Approval::new(WAITER, REASON, gate, 0)
     }

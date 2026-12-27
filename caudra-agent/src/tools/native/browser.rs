@@ -171,6 +171,7 @@ const OPS: &[&str] = &[
     "press",
     "scroll_up",
     "scroll_down",
+    "drag",
     "wait",
 ];
 const FORMATS: &[&str] = &["markdown", "text"];
@@ -208,11 +209,11 @@ static OP_PARAM: ParamSchema = ParamSchema::Enum {
 };
 static ELEMENT_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::String,
-    description: "Element id from the latest observe, such as e12, for perform and upload; the page when omitted.",
+    description: "Element id from the latest observe, such as e12 or f1e3 in a frame, for perform and upload; the page when omitted.",
 };
 static GUARD_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::String,
-    description: "The element's guard from the same observe, for perform and upload.",
+    description: "The element's guard from the same observe, for perform and upload. With at, the view_guard of the observe or screenshot the point was read from.",
 };
 static LABEL_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::String,
@@ -222,13 +223,29 @@ static ROLE_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::String,
     description: "For perform, the role of the element label names, such as button.",
 };
+static COORDINATE_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::Number,
+    description: "CSS pixels from the left or top edge of the viewport.",
+};
+static AT_PARAM: ParamSchema = ParamSchema::Array {
+    items: &COORDINATE_PARAM,
+    description: "For perform, the point [x, y] that click, scroll_up, scroll_down or drag works at in place of an element, in the CSS pixels bbox uses. Pass guard with it.",
+};
+static TO_PARAM: ParamSchema = ParamSchema::Array {
+    items: &COORDINATE_PARAM,
+    description: "For perform, the point [x, y] a drag ends at.",
+};
+static FRAME_PARAM: ParamSchema = ParamSchema::Primitive {
+    kind: ParamKind::String,
+    description: "For evaluate, the id of a frame observe listed, such as f1, to run the expression in.",
+};
 static APPROVE_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::String,
     description: "For perform, why the user should approve the op, such as \"Send the reply to Ana\". The op runs only once they approve it in the browser panel.",
 };
 static VALUE_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::String,
-    description: "For perform: the text to type, the option to select, the key to press (Enter by default, such as Tab or ControlOrMeta+a), or the most milliseconds to wait.",
+    description: "For perform: the text to type, the option to select, the key to press (Enter by default, such as Tab or ControlOrMeta+a), the most milliseconds to wait, or the pixels to scroll at a point.",
 };
 static FORMAT_PARAM: ParamSchema = ParamSchema::Enum {
     variants: FORMATS,
@@ -331,6 +348,8 @@ static PERFORMED_PROPERTIES: &[Property] = &[
     ("value", &VALUE_PARAM, false, &[]),
     ("label", &LABEL_PARAM, false, &[]),
     ("role", &ROLE_PARAM, false, &[]),
+    ("at", &AT_PARAM, false, &[]),
+    ("to", &TO_PARAM, false, &[]),
 ];
 static PERFORM_PARAM: ParamSchema = ParamSchema::Object {
     properties: PERFORMED_PROPERTIES,
@@ -370,7 +389,7 @@ static ORIGIN_PARAM: ParamSchema = ParamSchema::Primitive {
 };
 static ALLOWED_ORIGINS_PARAM: ParamSchema = ParamSchema::Array {
     items: &ORIGIN_PARAM,
-    description: "Origins a run may act on; it stops on a page elsewhere.",
+    description: "Origins a run may act on; it stops on a page elsewhere, and leaves out frames of other origins.",
 };
 static IMAGES_PARAM: ParamSchema = ParamSchema::Enum {
     variants: IMAGE_MODES,
@@ -506,11 +525,14 @@ static PROPERTIES: &[Property] = &[
     ("value", &VALUE_PARAM, false, &[]),
     ("label", &LABEL_PARAM, false, &[]),
     ("role", &ROLE_PARAM, false, &[]),
+    ("at", &AT_PARAM, false, &[]),
+    ("to", &TO_PARAM, false, &[]),
     ("approve", &APPROVE_PARAM, false, &[]),
     ("format", &FORMAT_PARAM, false, &[]),
     ("download", &DOWNLOAD_PARAM, false, &[]),
     (CAPTURE_FIELD, &CAPTURE_PARAM, false, &[]),
     ("expression", &EXPRESSION_PARAM, false, &[]),
+    ("frame", &FRAME_PARAM, false, &[]),
     ("text", &TEXT_PARAM, false, &[]),
     ("selector", &SELECTOR_PARAM, false, &[]),
     ("timeout_ms", &TIMEOUT_PARAM, false, &[]),

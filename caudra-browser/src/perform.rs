@@ -28,6 +28,16 @@ pub const OCCLUDED: &str = "another element covers it";
 pub const OUT_OF_VIEW: &str = "it stays out of view; scroll to it first";
 pub const FRAME_UNREACHED: &str =
     "a pointer there does not reach the frame, so the op sent nothing; observe again";
+pub const POINT_OR_ELEMENT: &str =
+    "name either a point with at or an element with its id or label, not both";
+pub const NO_POINT: &str = "only click, scroll_up, scroll_down and drag work at a point";
+pub const DRAG_POINTS: &str =
+    "drag needs at, the point it starts from, and to, the point it ends at";
+pub const ONLY_DRAG_ENDS: &str = "only drag takes to, the point it ends at";
+pub const VIEW_GUARD_NEEDED: &str = "an op at a point needs guard set to the view_guard of the observe or screenshot the point was read from";
+pub const VIEW_CHANGED: &str = "the page navigated, scrolled or changed its size since; take the point from a new observe or screenshot";
+pub const OUTSIDE_VIEW: &str = "the point lies outside the viewport of";
+pub const CAPTCHA_POINT: &str = "a captcha is there, which the user has to answer; use handoff";
 pub const NOT_EDITABLE: &str = "the element takes no typing";
 pub const NOT_FOCUSED: &str =
     "the element did not take the focus, so the op sent nothing; observe again";
@@ -69,6 +79,12 @@ pub(crate) const FENCE_WAIT: Duration = MAX_WAIT.saturating_add(SETTLE_SLACK);
 pub const ACTION_STILL_RUNNING: &str =
     "The agent's action is still running. Try again in a moment.";
 pub const UNKNOWN_KEY: &str = "press takes a key such as Enter, Tab, ArrowDown or one character, after any of the modifiers Control, Shift, Alt, Meta and ControlOrMeta joined by +, as in Control+A or Shift+Tab";
+/// How far a scroll at a point turns the wheel, in CSS pixels.
+const DEFAULT_WHEEL: f64 = 100.0;
+/// The moves of the pointer between the ends of a drag, enough for a page that waits for a few.
+const DRAG_MOVES: u32 = 10;
+/// CSS pixels around a point that an approval outlines.
+const POINT_MARGIN: f64 = 12.0;
 /// The bit of the left button among those a mouse event says are down.
 const LEFT_HELD: i64 = 1;
 const DEFAULT_KEY: &str = "Enter";
@@ -145,6 +161,22 @@ pub struct Action {
     /// The role of the element `label` names.
     #[serde(default)]
     pub role: Option<String>,
+    /// The point the op works at, in CSS pixels of the viewport, in place of an element. `guard`
+    /// is then the view guard of what the point was read from.
+    #[serde(default)]
+    pub at: Option<[f64; 2]>,
+    /// The point a drag ends at.
+    #[serde(default)]
+    pub to: Option<[f64; 2]>,
+}
+
+/// What an op works on, as an approval shows the user.
+#[derive(Debug, Clone)]
+pub(crate) struct Subject {
+    pub label: Option<String>,
+    pub role: Option<String>,
+    pub sensitive: bool,
+    pub rect: [i64; 4],
 }
 
 /// How the page settled after the op.
@@ -322,6 +354,16 @@ impl Found {
     }
 }
 
+/// What a pointer meets at a point of a document.
+#[derive(Deserialize)]
+struct Met {
+    /// The id of the frame of another origin there.
+    frame: Option<String>,
+    captcha: bool,
+    role: Option<String>,
+    label: Option<String>,
+}
+
 /// What a choice among options found.
 #[derive(Deserialize)]
 struct Choice {
@@ -371,6 +413,10 @@ pub(crate) async fn perform(
         Some(id) => Some(target(browser, tab, id, action.guard.as_deref(), action.op).await?),
         None => None,
     };
+    let aim = match action.at {
+        Some(at) => Some(aimed(browser, tab, &action, at).await?),
+        None => None,
+    };
     let mut outcome = Outcome {
         tab: tab.to_owned(),
         op: action.op,
@@ -389,16 +435,17 @@ pub(crate) async fn perform(
         untrusted: true,
     };
     let value = action.value.as_deref();
-    let locus = match &target {
-        Some(target) => target.locus.clone(),
-        None => Locus::page(browser, tab)?,
+    let locus = match (&target, aim) {
+        (Some(target), _) => target.locus.clone(),
+        (None, Some((_, locus))) => locus,
+        (None, None) => Locus::page(browser, tab)?,
     };
     let own = target.as_ref().map(Found::own_id);
     let mut settle_within = INPUT_SETTLE;
     let mut suggests = false;
     let mut inputs = Vec::new();
-    match (action.op, &target) {
-        (Op::Wait, _) => {
+    match (action.op, &target, action.at) {
+        (Op::Wait, ..) => {
             let within = value
                 .and_then(|value| value.parse().ok())
                 .map_or(DEFAULT_WAIT, Duration::from_millis)
@@ -409,11 +456,32 @@ pub(crate) async fn perform(
             outcome.settled = settle_all(browser, tab, &loci, within).await;
             return Ok(aftermath(browser, tab, project, before, None, outcome).await);
         }
-        (Op::Click, Some(target)) => {
+        (Op::Click, None, Some(at)) => {
+            outcome.at = Some(at);
+            inputs = click(at);
+        }
+        (Op::ScrollUp | Op::ScrollDown, None, Some(at)) => {
+            let turned = value
+                .and_then(|value| value.parse().ok())
+                .map_or(DEFAULT_WHEEL, f64::abs);
+            outcome.at = Some(at);
+            inputs = vec![wheel(
+                at,
+                match action.op {
+                    Op::ScrollUp => -turned,
+                    _ => turned,
+                },
+            )];
+        }
+        (Op::Drag, _, Some(at)) => {
+            outcome.at = Some(at);
+            inputs = drag(at, action.to.unwrap_or(at));
+        }
+        (Op::Click, Some(target), _) => {
             outcome.at = Some(target.resolved.center);
             inputs = click(target.resolved.center);
         }
-        (Op::Type, Some(target)) => {
+        (Op::Type, Some(target), _) => {
             let resolved = &target.resolved;
             if !resolved.editable {
                 return Err(refused(target.id(), NOT_EDITABLE));
@@ -441,7 +509,7 @@ pub(crate) async fn perform(
                 };
             }
         }
-        (Op::Select, Some(target)) => {
+        (Op::Select, Some(target), _) => {
             let wanted = value.unwrap_or_default();
             let choice = agent_step(browser, tab, &locus, "choose", json!([own, wanted])).await?;
             let choice: Choice = serde_json::from_value(choice).map_err(page_answer)?;
@@ -461,7 +529,7 @@ pub(crate) async fn perform(
                 inputs = click(at);
             }
         }
-        (Op::Press, target) => {
+        (Op::Press, target, _) => {
             if let Some(target) = target
                 && agent_step(browser, tab, &locus, "focus", json!([own])).await? != json!(true)
             {
@@ -469,7 +537,7 @@ pub(crate) async fn perform(
             }
             inputs = key_events(value.unwrap_or(DEFAULT_KEY))?.to_vec();
         }
-        (Op::ScrollUp | Op::ScrollDown, target) => {
+        (Op::ScrollUp | Op::ScrollDown, target, _) => {
             let down = action.op == Op::ScrollDown;
             let scrolled = agent_step(browser, tab, &locus, "scroll", json!([own, down])).await?;
             if scrolled.is_null() {
@@ -480,9 +548,10 @@ pub(crate) async fn perform(
             }
             outcome.scrolled = Some(serde_json::from_value(scrolled).map_err(page_answer)?);
         }
-        (Op::Click | Op::Type | Op::Select, None) => {
+        (Op::Click | Op::Type | Op::Select, None, _) => {
             return Err(BrowserError::Refused(ELEMENT_NEEDED.to_owned()));
         }
+        (Op::Drag, _, None) => return Err(BrowserError::Refused(DRAG_POINTS.to_owned())),
     }
     let points = inputs.iter().any(|(method, _)| *method == MOUSE_EVENT);
     let _rendered = match outcome.at.filter(|_| points) {
@@ -499,7 +568,18 @@ pub(crate) async fn perform(
         true => browser.session_of(tab)?,
         false => locus.session.clone(),
     };
+    let mut button = Button {
+        browser,
+        session: &session,
+        down: None,
+    };
+    if let Some(to) = action.to {
+        cursor(browser, tab, to, action.op);
+    }
     for (method, params) in inputs {
+        if action.op == Op::Drag {
+            button.follow(&params);
+        }
         let sent = browser
             .settle(tab, browser.cdp.call(method, params, Some(&session)))
             .await?;
@@ -513,6 +593,77 @@ pub(crate) async fn perform(
     Ok(aftermath(browser, tab, project, before, element, outcome).await)
 }
 
+/// The left button of a drag, let go where it is once dropped while down, so a drag that ends
+/// early leaves the page none.
+struct Button<'a> {
+    browser: &'a Browser,
+    session: &'a str,
+    down: Option<[f64; 2]>,
+}
+
+impl Button<'_> {
+    /// Notes what mouse event `params`, about to be sent, does to the button.
+    fn follow(&mut self, params: &Value) {
+        let at = [&params["x"], &params["y"]].map(|side| side.as_f64().unwrap_or_default());
+        self.down = (params["buttons"] == LEFT_HELD).then_some(at);
+    }
+}
+
+impl Drop for Button<'_> {
+    fn drop(&mut self) {
+        if let Some(at) = self.down {
+            let (method, params) = mouse("mouseReleased", "left", 0, at);
+            self.browser.cdp.notify(method, params, Some(self.session));
+        }
+    }
+}
+
+/// What a pointer at point `at` of tab `tab` meets, and the innermost document there. Refused
+/// unless `action`'s guard is the page's view guard now and its points lie in the viewport, and
+/// where a captcha is.
+async fn aimed(
+    browser: &Browser,
+    tab: &str,
+    action: &Action,
+    at: [f64; 2],
+) -> Result<(Met, Locus), BrowserError> {
+    let refused = |why: &str| Err(BrowserError::Refused(why.to_owned()));
+    let Some(guard) = &action.guard else {
+        return refused(VIEW_GUARD_NEEDED);
+    };
+    let mut locus = Locus::page(browser, tab)?;
+    let page = unpaused(browser, tab, frames::page(browser, &locus)).await?;
+    if observe::view_guard(&page) != *guard {
+        return refused(VIEW_CHANGED);
+    }
+    let size = [page.width, page.height];
+    let inside = |point: [f64; 2]| {
+        let mut sides = point.iter().zip(size);
+        sides.all(|(at, size)| (0.0..size as f64).contains(at))
+    };
+    if let Some([x, y]) = [Some(at), action.to]
+        .into_iter()
+        .flatten()
+        .find(|at| !inside(*at))
+    {
+        let [width, height] = size;
+        return refused(&format!("[{x}, {y}]: {OUTSIDE_VIEW} {width}x{height}"));
+    }
+    loop {
+        let [x, y] = locus.place.inside(at);
+        let met = agent_step(browser, tab, &locus, "pointed", json!([x, y])).await?;
+        let met: Met = serde_json::from_value(met).map_err(page_answer)?;
+        if met.captcha {
+            return refused(CAPTCHA_POINT);
+        }
+        let Some(frame) = &met.frame else {
+            return Ok((met, locus));
+        };
+        let entering = frames::answering(frames::enter(browser, tab, &locus, frame));
+        locus = unpaused(browser, tab, Box::pin(entering)).await?;
+    }
+}
+
 /// Keeps tab `tab`'s window rendering while the guard lasts, once a pointer at `at` reaches
 /// document `locus`. A window nobody watches draws nothing, so the moves of a pointer wait for a
 /// frame that never comes, and Chromium, which finds a frame of another site from what it drew,
@@ -524,7 +675,7 @@ async fn drawn(
     at: [f64; 2],
 ) -> Result<Rendered, BrowserError> {
     let rendered = browser.rendered(tab).await?;
-    if locus.number.is_none() {
+    if !locus.framed() {
         return Ok(rendered);
     }
     let page = browser.session_of(tab)?;
@@ -550,6 +701,23 @@ async fn drawn(
     }
 }
 
+/// Refuses `action` when it names a point its op does not work at, or lacks one it needs.
+fn pointing(action: &Action) -> Result<(), BrowserError> {
+    let named = action.element.is_some() || action.label.is_some();
+    let why = match (action.op, action.at, action.to) {
+        (Op::Drag, Some(_), Some(_))
+        | (Op::Click | Op::ScrollUp | Op::ScrollDown, Some(_), None) => match named {
+            true => POINT_OR_ELEMENT,
+            false => return Ok(()),
+        },
+        (Op::Drag, ..) => DRAG_POINTS,
+        (_, _, Some(_)) => ONLY_DRAG_ENDS,
+        (_, Some(_), None) => NO_POINT,
+        (_, None, None) => return Ok(()),
+    };
+    Err(BrowserError::Refused(why.to_owned()))
+}
+
 /// `action` with its element named by id and guard, found by its label in an observation of tab
 /// `tab` when it names one, and that observation: `None` when the page could not be observed.
 pub(crate) async fn named(
@@ -557,6 +725,7 @@ pub(crate) async fn named(
     tab: &str,
     action: Action,
 ) -> Result<(Action, Option<Observed>), BrowserError> {
+    pointing(&action)?;
     if browser.dialog_open(tab) {
         return Err(BrowserError::Refused(DIALOG_OPEN.to_owned()));
     }
@@ -604,28 +773,50 @@ pub(crate) async fn named(
 }
 
 /// `action` on tab `tab` checked as [`perform`] checks it before it acts, without acting: the
-/// action with its element named by id and guard, and that element as the page shows it now,
-/// brought into view when the op works on it in view.
+/// action with its element named by id and guard, and what it works on as the page shows it now,
+/// an element brought into view when the op works on it in view.
 pub(crate) async fn prepare(
     browser: &Browser,
     tab: &str,
     action: Action,
-) -> Result<(Action, Option<Element>), BrowserError> {
+) -> Result<(Action, Option<Subject>), BrowserError> {
     let (action, _) = named(browser, tab, action).await?;
-    let element = match (&action.element, action.op) {
-        (Some(id), op) => {
+    let subject = match (&action.element, action.at, action.op) {
+        (None, Some(at), _) => {
+            let (met, _) = aimed(browser, tab, &action, at).await?;
+            Some(Subject {
+                label: met.label,
+                role: met.role,
+                sensitive: false,
+                rect: around(at, action.to.unwrap_or(at)),
+            })
+        }
+        (Some(id), _, op) => {
             let found = target(browser, tab, id, action.guard.as_deref(), op).await?;
             if op == Op::Type && !found.resolved.editable {
                 return Err(refused(id, NOT_EDITABLE));
             }
-            Some(found.resolved.element)
+            let element = found.resolved.element;
+            Some(Subject {
+                label: Some(element.label),
+                role: Some(element.role),
+                sensitive: element.sensitive,
+                rect: element.bbox,
+            })
         }
-        (None, Op::Click | Op::Type | Op::Select) => {
+        (None, None, Op::Click | Op::Type | Op::Select) => {
             return Err(BrowserError::Refused(ELEMENT_NEEDED.to_owned()));
         }
-        (None, _) => None,
+        (None, None, _) => None,
     };
-    Ok((action, element))
+    Ok((action, subject))
+}
+
+/// `x`, `y`, width and height of the box around points `from` and `to` and [`POINT_MARGIN`].
+fn around(from: [f64; 2], to: [f64; 2]) -> [i64; 4] {
+    let start = [0, 1].map(|axis| from[axis].min(to[axis]) - POINT_MARGIN);
+    let size = [0, 1].map(|axis| (from[axis] - to[axis]).abs() + 2.0 * POINT_MARGIN);
+    [start[0], start[1], size[0], size[1]].map(|side| side.round() as i64)
 }
 
 /// Element `id` of tab `tab`, refused unless `guard` is its guard now, brought into view when
@@ -666,7 +857,7 @@ async fn target(
 async fn revealed(browser: &Browser, tab: &str, id: &str) -> Result<Found, BrowserError> {
     let deadline = Instant::now() + REVEAL_WAIT;
     let mut found = resolve(browser, tab, id, true).await?;
-    while found.locus.number.is_some() && !found.resolved.shows && Instant::now() < deadline {
+    while found.locus.framed() && !found.resolved.shows && Instant::now() < deadline {
         time::sleep(REVEAL_POLL).await;
         found = resolve(browser, tab, id, false).await?;
     }
@@ -770,9 +961,9 @@ async fn agent_step(
     args: Value,
 ) -> Result<Value, BrowserError> {
     let call = observe::call(browser, locus, method, args);
-    match locus.number {
-        Some(_) => unpaused(browser, tab, Box::pin(frames::answering(call))).await,
-        None => unpaused(browser, tab, Box::pin(call)).await,
+    match locus.framed() {
+        true => unpaused(browser, tab, Box::pin(frames::answering(call))).await,
+        false => unpaused(browser, tab, Box::pin(call)).await,
     }
 }
 
@@ -1035,6 +1226,29 @@ fn click(at: [f64; 2]) -> Vec<Input> {
     ]
 }
 
+/// The left button held down from `from` to `to`, by way of [`DRAG_MOVES`] moves.
+fn drag(from: [f64; 2], to: [f64; 2]) -> Vec<Input> {
+    let along = |step: u32| {
+        let share = f64::from(step) / f64::from(DRAG_MOVES);
+        [0, 1].map(|axis| from[axis] + (to[axis] - from[axis]) * share)
+    };
+    let mut inputs = vec![
+        mouse("mouseMoved", "none", 0, from),
+        mouse("mousePressed", "left", LEFT_HELD, from),
+    ];
+    inputs.extend((1..=DRAG_MOVES).map(|step| mouse("mouseMoved", "left", LEFT_HELD, along(step))));
+    inputs.push(mouse("mouseReleased", "left", 0, to));
+    inputs
+}
+
+/// A turn of the wheel at `at` by `down` CSS pixels.
+fn wheel(at: [f64; 2], down: f64) -> Input {
+    let (method, mut params) = mouse("mouseWheel", "none", 0, at);
+    params["deltaX"] = json!(0);
+    params["deltaY"] = json!(down);
+    (method, params)
+}
+
 /// The mouse event `kind` of `button` at `x`, `y`, with the buttons `held` down.
 fn mouse(kind: &str, button: &str, held: i64, [x, y]: [f64; 2]) -> Input {
     let params =
@@ -1252,6 +1466,53 @@ mod tests {
             })
             .collect();
         assert_eq!(sent, typed);
+    }
+
+    const AT: Option<[f64; 2]> = Some([10.0, 20.0]);
+
+    #[test_case(Op::Click, None, AT, None, None ; "a_click_at_a_point")]
+    #[test_case(Op::Drag, None, AT, AT, None ; "a_drag_between_points")]
+    #[test_case(Op::Click, Some("e1"), None, None, None ; "an_element")]
+    #[test_case(Op::Click, Some("e1"), AT, None, Some(POINT_OR_ELEMENT) ; "a_point_and_an_element")]
+    #[test_case(Op::Type, None, AT, None, Some(NO_POINT) ; "an_op_that_takes_no_point")]
+    #[test_case(Op::Click, None, AT, AT, Some(ONLY_DRAG_ENDS) ; "a_click_with_an_end")]
+    #[test_case(Op::Drag, None, AT, None, Some(DRAG_POINTS) ; "a_drag_without_an_end")]
+    #[test_case(Op::Drag, Some("e1"), None, None, Some(DRAG_POINTS) ; "a_drag_of_an_element")]
+    fn a_point_goes_with_the_ops_that_work_at_one(
+        op: Op,
+        element: Option<&str>,
+        at: Option<[f64; 2]>,
+        to: Option<[f64; 2]>,
+        why: Option<&str>,
+    ) {
+        let action = Action {
+            op,
+            element: element.map(str::to_owned),
+            guard: None,
+            value: None,
+            label: None,
+            role: None,
+            at,
+            to,
+        };
+
+        let refused = why.map(|why| BrowserError::Refused(why.to_owned()));
+        assert_eq!(pointing(&action).err(), refused);
+    }
+
+    #[test]
+    fn a_drag_goes_there_in_steps_with_the_button_down() {
+        let inputs = drag([0.0, 100.0], [50.0, 0.0]);
+
+        let held: Vec<_> = inputs
+            .iter()
+            .filter(|(_, params)| params["buttons"] == LEFT_HELD)
+            .map(|(_, params)| (params["x"].as_f64().unwrap(), params["y"].as_f64().unwrap()))
+            .collect();
+        assert_eq!(held.len() as u32, DRAG_MOVES + 1);
+        assert_eq!((held[0], held[1]), ((0.0, 100.0), (5.0, 90.0)));
+        assert_eq!(held.last(), Some(&(50.0, 0.0)));
+        assert_eq!(inputs.last().unwrap().1["type"], "mouseReleased");
     }
 
     fn element(id: &str, role: &str, label: &str) -> Element {

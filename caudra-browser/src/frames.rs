@@ -153,6 +153,11 @@ impl Locus {
             .map(|shows| surrounding(shows, |corner| self.place.inside(corner)))
     }
 
+    /// Whether the document is a frame's rather than the page.
+    pub(crate) fn framed(&self) -> bool {
+        self.holder.is_some()
+    }
+
     /// `id` as the document's script gave it, in the form that names it in the tab.
     pub(crate) fn qualified(&self, id: &str) -> String {
         qualified(self.number, id)
@@ -174,6 +179,11 @@ pub(crate) fn parted(id: &str) -> (Option<u64>, &str) {
             Some((Some(number.parse().ok()?), &rest[number.len()..]))
         })
         .unwrap_or((None, id))
+}
+
+/// The frame number that frame id `id` names, such as `f1`.
+pub(crate) fn numbered(id: &str) -> Option<u64> {
+    id.strip_prefix(FRAME_PREFIX)?.parse().ok()
 }
 
 /// The id of frame number `number`.
@@ -429,6 +439,13 @@ pub(crate) async fn page(browser: &Browser, locus: &Locus) -> Result<Page, Brows
 }
 
 impl crate::tabs::Tab {
+    /// The target `session` is attached to: the page, or a frame of another site.
+    pub(crate) fn target_of_session(&self, session: &str) -> &str {
+        self.children
+            .get(session)
+            .map_or(&self.target, |child| &child.target)
+    }
+
     /// The session of frame `frame`'s own renderer, `None` when it shares its parent's.
     fn session_of_frame(&self, frame: &str) -> Option<&str> {
         self.children
@@ -521,6 +538,13 @@ mod tests {
     #[test_case("fxe3", None, "fxe3" ; "no_number")]
     fn an_element_id_names_its_frame(id: &str, number: Option<u64>, own: &str) {
         assert_eq!(parted(id), (number, own));
+    }
+
+    #[test_case("f12", Some(12) ; "a_frame")]
+    #[test_case("f1e3", None ; "an_element_in_one")]
+    #[test_case("e3", None ; "an_element")]
+    fn a_frame_id_names_its_number(id: &str, number: Option<u64>) {
+        assert_eq!(numbered(id), number);
     }
 
     #[test_case("https://shop.test/cart", true ; "a_url_of_the_origin")]

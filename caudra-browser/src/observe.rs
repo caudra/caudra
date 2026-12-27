@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::task;
 use tokio::time::{self, Instant};
+use url::Url;
 
 use crate::codrive::RunControl;
 use crate::frames::{self, Frame, Locus, Page, allowed_origin};
@@ -61,6 +62,8 @@ pub enum Op {
     Press,
     ScrollUp,
     ScrollDown,
+    /// Holds the left button down from one point of the viewport to another.
+    Drag,
     /// Waits up to `value` ms for the page to be still.
     Wait,
 }
@@ -183,6 +186,24 @@ pub struct Observation {
 
 /// The last scan of the page and of each frame by its number.
 pub(crate) type Scans = HashMap<Option<u64>, u64>;
+
+impl Observation {
+    /// The origin of the document that holds element `id`: the page's, or that of a frame it read.
+    pub fn origin_of(&self, id: &str) -> String {
+        let number = frames::parted(id).0;
+        let frame = number.map(frames::frame_id);
+        match self
+            .frames
+            .iter()
+            .find(|read| Some(&read.id) == frame.as_ref())
+        {
+            Some(frame) => frame.origin.clone(),
+            None => Url::parse(&self.url)
+                .map(|url| url.origin().ascii_serialization())
+                .unwrap_or_default(),
+        }
+    }
+}
 
 /// What an observation keeps past its bound on elements, and what it tells of an earlier
 /// observation of the same document.
@@ -846,6 +867,38 @@ mod tests {
             original
         );
         assert_ne!(guard(RELOADED_DOC, URL, &element()), original);
+    }
+
+    fn viewed() -> Page {
+        Page {
+            doc: DOC.to_owned(),
+            url: URL.to_owned(),
+            width: 800,
+            height: 600,
+            scroll_x: 0,
+            scroll_y: 0,
+        }
+    }
+
+    #[test_case(Page { doc: RELOADED_DOC.to_owned(), ..viewed() } ; "reloaded")]
+    #[test_case(Page { width: 801, ..viewed() } ; "resized")]
+    #[test_case(Page { scroll_y: 1, ..viewed() } ; "scrolled")]
+    fn the_view_guard_breaks_once_points_show_something_else(now: Page) {
+        assert_ne!(view_guard(&now), view_guard(&viewed()));
+    }
+
+    #[test_case("e3", "https://shop.test" ; "of_the_page")]
+    #[test_case("f1e3", "https://pay.test" ; "of_a_frame")]
+    fn an_element_is_of_the_origin_of_its_document(id: &str, origin: &str) {
+        let observation: Observation = serde_json::from_value(json!({
+            "tab": "tab_cart", "url": URL, "title": "Cart", "page_key": "k", "viewport": Viewport::default(),
+            "elements": [], "text": "", "left_out": LeftOut::default(), "challenge": null, "dialog": null,
+            "frames": [{ "id": "f1", "url": "https://pay.test/card", "origin": "https://pay.test" }],
+            "untrusted": true,
+        }))
+        .unwrap();
+
+        assert_eq!(observation.origin_of(id), origin);
     }
 
     fn listed(id: &str, label: &str, in_viewport: bool) -> Element {
