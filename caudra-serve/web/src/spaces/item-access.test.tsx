@@ -9,11 +9,11 @@ import { ALL_SPACES, GENERAL, SPACE_ACCESS_PATH, SPACES_PATH, type Blockers } fr
 import { ACCESS_FAILED, ALLOW, ALLOWED, allowedIn, BLOCK, BLOCKED_HERE, blockedBy, TRY_AGAIN } from "@/spaces/text"
 import { CANARY, ONLY_GENERAL, OUT_OF_REACH, RELEASE, saves, spacesHub, TEST_SPACES, TWO_RELEASES, WITHOUT_CLIENT, type SpacesHub } from "@/test/spaces"
 
-const SKILLS = { part: "skill", items: ["audit", "review"] }
-const PROFILES = { part: "profile", items: ["terse"] }
-const BLOCKED = { audit: { [RELEASE]: RELEASE, [CANARY]: RELEASE } }
-const entry = (kind: HubKind, name: string) => ({ id: `lib_${name}`, kind, name, revision: "1", source: "library", all_nodes: false, holders: [] })
-const LIBRARY = { revision: "3", entries: [entry("skill", "review"), entry("skill", "audit"), entry("profile", "terse"), entry("command", "run")] }
+const SKILLS = { part: "skill", items: ["hub:audit", "audit"] }
+const PROFILES = { part: "profile", items: ["hub:terse"] }
+const BLOCKED = { "hub:audit": { [RELEASE]: RELEASE, [CANARY]: RELEASE } }
+const entry = (kind: HubKind, name: string, source = "library") => ({ id: `${source}_${name}`, kind, name, revision: "1", source, all_nodes: false, holders: [] })
+const LIBRARY = { revision: "3", entries: [entry("skill", "audit"), entry("skill", "audit", "own"), entry("profile", "terse"), entry("command", "run")] }
 
 afterEach(unmount)
 
@@ -38,6 +38,7 @@ const change = (id: string) => testId("item-access-change", row(id))
 test("the library reads each part once, skips commands and updates only when the spaces change", async () => {
   const hub = library()
   const { store, requests } = await open(hub)
+  expect(testIds("hub-library-entry-name").map(({ textContent }) => textContent)).toEqual(["hub:audit", "audit", "hub:terse", "run"])
   expect(summaries()).toEqual([allowedIn(3, 5), allowedIn(5, 5), allowedIn(5, 5)])
   await click(testId("item-access-fold"))
   await click(testId("hub-library-select"))
@@ -56,21 +57,27 @@ test("the library reads each part once, skips commands and updates only when the
 
 test("a baseline block names All spaces and only that row can lift it", async () => {
   const all = Object.fromEntries(TEST_SPACES.spaces.map(({ id }) => [id, ALL_SPACES]))
-  await open(library({ audit: all }))
+  await open(library({ "hub:audit": all }))
   await click(buttonNamed(allowedIn(0, 5)))
   expect(row(GENERAL).textContent).toContain(blockedBy("All spaces"))
   expect(testIds("item-access-change").length).toBe(1)
   expect(change(ALL_SPACES)?.textContent).toBe(`${ALLOW}…`)
 })
 
-test.each([[RELEASE, ALLOW, "allow"], [ALL_SPACES, BLOCK, "block"]] as const)("the change in %s previews %s before it saves", async (space, action, path) => {
+test.each([
+  [RELEASE, ALLOW, "allow", "skill", "hub:audit"],
+  [ALL_SPACES, BLOCK, "block", "skill", "hub:audit"],
+  [RELEASE, BLOCK, "block", "skill", "audit"],
+  [RELEASE, BLOCK, "block", "profile", "hub:terse"],
+] as const)("the change in %s previews %s before it saves: %s %s %s", async (space, action, path, part, item) => {
   const hub = library()
   hub.write = saves(space)
   await open(hub)
-  await click(testId("item-access-fold"))
+  const entry = testIds("hub-library-entry").find((row) => testId("hub-library-entry-name", row)?.textContent === item)!
+  await click(testId("item-access-fold", entry))
   expect(change(space)?.textContent).toBe(`${action}…`)
   await click(change(space))
-  const request = { method: "POST", path: `${SPACES_PATH}/${space}/${path}`, revision: `"${TEST_SPACES.revision}"`, body: { part: "skill", item: "audit" } }
+  const request = { method: "POST", path: `${SPACES_PATH}/${space}/${path}`, revision: `"${TEST_SPACES.revision}"`, body: { part, item } }
   expect(hub.sent).toEqual([{ ...request, preview: true }])
   expect(saveButton().textContent).toBe(action)
   await click(saveButton())

@@ -342,7 +342,7 @@ For [bulk assignments](#bulk-assignment-api), use `{"kind": "variable"}`. Anothe
 
 ## Hub firewall profiles
 
-The hub keeps firewall profiles and gives each to the machines you choose. Under `All spaces`, `Computers` > `Firewalls` lists them first. [Hub firewall profiles](/docs/computers/#hub-firewall-profiles) describes how to make, assign, and move them. Only managed nodes get hub profiles.
+The hub keeps firewall profiles and gives each to the machines you choose. `Computers` > `Firewalls` lists them first. If you use spaces, choose `All spaces` to see that tab. [Hub firewall profiles](/docs/computers/#hub-firewall-profiles) describes how to make, assign, and move them. Only managed nodes get hub profiles.
 
 ### Hub firewall API
 

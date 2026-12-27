@@ -39,6 +39,7 @@ import {
   holderText,
   HUB_LIBRARY_DETAIL,
   hubLibraryWords,
+  hubName,
   IMPORT_FROM_NODES,
   KIND_DETAILS,
   KIND_TITLES,
@@ -63,6 +64,7 @@ import {
 import { SELF_NODE } from "@/lib/node"
 
 const HOLDER_TONES: Record<Holder["status"], PillTone> = { current: "ok", pending: "busy", failed: "error", offline: "muted", withheld: "warn" }
+const entryName = ({ source, kind, name }: HubLibraryEntry) => source === "library" && kind !== "command" ? hubName(name) : name
 
 function HolderPills({ holders, label }: { holders: readonly Holder[]; label: (holder: string) => string }) {
   return holders.map((holder) => (
@@ -97,13 +99,14 @@ function Holders({ entry, label }: { entry: HubLibraryEntry; label: (holder: str
 function EntryRow({ library, bulk, kind, entry, access, label, onEdit, onDelete }: { library: HubLibrary; bulk: LibraryBulk; kind: LibraryKind; entry: HubLibraryEntry; access: AccessList | null; label: (holder: string) => string; onEdit: () => void; onDelete: () => void }) {
   const id = useId()
   const own = entry.source === "own"
+  const name = entryName(entry)
   const [confirmShare, setConfirmShare] = useState(false)
   return (
     <li id={`entry-${entry.id}`} className="flex scroll-mt-16 items-start gap-3 py-2.5" data-testid="hub-library-entry" data-entry={entry.id} data-name={entry.name} data-source={entry.source}>
-      <Checkbox checked={bulk.chosen.has(entry.id)} onCheckedChange={(checked) => bulk.choose([entry.id], checked === true)} aria-label={selectEntry(entry.name)} className="mt-1 pointer-coarse:size-5" data-testid="hub-library-select" />
+      <Checkbox checked={bulk.chosen.has(entry.id)} onCheckedChange={(checked) => bulk.choose([entry.id], checked === true)} aria-label={selectEntry(name)} className="mt-1 pointer-coarse:size-5" data-testid="hub-library-select" />
       <div className="flex min-w-0 flex-1 flex-col gap-1.5">
         <div className="flex flex-wrap items-center gap-2">
-          <span className="font-mono text-sm break-all" data-testid="hub-library-entry-name">{entry.name}</span>
+          <span className="font-mono text-sm break-all" data-testid="hub-library-entry-name">{name}</span>
           <StatusPill size="sm" tone={own ? "busy" : "muted"} label={SOURCE_LABELS[entry.source]} title={SOURCE_DETAILS[entry.source]} data-testid="hub-library-source" />
           <ResourceActions>
             <div className="flex items-center gap-2">
@@ -129,7 +132,7 @@ function EntryRow({ library, bulk, kind, entry, access, label, onEdit, onDelete 
               onChanged={() => void library.reload()}
               onOpened={() => undefined}
             />
-            <RowMenu label={actionsFor(entry.name)} testId="hub-library-menu" actions={[
+            <RowMenu label={actionsFor(name)} testId="hub-library-menu" actions={[
               { label: DELETE, icon: Trash2Icon, destructive: true, movesFocus: true, onSelect: onDelete, testId: "hub-library-delete" },
             ]} />
           </ResourceActions>
@@ -144,7 +147,7 @@ function EntryRow({ library, bulk, kind, entry, access, label, onEdit, onDelete 
           )}
         </div>
         <Holders entry={entry} label={label} />
-        {access && <ItemAccess access={access} item={entry.name} />}
+        {access && <ItemAccess access={access} item={name} />}
         {entry.holders.filter((holder) => holder.error).map((holder) => (
           <p key={holder.holder} className="text-xs text-destructive" data-testid="hub-library-holder-error">{holderText(label(holder.holder), holder)}</p>
         ))}
@@ -200,8 +203,8 @@ function SelectionBar({ bulk, switching }: { bulk: LibraryBulk; switching: boole
  * nodes, or uploaded. */
 export function HubLibraryPage() {
   const library = useHubLibrary()
-  const skills = useItemAccess("skill", library.groups.skills.map(({ name }) => name))
-  const profiles = useItemAccess("profile", library.groups.profiles.map(({ name }) => name))
+  const skills = useItemAccess("skill", library.groups.skills.map(entryName))
+  const profiles = useItemAccess("profile", library.groups.profiles.map(entryName))
   const access = { skills, profiles, commands: null }
   const bulk = useLibraryBulk(library)
   const nodeLabel = useNodeLabel()

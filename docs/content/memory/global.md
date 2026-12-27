@@ -94,7 +94,8 @@ Every shared collection belongs to one [space](/docs/spaces/), and other spaces 
 - To an agent, a collection of another space looks the same as one that does not exist. Names are unique across all spaces, so a new collection cannot take a name that another space uses.
 - When you move a collection or stop sharing it, a running session loses it at its next call.
 - When you share a collection, running sessions can use it with the `memory` tool from their next call on. Their memory view lists it once they start again or compact.
-- A collection that the [learner or a dream](/docs/learning/) creates belongs to the space of its session. One that you create on the `Memory` page belongs to `General` until you move it.
+- A collection that the [learner or a dream](/docs/learning/) creates belongs to the space of its session.
+- A new collection belongs to the open space in the web UI or to `General` if you create its folder under `global/` from the command line.
 
 ## Where a note belongs
 
@@ -128,11 +129,11 @@ You move a note between `local` and a shared collection, or between two shared c
 
 ## The Memory page
 
-Open `Memory` in the [web UI sidebar](/docs/serve/web-ui/#layout) to check what the learner and dreams saved in the [open space](/docs/spaces/web/). `New collection` creates a collection there. Under `All spaces`, the form asks for `Space`.
+Open `Memory` in the [web UI sidebar](/docs/serve/web-ui/#layout) to check what the learner and dreams saved. `New collection` uses the [open space](/docs/spaces/web/). If you chose `All spaces`, the form asks for `Space`.
 
 The hub opens `Collections` at `/hub/memory` across spaces. A [managed node](/docs/serve/nodes/#manage-a-node) opens `Project notes` at `/nodes/<id>/memory`.
 
-To check a project's notes on another machine, open `Project notes` and choose the machine under `Viewing`. The tab stays open. If you switch machines while reading a note, you land on the other machine's list of collections. Switching machines does not change which nodes sync a collection.
+To check a project's notes on another machine, choose `All spaces` first if you use spaces. Open `Project notes` and choose the machine under `Viewing`. The tab stays open. Switching machines while reading a note opens the other machine's list of collections. It does not change which nodes sync a collection.
 
 | Page | Shows | Edits |
 |------|-------|-------|

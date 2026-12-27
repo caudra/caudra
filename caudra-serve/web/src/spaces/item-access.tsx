@@ -28,18 +28,15 @@ export function useItemAccess(part: LimitPart, items: string[]) {
       return
     }
     let current = true
-    queueMicrotask(() => {
-      if (!current) return
-      const request = JSON.parse(query) as { part: LimitPart; items: string[] }
-      client.blockers(request.part, request.items).then(
-        (blocked) => { if (current) setRead({ query, revision, blocked }) },
-        (error: unknown) => {
-          if (!current) return
-          if (error instanceof SignedOut) void checkSignIn()
-          setRead({ query, revision, blocked: null })
-        },
-      )
-    })
+    const request = JSON.parse(query) as { part: LimitPart; items: string[] }
+    client.blockers(request.part, request.items).then(
+      (blocked) => { if (current) setRead({ query, revision, blocked }) },
+      (error: unknown) => {
+        if (!current) return
+        if (error instanceof SignedOut) void checkSignIn()
+        setRead({ query, revision, blocked: null })
+      },
+    )
     return () => { current = false }
   }, [client, query, revision, checkSignIn])
   // Keep the dialog's opener mounted while the list catches up after a save.

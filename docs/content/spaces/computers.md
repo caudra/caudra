@@ -10,8 +10,8 @@ The agents of a [space](/docs/spaces/) see only the [computers](/docs/computers/
 A computer belongs to one space, together with its terminals. Screenshots and files that an agent saved from it stay with the space of that agent, also after you move the computer or stop sharing it.
 
 - A computer that an agent creates belongs to the space of that agent.
-- A computer that you create belongs to `General`. `caudra space move computer devbox Acme` moves it to `Acme`.
-- A clone belongs to the space of the computer it was made from, and is shared with nobody.
+- A new computer belongs to the open space in the web UI or to `General` from the command line. `caudra space move computer devbox Acme` moves it to `Acme`.
+- A clone belongs to the space of the original by default. Caudra shares it with nobody.
 - A computer that [moves to another machine](/docs/computers/#move-and-copy-computers) keeps its space and the spaces it is shared with. A copy on another machine belongs to the space of the original, and is shared with nobody.
 - Once you use spaces, limits or pauses, agents on the hub can use the computers of a linked machine only if the machine [applies the hub's spaces](/docs/spaces/#spaces-on-linked-machines). You can always use them.
 
