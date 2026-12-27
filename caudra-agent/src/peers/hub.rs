@@ -32,7 +32,8 @@ use caudra_storage::mail::{
 };
 use caudra_storage::messages::process_run;
 use caudra_storage::spaces::{
-    ALL_SPACES, Access, GENERAL, ItemKind, SpaceError, SpaceTree, Spaces, scoped, split_scoped,
+    ALL_SPACES, Access, GENERAL, ItemKind, SpaceError, SpaceTree, Spaces, is_numbered_name, scoped,
+    split_scoped,
 };
 use event_listener::Event;
 use futures_lite::future;
@@ -2331,16 +2332,16 @@ impl<S: MailStore> RouterState<S> {
         if !self.tree().map_err(Refusal::Store)?.is_divided() {
             return Ok(None);
         }
+        let (space, name) = split_scoped(alias);
         let own = self.store.held_by(session).map_err(Refusal::Store)?;
-        let numbered = own.iter().find(|own| {
-            !self.owners.contains_key(&own.alias)
-                && own
-                    .alias
-                    .strip_prefix(alias)
-                    .and_then(|suffix| suffix.strip_prefix('-'))
-                    .is_some_and(|number| number.parse::<u32>().is_ok())
+        let numbered = own.iter().find_map(|own| {
+            let (home, numbered) = split_scoped(&own.alias);
+            (home == space
+                && !self.owners.contains_key(&own.alias)
+                && is_numbered_name(numbered, name))
+            .then(|| numbered.to_owned())
         });
-        Ok(numbered.map(|own| split_scoped(&own.alias).1.to_owned()))
+        Ok(numbered)
     }
 
     /// Reserves `alias` for `session` of `endpoint` before its roster shows
@@ -3493,6 +3494,9 @@ mod tests {
     const PAUSED_ALIAS: &str = "peer_paused-owl";
     const UNLINKED_ALIAS: &str = "peer_far-owl";
     const MISSING_ALIAS: &str = "peer_nobody-here";
+    const NUMBERED_ALIAS: &str = "peer_nobody-here-2";
+    const LONG_ALIAS: &str = "peer_answers-to-a-name-of-32-letters";
+    const LONG_NUMBERED_ALIAS: &str = "peer_answers-to-a-name-of-32-l-2";
     /// [`ALIAS`], [`GROUP`] and [`TOPIC`] of the space `Divided` names [`NODE`], as its owner
     /// calls them.
     const FULL_ALIAS: &str = "General/laptop/peer_ci-watcher";
@@ -5810,9 +5814,14 @@ mod tests {
         assert_eq!(registered(private), 1);
     }
 
-    #[test_case(false; "that_left")]
-    #[test_case(true; "that_is_live")]
-    fn a_moved_session_takes_its_numbered_name_rather_than_that_of_another(live: bool) {
+    #[test_case(MISSING_ALIAS, NUMBERED_ALIAS, false; "that_left")]
+    #[test_case(MISSING_ALIAS, NUMBERED_ALIAS, true; "that_is_live")]
+    #[test_case(LONG_ALIAS, LONG_NUMBERED_ALIAS, false; "cut_for_its_number")]
+    fn a_moved_session_takes_its_numbered_name_rather_than_that_of_another(
+        name: &str,
+        numbered: &str,
+        live: bool,
+    ) {
         let fixture = Divided::with_caller_on(HUB);
         let moved = route(&fixture.caller.route.host);
         let derived = |route: &Route, space, handle: &str| PeerInfo {
@@ -5820,10 +5829,10 @@ mod tests {
             space,
             ..peer(route, Some(handle))
         };
-        let other = derived(&fixture.caller.route, None, MISSING_ALIAS);
+        let other = derived(&fixture.caller.route, None, name);
         fixture.caller.receive(MailFrame::roster(vec![
             other.clone(),
-            derived(&moved, Some(fixture.private), MISSING_ALIAS),
+            derived(&moved, Some(fixture.private), name),
         ]));
         let database = fixture.save(moved.session, Some(fixture.private));
         let list = |handle: Option<&str>| {
@@ -5837,19 +5846,18 @@ mod tests {
             .move_sessions(&[moved.session], GENERAL, HUB)
             .unwrap();
 
-        list(Some(MISSING_ALIAS));
+        list(Some(name));
 
-        let numbered = format!("{MISSING_ALIAS}-2");
         match fixture.caller.next() {
             MailFrame::Conflict { handle, holder, .. } => {
-                assert_eq!(handle, MISSING_ALIAS);
+                assert_eq!(handle, name);
                 assert_eq!(holder, format!("{ALIAS_NUMBERED} {numbered}"));
             }
             frame => panic!("expected a conflict, got {frame:?}"),
         }
-        list(Some(&numbered));
+        list(Some(numbered));
         let handles = fixture.caller.handles();
-        assert!(handles.contains(&(moved.target(), Some(numbered))));
+        assert!(handles.contains(&(moved.target(), Some(numbered.to_owned()))));
     }
 
     #[test]

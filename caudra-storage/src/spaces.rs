@@ -2253,15 +2253,28 @@ fn free_name(
 ) -> Result<String, SpaceError> {
     let mut number = 2;
     loop {
-        let suffix = format!("-{number}");
-        let end = name.floor_char_boundary(max_bytes - suffix.len());
-        let name = name[..end].trim_end_matches(['-', '.']);
-        let key = scoped(space, &format!("{name}{suffix}"));
+        let key = scoped(space, &with_number(name, number, max_bytes));
         if !used(&key)? {
             return Ok(key);
         }
         number += 1;
     }
+}
+
+fn with_number(name: &str, number: u32, max_bytes: usize) -> String {
+    let suffix = format!("-{number}");
+    let end = name.floor_char_boundary(max_bytes - suffix.len());
+    let name = name[..end].trim_end_matches(['-', '.']);
+    format!("{name}{suffix}")
+}
+
+/// Whether `numbered` is what the messaging name `name` becomes in a space
+/// where another has it.
+pub fn is_numbered_name(numbered: &str, name: &str) -> bool {
+    numbered
+        .rsplit_once('-')
+        .and_then(|(_, number)| number.parse().ok())
+        .is_some_and(|number| with_number(name, number, MAX_PEER_NAME_BODY) == numbered)
 }
 
 fn named_keys(
