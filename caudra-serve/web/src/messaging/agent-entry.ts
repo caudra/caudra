@@ -6,7 +6,8 @@ import { GENERAL, type SpaceId } from "@/spaces/api"
 import { blockedBy } from "@/spaces/text"
 import { validTopic } from "./memberships"
 
-const NAME = /^[a-z\d][a-z\d-]{0,31}$/
+const MAX_NAME = 32
+const NAME = /^[a-z\d]+(?:-[a-z\d]+)*$/
 const WHOLE = /^\d+$/
 const BELOW = ".**"
 
@@ -29,27 +30,32 @@ function meantBy<Thing>(text: string, things: Thing[], namesOf: (thing: Thing) =
   return like.length === 1 ? like[0] : undefined
 }
 
+const bareName = (name: string) => name.replace(/^peer_/, "")
+const validName = (name: string) => name.length <= MAX_NAME && NAME.test(name)
+
 export function sayAgentName(text: string, taken: string[]): Checked {
   const name = text.trim().replace(/^@/, "")
   if (name === "") return say("Others write to it by this name. Without one they need its ID.")
-  if (taken.includes(name)) return wrong(`Another agent is called @${name}.`)
-  if (NAME.test(name)) return say(`Others write to it as @${name}.`)
-  const right = name.toLowerCase().replace(/[^a-z\d]+/g, "-").replace(/^-|-$/g, "")
-  return wrong("A name can have lowercase letters, digits and dashes.", NAME.test(right) ? [use(right)] : [])
+  const bare = bareName(name)
+  if (taken.some((alias) => bareName(alias) === bare)) return wrong(`Another agent is called @${bare}.`)
+  if (validName(name)) return say(`Others write to it as @${name}.`)
+  const right = bare.toLowerCase().replace(/[^a-z\d]+/g, "-").replace(/^-|-$/g, "")
+  return wrong(`A name can have lowercase letters and digits, with single dashes between words. Use at most ${MAX_NAME} characters.`, validName(right) ? [use(right)] : [])
 }
 
 const a = (name: string) => `${/^[aeiou]/i.test(name) ? "an" : "a"} ${name}`
 
 /** What the folder at `text` means for an agent of the space `into`. `nameOf` names a space, null while there is only
  * General. `move` makes the agent in another space, null for one that has its space already. */
-export function sayFolder(text: string, { projects, into, nameOf, move }: { projects: Project[]; into: SpaceId; nameOf: ((space: SpaceId) => string) | null; move: ((space: SpaceId) => void) | null }): Checked {
+export function sayFolder(text: string, { projects, into, nameOf, move }: { projects: Project[] | null; into: SpaceId; nameOf: ((space: SpaceId) => string) | null; move: ((space: SpaceId) => void) | null }): Checked {
   const path = text.trim()
   if (path === "") return { ...say("Pick a project, or paste the path of a folder."), ready: false }
   if (!isAbsolute(path)) {
-    const here = projects.filter(({ spaces }) => !nameOf || (spaces ?? [GENERAL]).includes(into))
+    const here = (projects ?? []).filter(({ spaces }) => !nameOf || (spaces ?? [GENERAL]).includes(into))
     const meant = meantBy(path.split(/[\\/]/).at(-1)!, here, ({ name }) => [name])
     return meant ? wrong("Write the whole path of the folder.", [use(meant.root)]) : { ...say("Pick a project below, or write the whole path of a folder."), ready: false }
   }
+  if (projects === null) return say(nameOf ? "Caudra can't tell yet which space this folder belongs to." : "Caudra can't tell yet which project this folder belongs to.")
   const project = checkoutAt(path, projects)?.project
   if (project === undefined) return say("This folder is in no project. The agent can still work there.")
   const [home = GENERAL] = project.spaces ?? []

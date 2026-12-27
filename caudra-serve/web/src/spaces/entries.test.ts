@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test"
 
 import { budgetsNear, readDollars, readTokens, sayBudget } from "#web/spaces/budget-entry"
-import { reachesOf, sayCommand } from "#web/spaces/command-entry"
+import { patternWords, reachesOf, sayCommand } from "#web/spaces/command-entry"
 import { sayWebsite, siteOfLink } from "#web/spaces/website-entry"
 import { NO_DOLLARS, NO_TOKENS, NOT_DOLLARS, NOT_TOKENS } from "@/spaces/text"
 
@@ -10,7 +10,8 @@ const SPENT = { day: { usd: 0, tokens: 0 }, week: { usd: 46.2, tokens: 70 }, mon
 
 test.each([
   [" http://user:password@host:8443/path?x=1\n", "host"],
-  ["https://www.GitHub.com/file", "www.github.com"],
+  ["https://www.GitHub.com/file", "github.com"],
+  ["https://www.com/file", "www.com"],
   ["docs.github.com:443/a", "docs.github.com"],
   ["http://[::1]:8080/health", "[::1]"],
   ["https://one.test two.test", null],
@@ -23,6 +24,9 @@ test.each([
 
 test.each<[string, string | null, string?]>([
   ["  GitHub.COM. ", "github.com", undefined],
+  ["www.github.com", "www.github.com", "github.com"],
+  ["www.com", "www.com", undefined],
+  ["my_bucket.s3.amazonaws.com", "my_bucket.s3.amazonaws.com", undefined],
   ["127.0.0.1", "127.0.0.1", undefined],
   ["[::1]", "[::1]", undefined],
   ["[::1]:9000", null, "[::1]"],
@@ -46,7 +50,9 @@ test.each<[string, string | null, string | undefined]>([
   ["git push && npm publish", null, "git push"],
   ["git push\nnpm publish", null, "git push"],
   ["git push | cat", null, "git push"],
-  ["git commit -m 'a note'", null, "git commit *"],
+  ["git commit -m 'a  note'", "git commit -m 'a  note'", undefined],
+  ["git commit -m 'a note' *", null, "git commit *"],
+  ["a b c d e f g h i", "a b c d e f g h i", undefined],
   ["a b c d e f g h *", null, "a b *"],
   ["*", null, undefined],
 ])("the command %s never adds a correction instead of what was typed", (text, value, fix) => {
@@ -54,9 +60,17 @@ test.each<[string, string | null, string | undefined]>([
   expect([name, said.fixes?.[0]?.take]).toEqual([value, fix])
 })
 
+test.each(["npm run deploy:*", "gh pr list --repo=*", "npm install pkg@*", "gh api repos/team/*", "gh api repos/team/* *"])("%s leaves the end of one argument open", (pattern) => {
+  const { name, said } = sayCommand(pattern, { names: [], above: [], picked: null })
+  expect(name).toBe(pattern)
+  expect(said.text).toContain("argument")
+  expect(patternWords(pattern)).toContain("argument")
+})
+
 test.each<[string, (string | undefined)[]]>([
   ["git push origin main", ["git push origin main", "git push *", "git *"]],
-  ["git commit -m 'two words'", [undefined, "git commit *", "git *"]],
+  ["git commit -m 'two  words'", ["git commit -m 'two  words'", "git commit *", "git *"]],
+  ["a b c d e f g h i", ["a b c d e f g h i", "a b *", "a *"]],
   ["ls -la", ["ls -la", undefined, "ls *"]],
   ["git push && git status", []],
   ["*", []],
@@ -80,8 +94,8 @@ test.each<[string, number | undefined | null, string | undefined]>([
   expect([read.amount, read.said?.fixes?.[0]?.take]).toEqual([amount, fix])
 })
 
-test.each(["-1", "0x10", "1e6", "$", "tokens", "9".repeat(400)])("%s is neither dollars nor tokens", (text) => {
-  expect([readDollars(text).said?.text, readTokens(text).said?.text]).toEqual([NOT_DOLLARS, NOT_TOKENS])
+test.each(["-1", "0x10", "1e6", "$", "tokens", "9".repeat(400), "1,500k", "1.500m"])("%s is neither dollars nor tokens and gets no suggested amount", (text) => {
+  expect([readDollars(text).said, readTokens(text).said]).toEqual([{ text: NOT_DOLLARS, wrong: true }, { text: NOT_TOKENS, wrong: true }])
 })
 
 test("only periods with spending suggest a budget", () => {

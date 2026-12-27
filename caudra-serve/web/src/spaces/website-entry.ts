@@ -2,7 +2,7 @@ import type { Said } from "#web/spaces/entry-field"
 
 const SCHEME = /^[a-z][a-z\d+.-]*:\/\//i
 const PAGE = /^(?:[\w-]+(?:\.[\w-]+)+|localhost|\[[a-f\d:]+\])(?::\d+)?[/?#]/i
-const HOST = /^[\p{L}\p{N}.-]+$/u
+const HOST = /^[\p{L}\p{N}._-]+$/u
 const IP = /^\[[a-f\d:.]+\]$/
 const ANYTHING_BELOW = "*."
 const WWW = /^www\.(?=.+\.)/
@@ -13,7 +13,7 @@ export function siteOfLink(text: string): string | null {
   const written = text.trim()
   if (/\s/.test(written) || !(SCHEME.test(written) || PAGE.test(written))) return null
   try {
-    return new URL(SCHEME.test(written) ? written : `https://${written}`).hostname.replace(/\.$/, "") || null
+    return new URL(SCHEME.test(written) ? written : `https://${written}`).hostname.replace(/\.$/, "").replace(WWW, "") || null
   } catch {
     return null
   }
@@ -47,7 +47,7 @@ export function sayWebsite(text: string, { only, names, known, link }: SiteConte
   const port = /^(.+):\d+$/.exec(site)?.[1]
   if (port && (HOST.test(port) || IP.test(port))) return wrong("A limit covers every port of a website.", port)
   if (/[\s,;]/.test(site)) return wrong("Write one website at a time.")
-  if (!(HOST.test(site) || IP.test(site)) || site.includes("..") || !URL.canParse(`https://${site}`)) return wrong("Write a website such as github.com, with letters, digits, dots and dashes.")
+  if (!(HOST.test(site) || IP.test(site)) || site.includes("..") || !URL.canParse(`https://${site}`)) return wrong("Write a website such as github.com, with letters, digits, dots, dashes or underscores.")
   if (names.includes(site)) return { said: { text: `${site} is in the list already.` }, name: null, held: true }
   if (!site.includes(".") && site !== LOCAL && !IP.test(site) && site !== link && !known.includes(site)) {
     const right = known.find((name) => name.startsWith(`${site}.`))

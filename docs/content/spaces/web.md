@@ -32,7 +32,9 @@ Each list shows what belongs to the space and what other spaces share with it. L
 | [`Limits and budget`](#change-a-limit) | Set what agents may use and spend. The sidebar shows spending beside the page name. |
 | [`Activity`](#see-what-a-space-used-and-blocked) | Check what sessions used, what limits blocked and who changed the space. |
 
-New collections, agents, topics, computers and secrets belong to the open space. Under `All spaces`, choose `Space` in the form. A copy of a computer stays in the original space unless you choose another. A [new chat](/docs/serve/chat/) offers a choice when several spaces can use its folder.
+New collections, agents, topics, computers and secrets belong to the open space. Under `All spaces`, choose `Space` in the form. If Caudra cannot tell which space an agent's folder belongs to, [the hub chooses](/docs/messaging/web/#message-agents-as-you) when you create the agent.
+
+A copy of a computer stays in the original space unless you choose another. A [new chat](/docs/serve/chat/) offers a choice when several spaces can use its folder.
 
 ## Read the tree of spaces
 
@@ -80,7 +82,7 @@ Search the list or type a name and press `Enter`. Suggestions draw on [activity 
 
 | Field | Example |
 | --- | --- |
-| `Websites` | Paste a link. Caudra takes the host name and explains that it covers the whole host and its subdomains. |
+| `Websites` | Paste a link to `www.example.com`. Caudra fills in `example.com`, which covers that host and all its subdomains. To limit only `www.example.com` and its subdomains, type `www.example.com`. |
 | `Blocked commands` | Choose `git push origin main` from recent commands. `Only this command` keeps those arguments. `Every git push` fills in `git push *`, which also covers `git push` alone. Caudra never blocks a command just because you ran it. |
 | `Chat models`, `Image models` | Search by the name you see in the model picker. The list also shows the name the limit uses. |
 | `Budget` | Compare what you spent today, this week and this month. Pick a suggested amount or enter your own. For `1,000` dollars, choose `Use 1000` or `Use 1.00`. |

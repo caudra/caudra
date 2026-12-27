@@ -17,6 +17,7 @@ const DEFAULT_PERIOD: Period = "month"
 const NEAR_SPENT = "Close to what was spent here"
 
 type Draft = { usd: string; tokens: string; per: Period }
+type Existing = { view: SpacesView | null; space: SpaceView }
 
 interface Shown {
   value: Budget | undefined
@@ -36,11 +37,11 @@ function Fields({ value, onChange, problem, none, meaning = sayBudget, children 
   const [draft, setDraft] = useState<Draft>({ usd: String(value?.usd ?? ""), tokens: value?.tokens === undefined ? "" : countText(value.tokens), per: value?.per ?? DEFAULT_PERIOD })
   const change = (next: Partial<Draft>) => {
     const edited = { ...draft, ...next }
-    const [usd, tokens] = [readDollars(edited.usd).amount, readTokens(edited.tokens).amount]
+    const [usd, tokens] = [readDollars(edited.usd, value?.usd).amount, readTokens(edited.tokens).amount]
     setDraft(edited)
     onChange(usd === null || tokens === null ? null : usd === undefined && tokens === undefined ? undefined : { usd, tokens, per: edited.per })
   }
-  const usd = readDollars(draft.usd)
+  const usd = readDollars(draft.usd, value?.usd)
   const tokens = readTokens(draft.tokens)
   const sayAmounts = (): Said => {
     if (problem !== null) return { text: problem, wrong: true }
@@ -74,13 +75,13 @@ function Fields({ value, onChange, problem, none, meaning = sayBudget, children 
 }
 
 /** The budget of a space, with what it spent and budgets that fit that. Picking one only fills the fields. */
-function OfSpace({ view, space, ...shown }: Shown & { view: SpacesView; space: SpaceView }) {
+function OfSpace({ view, space, ...shown }: Shown & Existing) {
   const spent = space.spent_in
-  const outer = inherited(view, space.id, "budget").at(-1)
+  const outer = view ? inherited(view, space.id, "budget").at(-1) : undefined
   const near = budgetsNear(spent)
   return (
     <div className="flex flex-col gap-3">
-      <p className="min-h-4 text-xs text-muted-foreground" data-testid="budget-spent">{spentWords(spent)}{view.spaces.some((child) => child.parent === space.id) && ". Includes spending in the spaces inside this one."}</p>
+      <p className="min-h-4 text-xs text-muted-foreground" data-testid="budget-spent">{spentWords(spent)}{view?.spaces.some((child) => child.parent === space.id) && ". Includes spending in the spaces inside this one."}</p>
       <Fields
         {...shown}
         none={outer ? `No budget of its own. ${outer.space.name} has ${partWords(outer.value)} for everything in it.` : NO_BUDGET_HERE}
@@ -102,6 +103,6 @@ function OfSpace({ view, space, ...shown }: Shown & { view: SpacesView; space: S
 }
 
 /** A budget to fill in. For a space that exists, it comes with what the space spent. */
-export function BudgetFields({ of, ...shown }: Shown & { of?: { view: SpacesView; space: SpaceView } }) {
+export function BudgetFields({ of, ...shown }: Shown & { of?: Existing }) {
   return of ? <OfSpace {...of} {...shown} /> : <Fields {...shown} none={NO_BUDGET_HERE} />
 }
