@@ -45,6 +45,7 @@ test("the client finds the spaces of sessions and projects in events.json", asyn
   expect(told).toContainEqual({ kind: SPACES_EVENT, revision: events.spaces.revision })
 
   const project = events.projects.tree[0]!
+  expect(items.items.map(({ item }) => item)).toContain(project.project_id)
   const [home, sharing] = project.spaces as [string, string]
   expect(project.spaces.map((space) => startSpace(space, project))).toEqual([home, sharing])
   expect(startSpace(GENERAL, project)).toBeNull()

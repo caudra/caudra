@@ -40,6 +40,8 @@ const FETCH_WITHIN: Duration = Duration::from_secs(10);
 const INSTANCE_FIELD: &str = "instance";
 /// The field naming the spaces of a project, its home first.
 const SPACES_FIELD: &str = "spaces";
+/// The field with the registry's ID of a project, sent only beside its spaces.
+const PROJECT_ID_FIELD: &str = "project_id";
 
 /// How often each list of a node changed, as one of its processes last
 /// said.
@@ -183,7 +185,9 @@ fn resolve_spaces(project: &mut Value, spaces: &HubTree) {
             known.push(space);
         }
     }
-    if !known.is_empty() {
+    if known.is_empty() {
+        fields.remove(PROJECT_ID_FIELD);
+    } else {
         fields.insert(SPACES_FIELD.to_owned(), json!(known));
     }
 }

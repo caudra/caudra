@@ -262,11 +262,11 @@ The project and worktree routes answer with these shapes:
 
 | Object | Fields |
 |---|---|
-| Project | `id`, `root`, `name`, `worktrees`, which is `null` outside git, `sessions`, the sessions in none of its checkouts, and once you have a second [space](/docs/spaces/), `spaces`, the ID of its own space and then those it is shared with |
+| Project | `id`, `root`, `name`, `worktrees`, which is `null` outside git, and `sessions`, the sessions in none of its checkouts. Once you have a second [space](/docs/spaces/), also `spaces`, the ID of its own space and then those it is shared with, and `project_id`, the ID of the [project](/docs/projects/) that its folder belongs to |
 | Worktree | `id`, `root`, `branch`, which is `null` on a detached `HEAD`, `main` for the main checkout, `sessions`, and `origin`, the `session` that added a linked worktree with that session's `title` and `cwd`, or `null` |
 | Session | `id`, `title`, `cwd`, `updated_at` in seconds, and [`space`](#space-of-a-listed-session) |
 
-An ID stands for one path in the list and works only while the list holds that path. Creating or removing a worktree may take as long as git needs, so its request stays open until it answers, for up to 12 minutes.
+An `id` stands for one path in the list and works only while the list holds that path. Creating or removing a worktree may take as long as git needs, so its request stays open until it answers, for up to 12 minutes.
 
 | Status | When |
 |---|---|
