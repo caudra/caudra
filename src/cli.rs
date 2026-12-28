@@ -1614,6 +1614,22 @@ pub enum ComputerAdminArg {
 
 #[derive(Subcommand, Debug, PartialEq, Eq)]
 pub enum BrowserAction {
+    /// List the running browsers, with their projects, open tabs, and memory
+    List {
+        /// Print each browser as a line of JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Stop running browsers and close their tabs. Cookies and logins stay, and the next use
+    /// starts a browser again
+    Stop {
+        /// Profiles whose browsers to stop, as caudra browser list names them
+        #[arg(value_name = "PROFILE", required_unless_present = "all")]
+        profiles: Vec<String>,
+        /// Stop every browser that caudra browser list shows
+        #[arg(long, conflicts_with = "profiles")]
+        all: bool,
+    },
     /// List, create, delete, or pick the browser profiles that keep cookies and logins
     Profile {
         #[command(subcommand)]
@@ -3673,6 +3689,7 @@ mod tests {
     const LEGACY_NODE_AS_NODE_ID: &str = "node_7r041061050r3gg28a1c60t3gf";
     const ATTACHED_SESSION: &str = "ses_01m232df0he19brhpvqh0g0vnj";
     const PROFILE: &str = "work";
+    const OTHER_PROFILE: &str = "qa";
     const COMPUTER: &str = "web-test";
     const NODE_ARCHIVE: &str = "node.tar.gz";
     const NODE_SHA: &str = "abababababababababababababababababababababababababababababababab";
@@ -3959,6 +3976,27 @@ mod tests {
                 action: MemoryAction::Collections
             })
         ));
+    }
+
+    #[test_case(&["list", "--json"], BrowserAction::List { json: true } ; "list")]
+    #[test_case(&["stop", PROFILE, OTHER_PROFILE], BrowserAction::Stop { profiles: vec![PROFILE.to_owned(), OTHER_PROFILE.to_owned()], all: false } ; "stop_two")]
+    #[test_case(&["stop", "--all"], BrowserAction::Stop { profiles: Vec::new(), all: true } ; "stop_all")]
+    fn browser_actions_parse(args: &[&str], expected: BrowserAction) {
+        let args = ["caudra", "browser"].iter().chain(args);
+
+        assert!(matches!(
+            Cli::try_parse_from(args).unwrap().command,
+            Some(Command::Browser { action }) if action == expected
+        ));
+    }
+
+    #[test_case(&["caudra", "browser", "stop"], ErrorKind::MissingRequiredArgument ; "nothing_named")]
+    #[test_case(&["caudra", "browser", "stop", PROFILE, "--all"], ErrorKind::ArgumentConflict ; "a_name_and_all")]
+    fn a_browser_stop_names_browsers_or_all(args: &[&str], refusal: ErrorKind) {
+        assert_eq!(
+            Cli::try_parse_from(args).err().map(|error| error.kind()),
+            Some(refusal)
+        );
     }
 
     #[test_case(&["caudra", "browser", "profile", "list", "--json"], BrowserProfileAction::List { json: true } ; "list")]

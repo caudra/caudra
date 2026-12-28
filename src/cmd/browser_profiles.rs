@@ -1,14 +1,17 @@
-//! `caudra browser profile`: the named browser profiles that the running `caudra serve` keeps.
+//! `caudra browser`: the browsers that the running `caudra serve` runs and the named profiles it
+//! keeps.
 
 use std::env;
 use std::io::Write;
+use std::iter;
 use std::path::{self, PathBuf};
 
-use caudra_browser::wire::{CookieImport, CookieReport, DomainCookies};
+use caudra_browser::wire::{CookieImport, CookieReport, DomainCookies, RunningBrowser};
 use caudra_serve::{
     CookieProfile, browser_profiles, create_browser_profile, delete_browser_profile,
-    import_browser_cookies, preview_browser_cookies, set_browser_profile_extensions,
-    set_browser_profile_filter_lists, use_browser_profile,
+    import_browser_cookies, preview_browser_cookies, running_browsers,
+    set_browser_profile_extensions, set_browser_profile_filter_lists, stop_browser,
+    use_browser_profile,
 };
 use caudra_storage::StateDir;
 use color_eyre::Result;
@@ -16,8 +19,11 @@ use color_eyre::eyre::{Context, eyre};
 
 use super::message::local_time;
 use super::mobile::confirm;
+use super::storage::bytes;
 use crate::cli::{BrowserAction, BrowserCookiesAction, BrowserProfileAction};
 
+const NO_BROWSERS: &str = "No running browsers";
+const STOPPED: &str = "Stopped the browser of profile";
 const NO_PROFILES: &str = "No named browser profiles";
 const CREATED: &str = "Created browser profile";
 const DELETED: &str = "Deleted browser profile";
@@ -32,10 +38,61 @@ const NOTHING_TO_IMPORT: &str = "No cookies imported";
 
 pub(super) fn run(action: BrowserAction, out: &mut impl Write) -> Result<()> {
     let state = StateDir::resolve().context("resolve data directory")?;
-    let BrowserAction::Profile { action } = action;
+    match action {
+        BrowserAction::List { json } => {
+            let running = running_browsers(&state)?;
+            if running.is_empty() && !json {
+                writeln!(out, "{NO_BROWSERS}")?;
+            }
+            for browser in &running {
+                match json {
+                    true => writeln!(out, "{}", serde_json::to_string(browser)?)?,
+                    false => writeln!(out, "{}", describe_running(browser))?,
+                }
+            }
+            Ok(())
+        }
+        BrowserAction::Stop { profiles, all } => {
+            let profiles = match all {
+                true => running_browsers(&state)?
+                    .into_iter()
+                    .map(|browser| browser.profile)
+                    .collect(),
+                false => profiles,
+            };
+            if profiles.is_empty() {
+                writeln!(out, "{NO_BROWSERS}")?;
+            }
+            for profile in profiles {
+                stop_browser(&state, &profile).with_context(|| format!("stop {profile}"))?;
+                writeln!(out, "{STOPPED} {profile}")?;
+            }
+            Ok(())
+        }
+        BrowserAction::Profile { action } => run_profile(&state, action, out),
+    }
+}
+
+fn describe_running(browser: &RunningBrowser) -> String {
+    let projects = browser.projects.iter().map(|project| {
+        let name = project.name.as_ref().unwrap_or(&project.id);
+        match project.tabs {
+            1 => format!("{name} (1 tab)"),
+            tabs => format!("{name} ({tabs} tabs)"),
+        }
+    });
+    iter::once(browser.profile.clone())
+        .chain(projects)
+        .chain(browser.memory_bytes.map(bytes))
+        .chain(browser.pid.map(|pid| format!("pid {pid}")))
+        .collect::<Vec<_>>()
+        .join(SEPARATOR)
+}
+
+fn run_profile(state: &StateDir, action: BrowserProfileAction, out: &mut impl Write) -> Result<()> {
     match action {
         BrowserProfileAction::List { json } => {
-            let profiles = browser_profiles(&state)?;
+            let profiles = browser_profiles(state)?;
             if profiles.is_empty() && !json {
                 writeln!(out, "{NO_PROFILES}")?;
             }
@@ -56,23 +113,23 @@ pub(super) fn run(action: BrowserAction, out: &mut impl Write) -> Result<()> {
             }
         }
         BrowserProfileAction::Create { name } => {
-            let created = create_browser_profile(&state, &name)?;
+            let created = create_browser_profile(state, &name)?;
             writeln!(out, "{CREATED} {}", created.name)?;
         }
         BrowserProfileAction::Delete { name } => {
-            delete_browser_profile(&state, &name)?;
+            delete_browser_profile(state, &name)?;
             writeln!(out, "{DELETED} {name}")?;
         }
         BrowserProfileAction::Use { name, project } => {
             let directory = project_directory(project)?;
-            use_browser_profile(&state, &directory, name.as_deref())?;
+            use_browser_profile(state, &directory, name.as_deref())?;
             match name {
                 Some(name) => writeln!(out, "{USES} {name}")?,
                 None => writeln!(out, "{USES_OWN}")?,
             }
         }
         BrowserProfileAction::Filters { name, add, remove } => {
-            let mut lists = browser_profiles(&state)?
+            let mut lists = browser_profiles(state)?
                 .into_iter()
                 .find(|profile| profile.name == name)
                 .map(|profile| profile.filter_lists)
@@ -80,7 +137,7 @@ pub(super) fn run(action: BrowserAction, out: &mut impl Write) -> Result<()> {
             if !add.is_empty() || !remove.is_empty() {
                 lists.retain(|list| !remove.contains(list));
                 lists.extend(add);
-                lists = set_browser_profile_filter_lists(&state, &name, lists)?.filter_lists;
+                lists = set_browser_profile_filter_lists(state, &name, lists)?.filter_lists;
             }
             if lists.is_empty() {
                 writeln!(out, "{NO_FILTER_LISTS}")?;
@@ -90,7 +147,7 @@ pub(super) fn run(action: BrowserAction, out: &mut impl Write) -> Result<()> {
             }
         }
         BrowserProfileAction::Extensions { name, add, remove } => {
-            let mut extensions = browser_profiles(&state)?
+            let mut extensions = browser_profiles(state)?
                 .into_iter()
                 .find(|profile| profile.name == name)
                 .map(|profile| profile.extensions)
@@ -111,7 +168,7 @@ pub(super) fn run(action: BrowserAction, out: &mut impl Write) -> Result<()> {
                     .filter(|path| !remove.contains(path))
                     .collect();
                 directories.extend(absolute(add)?);
-                extensions = set_browser_profile_extensions(&state, &name, directories)?.extensions;
+                extensions = set_browser_profile_extensions(state, &name, directories)?.extensions;
             }
             if extensions.is_empty() {
                 writeln!(out, "{NO_EXTENSIONS}")?;
@@ -153,7 +210,7 @@ pub(super) fn run(action: BrowserAction, out: &mut impl Write) -> Result<()> {
                 domains,
                 declined: Vec::new(),
             };
-            let preview = preview_browser_cookies(&state, profile, &request)?;
+            let preview = preview_browser_cookies(state, profile, &request)?;
             write_report(out, &preview, false)?;
             request.domains = confirmed(&preview, |domain| {
                 confirm(
@@ -172,7 +229,7 @@ pub(super) fn run(action: BrowserAction, out: &mut impl Write) -> Result<()> {
                 writeln!(out, "{NOTHING_TO_IMPORT}")?;
                 return Ok(());
             }
-            let imported = import_browser_cookies(&state, profile, &request)?;
+            let imported = import_browser_cookies(state, profile, &request)?;
             write_report(out, &imported, true)?;
         }
     }
@@ -236,10 +293,12 @@ fn describe(domain: &DomainCookies, imported: bool) -> String {
 
 #[cfg(test)]
 mod tests {
-    use caudra_browser::wire::{CookieFormat, CookieReport, DomainCookies};
+    use caudra_browser::wire::{
+        CookieFormat, CookieReport, DomainCookies, RunningBrowser, RunningProject,
+    };
     use test_case::test_case;
 
-    use super::{confirmed, describe};
+    use super::{confirmed, describe, describe_running};
 
     const ASKED: &str = "example.com";
     const EMPTY: &str = "example.net";
@@ -283,5 +342,27 @@ mod tests {
     #[test_case(true, DomainCookies { domain: ASKED.to_owned(), cookies: 1, expired: 2, undecryptable: 1, refused: 1, ..DomainCookies::default() }, "example.com: 1 cookies imported (skipped 2 expired, 1 undecryptable, 1 refused by the browser)" ; "an_import_with_skips")]
     fn a_domain_reads_as_its_counts(imported: bool, domain: DomainCookies, expected: &str) {
         assert_eq!(describe(&domain, imported), expected);
+    }
+
+    #[test_case(Some("shop"), 2, Some(3 * 1024 * 1024), "work, shop (2 tabs), 3.0 MiB, pid 42" ; "a_listed_project")]
+    #[test_case(None, 1, None, "work, p1 (1 tab), pid 42" ; "a_removed_project_and_unknown_memory")]
+    fn a_running_browser_reads_as_one_line(
+        name: Option<&str>,
+        tabs: usize,
+        memory_bytes: Option<u64>,
+        expected: &str,
+    ) {
+        let browser = RunningBrowser {
+            profile: "work".to_owned(),
+            projects: vec![RunningProject {
+                id: "p1".to_owned(),
+                name: name.map(str::to_owned),
+                tabs,
+            }],
+            pid: Some(42),
+            memory_bytes,
+        };
+
+        assert_eq!(describe_running(&browser), expected);
     }
 }

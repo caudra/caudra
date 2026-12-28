@@ -1085,7 +1085,7 @@ fn activity(facts: &SessionFacts) -> String {
         )
 }
 
-fn bytes(value: u64) -> String {
+pub(super) fn bytes(value: u64) -> String {
     let mut size = value as f64;
     let mut unit = 0;
     while size >= 1024.0 && unit < BYTE_UNITS.len() - 1 {
