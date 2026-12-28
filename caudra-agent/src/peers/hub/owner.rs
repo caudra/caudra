@@ -8,7 +8,7 @@ use caudra_providers::PeerAudience;
 use caudra_storage::id::AgentId;
 use caudra_storage::messages::{MessageLog, MessageLogError, OWNER_SESSION, check_request_key};
 use caudra_storage::sessions::PermissionMode;
-use caudra_storage::spaces::{GENERAL, scoped, split_scoped};
+use caudra_storage::spaces::{ALL_SPACES, GENERAL, scoped, split_scoped};
 use futures_lite::future;
 use serde::{Deserialize, Serialize};
 
@@ -29,7 +29,7 @@ use super::{
 
 const OWNER_NAME: &str = "Hub owner";
 const PREVIEW_MS: u64 = 5 * 60 * 1_000;
-const INVALID_AUDIENCE: &str = "invalid_audience";
+pub(super) const INVALID_AUDIENCE: &str = "invalid_audience";
 pub(super) const STALE_PREVIEW: &str = "preview_changed";
 const UNKNOWN_RECIPIENT: &str = "unknown_recipient";
 
@@ -233,8 +233,12 @@ impl<S: MailStore> MailRouter<S> {
     fn owner_audience(&self, post: &OwnerPost) -> Result<PeerAudience, String> {
         let mut audience = post.audience()?;
         if let PeerAudience::Topic { topic } = &mut audience {
+            let tree = lock(&self.0.state).tree()?;
             let (space, name) = split_scoped(topic);
-            *topic = lock(&self.0.state).tree()?.topic(space, name);
+            if space == ALL_SPACES || tree.get(space).is_none() {
+                return Err(INVALID_AUDIENCE.into());
+            }
+            *topic = tree.topic(space, name);
         }
         Ok(audience)
     }

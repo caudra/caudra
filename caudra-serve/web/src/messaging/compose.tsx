@@ -1,8 +1,9 @@
 import { useEffect, useId, useState } from "react"
 import { EyeIcon, SendIcon } from "lucide-react"
 
-import { GENERAL } from "@/spaces/api"
-import { scopedName } from "@/spaces/names"
+import { ALL_SPACES, GENERAL } from "@/spaces/api"
+import { scopedName, splitName } from "@/spaces/names"
+import { placeInSpace } from "@/spaces/text"
 import { MESSAGING } from "@/store/messaging"
 import { Refused } from "@/lib/api"
 import { randomId } from "@/lib/random-id"
@@ -10,10 +11,10 @@ import { ComposerAction, ComposerFrame, ComposerInput } from "#web/composer/fram
 import { Button } from "#web/components/ui/button"
 import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "#web/components/ui/dialog"
 import { Input } from "#web/components/ui/input"
-import { useNewHome } from "#web/spaces/page-scope"
+import { useHeld, useNewHome } from "#web/spaces/page-scope"
 import { namesOf } from "./memberships"
 import { useMailRequest, useReadNames, type Audience, type MessagingProps } from "./model"
-import { BROADCAST_SPACE, useDivided } from "./space-field"
+import { BROADCAST_SPACE } from "./space-field"
 
 const FIELD = "h-9 w-full min-w-0 rounded-md border bg-background px-2 text-sm text-ellipsis"
 const REFUSALS = new Map([
@@ -23,6 +24,7 @@ const REFUSALS = new Map([
   ["topic_archived", "This topic is archived. Restore it before posting."],
   ["topic_conflict", "The topic changed. Review the audience again."],
 ])
+type Post = { kind: Audience; target: string; text: string; key: string }
 type Preview = {
   confirmation: string
   topic: string | null
@@ -37,21 +39,26 @@ type Props = MessagingProps & { kind: Audience; target: string; close: () => voi
 export function Compose({ data, search, close, refresh, kind: initialKind, target: initialTarget }: Props) {
   const request = useMailRequest()
   const read = useReadNames()
-  const divided = useDivided()
+  const { view } = useHeld()
   const home = useNewHome()
   const [kind, setKind] = useState(initialKind)
   const [target, setTarget] = useState(read(initialTarget))
   const [text, setText] = useState("")
   const [key, setKey] = useState(randomId)
-  const [preview, setPreview] = useState<Preview>()
+  const [preview, setPreview] = useState<Preview & { post: Post }>()
   const [receipt, setReceipt] = useState<Receipt>()
   const [error, setError] = useState<string>()
   const [busy, setBusy] = useState(false)
   const messageField = useId()
   const machine = (id: string) => data.machines.find(node => node.node === id)?.machine ?? id
   const place = (space = GENERAL, node: string) => read(scopedName(space, machine(node)))
+  /** The name of a topic, participant or work group after that of its space. */
+  const named = (key: string) => {
+    const { space, name } = splitName(key)
+    return placeInSpace(view, space, name, ALL_SPACES)
+  }
   const topic = data.topics.find(known => namesOf(known).some(name => read(name) === target))
-  // A name that the page shows for no topic is one of the open space, or of the one picked for it.
+  // A name that the page shows for no topic is looked up in the open space, or in the one picked for it.
   const isNew = kind === "topic" && !!target && !topic
   const options = [
     ...data.agents.map(({ agent, alias, space }) => ({ id: agent.id, name: alias ? `@${alias.alias}` : agent.id, place: place(space, agent.node) })),
@@ -63,10 +70,10 @@ export function Compose({ data, search, close, refresh, kind: initialKind, targe
   async function submit() {
     setBusy(true)
     setError(undefined)
-    const post = { kind, target: kind === "topic" ? topic?.name ?? scopedName(home.into, target) : target, text, key }
+    const post = preview?.post ?? { kind, target: kind === "topic" ? topic?.name ?? scopedName(home.into, target) : target, text, key }
     try {
       if (!preview) {
-        setPreview(await request<Preview>(`${MESSAGING}/preview`, post))
+        setPreview({ ...await request<Preview>(`${MESSAGING}/preview`, post), post })
       } else {
         setReceipt(await request<Receipt>(`${MESSAGING}/send`, { ...post, confirmation: preview.confirmation }))
         refresh()
@@ -104,13 +111,13 @@ export function Compose({ data, search, close, refresh, kind: initialKind, targe
           ) : preview ? (
             <>
               <p className="whitespace-pre-wrap break-words rounded-lg bg-muted p-3">{text}</p>
-              {divided && preview.topic && <p>Topic: {read(preview.topic)}</p>}
+              {view && preview.topic && <p>Topic: {named(preview.topic)}</p>}
               <p>{preview.recipients.length} recipients · {preview.groups.length} work groups · {preview.skipped} skipped</p>
               {preview.recipients.map(row => <div key={row.target} className="border-b pb-2">
-                <strong>{read(row.name)}</strong> · {machine(row.node)} {search.node && search.node !== row.node && <span className="font-medium text-destructive">Outside scope</span>}
+                <strong>{named(row.name)}</strong> · {machine(row.node)} {search.node && search.node !== row.node && <span className="font-medium text-destructive">Outside scope</span>}
                 <p className="text-muted-foreground">{[...row.patterns, ...(row.may_wake ? ["May wake this agent"] : [])].join(" · ")}</p>
               </div>)}
-              {preview.groups.map(group => <p key={group}>{read(group)} · One work item</p>)}
+              {preview.groups.map(group => <p key={group}>{named(group)} · One work item</p>)}
               <p>{preview.paused ? "Messaging is paused." : "This can start paid turns. Screening, budgets and recipient policies still apply."}</p>
             </>
           ) : (
@@ -119,7 +126,7 @@ export function Compose({ data, search, close, refresh, kind: initialKind, targe
                 const next = event.target.value
                 if (next === "direct" || next === "topic" || next === "broadcast") setKind(next)
                 setTarget("")
-              }}><option value="direct">One participant</option><option value="topic">A topic</option><option value="broadcast">{divided ? BROADCAST_SPACE : "Everyone accepting broadcasts"}</option></select></label>
+              }}><option value="direct">One participant</option><option value="topic">A topic</option><option value="broadcast">{view ? BROADCAST_SPACE : "Everyone accepting broadcasts"}</option></select></label>
               {kind === "direct" && <label>Participant<select className={FIELD} value={target} onChange={event => setTarget(event.target.value)}>
                 <option value="">Choose a participant</option>
                 {options.map(item => <option key={item.id} value={item.id}>{item.name} · {item.place}</option>)}

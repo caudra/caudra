@@ -3429,7 +3429,7 @@ mod tests {
     };
     use super::command::{NO_HUB_HISTORY, NOT_BOUND_HOLDER, SESSION_UNREACHABLE};
     use super::directory::directory_frame;
-    use super::owner::STALE_PREVIEW;
+    use super::owner::{INVALID_AUDIENCE, STALE_PREVIEW};
     use super::requests::{SENDER_REQUESTS_FULL, SESSION_PRINCIPAL, Settled};
     use super::{
         ALIAS_HELD, ALIAS_KEPT_FOR_HOLDER, ALIAS_NUMBERED, Admission, AgentPin, CHAIN_STOPPED,
@@ -6013,6 +6013,17 @@ mod tests {
 
         let refused = smol::block_on(router.send_owner(post)).unwrap_err();
         assert_eq!(refused, STALE_PREVIEW);
+    }
+
+    #[test_case(SpaceId::generate(); "a_deleted_space")]
+    #[test_case(ALL_SPACES; "the_baseline")]
+    fn the_owner_posts_to_no_topic_of(space: SpaceId) {
+        let fixture = Divided::new();
+        let post = owner_post("topic", scoped(space, TOPIC));
+
+        let preview = fixture.caller.connection.router.preview_owner(&post);
+
+        assert_eq!(smol::block_on(preview).unwrap_err(), INVALID_AUDIENCE);
     }
 
     #[test]

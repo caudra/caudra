@@ -33,6 +33,7 @@ const TOPICS_PATH = "/api/messaging/topics"
 const GROUPS_PATH = "/api/messaging/groups"
 const MEMBERSHIP_PATH = "/api/messaging/membership"
 const PREVIEW_PATH = "/api/messaging/preview"
+const SEND_PATH = "/api/messaging/send"
 const ACTIVITY_PATH = "/api/messaging/activity"
 
 const live = (session: string, name: string): Participant => ({
@@ -63,6 +64,7 @@ const SAVED: Record<string, unknown> = {
   [GROUPS_PATH]: group(JOBS),
   [MEMBERSHIP_PATH]: { revision: "2", changed: true, saved: "saved" },
   [PREVIEW_PATH]: { confirmation: "c1", topic: null, recipients: [], groups: [], skipped: 0, paused: false },
+  [SEND_PATH]: { message_id: "m1", recipients: [], skipped: 0 },
 }
 
 /** `name` in each of `spaces`, as the hub lists them. */
@@ -387,16 +389,30 @@ test("only a message to a topic that does not exist asks for its space, and anot
   expect([shows("new-thing-space"), button("Preview delivery").disabled]).toEqual([false, false])
 })
 
-test("the preview of a message to a topic says whose it is, as of its recipients and work groups, while there are other spaces", async () => {
-  const { hub, store } = await open({ view: "topics" }, CLIENT)
-  const recipient = { name: scopedName(CLIENT, "qa"), node: LAPTOP, target: "agt_qa", patterns: ["ci.*"], may_wake: true }
-  hub.write = () => Response.json({ ...SAVED[PREVIEW_PATH] as object, topic: scopedName(CLIENT, TOPIC), recipients: [recipient], groups: [scopedName(CLIENT, JOBS)] })
+test("the preview of a message to a topic says whose the topic, its recipients and its work groups are, also those of General, while there are other spaces", async () => {
+  const { hub, store } = await openCaudra({ view: "topics" })
+  const to = (target: string, name: string) => ({ name, node: LAPTOP, target, patterns: ["ci.*"], may_wake: true })
+  hub.write = () => Response.json({ ...SAVED[PREVIEW_PATH] as object, topic: TOPIC, recipients: [to("agt_docs", "docs"), to("agt_qa", scopedName(CAUDRA, "qa"))], groups: [scopedName(CAUDRA, JOBS)] })
   await composeToTopic()
   await type(composeTopic(), TOPIC)
   await previewMessage()
 
-  for (const said of [`Topic: Client · ${TOPIC}`, "Client · qa · Laptop", `Client · ${JOBS} · One work item`]) expect(text()).toContain(said)
-  expect(await htmlWith(store, ONLY_GENERAL)).not.toContain("Topic:")
+  for (const said of [`Topic: General · ${TOPIC}`, "General · docs · Laptop", "Caudra · qa · Laptop", `Caudra · ${JOBS} · One work item`]) expect(text()).toContain(said)
+  const undivided = await htmlWith(store, ONLY_GENERAL)
+  for (const said of ["Topic:", "General ·"]) expect(undivided).not.toContain(said)
+})
+
+test("a message goes where its preview said, also when a topic of the name it was written to appears meanwhile", async () => {
+  const { sent, store } = await open({ view: "topics" }, CLIENT)
+  await composeToTopic()
+  await type(composeTopic(), BUILDS)
+  await choose(testId("new-thing-space"), "Client")
+  await previewMessage()
+  await lists(store, { topics: [topic(BUILDS)] })
+  await click(button("Confirm and send"))
+
+  const post = { kind: "topic", target: scopedName(CLIENT, BUILDS), text: MESSAGE, key: (sent[0]!.body as { key: string }).key }
+  expect(sent).toEqual([{ path: PREVIEW_PATH, body: post }, { path: SEND_PATH, body: { ...post, confirmation: "c1" } }])
 })
 
 test("recent traffic sends a broadcast to everyone only while there are no other spaces", async () => {
