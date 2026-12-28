@@ -61,7 +61,8 @@ function ContextMenuRadioGroup({
 const noBrowserMenu = (event: React.MouseEvent) => event.preventDefault()
 
 /** A closed menu goes at once: a right click elsewhere opens another in the same moment, and a
- * closing animation would show both. */
+ * closing animation would show both. An open one never slides in from a side, as that puts an item
+ * under the pointer, which the button picks when it goes up. */
 function ContextMenuContent({
   className,
   ...props
@@ -73,7 +74,7 @@ function ContextMenuContent({
       <ContextMenuPrimitive.Content
         data-slot="context-menu-content"
         onContextMenu={noBrowserMenu}
-        className={cn("z-50 max-h-(--radix-context-menu-content-available-height) min-w-36 origin-(--radix-context-menu-content-transform-origin) overflow-x-hidden overflow-y-auto rounded-lg bg-popover p-1 text-popover-foreground shadow-md ring-1 ring-foreground/10 duration-100 data-[side=bottom]:slide-in-from-top-2 data-[side=left]:slide-in-from-right-2 data-[side=right]:slide-in-from-left-2 data-[side=top]:slide-in-from-bottom-2 data-open:animate-in data-open:fade-in-0 data-open:zoom-in-95", className )}
+        className={cn("z-50 max-h-(--radix-context-menu-content-available-height) min-w-36 origin-(--radix-context-menu-content-transform-origin) overflow-x-hidden overflow-y-auto rounded-lg bg-popover p-1 text-popover-foreground shadow-md ring-1 ring-foreground/10 duration-100 data-open:animate-in data-open:fade-in-0 data-open:zoom-in-95", className )}
         {...props}
       />
     </ContextMenuPrimitive.Portal>
