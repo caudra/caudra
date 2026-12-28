@@ -75,8 +75,6 @@ struct LineageState {
     messages: usize,
     used_at: Instant,
     prompt_tokens: u32,
-    /// Set by a failover, reported with the request that follows it.
-    pending: Option<(String, SwitchReason)>,
     /// Where the conversation may go once this provider runs out.
     cross: Option<Arc<CrossRoute>>,
     /// The provider account was renamed since the last request, which reports it.
@@ -89,7 +87,7 @@ pub(crate) struct Lineages {
 }
 
 impl Lineages {
-    fn insert(&mut self, key: String, state: LineageState) {
+    fn insert(&mut self, key: String, state: LineageState) -> Option<LineageState> {
         if self.map.len() >= MAX_LINEAGES {
             self.map
                 .retain(|_, lineage| lineage.used_at.elapsed() < LINEAGE_EVICT_IDLE);
@@ -103,7 +101,7 @@ impl Lineages {
         {
             self.map.remove(&oldest);
         }
-        self.map.insert(key, state);
+        self.map.insert(key, state)
     }
 
     /// A subagent's lineage is its session's key with the task appended.
@@ -120,11 +118,6 @@ impl Lineages {
             if lineage.provider_account == from {
                 lineage.provider_account = to.to_owned();
                 lineage.followed = true;
-            }
-            if let Some((left, _)) = &mut lineage.pending
-                && left == from
-            {
-                *left = to.to_owned();
             }
         }
     }
@@ -220,12 +213,14 @@ impl RoutedProvider {
             .instance(&provider_account, timeouts, &router.model_data)?;
         Ok(router)
     }
+}
 
+impl SlugState {
     fn healths(&self, snapshot: &PoolSnapshot) -> Vec<ProviderAccountHealth> {
         snapshot
             .provider_accounts
             .iter()
-            .map(|slot| self.state.health.get(slot.name.as_str()))
+            .map(|slot| self.health.get(slot.name.as_str()))
             .collect()
     }
 
@@ -244,7 +239,7 @@ impl RoutedProvider {
                 name: slot.name.as_str(),
                 billing: slot.billing(),
                 fallback: slot.fallback,
-                unusable: self.state.unusable(slot, model_id, limits),
+                unusable: self.unusable(slot, model_id, limits),
                 windows: &health.windows,
                 blocked_until: health.blocked_until,
             })
@@ -264,7 +259,6 @@ impl RoutedProvider {
         policy::decide(&PolicyInput {
             candidates: &candidates,
             selection: self
-                .state
                 .pinned(snapshot, limits)
                 .map_or(Selection::Auto, |name| Selection::Pinned(name.as_str())),
             strategy: snapshot.strategy,
@@ -276,6 +270,44 @@ impl RoutedProvider {
         })
     }
 
+    /// A new task inherits its parent. A resumed one has an account of its own;
+    /// warm and cold requests agree on whether that account has any way out.
+    pub(super) fn exhausted_task_account(
+        &self,
+        key: &CacheKey,
+        model_id: &str,
+        limits: Option<&EffectiveLimits>,
+        now_ms: u64,
+    ) -> Option<ProviderAccountHealth> {
+        let snapshot = self.snapshot();
+        let standing = {
+            let lineages = self.lineages.lock().unwrap();
+            match lineages.map.get(key.as_str()) {
+                Some(task) => Standing::Cold {
+                    current: task.provider_account.clone(),
+                    prompt_tokens: task.prompt_tokens,
+                },
+                None => Standing::New {
+                    parent: lineages.parent_provider_account(key.as_str()),
+                },
+            }
+        };
+        let Decision::Use {
+            index,
+            exhausted: true,
+            ..
+        } = self.decide(&snapshot, model_id, limits, standing.lineage(), now_ms)
+        else {
+            return None;
+        };
+        Some(
+            self.health
+                .get(snapshot.provider_accounts[index].name.as_str()),
+        )
+    }
+}
+
+impl RoutedProvider {
     /// The provider account's tier and headroom, whether or not it is usable.
     fn assess(
         &self,
@@ -338,7 +370,7 @@ impl RoutedProvider {
         model_id: &str,
         limits: Option<&EffectiveLimits>,
     ) -> Result<Routed, AgentError> {
-        let decision = self.decide(
+        let decision = self.state.decide(
             snapshot,
             model_id,
             limits,
@@ -359,6 +391,30 @@ impl RoutedProvider {
         let routed = self.preferred(&snapshot, model_id, limits)?;
         self.state
             .instance(&routed.provider_account, self.timeouts, &self.model_data)
+    }
+
+    fn checked_route(
+        &self,
+        snapshot: &PoolSnapshot,
+        model: &Model,
+        opts: &RequestOptions,
+        limits: Option<&EffectiveLimits>,
+        lineage: Lineage<'_>,
+        now_ms: u64,
+    ) -> Result<(Routed, Arc<dyn Provider>), AgentError> {
+        let decision = self
+            .state
+            .decide(snapshot, &model.id, limits, lineage, now_ms);
+        let routed = self.resolve(snapshot, decision, &model.id, limits)?;
+        let instance =
+            self.state
+                .instance(&routed.provider_account, self.timeouts, &self.model_data)?;
+        if opts.output.is_some()
+            && let Some(message) = instance.refuses(model, opts)
+        {
+            return Err(AgentError::Config { message });
+        }
+        Ok((routed, instance))
     }
 
     fn standing(
@@ -527,12 +583,12 @@ impl RoutedProvider {
         }
     }
 
-    fn record_lineage(&self, key: &str, lineage: LineageState) {
+    fn record_lineage(&self, key: &str, lineage: LineageState) -> Option<LineageState> {
         self.state
             .lineages
             .lock()
             .unwrap()
-            .insert(key.to_owned(), lineage);
+            .insert(key.to_owned(), lineage)
     }
 
     /// The other provider the conversation should move to, reading their
@@ -581,15 +637,6 @@ impl RoutedProvider {
         Some(reroute)
     }
 
-    /// A failover's switch to report, and whether the provider account was renamed.
-    fn take_pending(&self, key: Option<&str>) -> (Option<(String, SwitchReason)>, bool) {
-        let mut lineages = self.state.lineages.lock().unwrap();
-        match key.and_then(|key| lineages.map.get_mut(key)) {
-            Some(lineage) => (lineage.pending.take(), mem::take(&mut lineage.followed)),
-            None => (None, false),
-        }
-    }
-
     /// Re-reads the pool after a refusal to learn whether another process
     /// renamed the conversation's stored provider account, which then answers to its
     /// old name no more.
@@ -617,10 +664,10 @@ impl RoutedProvider {
         limits: Option<&EffectiveLimits>,
         until_ms: Option<u64>,
     ) -> ProviderAccountExhaustion {
-        let healths = self.healths(snapshot);
+        let healths = self.state.healths(snapshot);
         let now_ms = self.state.now_ms();
         let current_name = snapshot.provider_accounts[current].name.to_string();
-        let candidates = self.candidates(snapshot, &healths, model_id, limits);
+        let candidates = self.state.candidates(snapshot, &healths, model_id, limits);
         let alternatives = policy::alternatives(
             &PolicyInput {
                 candidates: &candidates,
@@ -846,19 +893,13 @@ impl Provider for RoutedProvider {
             }
             let snapshot = self.state.snapshot();
             let now_ms = self.state.now_ms();
-            let decision = self.decide(&snapshot, &model.id, limits, standing.lineage(), now_ms);
-            let routed = self.resolve(&snapshot, decision, &model.id, limits)?;
+            let (routed, instance) =
+                self.checked_route(&snapshot, model, &opts, limits, standing.lineage(), now_ms)?;
             let name = routed.provider_account.id.name.to_string();
             let before = self.routed_provider_account(&snapshot, routed.index, &model.id, now_ms);
-            let (pending, followed) = self.take_pending(key);
-            let moved_from = standing
-                .current()
-                .filter(|current| *current != name)
-                .map(str::to_owned)
-                .or_else(|| pending.as_ref().map(|(from, _)| from.clone()))
-                .filter(|from| *from != name);
             if let Some(key) = key {
-                self.record_lineage(
+                let moved_from = standing.current().filter(|current| *current != name);
+                let previous = self.record_lineage(
                     key,
                     LineageState {
                         provider_account: name.clone(),
@@ -867,19 +908,14 @@ impl Provider for RoutedProvider {
                         messages: messages.len(),
                         used_at: Instant::now(),
                         prompt_tokens: standing.prompt_tokens(),
-                        pending: None,
                         cross: opts.cross.clone(),
                         followed: false,
                     },
                 );
-                if moved_from.is_some() || followed || matches!(standing, Standing::New { .. }) {
+                if moved_from.is_some() || previous.is_none_or(|lineage| lineage.followed) {
                     let switch = moved_from.map(|from| ProviderAccountSwitch {
-                        reason: routed
-                            .switch
-                            .clone()
-                            .or_else(|| pending.map(|(_, reason)| reason))
-                            .unwrap_or(SwitchReason::Rebalanced),
-                        from,
+                        reason: routed.switch.unwrap_or(SwitchReason::Rebalanced),
+                        from: from.to_owned(),
                         cached_tokens: standing.prompt_tokens(),
                     });
                     if let Some(switch) = &switch {
@@ -900,9 +936,6 @@ impl Provider for RoutedProvider {
                 }
             }
             self.refresh_stale_quota(&snapshot, routed.index, now_ms);
-            let instance =
-                self.state
-                    .instance(&routed.provider_account, self.timeouts, &self.model_data)?;
             let mut response = instance
                 .stream_message(model, messages, system, tools, event_tx, opts, cache_key)
                 .await?;
@@ -936,12 +969,32 @@ impl Provider for RoutedProvider {
         })
     }
 
-    /// Without an account to ask, the send fails with what to sign in to.
+    /// Before routing, refuse only what every usable account refuses. The
+    /// account that sends checks again, including on a retry after failover.
     fn refuses(&self, model: &Model, opts: &RequestOptions) -> Option<String> {
         opts.output.as_ref()?;
-        self.preferred_instance(&model.id, opts.space.as_ref())
-            .ok()?
-            .refuses(model, opts)
+        let view = opts.space.as_ref().map(SpaceContext::held);
+        let limits = view.as_deref().map(SpaceView::limits);
+        let snapshot = self.state.snapshot();
+        let pinned = self.state.pinned(&snapshot, limits);
+        let mut refusal = None;
+        for slot in &snapshot.provider_accounts {
+            if pinned.is_some_and(|name| name != &slot.name)
+                || self.state.unusable(slot, &model.id, limits).is_some()
+            {
+                continue;
+            }
+            let instance = self
+                .state
+                .instance(
+                    slot.local_provider_account()?,
+                    self.timeouts,
+                    &self.model_data,
+                )
+                .ok()?;
+            refusal = Some(instance.refuses(model, opts)?);
+        }
+        refusal
     }
 
     fn wire_request(
@@ -954,29 +1007,18 @@ impl Provider for RoutedProvider {
         cache_key: Option<&CacheKey>,
     ) -> Result<WireRequest, AgentError> {
         let key = cache_key.map(CacheKey::as_str);
-        let lineage_name = key.and_then(|key| {
-            self.state
-                .lineages
-                .lock()
-                .unwrap()
-                .map
-                .get(key)
-                .map(|lineage| lineage.provider_account.clone())
-        });
+        let view = opts.space.as_ref().map(SpaceContext::held);
+        let limits = view.as_deref().map(SpaceView::limits);
+        let standing = self.standing(key, model, hash_text(system), messages.len());
         let snapshot = self.state.snapshot();
-        let instance = match lineage_name
-            .and_then(|name| snapshot.position(&name))
-            .and_then(|index| {
-                snapshot.provider_accounts[index]
-                    .local_provider_account()
-                    .cloned()
-            }) {
-            Some(provider_account) => {
-                self.state
-                    .instance(&provider_account, self.timeouts, &self.model_data)?
-            }
-            None => self.preferred_instance(&model.id, opts.space.as_ref())?,
-        };
+        let (_, instance) = self.checked_route(
+            &snapshot,
+            model,
+            opts,
+            limits,
+            standing.lineage(),
+            self.state.now_ms(),
+        )?;
         instance.wire_request(model, messages, system, tools, opts, cache_key)
     }
 
@@ -1252,7 +1294,7 @@ impl Provider for RoutedProvider {
             {
                 return Failover::Reroute(Box::new(reroute));
             }
-            let decision = self.decide(
+            let decision = self.state.decide(
                 &snapshot,
                 &model_id,
                 limits,
@@ -1261,12 +1303,12 @@ impl Provider for RoutedProvider {
                 },
                 now_ms,
             );
-            let (index, reason) = match decision {
+            let index = match decision {
                 Decision::Use {
                     index,
-                    switch: Some(reason),
+                    switch: Some(_),
                     ..
-                } if index != current => (index, reason),
+                } if index != current => index,
                 Decision::Use { .. } | Decision::NoProviderAccount { .. } => {
                     if until_ms.is_none() {
                         self.state.forgive(&current_name, &model_id);
@@ -1281,14 +1323,9 @@ impl Provider for RoutedProvider {
                 from = %current_name,
                 to = %next,
                 status = error.status(),
-                "moving a refused conversation to another account"
+                "another account can retry the refused request"
             );
-            if let Some(key) = key
-                && let Some(lineage) = self.state.lineages.lock().unwrap().map.get_mut(key)
-            {
-                lineage.provider_account = next;
-                lineage.pending = Some((current_name, reason));
-            }
+            // The retry records the switch only after its account accepts the controls.
             Failover::Switched
         })
     }
