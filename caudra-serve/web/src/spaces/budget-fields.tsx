@@ -8,7 +8,7 @@ import { moveKeyboardTo } from "#web/lib/soft-keyboard"
 import { budgetsNear, money, readDollars, readTokens, sayBudget, spentWords } from "#web/spaces/budget-entry"
 import { FieldSaid, type Said } from "#web/spaces/entry-field"
 import type { SpacesView, SpaceView } from "@/spaces/api"
-import { inherited } from "@/spaces/model"
+import { divided, inherited } from "@/spaces/model"
 import { periodSchema, type Budget, type Period } from "@/spaces/refusal"
 import { countText, IN_DOLLARS, IN_TOKENS, NO_BUDGET_HERE, partWords, PER, PERIOD_NAMES } from "@/spaces/text"
 
@@ -17,7 +17,7 @@ const DEFAULT_PERIOD: Period = "month"
 const NEAR_SPENT = "Close to what was spent here"
 
 type Draft = { usd: string; tokens: string; per: Period }
-type Existing = { view: SpacesView | null; space: SpaceView }
+type Existing = { view: SpacesView; space: SpaceView }
 
 interface Shown {
   value: Budget | undefined
@@ -77,11 +77,11 @@ function Fields({ value, onChange, problem, none, meaning = sayBudget, children 
 /** The budget of a space, with what it spent and budgets that fit that. Picking one only fills the fields. */
 function OfSpace({ view, space, ...shown }: Shown & Existing) {
   const spent = space.spent_in
-  const outer = view ? inherited(view, space.id, "budget").at(-1) : undefined
+  const outer = inherited(view, space.id, "budget").at(-1)
   const near = budgetsNear(spent)
   return (
     <div className="flex flex-col gap-3">
-      <p className="min-h-4 text-xs text-muted-foreground" data-testid="budget-spent">{spentWords(spent)}{view?.spaces.some((child) => child.parent === space.id) && ". Includes spending in the spaces inside this one."}</p>
+      <p className="min-h-4 text-xs text-muted-foreground" data-testid="budget-spent">{spentWords(spent)}{divided(view) && view.spaces.some((child) => child.parent === space.id) && ". Includes spending in the spaces inside this one."}</p>
       <Fields
         {...shown}
         none={outer ? `No budget of its own. ${outer.space.name} has ${partWords(outer.value)} for everything in it.` : NO_BUDGET_HERE}

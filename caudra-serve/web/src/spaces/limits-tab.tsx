@@ -38,7 +38,7 @@ const ROW = "grid items-start gap-x-3 py-2"
 
 /** The mode new sessions of the space start in, saved as it is chosen, and the machines that start them lower. A choice
  * made while another is being saved is saved after it. */
-function StartingMode({ space, readOnly }: { space: SpaceView; readOnly: boolean }) {
+function StartingMode({ view, space, readOnly }: { view: SpacesView; space: SpaceView; readOnly: boolean }) {
   const id = useId()
   const { saveNow } = useSaveNow()
   const [chosen, setChosen] = useState<string | null>(null)
@@ -53,7 +53,7 @@ function StartingMode({ space, readOnly }: { space: SpaceView; readOnly: boolean
     do {
       saved = last.current
       const mode = MODES.find((known) => known === saved) ?? null
-      await saveNow({ kind: "change", id: space.id, patch: { default_mode: mode } }, modeSaved(space.name, mode))
+      await saveNow({ kind: "change", id: space.id, patch: { default_mode: mode } }, modeSaved(divided(view) ? space.name : null, mode))
     } while (saved !== last.current)
     last.current = null
     setChosen(null)
@@ -118,7 +118,7 @@ export function LimitsTab({ view, space, edit }: { view: SpacesView; space: Spac
   return (
     <div className="flex flex-col gap-4" data-testid="space-limits">
       {space.parent === null ? divided(view) && <p className="text-muted-foreground">{HOLDS_EVERYWHERE}</p> : (
-        <Group title={HOW_SESSIONS_START}><StartingMode space={space} readOnly={edit === null} /></Group>
+        <Group title={HOW_SESSIONS_START}><StartingMode view={view} space={space} readOnly={edit === null} /></Group>
       )}
       {PART_GROUPS.map(({ title, parts }) => (
         <Group key={title} title={title}>

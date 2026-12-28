@@ -60,7 +60,8 @@ export const SESSIONS_START_IN = "New sessions start in"
 export const MODE_NAMES: Record<Mode, string> = { ask: "Ask", auto: "Auto", yolo: "YOLO" }
 export const MACHINE_DEFAULT = "The machine's default"
 export const modeCapped = (machine: string, mode: Mode) => `${machine} limits this space to ${MODE_NAMES[mode]}.`
-export const modeSaved = (space: string, mode: Mode | null) => `New sessions in ${space} start in ${mode === null ? "the machine's default mode" : MODE_NAMES[mode]}.`
+/** `space` is null while General is the only one. */
+export const modeSaved = (space: string | null, mode: Mode | null) => `New sessions${space === null ? "" : ` in ${space}`} start in ${mode === null ? "the machine's default mode" : MODE_NAMES[mode]}.`
 
 export const SAME_AS_ABOVE = "Same as above"
 export const NO_LIMIT = "No limit"

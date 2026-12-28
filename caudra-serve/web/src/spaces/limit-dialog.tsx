@@ -108,7 +108,7 @@ export function LimitDialog({ view, space, part, offer, close }: { view: SpacesV
     if (part === "budget") {
       return (
         <>
-          <BudgetFields value={space.limits.budget} onChange={(budget) => change(budget ?? undefined, budget === null)} problem={problem} of={{ view: several ? view : null, space }} />
+          <BudgetFields value={space.limits.budget} onChange={(budget) => change(budget ?? undefined, budget === null)} problem={problem} of={{ view, space }} />
           <p className="text-xs text-muted-foreground">{linked ? OFFLINE_SPENDING : several ? SLIGHTLY_OVER : OVER_BUDGET}</p>
         </>
       )
