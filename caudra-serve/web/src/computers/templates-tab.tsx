@@ -21,6 +21,7 @@ import { EmptyState } from "#web/components/surfaces/empty-state"
 import { ListCard, RowMenu, type RowAction } from "#web/components/surfaces/list-card"
 import { Notice } from "#web/components/surfaces/notice"
 import { StatusPill } from "#web/components/surfaces/status-pill"
+import { StickyStack } from "#web/components/surfaces/sticky"
 import { Button } from "#web/components/ui/button"
 import { MachineMark } from "#web/nodes/machine-mark"
 import { useNewTemplate, useOpenTemplate } from "./address"
@@ -229,12 +230,18 @@ function MachineSection({ node, tools }: { node: NodeId; tools: RowTools }) {
   const offline = useApp((state) => nodeOffline(state, node))
   return (
     <section className="flex min-w-0 flex-col gap-2" data-testid="templates-machine" data-node={node}>
-      <h2 className="flex items-center gap-1.5 text-sm font-medium">
-        <MachineMark node={node} className="size-3.5" />
-        {label}
-        {offline && <StatusPill size="sm" tone="warn" label={OFFLINE} />}
-      </h2>
-      <MachineTemplates node={node} tools={tools} />
+      <StickyStack
+        className="-mx-4 -mt-1.5 -mb-1.75 px-4 py-1.5"
+        header={
+          <h2 className="flex items-center gap-1.5 text-sm font-medium">
+            <MachineMark node={node} className="size-3.5" />
+            {label}
+            {offline && <StatusPill size="sm" tone="warn" label={OFFLINE} />}
+          </h2>
+        }
+      >
+        <MachineTemplates node={node} tools={tools} />
+      </StickyStack>
     </section>
   )
 }

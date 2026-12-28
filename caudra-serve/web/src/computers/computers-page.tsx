@@ -25,6 +25,7 @@ import { ActionCard } from "#web/components/surfaces/action-card"
 import { EmptyState } from "#web/components/surfaces/empty-state"
 import { Notice } from "#web/components/surfaces/notice"
 import { StatusPill } from "#web/components/surfaces/status-pill"
+import { StickyStack } from "#web/components/surfaces/sticky"
 import { Button } from "#web/components/ui/button"
 import { Tabs, TabsList, TabsTrigger } from "#web/components/ui/tabs"
 import { useDocsNavigation } from "#web/docs/navigation"
@@ -218,18 +219,24 @@ function MachineSection({ node, selection, updating, update, drop }: { node: Nod
   } : {}
   return (
     <section className="flex min-w-0 flex-col gap-2" data-testid="computers-machine" data-node={node} data-offline={offline}>
-      <h2
-        className={`flex items-center gap-1.5 rounded-md text-sm font-medium ${target ? `-m-1.5 border border-dashed p-1.5 ${over ? "border-primary bg-primary/5" : "border-muted-foreground/40"}` : ""}`}
-        data-testid="computers-machine-heading"
-        data-drop={target || undefined}
-        {...dropHandlers}
+      <StickyStack
+        className="-mx-4 -mt-1.5 -mb-1.75 px-4 py-1.5"
+        header={
+          <h2
+            className={`flex items-center gap-1.5 rounded-md text-sm font-medium ${target ? `-m-1.5 border border-dashed p-1.5 ${over ? "border-primary bg-primary/5" : "border-muted-foreground/40"}` : ""}`}
+            data-testid="computers-machine-heading"
+            data-drop={target || undefined}
+            {...dropHandlers}
+          >
+            <MachineMark node={node} className="size-3.5" />
+            {label}
+            {offline && <StatusPill size="sm" tone="warn" label={OFFLINE} />}
+            {target && <span className="ml-auto text-xs font-normal text-muted-foreground">{DROP_TO_MOVE}</span>}
+          </h2>
+        }
       >
-        <MachineMark node={node} className="size-3.5" />
-        {label}
-        {offline && <StatusPill size="sm" tone="warn" label={OFFLINE} />}
-        {target && <span className="ml-auto text-xs font-normal text-muted-foreground">{DROP_TO_MOVE}</span>}
-      </h2>
-      <MachineComputers node={node} offline={offline} unavailable={NO_MACHINE_SERVICE} selection={selection} updating={updating} update={update} />
+        <MachineComputers node={node} offline={offline} unavailable={NO_MACHINE_SERVICE} selection={selection} updating={updating} update={update} />
+      </StickyStack>
     </section>
   )
 }
