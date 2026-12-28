@@ -32,7 +32,22 @@ test("a header keeps scroll padding in the area it sticks in, also once a resize
   page.remove()
 })
 
-test("a header that came loose and stuck again before its observer reported stays marked as stuck", () => {
+test("a header that sticks elsewhere once the focus moved keeps scroll padding for its new place", () => {
+  const area = document.body.appendChild(document.createElement("div"))
+  area.style.overflowY = "auto"
+  const root = createRoot(area)
+  act(() => root.render(<Sticky style={{ position: "sticky", top: "82px" }}><input /></Sticky>))
+  expect(area.style.scrollPaddingTop).toBe("82px")
+
+  area.querySelector<HTMLElement>("[data-slot=sticky]")!.style.top = "38px"
+  act(() => area.querySelector("input")!.focus())
+  expect(area.style.scrollPaddingTop).toBe("38px")
+
+  act(() => root.unmount())
+  area.remove()
+})
+
+test("a header that comes loose is marked by the last report of its observer, and measured again", () => {
   let report!: (entries: unknown[]) => void
   globalThis.IntersectionObserver = class {
     constructor(callback: (entries: unknown[]) => void) {
@@ -41,20 +56,25 @@ test("a header that came loose and stuck again before its observer reported stay
     observe() {}
     disconnect() {}
   } as unknown as typeof IntersectionObserver
-  const container = document.body.appendChild(document.createElement("div"))
-  const root = createRoot(container)
-  act(() => root.render(<Sticky style={{ position: "sticky" }}>Projects</Sticky>))
-  const entry = (intersectionRatio: number, top: number) => ({ isIntersecting: intersectionRatio > 0, intersectionRatio, boundingClientRect: { top }, rootBounds: { top: 1 } })
-  const [stuck, loose] = [entry(0.9, 0), entry(1, 40)]
-  const marked = () => container.querySelector("[data-stuck]") !== null
+  const area = document.body.appendChild(document.createElement("div"))
+  area.style.overflowY = "auto"
+  const root = createRoot(area)
+  act(() => root.render(<Sticky style={{ position: "sticky", top: "82px" }}>Projects</Sticky>))
+  const header = area.querySelector<HTMLElement>("[data-slot=sticky]")!
+  const entry = (intersectionRatio: number, top: number) => ({ isIntersecting: intersectionRatio > 0, intersectionRatio, boundingClientRect: { top }, rootBounds: { top: 83 } })
+  const [stuck, loose] = [entry(0.9, 82), entry(1, 120)]
 
   act(() => report([stuck]))
-  expect(marked()).toBe(true)
+  expect(header.hasAttribute("data-stuck")).toBe(true)
   act(() => report([loose, stuck]))
-  expect(marked()).toBe(true)
+  expect(header.hasAttribute("data-stuck")).toBe(true)
   act(() => report([stuck, loose]))
-  expect(marked()).toBe(false)
+  expect(header.hasAttribute("data-stuck")).toBe(false)
+
+  header.style.top = "38px"
+  act(() => report([loose]))
+  expect(area.style.scrollPaddingTop).toBe("38px")
 
   act(() => root.unmount())
-  container.remove()
+  area.remove()
 })

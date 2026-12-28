@@ -222,14 +222,20 @@ test("in a low window the node's name and picker scroll away, and come back when
   await page.setViewportSize({ width: page.viewportSize()!.width, height: LOW_WINDOW_PX })
   await page.goto(UI_SECTION)
   const picker = page.getByTestId("node-picker")
+  const help = page.getByTestId("node-header").getByRole("button", { name: /^Help with/ })
+  const input = field(page, FLASH_DURATION).locator("input")
   await expect(picker).toBeInViewport()
-  await field(page, FLASH_DURATION).locator("input").focus()
+  await input.focus()
   await expect(picker).not.toBeInViewport()
   await page.getByTestId("node-section-overview").focus()
   await expect(picker).not.toBeInViewport()
+  const place = await input.boundingBox()
 
-  await page.keyboard.press("Shift+Tab")
+  for (const control of [picker, help]) {
+    await page.keyboard.press("Shift+Tab")
+    await expect(control).toBeFocused()
+    await expect(control).toBeInViewport({ ratio: 1 })
+  }
 
-  await expect(picker).toBeFocused()
-  await expect(picker).toBeInViewport({ ratio: 1 })
+  expect(await input.boundingBox()).toEqual(place)
 })
