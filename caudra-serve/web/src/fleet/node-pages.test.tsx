@@ -7,6 +7,7 @@ import { providerAccountsPath, providerAccountsRefreshPath, type ProviderAccount
 import { PROVIDER } from "@/provider-accounts/fixture"
 import { TooltipProvider } from "#web/components/ui/tooltip"
 import { NO_SUCH_NODE, NodeOverviewPage, NodePage, NodeSettingsPage, NodesPage, selectedCount } from "#web/fleet/node-pages"
+import { ENV_TITLE, NODE_ENV_TITLE } from "@/env/text"
 import { LOADING_PROVIDER_ACCOUNTS, LOADING_SETTINGS, REVOKED_PROVIDER_ACCOUNTS, selectAll } from "@/nodes/fleet"
 import { PAGE_SIZE } from "@/lib/pages"
 import { SELF_NODE } from "@/lib/node"
@@ -166,10 +167,15 @@ test("the keyboard lands on a node page's heading when it appears and at each se
   expect(document.activeElement === document.querySelector("h1")).toBe(true)
 })
 
-test("the server's own pages carry its name", async () => {
-  await mountAt("/nodes/self/overview", <NodePage>{null}</NodePage>)
+test.each([
+  ["the server's own pages carry its name, and its variables have no secrets beside them", SELF_NODE, HUB, ENV_TITLE],
+  ["a linked machine's pages carry its name, and its variables have its secrets beside them", GPU, NODE.label, NODE_ENV_TITLE],
+])("%s", async (_, node, name, title) => {
+  await mountAt(`/nodes/${node}/env`, <NodePage>{null}</NodePage>)
 
-  expect(document.querySelector('[data-testid="node-picker"]')?.textContent).toContain(HUB)
+  expect(document.querySelector('[data-testid="node-picker"]')?.textContent).toContain(name)
+  expect(document.querySelector("h1")?.textContent).toBe(title)
+  expect(document.querySelector('[data-testid="node-section-env"]')?.textContent).toBe(title)
 })
 
 test.each([

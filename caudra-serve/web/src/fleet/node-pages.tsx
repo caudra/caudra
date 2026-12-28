@@ -21,7 +21,7 @@ import { useNodeOperations } from "@/headless/use-node-library"
 import { LIBRARY_READ_OPERATION } from "@/library/api"
 import { MEMORY_READ_OPERATION } from "@/memory/api"
 import { nodeIdSchema, SELF_NODE, type NodeId } from "@/lib/node"
-import { LOADING_SETTINGS, matchingNodes, NODE_SECTION_LABELS, NODE_SECTIONS, selectAll, type NodeSection } from "@/nodes/fleet"
+import { LOADING_SETTINGS, matchingNodes, NODE_SECTIONS, nodeSectionLabel, selectAll, type NodeSection } from "@/nodes/fleet"
 import { HubOverview, NodeList, NodeOverview, NODES_DETAIL, NodesProblem } from "#web/nodes/nodes-panel"
 import { PairDialog } from "#web/nodes/pair-dialog"
 import { useNodeParam, useNodeSection, useSettingsSection } from "#web/router"
@@ -159,7 +159,7 @@ export function NodePage({ children = <Outlet /> }: { children?: ReactNode }) {
       data-testid="node-header"
       header={
         <>
-          <PageHeader title={NODE_SECTION_LABELS[section]} topic={SECTION_HELP[section]} actions={<>
+          <PageHeader title={nodeSectionLabel(section, id)} topic={SECTION_HELP[section]} actions={<>
             {node?.kind === "remote" && (node.revoked_at !== null || !node.online) && <span className="text-sm text-muted-foreground">{node.revoked_at !== null ? "Revoked" : "Offline"}</span>}
             <NodePicker current={id} section={section} />
           </>} />
@@ -168,7 +168,7 @@ export function NodePage({ children = <Outlet /> }: { children?: ReactNode }) {
               const Icon = SECTION_ICONS[shown]
               return (
                 <Link key={shown} to={sectionPath(shown)} params={{ node: id }} className={SECTION_LINK} data-testid={`node-section-${shown}`}>
-                  <Icon aria-hidden className="hidden size-4 @[60rem]:block" />{NODE_SECTION_LABELS[shown]}
+                  <Icon aria-hidden className="hidden size-4 @[60rem]:block" />{nodeSectionLabel(shown, id)}
                   {shown === "providers" && <AttentionMark path={`node:${id}:providers`} compact />}
                 </Link>
               )
