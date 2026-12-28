@@ -6,6 +6,7 @@ import { useDefaultLayout } from "react-resizable-panels"
 
 import { FLEET_PAGES, HUB, isSpacePage, MANAGE, SettingsNavigation, shownFleetPages, THIS_BROWSER, WORKSPACE } from "#web/fleet/navigation"
 import { hubName, sessionHostsOn, useApp } from "@/store"
+import { Region } from "#web/components/region"
 import { Button } from "#web/components/ui/button"
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "#web/components/ui/resizable"
 import { Sheet, SheetContent, SheetTitle } from "#web/components/ui/sheet"
@@ -19,7 +20,7 @@ import { AttentionMark } from "#web/attention/context"
 import { OverviewButton } from "#web/attention/sidebar"
 import { MachineMark } from "#web/nodes/machine-mark"
 import { SELF_NODE } from "@/lib/node"
-import { useCloseFleetDocs, useFleetDocs, useLeaveFleet, useSpacePageShown } from "#web/router"
+import { useAddress, useCloseFleetDocs, useFleetDocs, useLeaveFleet, useSpacePageShown } from "#web/router"
 import { OVERVIEW, useSpaceAddress } from "#web/spaces/space-pages"
 import { EVERY_SPACE, pathText } from "#web/spaces/switch"
 import type { SpaceId } from "@/spaces/api"
@@ -43,6 +44,7 @@ const PAGE_LINK =
 function FleetDocs() {
   const close = useCloseFleetDocs()
   const { open } = useDocsNavigation()
+  const address = useAddress()
   return (
     <DocsLinks.Provider value={open}>
       <aside aria-label={DOCS} className="flex min-h-0 flex-1 flex-col bg-background" data-testid="fleet-docs">
@@ -52,9 +54,11 @@ function FleetDocs() {
             <XIcon />
           </Button>
         </div>
-        <Suspense fallback={<p className="p-6 text-sm text-muted-foreground">Loading docs…</p>}>
-          <DocsPanel />
-        </Suspense>
+        <Region part="This panel" resetKey={address}>
+          <Suspense fallback={<p className="p-6 text-sm text-muted-foreground">Loading docs…</p>}>
+            <DocsPanel />
+          </Suspense>
+        </Region>
       </aside>
     </DocsLinks.Provider>
   )

@@ -6,6 +6,7 @@ import { AppsLauncher } from "#web/apps/apps-list"
 import { Brand } from "#web/components/brand"
 import { Button } from "#web/components/ui/button"
 import { OverviewButton } from "#web/attention/sidebar"
+import { Region } from "#web/components/region"
 import { SettingsMenu } from "#web/components/settings-menu"
 import { NewSessionButton, SearchEverythingButton, SidebarToggle } from "#web/components/shell"
 import { HoverCardsContext, useHoverCards } from "#web/hooks/use-hover-cards"
@@ -18,6 +19,7 @@ import {
 import { PickedContext } from "#web/projects/jump"
 import { ProjectTree, ScopePickedContext } from "#web/projects/project-tree"
 import { Overview, Scope } from "#web/projects/scope"
+import { useAddress } from "#web/router"
 import { NeedsYou, WorkingEverywhere } from "#web/sessions/across-spaces"
 import { SearchBox, SelectionBar, SessionList, SidebarScroller } from "#web/sessions/session-list"
 import { SessionRail } from "#web/sessions/session-rail"
@@ -81,7 +83,17 @@ function Projects({ active, id }: { active: boolean; id: string }) {
   )
 }
 
+/** The sidebar, which fails alone and keeps the sessions and spaces that other pages show current when it does. */
 export function AppSidebar(props: ComponentProps<typeof Sidebar>) {
+  const { isMobile } = useSidebar()
+  const address = useAddress()
+  const online = useApp((state) => state.connection === "online")
+  useListedSessions(online)
+  useKeptSpaces(online)
+  return <Region part="The sidebar" resetKey={address} className={isMobile ? "flex-none border-b" : "h-full bg-sidebar"}><SidebarContents {...props} /></Region>
+}
+
+function SidebarContents(props: ComponentProps<typeof Sidebar>) {
   const { open, setOpen, isMobile, setOpenMobile } = useSidebar()
   const switcher = useRef<HTMLButtonElement>(null)
   const projectsId = useId()
@@ -104,9 +116,6 @@ export function AppSidebar(props: ComponentProps<typeof Sidebar>) {
   const tip = railed ? "right" : "bottom"
   const scope = <Scope rail={railed} switcher={switcher} projectsId={projectsId} browsing={browsing} toggle={browsing ? showSessions : showProjects} />
   const hover = useHoverCards()
-  const online = useApp((state) => state.connection === "online")
-  useListedSessions(online)
-  useKeptSpaces(online)
   return (
     <Sidebar {...props} onEscapeKeyDown={back} onKeyDown={event => {
       if (event.key === "Escape" && event.currentTarget.contains(event.target as Node)) back(event.nativeEvent)
