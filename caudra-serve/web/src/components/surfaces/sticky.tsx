@@ -92,7 +92,7 @@ const sticks = (header: HTMLElement) => getComputedStyle(header).position === "s
 /** Marks `element` with `data-stuck` while it is stuck: past its line. An observer whose edge sits a pixel below that
  * line tells it, so nothing runs as the area scrolls. The area keeps the header's height below that line as scroll
  * padding. A change of `placement` sets both up again, as does a header found to stick elsewhere once the window is
- * resized or the focus moves. Null takes both away. */
+ * resized, the focus moves, or the header comes loose. Null takes both away. */
 function useStuck(element: RefObject<HTMLElement | null>, placement: string | null) {
   const [moves, moved] = useReducer((count: number) => count + 1, 0)
   useLayoutEffect(() => {
@@ -123,6 +123,7 @@ function useStuck(element: RefObject<HTMLElement | null>, placement: string | nu
         const entry = entries.at(-1)
         if (entry === undefined) return
         const past = entry.isIntersecting && entry.intersectionRatio < 1 && entry.boundingClientRect.top < (entry.rootBounds?.top ?? 0)
+        check()
         header.toggleAttribute(STUCK, past && sticks(header))
       },
       { root, rootMargin: `${-(line + 1)}px 0px 0px 0px`, threshold: [0, 1] },
