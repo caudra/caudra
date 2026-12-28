@@ -65,7 +65,7 @@ const computersById = indexed<Computer>(({ id }) => id)
 const projectsById = indexed<Project>(({ project_id, id }) => project_id ?? id)
 
 /** Whether a machine has the spaces of this server, as it last said. It keeps them while it is offline. */
-const hasTheseSpaces = ({ spaces }: LinkedNode) => spaces?.blocked === null && spaces.confirmed !== null
+export const hasTheseSpaces = ({ spaces }: LinkedNode) => spaces?.blocked === null && spaces.confirmed !== null
 
 /** What the hub lists of a thing, and the spaces whose pages have it: its own first, then those it is shared with. The name
  * of a topic or secret tells its space, also where the hub lists none. A listed project tells its spaces itself, also before

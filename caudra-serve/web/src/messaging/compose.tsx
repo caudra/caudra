@@ -1,4 +1,4 @@
-import { useId, useState } from "react"
+import { useEffect, useId, useState } from "react"
 import { EyeIcon, SendIcon } from "lucide-react"
 
 import { GENERAL } from "@/spaces/api"
@@ -10,7 +10,7 @@ import { ComposerAction, ComposerFrame, ComposerInput } from "#web/composer/fram
 import { Button } from "#web/components/ui/button"
 import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "#web/components/ui/dialog"
 import { Input } from "#web/components/ui/input"
-import { usePageSpace } from "#web/spaces/space-pages"
+import { useNewHome } from "#web/spaces/page-scope"
 import { namesOf } from "./memberships"
 import { useMailRequest, useReadNames, type Audience, type MessagingProps } from "./model"
 import { BROADCAST_SPACE, useDivided } from "./space-field"
@@ -37,7 +37,7 @@ export function Compose({ data, search, close, refresh, kind: initialKind, targe
   const request = useMailRequest()
   const read = useReadNames()
   const divided = useDivided()
-  const here = usePageSpace()?.id ?? GENERAL
+  const home = useNewHome()
   const [kind, setKind] = useState(initialKind)
   const [target, setTarget] = useState(read(initialTarget))
   const [text, setText] = useState("")
@@ -49,16 +49,20 @@ export function Compose({ data, search, close, refresh, kind: initialKind, targe
   const messageField = useId()
   const machine = (id: string) => data.machines.find(node => node.node === id)?.machine ?? id
   const place = (space = GENERAL, node: string) => read(scopedName(space, machine(node)))
-  // A name that no topic has yet is one of the open space.
-  const topicNamed = (text: string) => data.topics.find(topic => namesOf(topic).some(name => read(name) === text))?.name ?? scopedName(here, text)
+  const topic = data.topics.find(known => namesOf(known).some(name => read(name) === target))
+  // A name that no topic has yet is one of the open space, or of the one picked for it.
+  const isNew = kind === "topic" && !!target && !topic
   const options = [
     ...data.agents.map(({ agent, alias, space }) => ({ id: agent.id, name: alias ? `@${alias.alias}` : agent.id, place: place(space, agent.node) })),
     ...data.participants.map(peer => ({ id: peer.instance, name: `${peer.name} · ${peer.handle ? `@${peer.handle}` : peer.instance}`, place: place(peer.space, peer.node) })),
   ]
+  const renew = () => { setError(undefined); setKey(randomId()) }
+  // The fieldset hears of every change but that of the space.
+  useEffect(renew, [home.into])
   async function submit() {
     setBusy(true)
     setError(undefined)
-    const post = { kind, target: kind === "topic" ? topicNamed(target) : target, text, key }
+    const post = { kind, target: kind === "topic" ? topic?.name ?? scopedName(home.into, target) : target, text, key }
     try {
       if (!preview) {
         setPreview(await request<Preview>(`${MESSAGING}/preview`, post))
@@ -108,7 +112,7 @@ export function Compose({ data, search, close, refresh, kind: initialKind, targe
               <p>{preview.paused ? "Messaging is paused." : "This can start paid turns. Screening, budgets and recipient policies still apply."}</p>
             </>
           ) : (
-            <fieldset disabled={busy} onChange={() => { setError(undefined); setKey(randomId()) }} className="grid min-w-0 gap-4">
+            <fieldset disabled={busy} onChange={renew} className="grid min-w-0 gap-4">
               <label>Send to<select className={FIELD} value={kind} onChange={event => {
                 const next = event.target.value
                 if (next === "direct" || next === "topic" || next === "broadcast") setKind(next)
@@ -121,10 +125,11 @@ export function Compose({ data, search, close, refresh, kind: initialKind, targe
               {kind === "topic" && <label>Topic<Input list="compose-topics" value={target} onChange={event => setTarget(event.target.value)} placeholder="ci.failures" />
                 <datalist id="compose-topics">{data.topics.filter(topic => !topic.archived).map(topic => <option key={topic.name} value={read(topic.name)} />)}</datalist>
               </label>}
+              {isNew && home.field}
               <div>
                 <label htmlFor={messageField}>Message</label>
                 <ComposerFrame actions={
-                  <ComposerAction icon={EyeIcon} label={busy ? "Working…" : "Preview delivery"} disabled={!text.trim() || (kind !== "broadcast" && !target)} onClick={() => void submit()} />
+                  <ComposerAction icon={EyeIcon} label={busy ? "Working…" : "Preview delivery"} disabled={!text.trim() || (kind !== "broadcast" && !target) || (isNew && home.gone)} onClick={() => void submit()} />
                 }>
                   <ComposerInput id={messageField} value={text} onChange={event => setText(event.target.value)} />
                 </ComposerFrame>

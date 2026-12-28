@@ -8,7 +8,7 @@ import { buttonNamed, changeElsewhere, choose, click, menuOf, mount, offeredBy, 
 import { baseName } from "@/lib/paths"
 import type { LinkedNode } from "@/nodes/api"
 import { placed, type Project } from "@/projects/api"
-import { SPACE_ITEMS_PATH, SPACES_PATH, STALE, type SpaceId, type SpaceItem } from "@/spaces/api"
+import { GENERAL, SPACE_ITEMS_PATH, SPACES_PATH, STALE, type SpaceId, type SpaceItem } from "@/spaces/api"
 import {
   CANCEL,
   ITS_SESSIONS_COME,
@@ -25,6 +25,7 @@ import {
   TRY_AGAIN,
 } from "@/spaces/text"
 import type { AppStore } from "@/store"
+import { testNodeId } from "@/test/ids"
 import { CANARY, CAUDRA, CLIENT, ONLY_GENERAL, refused, RELEASE, saves, spacesHub, TEST_SPACES, testItem, testMachine, unknownSpace, WITHOUT_CLIENT, withSpace, type SpacesHub } from "@/test/spaces"
 
 const NEXT_REVISION = TEST_SPACES.revision + 1
@@ -67,10 +68,10 @@ const row = (item: SpaceItem) => testIds("project-item").find((shown) => testId(
 const more = (item: SpaceItem) => testId("project-actions", row(item))
 const ask = (item: SpaceItem, action: string) => pickFromMenu(more(item), action)
 const rows = () => testIds("project").map((shown) => [baseName(shown.title), testId("project-space", shown)?.textContent])
-const inSpaces = async (item: SpaceItem) => (await menuOf(more(item))).filter((label) => [MOVE_ITEM, SHARE_ITEM].includes(label!) || label!.startsWith(STOP_SHARING))
-async function allInSpaces(items: SpaceItem[]) {
+/** What the menu of each row offers to do with spaces. */
+async function inSpaces() {
   const offered = []
-  for (const item of items) offered.push(await inSpaces(item))
+  for (const menu of testIds("project-actions")) offered.push((await menuOf(menu)).filter((label) => [MOVE_ITEM, SHARE_ITEM].includes(label!) || label!.startsWith(STOP_SHARING)))
   return offered
 }
 
@@ -95,30 +96,27 @@ test.each<[string, Partial<SpacesHub>]>([
 ])("a project of the picked space or one in it can be moved and shared, and one from elsewhere only be left%s", async (_, extra) => {
   await open(ALL, extra)
   expect(rows()).toEqual([["app", undefined], ["nightly", "Canary"], ["tools", "Caudra"]])
-  expect(await allInSpaces([APP, NIGHTLY, TOOLS])).toEqual([[MOVE_ITEM, SHARE_ITEM, `${STOP_SHARING} with Client`], [MOVE_ITEM, SHARE_ITEM], [STOP_SHARING]])
+  expect(await inSpaces()).toEqual([[MOVE_ITEM, SHARE_ITEM, `${STOP_SHARING} with Client`], [MOVE_ITEM, SHARE_ITEM], [STOP_SHARING]])
 })
 
 test("on a machine that a hub manages, the projects name their spaces and offer no change", async () => {
   await open(ALL, { view: { ...TEST_SPACES, managed_by: "Home hub" } }, null)
   expect(rows().map(([, space]) => space)).toEqual(["Release", "Canary", "Caudra", "Client"])
-  expect(await allInSpaces(ALL)).toEqual(ALL.map(() => []))
+  expect(await inSpaces()).toEqual(ALL.map(() => []))
 })
 
-test.each<[string, LinkedNode["spaces"], string | undefined, string[]]>([
-  ["follows these spaces names its space and can be moved", { confirmed: TEST_SPACES.revision, blocked: null }, "General", [MOVE_ITEM, SHARE_ITEM]],
-  ["has spaces of its own names none and offers none", { confirmed: null, blocked: "gpu has spaces of its own." }, undefined, []],
-])("a project of a machine that %s", async (_, spaces, home, offered) => {
-  const machine = testMachine([], { spaces })
-  const item = testItem("project", "scripts", "scripts")
+test("of two machines with the same project, only the one that still has these spaces names its space and can move it, also while it is offline", async () => {
+  const apart = testMachine([], { id: testNodeId("apart"), label: "apart", spaces: { confirmed: TEST_SPACES.revision, blocked: "apart has spaces of its own." } })
+  const gpu = testMachine([], { online: false, spaces: { confirmed: TEST_SPACES.revision, blocked: null } })
+  const scripts = ({ id }: LinkedNode, home: SpaceId) => ({ [id]: listed([project("scripts", home)]).map((project) => placed(project, id)) })
   const { store } = await open([], { items: NO_ITEMS }, null)
-  await act(async () => store.setState({ nodeListing: { kind: "listed", nodes: [machine] }, nodeProjects: { [machine.id]: listed([item]).map((project) => placed(project, machine.id)) } }))
-  expect([rows(), await inSpaces(item)]).toEqual([[["scripts", home]], offered])
+  await act(async () => store.setState({ nodeListing: { kind: "listed", nodes: [apart, gpu] }, nodeProjects: { ...scripts(apart, GENERAL), ...scripts(gpu, CAUDRA) } }))
+  expect([rows(), await inSpaces()]).toEqual([[["scripts", undefined], ["scripts", "Caudra"]], [[], [MOVE_ITEM, SHARE_ITEM]]])
 })
 
 test("while there is only General, the menu of a project speaks of no space", async () => {
-  const item = testItem("project", "app", "app")
-  await open([item], { view: ONLY_GENERAL }, null)
-  expect([rows(), await inSpaces(item)]).toEqual([[["app", undefined]], []])
+  await open([testItem("project", "app", "app")], { view: ONLY_GENERAL }, null)
+  expect([rows(), await inSpaces()]).toEqual([[["app", undefined]], [[]]])
 })
 
 test.each<[string, Partial<SpacesHub>]>([

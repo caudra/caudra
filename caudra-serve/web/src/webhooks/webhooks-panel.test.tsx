@@ -11,7 +11,7 @@ import { CLIENT, RELEASE, spacesHub, TEST_SPACES, WITHOUT_CLIENT, type SpacesHub
 import { INVALID_TOKEN, REFUSED_SETTINGS, tokenPath, TOKENS_PATH, type MailToken, type NewMailToken } from "@/webhooks/api"
 import { DEFAULT_SETTINGS, LABEL_REQUIRED, SCOPE_REQUIRED } from "#web/webhooks/model"
 import { TOKEN_SPACE } from "#web/messaging/space-field"
-import { CreateWebhook, MESSAGING_UNAVAILABLE, NEVER_USED, NO_WEBHOOKS, POLICIES, REVOKED, SHOWN_ONCE, SIGNED, WebhookList } from "#web/webhooks/webhooks-panel"
+import { CreateWebhook, MESSAGING_UNAVAILABLE, NEVER_USED, NO_WEBHOOKS, POLICIES, REVOKED, SHOWN_ONCE, SIGNED, WebhookList, WebhooksPanel } from "#web/webhooks/webhooks-panel"
 import { pageAddress, pageNamed } from "#web/spaces/space-pages"
 import type { AppRouter } from "#web/router"
 import { pathText } from "#web/spaces/switch"
@@ -32,6 +32,7 @@ const UNAVAILABLE = 503
 const USED = Date.UTC(2026, 10, 1, 12)
 const CARD = '[data-testid="webhook-card"]'
 const NEW_TOKEN = "New token"
+const PANEL = <WebhooksPanel open onOpenChange={() => {}} onCloseAutoFocus={() => {}} />
 /** The page of `space`, or of every space for null. */
 const page = (space: string | null) => pageAddress(pageNamed("agents"), space)
 
@@ -300,12 +301,10 @@ test("only a token of another space says so on its card and in its details", asy
   expect(await scopes(cards[0]!)).toStartWith("Names@house-agent")
 })
 
-test("the page of a space lists its tokens alone, and those of the other spaces once asked", async () => {
+test("the page of a space lists its tokens alone, and those of the other spaces once asked, until it is that of another space", async () => {
   const token = (label: string, space?: string, revoked_ms: number | null = null): MailToken => ({ ...TOKEN, id: `mtk_${label}`, label, scopes: { ...TOKEN.scopes, space }, revoked_ms })
-  const store = hubStore(fakeHub([token("home"), token("release", RELEASE), token("client", CLIENT), token("old", CLIENT, USED)]).fetch)
-  store.setState({ spaces: TEST_SPACES })
-  mount(store, <WebhookList />, page(RELEASE))
-  await act(() => store.getState().refreshWebhooks())
+  const hub = spacesHub({ answers: { [TOKENS_PATH]: [token("home"), token("release", RELEASE), token("client", CLIENT), token("old", CLIENT, USED)] } })
+  const { router } = await mountPage(hub, PANEL, { at: page(RELEASE) })
   const listed = () => [...document.querySelectorAll('[data-testid="webhook-label"]')].map(({ textContent }) => textContent)
   expect([listed(), byTestId("webhooks-elsewhere")?.textContent, byTestId("revoked-webhooks") === null]).toEqual([["release"], moreElsewhere(2), true])
 
@@ -313,6 +312,11 @@ test("the page of a space lists its tokens alone, and those of the other spaces 
   expect(listed()).toEqual(["home", "release", "client"])
   await click(byTestId("webhooks-elsewhere"))
   expect(listed()).toEqual(["release"])
+
+  await click(byTestId("webhooks-elsewhere"))
+  expect((await openDetails(document.querySelector(CARD)!)).textContent).toContain("home")
+  await act(() => router.navigate({ to: page(CLIENT) }))
+  expect([listed(), byTestId("webhook-details") === null]).toEqual([["client"], true])
 })
 
 test.each<[string, string | null, string | null, { space?: string }]>([
@@ -357,7 +361,7 @@ test.each<[string, (page: { hub: SpacesHub; store: AppStore; router: AppRouter }
 
 test("the secret of a new token stays when the page behind it is that of another space", async () => {
   const hub = spacesHub({ answers: { [TOKENS_PATH]: [] }, write: () => Response.json({ token: TOKEN, secret: SECRET }, { status: CREATED }) })
-  const { router } = await mountPage(hub, <CreateWebhook />, { at: page(CLIENT) })
+  const { router } = await mountPage(hub, PANEL, { at: page(CLIENT) })
   await click(byTestId("new-webhook"))
   await type("Label", LABEL)
   await type("Messaging names", ALIAS)

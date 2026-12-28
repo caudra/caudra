@@ -128,7 +128,8 @@ export function Activity(props: MessagingProps) {
   const [since, setSince] = useState("")
   const { space } = useHeld()
   const params = new URLSearchParams()
-  if (space) params.set("space", space.id)
+  // A shared topic or agent also has messages that only involve its own space.
+  if (space && !search.topic && !search.session) params.set("space", space.id)
   const mailbox = search.view === "inbox"
   if (mailbox) params.set("mailbox", "true")
   if (search.node) params.set("node", search.node)

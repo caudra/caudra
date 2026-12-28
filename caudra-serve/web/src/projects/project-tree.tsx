@@ -58,7 +58,7 @@ import { Note } from "#web/sessions/session-list"
 import { useOpenInTab } from "#web/workbench/open"
 import { worktreeRefOf } from "#web/workbench/use-worktree"
 import { maxStickyRows } from "#web/workbench/sticky-rows"
-import { useHeld, useItemMenu } from "#web/spaces/page-scope"
+import { hasTheseSpaces, useHeld, useItemMenu } from "#web/spaces/page-scope"
 import { useSwitchSpace } from "#web/spaces/switch"
 import { useKeptFocus } from "#web/spaces/use-kept-focus"
 import { projectInPickedSpace } from "@/spaces/scope"
@@ -590,8 +590,9 @@ function MachineProjects({ node, alone, all }: { node: NodeId; alone: boolean; a
   const { view, space, itemOf } = useHeld("sidebar")
   const inSpaces = useItemMenu("sidebar")
   const keepFocus = useKeptFocus(Boolean(inSpaces.dialogs))
+  const hasSpaces = useApp((state) => node === SELF_NODE || remoteMachines(state).some((machine) => machine.id === node && hasTheseSpaces(machine)))
   const homeOf = ({ project_id }: Project) => {
-    const home = project_id && itemOf("project", project_id)?.home
+    const home = hasSpaces && project_id && itemOf("project", project_id)?.home
     return view !== null && home && home !== space?.id ? spaceLabel(view, home) : undefined
   }
   const projectsError = useApp((state) => (node === SELF_NODE ? state.projectsError : null))
@@ -664,7 +665,7 @@ function MachineProjects({ node, alone, all }: { node: NodeId; alone: boolean; a
                 reachable={reachable}
                 duplicate={projects.some(other => other !== project && other.name === project.name)}
                 home={homeOf(project)}
-                inSpaces={project.project_id ? inSpaces.actions("project", project.project_id) : []}
+                inSpaces={hasSpaces && project.project_id ? inSpaces.actions("project", project.project_id) : []}
               />
             ))}
           </SidebarMenu>
