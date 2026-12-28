@@ -49,8 +49,9 @@ export function Compose({ data, search, close, refresh, kind: initialKind, targe
   const messageField = useId()
   const machine = (id: string) => data.machines.find(node => node.node === id)?.machine ?? id
   const place = (space = GENERAL, node: string) => read(scopedName(space, machine(node)))
-  const topic = data.topics.find(known => namesOf(known).some(name => read(name) === target))
-  // A name that no topic has yet is one of the open space, or of the one picked for it.
+  const topicWith = (matches: (name: string) => boolean) => data.topics.find(known => namesOf(known).some(matches))
+  const topic = topicWith(name => read(name) === target)
+  // A name that the page shows for no topic is one of the open space, or of the one picked for it.
   const isNew = kind === "topic" && !!target && !topic
   const options = [
     ...data.agents.map(({ agent, alias, space }) => ({ id: agent.id, name: alias ? `@${alias.alias}` : agent.id, place: place(space, agent.node) })),
@@ -62,7 +63,8 @@ export function Compose({ data, search, close, refresh, kind: initialKind, targe
   async function submit() {
     setBusy(true)
     setError(undefined)
-    const post = { kind, target: kind === "topic" ? topic?.name ?? scopedName(home.into, target) : target, text, key }
+    const named = scopedName(home.into, target)
+    const post = { kind, target: kind === "topic" ? (topic ?? topicWith(name => name === named))?.name ?? named : target, text, key }
     try {
       if (!preview) {
         setPreview(await request<Preview>(`${MESSAGING}/preview`, post))

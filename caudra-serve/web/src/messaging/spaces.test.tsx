@@ -387,6 +387,17 @@ test("only a message to a topic that does not exist asks for its space, and anot
   expect([shows("new-thing-space"), button("Preview delivery").disabled]).toEqual([false, false])
 })
 
+test("a message to a bare name goes to the topic that another space shares with the picked one", async () => {
+  const name = scopedName(CLIENT, RELEASES)
+  const { sent } = await openPage(null, { view: "topics" }, { topics: [name], items: [testItem("topic", name, RELEASES, { home: CLIENT, shared: [{ space: CAUDRA, access: "read" }] })] })
+  await composeToTopic()
+  await type(composeTopic(), RELEASES)
+  await choose(testId("new-thing-space"), "Caudra")
+  await previewMessage()
+
+  expect(sent).toEqual([{ path: PREVIEW_PATH, body: expect.objectContaining({ kind: "topic", target: name }) }])
+})
+
 test("recent traffic sends a broadcast to everyone only while there are no other spaces", async () => {
   const { store } = await open({ view: "overview" }, CLIENT)
   await lists(store, { activity: { items: [{ ...post(1, TOPIC), kind: "broadcast", topic: null }], next: null } })
