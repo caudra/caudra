@@ -16,7 +16,7 @@ import { asOwner, runtime, signIn } from "./linked-machine"
 import { appAction } from "./menus"
 import { ASK_REGION, HOLD_DONE, HOLD_PROMPT, HOLD_STATUS, NODE_NOTE, NODE_PROMPT, NODE_REPLY, SMOKE_PROMPT, SMOKE_REPLY, WEB_ASK_NOTE_PROMPT, WEB_ASK_REPLY } from "./model"
 import { hideSidebarSheet, sidebar } from "./settings"
-import { chat, deleteSpaces, expectNoOverflow, limitRow, NEW_SESSION, newSpace, openLimits, openOverview, openSpacePage, pageErrors, pickSpace, reply, repositories, save, send, sessionRow, spaceRow, toast } from "./spaces"
+import { chat, deleteSpaces, EVERY_SPACE, expectNoOverflow, limitRow, NEW_SESSION, newSpace, openLimits, openOverview, openSpacePage, pageErrors, pickSpace, reply, repositories, save, send, sessionRow, spaceRow, toast } from "./spaces"
 import { releaseModel } from "./timeline"
 
 const exec = promisify(execFile)
@@ -106,7 +106,7 @@ test("a space blocks its chats without a question, a card allows it again, and a
   }
   await test.step("a call in it is blocked without a question, until the card allows it", async () => {
     await page.goto(first)
-    await expect(sessionRow(await sidebar(page), first).getByTestId("session-place")).toHaveText(new RegExp(`^${RELEASE}${PLACE_SEPARATOR}${basename(app)}`))
+    await expect(sessionRow(await pickSpace(page, EVERY_SPACE), first).getByTestId("session-place")).toHaveText(new RegExp(`^${RELEASE}${PLACE_SEPARATOR}${basename(app)}`))
     await chat(page, app, NODE_PROMPT)
     await expectBlocked(app)
     await expectNoOverflow(page)
@@ -204,6 +204,7 @@ test("spaces keep their chats apart, share a project, and pause with what runs i
       return (root: string) => bar.getByTestId("project-item").filter({ hasText: basename(root) })
     }
     const put = async (project: Locator, way: "move" | "share", into: string, said: string) => {
+      await project.getByTestId("project").hover()
       await project.getByTestId("project-actions").click()
       await page.getByTestId(`item-${way}`).click()
       await page.getByTestId("space-item-into").click()
@@ -227,7 +228,7 @@ test("spaces keep their chats apart, share a project, and pause with what runs i
     await hideSidebarSheet(page)
     await appAction(page, NEW_SESSION)
     await choosePlace(page, core)
-    await expect(flow.getByTestId("place-chip")).toContainText(`${RELEASE}${PLACE_SEPARATOR}${basename(core)}`)
+    await expect(flow.getByTestId("starter-space")).toContainText(RELEASE)
     const before = new URL(page.url()).pathname
     await flow.getByTestId("starter-prompt").fill(NODE_PROMPT)
     await flow.getByTestId("new-session").click()

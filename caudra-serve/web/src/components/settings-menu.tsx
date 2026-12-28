@@ -276,7 +276,10 @@ export function SettingsMenu({ iconOnly = false }: { iconOnly?: boolean }) {
         <DropdownMenuItem disabled={!online} onSelect={opens(openInbox)} data-testid="open-inbox">
           <InboxIcon />Inbox…<AttentionMark path="inbox" />
         </DropdownMenuItem>
-        <DropdownMenuItem disabled={!online} onSelect={opens(openOverview)} data-testid="open-spaces">
+        <DropdownMenuItem disabled={!online} onSelect={opens(() => {
+          openOverview()
+          setOpenMobile(false)
+        })} data-testid="open-spaces">
           <LayersIcon />{OVERVIEW_NAME}
         </DropdownMenuItem>
         <DropdownMenuSeparator />
