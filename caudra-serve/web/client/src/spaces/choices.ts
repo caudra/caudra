@@ -8,6 +8,7 @@ import type { AppState } from "@/store"
 
 const NO_MODELS = "The models could not be loaded."
 const NO_CONNECTIONS = "The connections could not be loaded."
+const NO_APPS = "The apps could not be loaded."
 /** The prompt profile Caudra comes with, which its library does not list. */
 const BUILTIN_PROFILE = "builtin"
 
@@ -42,6 +43,29 @@ function withPattern(choices: ChoiceGroup, sign: string): ChoiceGroup {
 const asModule = ({ group, names }: ChoiceGroup): ChoiceGroup =>
   names.length > 1 && names.includes(group) ? { group, names: names.filter((name) => name !== group), whole: group } : { group, names }
 
+async function serverNames(read: () => AppState): Promise<string[]> {
+  const { servers, projects } = await read().mcpClient.read(SELF_NODE)
+  return [...servers, ...projects.flatMap((project) => project.servers)].map(({ name }) => name)
+}
+
+async function appNames(read: () => AppState): Promise<string[]> {
+  if (read().appsListing === null) await read().refreshApps()
+  const { appsListing } = read()
+  if (appsListing === null) throw new Error(NO_APPS)
+  return appsListing.map(({ name }) => name)
+}
+
+/** What this machine has in the modules whose tools carry the name of their server or app. */
+const INSTALLED: Record<string, (read: () => AppState) => Promise<string[]>> = { mcp: serverNames, apps: appNames }
+
+/** The tools of `choices` with what is installed. Without that nobody could take one thing out of the module and keep the
+ * rest, so its name is then one choice among the others. */
+async function withInstalled(choices: ChoiceGroup, read: () => AppState): Promise<ChoiceGroup> {
+  const { group, names } = choices
+  const installed = Object.hasOwn(INSTALLED, group) ? await INSTALLED[group]!(read).catch(() => null) : []
+  return installed === null ? choices : asModule({ group, names: [...new Set([...names, ...installed.map((name) => `${group}:${name}`)])] })
+}
+
 const connectionLabel = ({ host, account }: Connection) => (account === null ? host : `${account.login} on ${host}`)
 
 async function integrationsOf(read: () => AppState) {
@@ -68,15 +92,13 @@ export async function choicesFor(part: Part, read: () => AppState, node: NodeId 
   const state = read()
   switch (part) {
     case "tools":
-      return (await state.spacesClient.choices()).tools.map(asModule)
+      return Promise.all((await state.spacesClient.choices()).tools.map((choices) => withInstalled(choices, read)))
     case "blocked":
       return (await state.spacesClient.choices()).tools
     case "effort":
       return ungrouped((await state.spacesClient.choices()).efforts)
-    case "mcp_servers": {
-      const { servers, projects } = await state.mcpClient.read(SELF_NODE)
-      return ungrouped([...servers, ...projects.flatMap((project) => project.servers)].map(({ name }) => name))
-    }
+    case "mcp_servers":
+      return ungrouped(await serverNames(read))
     case "skills":
     case "profiles": {
       const { own, hub, builtin } = (await state.libraryClient.read(node))[part]

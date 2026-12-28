@@ -402,10 +402,12 @@ test("each limit offers the names it is written with", async () => {
   const model = (id: string, provider: string, providerName?: string) => ({ id, provider, providerName })
   const endpoints = [{ name: "openai", model: "gpt-6-mini" }, { name: "custom", model: "{env:MODEL}" }]
   const github = { id: "c1", integration: "github", host: "github.com", account: { login: "octo" } }
-  const tools = [{ group: "", names: ["shell"] }, { group: "browser", names: ["browser", "browser:open"] }]
+  const tools = [{ group: "", names: ["shell"] }, { group: "apps", names: ["apps", "apps:list"] }, { group: "browser", names: ["browser", "browser:open"] }, { group: "mcp", names: ["mcp", "mcp:search"] }]
   const state = {
     spacesClient: { choices: async () => ({ tools }) },
     mcpClient: { read: async () => ({ servers: [{ name: "github" }], projects: [{ servers: [{ name: "github" }, { name: "linear" }] }] }) },
+    appsListing: null,
+    refreshApps: async () => undefined,
     libraryClient: { read: async () => ({ skills: { own: [{ name: "mine" }], hub: [], builtin: ["emil"] }, profiles: { own: [], hub: [{ name: "review" }], builtin: [] } }) },
     modelCatalog: { models: [model("openai/gpt-6", "openai", "OpenAI"), model("local/qwen", "local"), model("openai/gpt-6-mini", "openai", "OpenAI")] },
     modelsClient: { read: async () => ({ decisions: { endpoints }, embeddings: { endpoints: [{ name: "custom", model: "{file:models/embed}" }] } }) },
@@ -418,7 +420,10 @@ test("each limit offers the names it is written with", async () => {
     integrationsClient: { repositories: async (connection: string) => (connection === "c1" ? { items: [{ path: "caudra/caudra" }] } : Promise.reject(new Error("down"))) },
   } as unknown as AppState
   const choices = (part: Part) => choicesFor(part, () => state)
-  expect(await choices("tools")).toEqual([{ group: "", names: ["shell"] }, { group: "browser", names: ["browser:open"], whole: "browser" }])
+  const [shell, apps, browser, mcp] = await choices("tools")
+  expect([shell, browser, mcp]).toEqual([{ group: "", names: ["shell"] }, { group: "browser", names: ["browser:open"], whole: "browser" }, { group: "mcp", names: ["mcp:search", "mcp:github", "mcp:linear"], whole: "mcp" }])
+  expect(apps).toEqual({ group: "apps", names: ["apps", "apps:list"] })
+  expect((await choicesFor("tools", () => ({ ...state, appsListing: [{ name: "builds" }] }) as unknown as AppState))[1]).toEqual({ group: "apps", names: ["apps:list", "apps:builds"], whole: "apps" })
   expect(await choices("blocked")).toEqual(tools)
   expect(await choices("mcp_servers")).toEqual([{ group: "", names: ["github", "linear"] }])
   expect(await choices("skills")).toEqual([{ group: "", names: ["mine", "emil"] }])
@@ -438,7 +443,10 @@ test.each<[SetPart, string, string[], string[]]>([
   ["models.chat", "openai/*", ["openai/gpt-6", "OpenAI/GPT-6"], ["openai", "local/openai/gpt-6"]],
   ["provider_accounts", "anthropic:*", ["anthropic:work"], ["Anthropic:work", "anthropic"]],
   ["websites", "github.com", ["github.com", "docs.github.com"], ["my-github.com", "github.com.test"]],
-  ["skills", "a.b", ["a.b"], ["a-b", "a.b.c"]],
+  ["websites", "Bücher.de.", ["bücher.de", "www.xn--bcher-kva.de"], ["buecher.de"]],
+  ["skills", "a.b", ["a.b", "hub:a.b"], ["a-b", "a.b.c", "hub:a-b"]],
+  ["profiles", "review", ["review", "hub:review"], ["reviews"]],
+  ["profiles", "hub:review", ["hub:review"], ["review"]],
 ])("an entry of %s called %s holds for %j and not for %j", (part, name, held, others) => {
   expect([...held, ...others].filter(covering(part, name))).toEqual(held)
 })
@@ -450,6 +458,7 @@ test("one name stands for a whole group until something in it is taken out", () 
   expect(withNames("tools", whole, ["browser:open"])).toEqual(whole)
   expect(withoutNames("tools", whole, ["browser:open"], known)).toEqual(["browser:click", "browser:type", "shell"])
   expect(withoutNames("tools", whole, ["browser"], known)).toEqual(["shell"])
+  expect(withoutNames("tools", ["mcp"], ["mcp:search"], ["mcp:github", "mcp:github.list_issues", "mcp:search"])).toEqual(["mcp:github"])
 })
 
 test.each([

@@ -7,13 +7,15 @@ import { SELF_NODE } from "@/lib/node"
 import { imageModelsPath } from "@/models/api"
 import { ALL_SPACES, GENERAL, SPACE_ACCESS_PATH, SPACE_CHOICES_PATH } from "@/spaces/api"
 import type { Part } from "@/spaces/model"
-import { blockedBy, LIST_FAILED, READING_LIST, sessionsText } from "@/spaces/text"
+import { blockedBy, coveredBy, LIST_FAILED, READING_LIST, sessionsText } from "@/spaces/text"
 import { activityPath, CLIENT, NOTHING_DONE, ONLY_GENERAL, saves, spacesHub, TEST_SPACES, withSpace, written, type SpacesHub } from "@/test/spaces"
 
 const CHOICES = { tools: [{ group: "", names: ["file_read", "file_write", "shell"] }], efforts: [], computers_only: null }
 const MODULES = { ...CHOICES, tools: [...CHOICES.tools, { group: "browser", names: ["browser", "browser:click", "browser:open"] }] }
 const IMAGE = { model: "local/draw", label: "Studio Pencil", backend: "Local", login_hint: null, price: null }
+const IMAGES = { [imageModelsPath(SELF_NODE)]: { choices: [IMAGE], picked: null, in_use: null } }
 const FIRST = { id: "s", title: "Drawing", at: 1 }
+const opened = (...hosts: string[]) => ({ ...NOTHING_DONE, used: hosts.map((item) => ({ part: "websites" as const, item, sessions: 2, first: FIRST })) })
 const USED = { ...NOTHING_DONE, used: [{ part: "models.images" as const, item: IMAGE.model, sessions: 2, first: FIRST }] }
 const field = (id: string) => testId(id) as HTMLInputElement
 const filter = () => field("set-filter")
@@ -87,6 +89,57 @@ test("leaving one tool out of a blocked module blocks the others by name", async
   await pause()
   await click(saveButton())
   expect(actual(hub)).toEqual([{ limits: { tools: { except: ["browser:click", "shell"] } } }])
+})
+
+test("the box of a group leaves alone what the search hides", async () => {
+  await open("models.images", { answers: IMAGES, view: withSpace(TEST_SPACES, CLIENT, { limits: { models: { images: { except: ["local/preview"] } } } }) })
+  for (const held of [["Local2 of 2", ["local/preview", IMAGE.model]], ["Local1 of 2", ["local/preview"]]]) {
+    await type(filter(), "draw")
+    await click(group("Local"))
+    await type(filter(), "")
+    expect([group("Local")!.textContent, ticked()]).toEqual(held)
+  }
+})
+
+test("a text that only searched is no name of the limit", async () => {
+  const hub = await open("models.images", { answers: IMAGES })
+  await click(testId("set-form-only"))
+  await type(filter(), "local/dr")
+  await pause()
+  await click(group("Local"))
+  await click(option(IMAGE.model))
+  await pause()
+  await click(saveButton())
+  expect(actual(hub)).toEqual([{ limits: { models: { images: { only: [] } } } }])
+})
+
+test("a website stays in the limit as long as a wider one does", async () => {
+  const hub = await open("websites", { activity: opened("docs.stripe.com", "github.com"), view: withSpace(TEST_SPACES, CLIENT, { limits: { websites: { except: ["stripe.com"] } } }) })
+  await click(option("docs.stripe.com"))
+  expect([ticked(), option("docs.stripe.com")!.textContent]).toEqual([["stripe.com", "docs.stripe.com"], `docs.stripe.com${coveredBy("stripe.com")}`])
+  await click(group("Used here"))
+  await pause()
+  await click(saveButton())
+  expect(actual(hub)).toEqual([{ limits: { websites: { except: ["github.com", "stripe.com"] } } }])
+})
+
+test("the box of a module stays checked as long as a wider entry holds for all of it", async () => {
+  await open("tools", { choices: MODULES, view: withSpace(TEST_SPACES, CLIENT, { limits: { tools: { except: ["browser*"] } } }) })
+  await click(group("browser"))
+  expect([group("browser")!.textContent, ticked()]).toEqual(["browser2 of 2", ["browser*", "browser:click", "browser:open"]])
+})
+
+test("a link that is pasted after a search is no search, so nobody saves without adding it", async () => {
+  await open("websites", { activity: opened("docs.stripe.com") })
+  await click(testId("set-form-except"))
+  await type(filter(), "stripe.com")
+  await click(option("docs.stripe.com"))
+  await pause()
+  expect(saveButton().disabled).toBe(false)
+  await type(filter(), "")
+  await paste("https://www.stripe.com/")
+  await pause()
+  expect([filter().value, field("set-filter-add").disabled, saveButton().disabled]).toEqual(["stripe.com", false, true])
 })
 
 test("a search stays while several of its matches are ticked and keeps nobody from saving, but a name that is not added does", async () => {
