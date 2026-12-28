@@ -8,7 +8,6 @@ import { NodePicker, useListedNodes } from "#web/fleet/node-picker"
 import { keyContext } from "#web/lib/keybindings"
 import { useMemoryNavigate } from "#web/memory/links"
 import { ItemPlace, useHeld } from "#web/spaces/page-scope"
-import { collectionItem, type MemoryProjects } from "@/headless/use-memory-collection"
 import { answered, MEMORY_SEARCH_LIMIT, searchQuery, shownReply, useMemorySearch, type MemorySearch } from "@/headless/use-memory-search"
 import { HUB_MEMORY, LOCAL_PREFIX, MAX_SEARCH_QUERY, type CollectionHit, type Highlights, type MemoryCollection, type MemoryOwner, type NoteHit } from "@/memory/api"
 import { highlightParts, movedActive, resultKey, searchResults, type SearchResult } from "@/memory/search"
@@ -16,7 +15,6 @@ import {
   CLEAR_SEARCH,
   COLLECTIONS_GROUP,
   LOCAL_SECTION,
-  LOCAL_UNPLACED,
   localName,
   MATCHED_IN,
   noBestMatches,
@@ -32,6 +30,7 @@ import {
   SEARCHING,
   SHARED_SECTION,
 } from "@/memory/text"
+import type { ItemRef } from "@/spaces/api"
 
 /** Keys that move through the results, opening them again after Escape closed them. */
 const ARROWS = new Set(["ArrowDown", "ArrowUp"])
@@ -126,7 +125,6 @@ interface QuickSearchProps {
   owner: MemoryOwner
   /** Every collection of `owner`, which names the results. */
   collections: readonly MemoryCollection[]
-  projects: MemoryProjects
   /** Whose space the search on the hub looks in. */
   at?: "page" | "sidebar"
   className?: string
@@ -136,7 +134,7 @@ interface QuickSearchProps {
  * each matched in its name or contents. Up and Down pick a row, Enter opens it, Escape closes the results, and `/`
  * focuses the field from anywhere on the page. In a space it shows only what that space has, for which it asks for as many
  * matches as the server gives, as the server searches all of them. */
-export function MemoryQuickSearch({ owner, collections, projects, at, className }: QuickSearchProps) {
+export function MemoryQuickSearch({ owner, collections, at, className }: QuickSearchProps) {
   const id = useId()
   const field = useRef<HTMLInputElement>(null)
   const [typed, setTyped] = useState("")
@@ -146,14 +144,15 @@ export function MemoryQuickSearch({ owner, collections, projects, at, className 
   const search = useMemorySearch(owner, typed, undefined, space === null ? undefined : MEMORY_SEARCH_LIMIT)
   const navigate = useMemoryNavigate(owner)
   useSlashFocus(field)
-  const itemOf = (id: string) => collectionItem(collections.find((collection) => collection.id === id) ?? { kind: id.startsWith(LOCAL_PREFIX) ? "local" : "shared", id }, projects)
+  /** What the spaces list a collection as: the notes of a project as that project, which is empty for those in none. */
+  const itemOf = (id: string): ItemRef => id.startsWith(LOCAL_PREFIX) ? { kind: "project", item: collections.find((collection) => collection.id === id)?.project_id ?? "" } : { kind: "memory", item: id }
   const isHere = (id: string) => {
-    const item = itemOf(id)
-    return space === null || (item !== null && shows(item.kind, item.item))
+    const { kind, item } = itemOf(id)
+    return space === null || shows(kind, item)
   }
   const placeOf = (id: string) => {
-    const item = owner === HUB_MEMORY ? itemOf(id) : null
-    return item && <ItemPlace kind={item.kind} id={item.item} />
+    const { kind, item } = itemOf(id)
+    return owner === HUB_MEMORY && <ItemPlace kind={kind} id={item} />
   }
   const found = shownReply(search)
   const reply = found && { ...found, collections: found.collections.filter(({ id }) => isHere(id)), notes: found.notes.filter(({ collection }) => isHere(collection)) }
@@ -262,7 +261,6 @@ export function MemoryQuickSearch({ owner, collections, projects, at, className 
             {group(NOTES_GROUP, "note")}
           </div>
           {reply?.truncated && results.length > 0 && <p className="px-2 pt-1.5 pb-1 text-xs text-muted-foreground" data-testid="memory-search-limited">{RESULTS_LIMITED}</p>}
-          {space !== null && projects.failed && <p className="px-2 pt-1.5 pb-1 text-xs text-muted-foreground" data-testid="memory-search-unplaced">{LOCAL_UNPLACED}</p>}
         </div>
       )}
       <span role="status" className="sr-only" data-testid="memory-search-status">{announced}</span>
@@ -272,13 +270,13 @@ export function MemoryQuickSearch({ owner, collections, projects, at, className 
 
 /** The row above a memory page's header: `children`, such as the way back, and the quick search. A page of one thing
  * belongs to no space, so the search looks where the way back leads. */
-export function MemoryTopBar({ owner, collections, projects, children }: Pick<QuickSearchProps, "owner" | "collections" | "projects"> & { children: ReactNode }) {
+export function MemoryTopBar({ owner, collections, children }: Pick<QuickSearchProps, "owner" | "collections"> & { children: ReactNode }) {
   useListedNodes()
   return (
     <div className="flex flex-wrap items-center gap-2">
       {children}
       {owner === HUB_MEMORY && <NodePicker current={owner} section="memory" />}
-      <MemoryQuickSearch owner={owner} collections={collections} projects={projects} at={owner === HUB_MEMORY ? "sidebar" : "page"} className="sm:ml-auto" />
+      <MemoryQuickSearch owner={owner} collections={collections} at={owner === HUB_MEMORY ? "sidebar" : "page"} className="sm:ml-auto" />
     </div>
   )
 }

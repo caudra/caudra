@@ -15,7 +15,6 @@ import { computersPath, type Computer, type RuntimeStatus } from "@/computers/ap
 import { UPDATES_ROUTE } from "@/computers/updates"
 import { ENV_READ_OPERATION, ENV_WRITE_OPERATION, envPath, type EnvReply } from "@/env/api"
 import { SECRET_SPACE_HINT } from "@/env/text"
-import { HUB_PROJECTS_PATH } from "@/hub-projects/api"
 import { nodePrefix, SELF_NODE } from "@/lib/node"
 import { collectionsPath, HUB_MEMORY, type MemoryCollection } from "@/memory/api"
 import { LOCAL_SECTION, NEW_COLLECTION } from "@/memory/text"
@@ -88,14 +87,11 @@ const agent = (id: string, { name, home }: Thing): AgentView => ({
   agent: { id, node: NODE, lifecycle: "active", seen_ms: 0 }, alias: { alias: name, requires_agent_id: false }, conversation: null, space: home, revision: null,
 })
 
-const memory = (collections: Partial<MemoryCollection>[], projects: unknown[] = []) => ({
+const memory = (collections: Partial<MemoryCollection>[]) => ({
   [collectionsPath(HUB_MEMORY)]: { revision: "1", collections: collections.map((collection) => ({
     kind: "shared", description: "", belongs: "", excludes: "", sensitive: false, everywhere: true, targets: [], created_by: "operator", origin_node: null, generation: "1", created_ms: 0, updated_ms: 0, revision: 1, note_count: 0, tokens: 0, members: [], ...collection,
   })) },
-  [HUB_PROJECTS_PATH]: { projects, unbound: [] },
 })
-const projectId = ({ name }: Thing) => `prj_${name}`
-const stateDirectory = ({ name }: Thing) => `${name}-0123456789abcdef`
 
 const RUNTIME: RuntimeStatus = { installed: true, install: { state: "idle" }, failed: [] }
 const computer = (id: string, { name }: Thing): Computer => ({
@@ -127,11 +123,8 @@ const COLLECTIONS: Listed = {
   answers: (things) => memory(things.map(({ name }) => ({ id: name }))),
 }
 const PROJECT_NOTES: Listed = {
-  kind: "project", page: "memory", search: { tab: "local" }, row: "memory-collection", idOf: projectId,
-  answers: (things) => memory(things.map((thing) => ({ id: `local:${thing.name}`, kind: "local", project: stateDirectory(thing) })), things.map((thing) => ({
-    id: projectId(thing), name: thing.name, description: "", kind: "git", issued_by: "self", revision: 1, created_ms: 0, aliases: [], evidence: { remotes: [], roots: 0, names: [], packages: [] },
-    folders: [{ node: null, managed: false, local_id: stateDirectory(thing), path: `/work/${thing.name}`, state: "bound", candidates: [] }],
-  }))),
+  kind: "project", page: "memory", search: { tab: "local" }, row: "memory-collection", idOf: ({ name }) => `prj_${name}`,
+  answers: (things) => memory(things.map((thing) => ({ id: `local:${thing.name}`, kind: "local", project: `${thing.name}-0123456789abcdef`, project_id: PROJECT_NOTES.idOf(thing) }))),
 }
 const COMPUTERS: Listed = {
   kind: "computer", page: "computers", row: "computer-row", idOf: ({ name }) => `cmp_${name}`,

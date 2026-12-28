@@ -364,7 +364,7 @@ export function CollectionView({ owner, id }: { owner: MemoryOwner; id: string }
   )
   return (
     <div className="flex flex-col gap-4" data-testid="memory-collection-page" data-collection={id}>
-      <MemoryTopBar owner={owner} collections={catalog?.collections ?? []} projects={projects}>
+      <MemoryTopBar owner={owner} collections={catalog?.collections ?? []}>
         <Button size="sm" variant="ghost" className="pointer-coarse:min-h-11" onClick={() => navigate.list(tab)} data-testid="memory-back">
           <ArrowLeftIcon />{BACK_TO_MEMORY}
         </Button>
