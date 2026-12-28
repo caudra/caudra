@@ -27,6 +27,7 @@ import type { AppStore } from "@/store"
 import { CLIENT, ONLY_GENERAL, spacesHub, TEST_SPACES, testItem, testStatus } from "@/test/spaces"
 
 const APP = "/work/app"
+const APP_ID = "prj_app"
 const WAITING = "s-waiting"
 const WORKING = "s-working"
 const DONE = "s-done"
@@ -47,7 +48,7 @@ const ANSWERS: Record<string, unknown> = {
 const row = (id: string, name: string) => ({ id, cwd: APP, title: name, name }) satisfies ListedSession
 const ROWS = [row(WAITING, "Pick a region"), row(WORKING, "Ship it"), row(DONE, "Fix the build")]
 const projectIn = (space?: SpaceId): Project => ({
-  id: "app", root: APP, name: "App", sessions: [], ...(space && { spaces: [space] }),
+  id: "app", root: APP, name: "App", sessions: [], ...(space && { spaces: [space], project_id: APP_ID }),
   worktrees: [{ id: "app", root: APP, branch: "main", main: true, sessions: ROWS.map(({ id, title, cwd }, index) => ({ id, title, cwd, updated_at: index, ...(space && { space }) })) }],
 })
 
@@ -83,7 +84,7 @@ const press = (id: string) => act(async () => testId(id)!.click())
 
 async function open(screen: ReactNode, space?: SpaceId) {
   spyOn(globalThis, "fetch").mockImplementation((() => new Promise(() => undefined)) as unknown as typeof globalThis.fetch)
-  const items = [testItem("secret", SAVED, SAVED), testItem("project", "app", "App", { ...(space && { home: space }) })]
+  const items = [testItem("secret", SAVED, SAVED), testItem("project", APP_ID, "App", { ...(space && { home: space }) })]
   const { store } = await mount(spacesHub({ answers: ANSWERS, items: { revision: 1, items }, write: () => Response.json({ revision: REVISION }) }), screen)
   await act(async () => {
     store.setState(listed(space))

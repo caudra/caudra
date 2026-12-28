@@ -11,7 +11,7 @@ import { nodeOf, SELF_NODE } from "@/lib/node"
 import { MachineMark } from "#web/nodes/machine-mark"
 import { groupProject, placeLabel, PLACE_SEPARATOR, projectGroup, worktreeGroup, worktreeName, type Project, type Worktree } from "@/projects/api"
 import { ALL_PROJECTS } from "#web/projects/project-tree"
-import { usePanel } from "#web/router"
+import { useLeaveFleet, usePanel } from "#web/router"
 import { everyProject, machineReachable, nodeLabel, projectsOf, useApp } from "@/store"
 import { useOpenInTab } from "#web/workbench/open"
 import { worktreeRefOf } from "#web/workbench/use-worktree"
@@ -131,10 +131,12 @@ export function Scope({ rail, switcher, projectsId, browsing, toggle }: {
 export function Overview() {
   const { isMobile, setOpenMobile } = useSidebar()
   const { setPanel } = usePanel()
+  const leave = useLeaveFleet()
   const focusTab = useApp(state => state.focusCenterTab)
   const overview = () => {
     focusTab(HOME_TAB)
     if (isMobile) setPanel("chat")
+    else leave()
     setOpenMobile(false)
   }
   return (

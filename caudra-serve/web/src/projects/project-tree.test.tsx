@@ -34,6 +34,7 @@ import { removalPreview, REMOVAL_EFFECT, SESSIONS_TO_ARCHIVE, TABS_TO_CLOSE, TER
 import { appRouter, type AppRouter } from "#web/router"
 import type { ListedSession } from "@/sessions/api"
 import type { SpaceId } from "@/spaces/api"
+import { OVERVIEW } from "#web/spaces/space-pages"
 import { shellsLabel, subagentsLabel } from "#web/status/session-status"
 import { createAppStore, OFFLINE, StoreContext, terminalTab, type AppStore } from "@/store"
 import { CLIENT, RELEASE } from "@/test/spaces"
@@ -752,6 +753,22 @@ test("a refusal links the sessions, changed files and listed terminals it names"
   expect(router.state.location.pathname).toBe(`/sessions/${OPEN_SESSION}`)
   click(container, `${REFUSAL} button`)
   expect(store.getState().refusalBlockers).toEqual({})
+})
+
+test.each([
+  ["the picked row", LINKED_GROUP],
+  ["another row", worktreeGroup(APP.worktrees![0]!)],
+])("a link to a changed file of %s shows it in place of the page of a space", async (_, picked) => {
+  const router = routerAt(OVERVIEW)
+  const { store, container } = await shown([APP], () => Response.json(BLOCKED, { status: CONFLICT }), router)
+  act(() => store.getState().pickProject(picked))
+  await choose(container, WORKTREE_MENU, "remove-worktree")
+  click(document.body, CONFIRM_REMOVE)
+  await settle()
+
+  jumpTo(container, "login.ts")
+
+  expect(router.history.location.pathname).toBe(HOME)
 })
 
 test.each([

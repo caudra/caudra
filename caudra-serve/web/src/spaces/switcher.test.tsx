@@ -1,6 +1,7 @@
 import { afterEach, expect, test } from "bun:test"
 import { act } from "react"
 
+import { CenterArea } from "#web/center/center-area"
 import { NO_MATCHES } from "#web/components/list-picker"
 import { SidebarProvider } from "#web/components/ui/sidebar"
 import { activityLabel } from "#web/sessions/activity-mark"
@@ -8,13 +9,18 @@ import { OVERVIEW } from "#web/spaces/space-pages"
 import { EVERY_SPACE } from "#web/spaces/switch"
 import { MANAGE_SPACES, SpaceSwitcher, SWITCH_SPACE } from "#web/spaces/switcher"
 import { addressOf, click, mount, pause, press, saveButton, shows, testId, testIds, type, unmount } from "#web/test/spaces"
+import { activeTab, chatTab, tabId } from "@/center/model"
+import { SELF_NODE } from "@/lib/node"
+import { projectGroup, type Project } from "@/projects/api"
 import type { SpaceId } from "@/spaces/api"
 import { NEW_SPACE as NEW, PAUSED, PICKED_SPACE } from "@/spaces/text"
 import { CANARY, CAUDRA, CLIENT, NEW_SPACE, ONLY_GENERAL, RELEASE, saves, spacesHub, TEST_SPACES, testSpace, testStatus, TWO_RELEASES, withSpace } from "@/test/spaces"
 
 const SPACES_LISTED = [EVERY_SPACE, "General", "Caudra", "Caudra / Release", "Caudra / Release / Canary", "Client"]
 const ACTIONS = [MANAGE_SPACES, NEW]
-const CHAT = "/sessions/ses_01kd0000000000000000000001"
+const SESSION = "ses_01kd0000000000000000000001"
+const CHAT = `/sessions/${SESSION}`
+const PROJECT: Project = { id: "app", root: "/work/app", name: "App", worktrees: null, sessions: [], spaces: [RELEASE] }
 
 afterEach(unmount)
 
@@ -97,6 +103,20 @@ test.each<[string, string, SpaceId | null, string]>([
   await click(choice(space))
   const { pathname, search } = router.state.location
   expect([store.getState().space, pathname, search]).toEqual([space, address.split("?")[0]!, Object.fromEntries(new URLSearchParams(address.split("?")[1]))])
+})
+
+test("an open chat stays in front with its address when its project is not in the picked space", async () => {
+  const { store, router } = await mount(spacesHub(), <SidebarProvider><SpaceSwitcher look="sidebar" /><CenterArea /></SidebarProvider>, { at: CHAT })
+  const chat = chatTab(SESSION, SELF_NODE)
+  await act(async () => {
+    store.getState().hearProjects(SELF_NODE, [PROJECT])
+    store.getState().pickProject(projectGroup(PROJECT))
+    store.getState().openCenterTab(chat, { focus: true })
+  })
+  await click(testId("space-switcher"))
+  await click(choice(CLIENT))
+  const { center, group, space } = store.getState()
+  expect([group, space, activeTab(center), router.latestLocation.pathname]).toEqual([null, CLIENT, tabId(chat), CHAT])
 })
 
 test("the list, which counts the sessions of each space, is there only while it is open", async () => {

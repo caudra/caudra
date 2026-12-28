@@ -17,7 +17,7 @@ import { useMailRequest, type MessagingProps } from "#web/messaging/model"
 import { money, readDollars, type Amount } from "#web/spaces/budget-entry"
 import { entriesIn, useActivity, useBlockers, useLists } from "#web/spaces/entries"
 import { EntryField, FieldSaid, type Entry, type Lists, type Said } from "#web/spaces/entry-field"
-import { useHeld, useNewHome } from "#web/spaces/page-scope"
+import { useHeld, useNewHome, useReadItems } from "#web/spaces/page-scope"
 import { Option } from "#web/spaces/parts"
 import { pageAddress, pageNamed, useSpaceAddress } from "#web/spaces/space-pages"
 import { modelsOf } from "@/chat/machine/selectors"
@@ -185,6 +185,7 @@ function AgentForm({ data, search, refresh, close, go, agent }: MessagingProps &
   const target = machine === hub ? SELF_NODE : nodeIdSchema.safeParse(machine).data
   const node = target && selected?.online ? target : null
   const projects = useApp((state) => node && (!view || followsSpaces(state, node)) ? projectsOf(state, projectNode(state, node)) : null)
+  useReadItems()
   const items = useApp((state) => state.spaceItems?.items) ?? []
   const agents = useApp((state) => state.messaging.data?.agents) ?? data.agents
   const catalog = useApp((state) => node && modelsOf(state, { node }))

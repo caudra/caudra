@@ -12,6 +12,7 @@ import { Button } from "#web/components/ui/button"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from "#web/components/ui/dropdown-menu"
 import { useSidebar } from "#web/components/ui/sidebar"
 import { Tooltip, TooltipContent, TooltipTrigger } from "#web/components/ui/tooltip"
+import { useShowCenterTab } from "#web/computers/address"
 import { useInPicked } from "#web/spaces/page-scope"
 import { usePageAddress } from "#web/spaces/space-pages"
 
@@ -35,13 +36,16 @@ export function HealthDot({ health, className, testId = "app-health" }: { health
   return <span aria-hidden title={label} className={cn("size-2 shrink-0 rounded-full", DOT_TONES[tone], className)} data-testid={testId} data-health={health} />
 }
 
-/** Opens an app's UI in a tab, focused, beside `group` when given, or its page when it has none. */
+/** Opens an app's UI in a tab, focused, beside `group` when given, or its page when it has none. The tab takes the place
+ * of a page of a space. */
 export function useOpenApp(): (app: AppSummary, group?: string) => void {
   const navigate = useNavigate()
   const openCenterTab = useApp((state) => state.openCenterTab)
+  const show = useShowCenterTab()
   return (app, group) => {
-    if (app.ui) openCenterTab({ kind: "app", app: app.name }, { group, focus: true })
-    else void navigate({ to: "/hub/apps/$name", params: { name: app.name } })
+    if (!app.ui) return void navigate({ to: "/hub/apps/$name", params: { name: app.name } })
+    openCenterTab({ kind: "app", app: app.name }, { group, focus: true })
+    show()
   }
 }
 

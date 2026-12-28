@@ -1,12 +1,12 @@
 import { afterEach, expect, test } from "bun:test"
 import { act } from "react"
 
-import { changeElsewhere, click, openPage, pause, pickFromMenu, saveButton, shows, testId, testIds, toastsSaid, unmount } from "#web/test/spaces"
+import { buttonNamed, changeElsewhere, click, openPage, pause, pickFromMenu, saveButton, shows, testId, testIds, toastsSaid, unmount } from "#web/test/spaces"
 import { computersPath, type Computer } from "@/computers/api"
 import type { LinkedNode } from "@/nodes/api"
-import { SPACES_PATH, type SpaceItem } from "@/spaces/api"
+import { SPACE_ITEMS_PATH, SPACES_PATH, type SpaceItem } from "@/spaces/api"
 import { itemKey } from "@/spaces/model"
-import { ADD_ITEMS, addTitle, movedItems, NOTHING_TO_ADD, notReadOnly, sharedItems, SHARES_BROWSER, THEIR_SESSIONS_COME } from "@/spaces/text"
+import { ADD_ITEMS, addTitle, CONTENTS_FAILED, movedItems, NOTHING_TO_ADD, notReadOnly, READING_CONTENTS, sharedItems, SHARES_BROWSER, THEIR_SESSIONS_COME, TRY_AGAIN } from "@/spaces/text"
 import { NO_COMPUTERS } from "@/store/computers"
 import { testNodeId } from "@/test/ids"
 import { CAUDRA, CLIENT, RELEASE, saves, spacesHub, TEST_SPACES, testItem, testMachine, withSpace, type SpacesHub } from "@/test/spaces"
@@ -127,6 +127,27 @@ test("a space that has everything says that there is nothing to add", async () =
 })
 
 const listing = (id: string, name: string) => ({ ...NO_COMPUTERS, listing: [{ id, name } as Computer] })
+
+const FOLLOWING = testMachine([], { spaces: { confirmed: TEST_SPACES.revision, blocked: null } })
+const TRAINER = testItem("computer", "cmp_2", "trainer", { home: CLIENT })
+
+test("nothing is offered while the contents of the spaces are read", async () => {
+  const { store } = await openAdd(holding([], { answers: { [SPACE_ITEMS_PATH]: new Promise(() => undefined) } }), [FOLLOWING])
+  await act(async () => store.setState({ computers: { [FOLLOWING.id]: listing(TRAINER.item, TRAINER.name) } }))
+  expect([testId("space-add")?.querySelector('[role="status"]')?.textContent, offered()]).toEqual([READING_CONTENTS, []])
+})
+
+test("contents that do not load say so, offer nothing, and are read again when asked", async () => {
+  const hub = holding([WEBSITE, { ...TRAINER, name: "" }], { down: [SPACE_ITEMS_PATH] })
+  const { store } = await openAdd(hub, [FOLLOWING])
+  await act(async () => store.setState({ computers: { [FOLLOWING.id]: listing(TRAINER.item, TRAINER.name) } }))
+  expect([testId("space-add-failed")?.textContent, offered()]).toEqual([CONTENTS_FAILED, []])
+  expect(testId("space-add")?.textContent).not.toContain(NOTHING_TO_ADD.move)
+
+  hub.down = []
+  await click(buttonNamed(TRY_AGAIN))
+  expect([shows("space-add-failed"), lines()]).toEqual([false, ["websiteClient", "trainerClient"]])
+})
 
 test("a computer of a linked machine takes its name from there, and one that no machine lists is left out", async () => {
   const gpu = testMachine(["yolo"])

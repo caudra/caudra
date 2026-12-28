@@ -3,7 +3,7 @@ import { createContext, useContext, type ReactNode } from "react"
 import { focusedSession, scopeKey, type CenterTab } from "@/center/model"
 import { usePhoneLayout } from "#web/hooks/use-mobile"
 import type { NodeId } from "@/lib/node"
-import { useLeaveSession, useOpenSession, usePanel } from "#web/router"
+import { useLeaveFleet, useLeaveSession, useOpenSession, usePanel } from "#web/router"
 import { StoreContext } from "@/store"
 
 /** Where a link to what blocks a close or a removal goes: a session, or a
@@ -22,20 +22,22 @@ export function useFollowLayout(): () => void {
   }
 }
 
-/** Shows a jump's session or tab, picking the row that holds it when the
- * row picked does not. */
+/** Shows a jump's session or tab in place of a page, picking the row that
+ * holds it when the row picked does not. */
 export function useJump(): (jump: Jump) => void {
   const store = useContext(StoreContext)!
   const openSession = useOpenSession()
   const follow = useFollowLayout()
   const phone = usePhoneLayout()
   const { setPanel } = usePanel()
+  const leave = useLeaveFleet()
   return (jump) => {
     if (jump.kind === "session") return openSession(jump.id)
     const before = scopeKey(store.getState().group)
     store.getState().revealCenterTab(jump.tab, jump.cwd)
     if (scopeKey(store.getState().group) !== before) follow()
     else if (phone) setPanel("chat")
+    leave()
   }
 }
 

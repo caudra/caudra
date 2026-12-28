@@ -15,6 +15,8 @@ import { useKeptFocus } from "#web/spaces/use-kept-focus"
 import type { Computer } from "@/computers/api"
 import { inSpace } from "@/env/text"
 import { SELF_NODE, type NodeId } from "@/lib/node"
+import type { LinkedNode } from "@/nodes/api"
+import type { Project } from "@/projects/api"
 import { ALL_SPACES, GENERAL, type ItemKind, type ItemRef, type SpaceId, type SpaceItem, type SpacesView, type SpaceView } from "@/spaces/api"
 import { divided, isMovable, itemKey, spaceOf, staysHere, within } from "@/spaces/model"
 import { splitName } from "@/spaces/names"
@@ -23,6 +25,13 @@ import { alsoInside, CONTENTS_FAILED, countIn, fromSpace, inAndSharedWith, moreE
 import { followsSpaces, remoteMachines, useApp } from "@/store"
 
 export const LINK = "text-foreground underline decoration-muted-foreground/50 underline-offset-2 hover:decoration-current focus-visible:outline-2 focus-visible:outline-ring pointer-coarse:inline-flex pointer-coarse:min-h-11 pointer-coarse:items-center"
+
+/** Reads what the spaces hold as the caller opens, and again for each `page` it shows. Nothing tells of a thing that is new
+ * in General, so what was read before may lack it, and stays until the answer is here. */
+export function useReadItems(page?: string) {
+  const reread = useApp((state) => state.refreshSpaceItems)
+  useEffect(() => void reread(), [page, reread])
+}
 
 /** The page `id`, once it is known what its space holds. A page of every space leaves nothing out, so it does not wait. */
 export function ScopedPage({ id, children }: { id: SpacePageId; children: ReactNode }) {
@@ -52,15 +61,22 @@ function indexed<T>(keyOf: (entry: T) => string): (list: readonly T[]) => Readon
 }
 const itemsByKey = indexed<SpaceItem>(itemKey)
 const computersById = indexed<Computer>(({ id }) => id)
+/** By the ID the spaces know a project by, or by the one of its folder where the machine tells no other. */
+const projectsById = indexed<Project>(({ project_id, id }) => project_id ?? id)
+
+/** Whether a machine has the spaces of this server, as it last said. It keeps them while it is offline. */
+const hasTheseSpaces = ({ spaces }: LinkedNode) => spaces?.blocked === null && spaces.confirmed !== null
 
 /** What the hub lists of a thing, and the spaces whose pages have it: its own first, then those it is shared with. The name
- * of a topic or secret tells its space, also where the hub lists none. The hub knows a computer of a linked machine only
- * once it was moved or shared, and then by its ID alone. So the machine tells its name, and one that the hub does not know
- * is in General once its machine took these spaces. While a machine does not follow them, its computers are in none. */
+ * of a topic or secret tells its space, also where the hub lists none. A listed project tells its spaces itself, also before
+ * the hub lists it. The hub knows a computer of a linked machine only once it was moved or shared, and then by its ID alone.
+ * So the machine tells its name, and one that the hub does not know is in General if its machine has these spaces. While a
+ * machine does not follow them, its computers are in none. */
 function useItems(): Pick<Held, "itemOf" | "spacesOf"> {
   const items = useApp((state) => state.spaceItems && itemsByKey(state.spaceItems.items))
   const machines = useApp(useShallow(remoteMachines))
   const listings = useApp(useShallow((state) => machines.map(({ id }) => state.computers[id]?.listing)))
+  const trees = useApp(useShallow((state) => [state.projectTree, ...machines.filter(hasTheseSpaces).map(({ id }) => state.nodeProjects[id])]))
   const linked = (kind: ItemKind, id: string) => {
     if (kind !== "computer") return null
     for (const [at, listing] of listings.entries()) {
@@ -71,15 +87,21 @@ function useItems(): Pick<Held, "itemOf" | "spacesOf"> {
   }
   const itemOf = (kind: ItemKind, id: string): SpaceItem | undefined => {
     const item = items?.get(itemKey({ kind, item: id }))
+    const project = kind === "project" ? trees.map((tree) => tree && projectsById(tree).get(id)).find(Boolean) : undefined
+    const [home, ...others] = project?.spaces ?? []
+    if (project && home) {
+      const shared = others.map((space) => item?.shared.find((share) => share.space === space) ?? { space, access: "use" as const })
+      return { kind, item: id, name: project.name, detail: project.root, ...item, home, shared }
+    }
     if (!item && !isMovable(kind)) {
       const { space, name } = splitName(id)
       return { kind, item: id, name, detail: "", home: space, shared: [] }
     }
     const computer = linked(kind, id)
     if (computer === null) return item
-    const { name, machine: { label, spaces } } = computer
-    if (spaces?.blocked || (!item && spaces?.confirmed == null)) return undefined
-    return { ...(item ?? { kind, item: id, home: GENERAL, shared: [] }), name, detail: label }
+    const { name, machine } = computer
+    const placed = item ?? (items && hasTheseSpaces(machine) ? { kind, item: id, home: GENERAL, shared: [] } : undefined)
+    return placed && !machine.spaces?.blocked ? { ...placed, name, detail: machine.label } : undefined
   }
   const spacesOf = (kind: ItemKind, id: string): SpaceId[] => {
     const item = itemOf(kind, id)

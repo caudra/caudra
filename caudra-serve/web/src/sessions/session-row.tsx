@@ -68,10 +68,9 @@ import {
   useSubagents,
 } from "#web/status/session-status"
 import { SpaceLine } from "#web/spaces/space-line"
-import { pickedHome, sessionPlace } from "@/spaces/place"
-import { sessionSpace } from "@/spaces/scope"
+import { useListedPlace } from "@/spaces/place"
 import { usePageShown } from "#web/spaces/space-pages"
-import { placeText } from "#web/spaces/switch"
+import { usePlaceText } from "#web/spaces/switch"
 import { machineReachable, projectsOf, useApp, type AppState } from "@/store"
 
 const SessionMenu = lazy(() => import("#web/sessions/session-actions"))
@@ -290,10 +289,19 @@ export function useSessionLabel(session: ListedSession): string {
   return sessionLabel(session, openTitle)
 }
 
+/** Where `session` works, unless that is just what the picked row is called. */
+function RowPlace({ session }: { session: ListedSession }) {
+  const { space, place } = useListedPlace(session)
+  const picked = useApp((state) => state.group)
+  const projects = useApp((state) => projectsOf(state, nodeOf(session)))
+  const scope = picked !== null && nodeOf(picked) === nodeOf(session) ? placeLabel(picked.root, projects ?? []) : null
+  return (space !== null || place !== scope) && <SpaceLine space={space} rest={place} data-testid="session-place" />
+}
+
 /** `compact` takes one line and ends with the space of the session, for the lists over every space. A click runs `visit`
  * where the session waits for something in particular. */
 export const SessionRow = memo(function SessionRow({ session, compact = false, visit }: { session: ListedSession; compact?: boolean; visit?: () => void }) {
-  const home = useApp((state) => (compact ? placeText(state.spaces, sessionSpace(state, session)) : null))
+  const home = usePlaceText(session)
   const updated = useClock((now) => session.updatedAt && age(session.updatedAt, now))
   const open = useApp((state) => state.open)
   const active = useApp((state) => state.activeSessionId === session.id)
@@ -302,12 +310,6 @@ export const SessionRow = memo(function SessionRow({ session, compact = false, v
   const pill = useApp((state) => sessionAttention(state, session.id))
   const stopping = useApp(
     (state) => Object.hasOwn(state.statuses, session.id) && state.statuses[session.id]!.stopping === true
-  )
-  const { space, place } = useApp(useShallow((state) => sessionPlace(state, session, pickedHome(state))))
-  const scope = useApp((state) =>
-    state.group !== null && nodeOf(state.group) === nodeOf(session)
-      ? placeLabel(state.group.root, projectsOf(state, nodeOf(session)) ?? [])
-      : null
   )
   const subagents = useSubagents(session.id)
   const shells = useShells(session.id)
@@ -415,7 +417,7 @@ export const SessionRow = memo(function SessionRow({ session, compact = false, v
           )}
         </span>
         {!compact && <span className="flex min-w-0 items-center gap-2 pl-6 text-xs font-normal text-muted-foreground empty:hidden [&_svg]:size-3!">
-          {(space !== null || place !== scope) && <SpaceLine space={space} rest={place} data-testid="session-place" />}
+          <RowPlace session={session} />
           <SessionHolder id={session.id} node={nodeOf(session)} quiet />
           <RowCount icon={BotIcon} count={subagents} words={subagentsLabel} testId="subagent-count" />
           <RowCount icon={SquareTerminalIcon} count={shells ?? 0} words={shellsLabel} testId="shell-count" />

@@ -15,7 +15,7 @@ import { UPDATES_ROUTE, updatesPath } from "@/computers/updates"
 import { inSpace } from "@/env/text"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import type { LinkedNode } from "@/nodes/api"
-import { GENERAL, type SpaceId, type SpacesView } from "@/spaces/api"
+import { GENERAL, SPACE_ITEMS_PATH, type SpaceId, type SpacesView } from "@/spaces/api"
 import { alsoInside, COMPUTERS_AWAY, countIn, moreElsewhere, MOVE_ITEM, SPACE_GONE, STOP_SHARING } from "@/spaces/text"
 import { testNodeId } from "@/test/ids"
 import { CAUDRA, CLIENT, ONLY_GENERAL, RELEASE, spacesHub, TEST_SPACES, testItem, testMachine, WITHOUT_CLIENT, type SentEdit, type SpacesHub } from "@/test/spaces"
@@ -110,6 +110,12 @@ test.each<[string, SpaceId | null, ReturnType<typeof sections>, string | undefin
   await openLinked(space)
 
   expect([sections(), testId("page-foot")?.textContent]).toEqual([machines, foot])
+})
+
+test("no computer is said to be in a space while it cannot be read what the spaces hold", async () => {
+  await openLinked(null, { down: [SPACE_ITEMS_PATH] })
+
+  expect(sections()).toEqual([[SELF_NODE, ["web", undefined]], [GPU.id, ["runner", undefined], ["trainer", undefined]], [APART.id, ["builder", undefined]]])
 })
 
 test.each<[string, SpaceId | null, ReturnType<typeof sections>, string | undefined]>([
