@@ -162,6 +162,27 @@ The browser runs inside Chromium's sandbox. On Linux, Chromium refuses to start 
 
 Agent calls, `render.screenshot`, and browser tabs report the cause and fix. Setting `allow_unsandboxed = true` under `[browser]` in the global `caudra.toml` disables the sandbox. A page that exploits Chromium then has the server user's rights. Browser tabs show a warning with the cause.
 
+### WebGL
+
+The global `[browser] webgl` setting in `caudra.toml` chooses what renders WebGL, which 3D pages need. Restart the server after you change it.
+
+| Setting | What renders WebGL |
+| --- | --- |
+| `auto` (default) | The GPU. Pages get no WebGL when Chromium cannot use one. |
+| `software` | SwiftShader, Chromium's renderer on the CPU. It works without a GPU, but 3D pages are slow and can stop answering for seconds. |
+| `off` | Nothing. The browser leaves the GPU alone. |
+
+Chromium [advises against SwiftShader](https://chromium.googlesource.com/chromium/src/+/main/docs/gpu/swiftshader.md) for untrusted pages, because it runs generated code in the GPU process. Choose `software` only when you trust every page that you and the agent open.
+
+`browser.status()` returns `webgl: { mode, renderer }` while the browser runs. `mode` is `hardware`, `software`, or `off`, and `renderer` names the graphics driver, or is `null` when `mode` is `off`.
+
+If `mode` is `off` on a Linux machine with a GPU, check that:
+
+- The server's user can open the GPU's devices, `/dev/dri/renderD*` and, for NVIDIA, `/dev/nvidia*`.
+- `libEGL.so.1` is installed. Containers often lack it. On Debian and Ubuntu, the package is `libegl1`.
+
+With `auto`, the browser uses GPU memory until it stops. On an NVIDIA RTX 4090, one blank page took about 110 MiB, and eight tabs that each drew WebGL in a 1280x800 window took about 720 MiB. Set `off` when other work needs that memory.
+
 ### User agent
 
 The global `[browser] user_agent` setting in `caudra.toml` applies to tabs, their workers, and pages `webfetch` loads in the browser.
@@ -296,6 +317,7 @@ Once the page settles, `perform` reports navigation, dialogs, new tabs, download
 
 - A wait takes one of `text`, `selector`, and `url`.
 - A selector the page cannot parse fails the call.
+- `browser.wait_for` keeps waiting while the page is too busy to answer. If its time runs out on such a page, it also returns `busy: { error, frames }`, where `frames` lists the functions the page is in.
 - A dialog ends the wait with the dialog. When the page asks before it unloads, or opens another dialog, `navigate` returns the dialog at once. The agent then answers it or leaves it to you.
 
 ### Read a page or a download
@@ -531,8 +553,9 @@ Open the toolbar badge to clear emulation or routes without taking control.
 
 #### Stuck pages
 
-A page whose script never returns answers nothing else. A browser call that waits on such a page fails after about 6 seconds, and the error names the functions the script is in, mapped through source maps. When layout, garbage collection, or a native call blocks the page instead, the error says that and names no functions.
+A page whose script never returns answers nothing else. Most browser calls that wait on such a page fail after about 6 seconds, and the error names the functions the script is in, mapped through source maps. When layout, garbage collection, or a native call blocks the page instead, the error says that and names no functions.
 
+- `browser.wait_for` keeps waiting, for up to 60 seconds, so use it when a heavy page needs time to load.
 - A `cpu` capture and `measure` still record a stuck page. Caudra pauses the page in the debugger while the profiler starts and stops. `measure` then returns its captures with a `busy` field instead of an error.
 - `browser.stop_script({ tab })` ends the script the page runs and returns whether the page answers again. The page stays loaded.
 - Caudra does not pause a page for a `trace` capture, so a trace may hold nothing from a stuck main thread.

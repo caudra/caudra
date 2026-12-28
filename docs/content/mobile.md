@@ -186,6 +186,19 @@ Replies show images, links, code, and cards that you can tap.
 - `Copy code` copies a code block.
 - Tap a diagram to open it at a larger size. You can also view the source or export the diagram as a PNG.
 
+### Artifacts
+
+The `Artifacts` screen shows the pages, images and files of one session. Tap the gallery button at the top of a chat to open it. The button appears once the chat has an artifact or has earlier messages to load.
+
+- `Made` and `Attached` are on by default. Turn on `Viewed` to include what the agent only read.
+- Pages that share a title count as versions of one artifact. So do the saved states of a workbook or a drawing.
+- With more than 12 artifacts, a search field appears.
+- The screen covers the messages that are loaded. Tap `Load earlier messages` below the artifacts to include older ones.
+
+Tap an artifact to open it full screen, then swipe to see the next one. Tap `Version` at the top to open an older version. A page takes your taps after `Tap to interact`, and `Done` lets you swipe again.
+
+Text files open as plain text, up to 512 KiB. The app cannot show workbooks, drawings, audio or video yet. Open the session in a browser to see them. Incognito chats have no `Artifacts` screen.
+
 ### Session notices
 
 The chat shows what Caudra tells you and the agent, such as provider errors, a stopped turn, or a reminder that a shell command is still running.

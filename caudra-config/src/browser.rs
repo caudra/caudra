@@ -1,8 +1,8 @@
 //! The built-in browser of `caudra serve`. `[browser] executable` names the Chrome or Chromium it
 //! runs instead of the one discovery finds, `allow_unsandboxed` lets it run where Chromium's
 //! sandbox cannot, `driver` picks who drives `browser.run`, `filter_lists` are the lists a new
-//! profile blocks requests with, `extensions` the unpacked extensions it loads, and `user_agent`
-//! what it tells sites it is.
+//! profile blocks requests with, `extensions` the unpacked extensions it loads, `user_agent` what
+//! it tells sites it is, and `webgl` what renders WebGL.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -110,6 +110,18 @@ pub enum BrowserDriver {
     Agent,
 }
 
+/// What renders WebGL in the built-in browser.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserWebgl {
+    /// The GPU, and nothing where Chromium cannot use one.
+    #[default]
+    Auto,
+    /// SwiftShader on the CPU, which Chromium does not consider safe for untrusted pages.
+    Software,
+    Off,
+}
+
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Eq, ConfigSection)]
 #[serde(default, deny_unknown_fields)]
 #[config(section = "browser", scope = "global")]
@@ -155,6 +167,15 @@ pub struct BrowserConfig {
         desc = "The `User-Agent` the built-in browser sends and shows to pages, in every tab and in the pages `webfetch` loads in it. `auto` sends the browser's own with `HeadlessChrome` changed to `Chrome`, and client hints that match. Caudra sends any other value as written, without client hints. `[web] user_agent` sets what `webfetch` sends by itself"
     )]
     pub user_agent: Option<WebUserAgent>,
+    #[serde(default)]
+    #[config(
+        default = Some(BrowserWebgl::Auto),
+        ty = "string",
+        default_doc = "auto",
+        desc = "What renders WebGL in the built-in browser. `auto` uses the GPU, and pages get no WebGL where Chromium cannot use one. `software` allows Chromium's CPU renderer, SwiftShader, which is slow and which Chromium advises against for pages you do not trust. `off` disables WebGL and leaves the GPU alone",
+        choices = ["auto", "software", "off"]
+    )]
+    pub webgl: Option<BrowserWebgl>,
 }
 
 impl BrowserConfig {
@@ -163,6 +184,7 @@ impl BrowserConfig {
         file.filter_lists
             .get_or_insert_with(|| DEFAULT_FILTER_LISTS.to_vec());
         file.user_agent.get_or_insert_default();
+        file.webgl.get_or_insert_default();
         file
     }
 
@@ -177,6 +199,7 @@ impl BrowserConfig {
             self.extensions = overlay.extensions;
         }
         self.user_agent = overlay.user_agent.or(self.user_agent.take());
+        self.webgl = overlay.webgl.or(self.webgl);
     }
 }
 
@@ -187,7 +210,10 @@ mod tests {
     use test_case::test_case;
     use url::Url;
 
-    use super::{BrowserConfig, BrowserDriver, FILTER_LIST_INVALID, FilterList, FilterListError};
+    use super::{
+        BrowserConfig, BrowserDriver, BrowserWebgl, FILTER_LIST_INVALID, FilterList,
+        FilterListError,
+    };
     use crate::WebUserAgent;
     use crate::web::NOT_HEADER_TEXT;
 
@@ -275,6 +301,25 @@ mod tests {
         config.merge(toml::from_str(overlay).unwrap());
 
         assert_eq!(config.driver, expected);
+    }
+
+    #[test_case("", BrowserWebgl::Auto ; "unnamed_uses_the_gpu")]
+    #[test_case("webgl = \"software\"", BrowserWebgl::Software ; "software")]
+    #[test_case("webgl = \"off\"", BrowserWebgl::Off ; "off")]
+    fn a_file_says_what_renders_webgl(table: &str, expected: BrowserWebgl) {
+        let config = BrowserConfig::from_file(toml::from_str(table).unwrap());
+
+        assert_eq!(config.webgl, Some(expected));
+    }
+
+    #[test_case("webgl = \"auto\"", BrowserWebgl::Auto ; "named_default_wins")]
+    #[test_case("", BrowserWebgl::Off ; "unnamed_keeps_the_earlier")]
+    fn a_later_layer_sets_webgl_only_when_it_names_it(overlay: &str, expected: BrowserWebgl) {
+        let mut config: BrowserConfig = toml::from_str("webgl = \"off\"").unwrap();
+
+        config.merge(toml::from_str(overlay).unwrap());
+
+        assert_eq!(config.webgl, Some(expected));
     }
 
     #[test_case("user_agent = \"auto\"", Some(WebUserAgent::Auto) ; "auto")]
