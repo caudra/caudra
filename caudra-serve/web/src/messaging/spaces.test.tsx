@@ -3,6 +3,7 @@ import { act } from "react"
 
 import { ShellContext, type Shell } from "#web/components/shell"
 import { MessagingPage, VIEW_LABELS } from "#web/messaging/page"
+import { ownedBy } from "#web/messaging/participants"
 import { MESSAGING_PATH, SPACE_VIEWS } from "#web/messaging/search"
 import { BROADCAST_SPACE, GROUP_SPACE } from "#web/messaging/space-field"
 import { pageAddress, pageNamed } from "#web/spaces/space-pages"
@@ -443,13 +444,33 @@ test("a search and a machine in the address stay within the space", async () => 
 test("an agent that another space shares is changed there, and not with the others of the list", async () => {
   const { sent } = await openCaudra({ view: "participants", participant: "agt_audit" })
   expect(["Edit agent", "Change memberships", "Turn on"].filter(button)).toEqual([])
-  expect(text()).toContain("It belongs to Client, where you can change it.")
+  expect(text()).toContain(ownedBy("Client"))
 
   await click(field("Select all you can change"))
   await click(button("Change memberships (3)"))
   await type(field("Topic pattern"), "news")
   await click(button("Apply to 3"))
   expect(sent.map(({ path }) => path)).toEqual([`${AGENTS_PATH}/agt_qa`, MEMBERSHIP_PATH, MEMBERSHIP_PATH])
+})
+
+/** Subscribes each listed agent to releases in its own space. */
+const subscribeAgents = (store: AppStore) => lists(store, {
+  agents: store.getState().messaging.data!.agents.map((listed) => ({ ...listed, revision: { ...listed.revision!, definition: { ...listed.revision!.definition, topics: [scopedName(listed.space ?? GENERAL, RELEASES)] } } })),
+})
+
+test.each<[string, (store: AppStore) => Promise<void>, string, string[]]>([
+  ["subscribed to", () => click(button("Attach participants")), "Attach (2)", [MEMBERSHIP_PATH, `${AGENTS_PATH}/agt_qa`]],
+  ["unsubscribed from", subscribeAgents, "Detach (1)", [`${AGENTS_PATH}/agt_qa`]],
+])("an agent that another space shares is not %s a topic here, neither alone nor with the others", async (_, prepare, action, changed) => {
+  const { sent, store } = await openCaudra({ view: "topics", topic: scopedName(CLIENT, RELEASES) })
+  await prepare(store)
+  expect(["@audit", "@qa"].map((name) => field(`Select ${name} on Laptop`)!.disabled)).toEqual([true, false])
+  expect(text()).toContain(ownedBy("Client"))
+
+  await click([...document.querySelectorAll("label")].find(({ textContent }) => textContent!.trim() === "Select all editable")!.querySelector("input"))
+  await click(button(action))
+  await click(button(`Apply to ${changed.length}`))
+  expect(sent.map(({ path }) => path)).toEqual(changed)
 })
 
 test("the note on a shared agent leads to it in its own space", async () => {

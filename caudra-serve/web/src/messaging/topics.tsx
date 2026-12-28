@@ -12,7 +12,7 @@ import { Textarea } from "#web/components/ui/textarea"
 import { ItemPlace, useHeld, useItemMenu, useNewHome } from "#web/spaces/page-scope"
 import { matchingGroups, matchingPatterns, MembershipEditor, namesOf, placeOf, reaches, recipients, SELECT, validTopic, type Selection } from "./memberships"
 import { useMailRequest, useReadNames, type MessagingProps } from "./model"
-import { Directory, Recent, ROW, ROW_TEXT, stateOf } from "./participants"
+import { Directory, Recent, ROW, ROW_TEXT, stateOf, useReadOnly } from "./participants"
 
 function category(topic: Topic) {
   return topic.archived ? "Archived" : topic.revision ? "Managed" : "Observed"
@@ -110,13 +110,14 @@ export function TopicEditor(props: MessagingProps & { close: () => void; edit?: 
 
 function Subscribers({ topic, data, search, go, edit }: MessagingProps & { topic: Topic; edit: (selection: Selection) => void }) {
   const read = useReadNames()
+  const readOnly = useReadOnly()
   const [adding, setAdding] = useState(false)
   const [query, setQuery] = useState("")
   const [checked, setChecked] = useState<string[]>([])
   const scoped = subscriptions(data, topic).filter(({ target }) => !search.node || target.node === search.node)
   const matches = scoped.filter(row => row.patterns.length)
   const rows = adding ? scoped.filter(({ target }) => `${target.name} ${target.machine} ${target.live?.handle ?? ""}`.toLowerCase().includes(query.trim().toLowerCase())) : matches
-  const editable = rows.map(row => row.target).filter(t => t.live?.control || t.agent?.revision)
+  const editable = rows.map(row => row.target).filter(target => readOnly(target) === null)
   const targets = editable.filter(t => checked.includes(t.id))
   const selectedPatterns = rows.filter(r => checked.includes(r.target.id)).flatMap(r => r.patterns)
   const value = adding || selectedPatterns.some(p => !p.includes("*")) ? topic.name : selectedPatterns[0]
@@ -134,13 +135,13 @@ function Subscribers({ topic, data, search, go, edit }: MessagingProps & { topic
         </Button>
       </div>
       {rows.map(({ target, active, saved, patterns }) => {
-        const allowed = !!(target.live?.control || target.agent?.revision)
+        const why = readOnly(target)
         return <div key={target.id} className="flex items-center gap-2 p-2">
-          <input type="checkbox" disabled={!allowed} aria-label={`Select ${target.name} on ${target.machine}`} checked={checked.includes(target.id)} onChange={e => setChecked(e.target.checked ? [...checked, target.id] : checked.filter(id => id !== target.id))} />
+          <input type="checkbox" disabled={why !== null} aria-label={`Select ${target.name} on ${target.machine}`} checked={checked.includes(target.id)} onChange={e => setChecked(e.target.checked ? [...checked, target.id] : checked.filter(id => id !== target.id))} />
           <div className="min-w-0 text-xs text-muted-foreground">
             <button className="text-left text-sm font-medium text-foreground hover:underline" onClick={() => go({ view: "participants", participant: target.id })}>{target.name}</button> · {read(placeOf(target))} · {stateOf(target, data)}
             {patterns.map(pattern => <p key={pattern}>{pattern.includes("*") ? `Wildcard ${splitName(pattern).name}` : "Exact"} · {[active.includes(pattern) && "active now", saved.includes(pattern) && "saved"].filter(Boolean).join(" and ")}</p>)}
-            {!allowed && <p>Read-only · requires mail:control</p>}
+            {why && <p>{why}</p>}
           </div>
         </div>
       })}

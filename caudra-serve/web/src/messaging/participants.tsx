@@ -4,7 +4,7 @@ import { ArchiveXIcon, ArrowLeftIcon, BotIcon, MailIcon, MessagesSquareIcon, Net
 
 import { SELF_NODE } from "@/lib/node"
 import { ALL_SPACES } from "@/spaces/api"
-import { countText, spaceBefore } from "@/spaces/text"
+import { countText, spaceBefore, spaceLabel } from "@/spaces/text"
 import { useApp } from "@/store"
 import type { ActivityPage, Snapshot } from "@/store/messaging"
 import { RowMenu, type RowAction } from "#web/components/surfaces/list-card"
@@ -24,6 +24,8 @@ const MAX_RECENT = 5
 const LIST = "Agents and sessions"
 const NO_AGENTS = "No agent here yet. An agent works in one folder and starts when a message comes in."
 const NO_MATCH = "No agent or session matches."
+/** Says of an agent that another space shares where it is changed. */
+export const ownedBy = (space: string) => `It belongs to ${space}, where you can change it.`
 const things = (count: number, one: string) => `${countText(count)} ${count === 1 ? one : `${one}s`}`
 export const ROW = "flex w-full min-w-0 items-center gap-2 p-3 text-left hover:bg-muted/60 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring aria-current:bg-accent"
 /** What a row says of its thing, with the space below it where it has no room beside it. */
@@ -85,6 +87,15 @@ export function stateOf(target: Recipient, data: Snapshot) {
   return machine?.online && machine.mail ? "Sleeping" : "Unreachable"
 }
 
+/** Tells why the memberships of a participant cannot change on the open page, null where they can. */
+export function useReadOnly(): (target: Recipient) => string | null {
+  const { view, sharedIn } = useHeld()
+  return target => {
+    if (view && sharedIn("agent", target.id)) return ownedBy(spaceLabel(view, target.space) ?? "")
+    return target.live?.control || target.agent?.revision ? null : "Read-only · requires mail:control"
+  }
+}
+
 function OpenSession({ session, node, hub }: { session: string; node: string; hub: string }) {
   const listed = useApp(state => state.known[session])
   const open = useOpenSession()
@@ -131,7 +142,7 @@ function ElsewhereNote({ agent }: { agent: string }) {
   const home = view?.spaces.find(({ id }) => id === itemOf("agent", agent)?.home)
   if (!view || !home) return null
   return <div className="flex flex-wrap items-center gap-2">
-    <p className="min-w-0 flex-1 text-muted-foreground">It belongs to {pathText(view, home)}, where you can change it.</p>
+    <p className="min-w-0 flex-1 text-muted-foreground">{ownedBy(pathText(view, home))}</p>
     <Button size="sm" variant="outline" onClick={() => void router.navigate({ to: pageAddress(pageNamed("agents"), home.id), search: { view: "participants", participant: agent } })}>Open in {home.name}</Button>
   </div>
 }
@@ -189,10 +200,10 @@ export function Participants(props: MessagingProps) {
   const [selection, edit] = useState<Selection>()
   const [command, setCommand] = useState<AgentAction>()
   const held = useHeld()
+  const readOnly = useReadOnly()
   const inSpaces = useItemMenu()
   const known = recipients(data).filter(t => !search.node || t.node === search.node)
   const all = [...held.pick("agent", known.filter(t => t.agent), t => t.id), ...known.filter(t => !t.agent)]
-  const isEditable = (t: Recipient) => !held.sharedIn("agent", t.id) && !!(t.live?.control || t.agent?.revision)
   const actionsOf = (agent: NonNullable<Recipient["agent"]>): RowAction[] => {
     const { id, lifecycle } = agent.agent
     const paused = lifecycle === "paused"
@@ -213,7 +224,7 @@ export function Participants(props: MessagingProps) {
     const fields = [t.name, read(placeOf(t)), t.node, t.id, t.live?.handle, session, t.agent?.alias?.alias, t.agent?.wake?.reason, state, t.agent ? "agent" : "session"]
     return fields.join(" ").toLowerCase().includes(query.trim().replace(/^@/, "").toLowerCase())
   })
-  const editable = rows.filter(isEditable)
+  const editable = rows.filter(t => readOnly(t) === null)
   const targets = editable.filter(t => checked.includes(t.id))
   return <>
     <Directory selected={search.participant} back={() => go({ participant: undefined })} detail={selected ?
@@ -238,7 +249,7 @@ export function Participants(props: MessagingProps) {
           const state = stateOf(t, data)
           const handle = t.agent?.alias?.alias ?? t.live?.handle
           return <div key={t.id} className="flex items-center gap-1 pr-2 pl-3" data-testid="agent-row" data-agent={t.agent?.agent.id}>
-            <input type="checkbox" aria-label={`Select ${t.name} on ${read(placeOf(t))}`} disabled={!isEditable(t)} checked={checked.includes(t.id)} onChange={e => setChecked(e.target.checked ? [...checked, t.id] : checked.filter(id => id !== t.id))} />
+            <input type="checkbox" aria-label={`Select ${t.name} on ${read(placeOf(t))}`} disabled={readOnly(t) !== null} checked={checked.includes(t.id)} onChange={e => setChecked(e.target.checked ? [...checked, t.id] : checked.filter(id => id !== t.id))} />
             <button className={ROW} aria-current={t === selected} onClick={() => go({ participant: t.id })}>
               <Icon className="size-4 shrink-0 text-muted-foreground" />
               <span className={ROW_TEXT}>
