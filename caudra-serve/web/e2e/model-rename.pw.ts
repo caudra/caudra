@@ -12,11 +12,12 @@ const EMBEDDING_MODEL = "nomic-e2e"
 const VECTOR = [0.1, 0.2, 0.3]
 const API_KEY = "sk-e2e-canary-rename-2291"
 
-/** An embedding server on loopback that answers every request with a short vector and keeps each one's authorization. */
+/** An embedding server on loopback that answers every request with a short vector and keeps the authorization of each
+ *  `POST`. A `GET` comes from the port list of some Caudra on this host, which asks every port for its page. */
 async function fakeEmbeddings(): Promise<{ origin: string; server: Server; keys: (string | undefined)[] }> {
   const keys: (string | undefined)[] = []
   const server = createServer((request, response) => {
-    keys.push(request.headers.authorization)
+    if (request.method === "POST") keys.push(request.headers.authorization)
     request.resume()
     request.on("end", () => {
       response.setHeader("Content-Type", "application/json")
