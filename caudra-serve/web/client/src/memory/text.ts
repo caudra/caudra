@@ -16,7 +16,6 @@ export const LOCAL_SECTION = "Project notes"
 export const LOCAL_DETAIL = "Each project has its own notes on this machine. They never sync."
 export const NO_SHARED = "No collections here yet."
 export const NO_LOCAL = "No project here has notes of its own yet."
-export const LOCAL_UNPLACED = "The page could not read this machine's projects, so it cannot tell which project notes belong to this space. Reload the page to try again."
 export const NO_NOTES = "No notes yet."
 export const NO_MATCH = "No note matches."
 
@@ -193,7 +192,6 @@ export const SEARCHING = "Searching…"
 export const SEARCHING_TEXT = "Searching note text…"
 /** `space` names the only space a search looks in. */
 export const noMatches = (query: string, space?: string) => `No collection or note${space === undefined ? "" : ` in ${space}`} matches "${query}".`
-export const noBestMatches = (space: string) => `None of the best matches is in ${space}. Add words to narrow the search.`
 export const resultCount = (count: number) => (count === 1 ? "1 result" : `${COUNT.format(count)} results`)
 export const RESULTS_LIMITED = "Showing the best matches only. Add words to narrow the search."
 export const TEXT_MATCHES_LIMITED = "The text search found more notes than it lists. Add words to narrow it."

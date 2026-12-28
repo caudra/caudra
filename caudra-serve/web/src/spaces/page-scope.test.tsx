@@ -3,29 +3,36 @@ import { act } from "react"
 
 import { ShellContext, type Shell } from "#web/components/shell"
 import type { MessagingSearch } from "#web/messaging/model"
+import { COMPOSE } from "#web/messaging/page"
+import { GROUP_SPACE } from "#web/messaging/space-field"
+import type { AppRouter } from "#web/router"
 import { pageAddress, pageNamed, type SpacePageId } from "#web/spaces/space-pages"
-import { buttonNamed, click, flush, menuOf, mount, pause, pickFromMenu, saveButton, shows, SpacePage, testId, testIds, type, unmount } from "#web/test/spaces"
+import { buttonNamed, changeElsewhere, choose, click, flush, menuOf, mount, pause, pickFromMenu, saidOfNewHome, saveButton, shows, SpacePage, testId, testIds, type, unmount } from "#web/test/spaces"
 import { APPS_PATH } from "@/apps/api"
 import { summary } from "@/apps/fixture"
 import type { BrowserProfile } from "@/browser/schema"
 import { computersPath, type Computer, type RuntimeStatus } from "@/computers/api"
 import { UPDATES_ROUTE } from "@/computers/updates"
 import { ENV_READ_OPERATION, ENV_WRITE_OPERATION, envPath, type EnvReply } from "@/env/api"
-import { HUB_PROJECTS_PATH } from "@/hub-projects/api"
+import { SECRET_SPACE_HINT } from "@/env/text"
 import { nodePrefix, SELF_NODE } from "@/lib/node"
 import { collectionsPath, HUB_MEMORY, type MemoryCollection } from "@/memory/api"
-import { LOCAL_SECTION } from "@/memory/text"
+import { LOCAL_SECTION, NEW_COLLECTION } from "@/memory/text"
+import type { Project } from "@/projects/api"
 import { capabilitiesPath } from "@/settings/api"
 import { GENERAL, SPACE_ITEMS_PATH, type ItemKind, type SpaceId, type SpaceItem } from "@/spaces/api"
 import { isMovable, staysHere } from "@/spaces/model"
 import { scopedName } from "@/spaces/names"
-import { alsoInside, CANCEL, CONTENTS_FAILED, countIn, fromSpace, inAndSharedWith, KIND_NAMES, moreElsewhere, MOVE_ITEM, READING_CONTENTS, SHARE_ITEM, sharedWith, STOP_SHARING, TRY_AGAIN } from "@/spaces/text"
+import { alsoInside, CANCEL, CONTENTS_FAILED, countIn, fromSpace, inAndSharedWith, KIND_NAMES, moreElsewhere, MOVE_ITEM, READING_CONTENTS, SHARE_ITEM, sharedWith, SPACE_GONE, STOP_SHARING, TRY_AGAIN } from "@/spaces/text"
 import type { AgentView } from "@/store/messaging"
-import { CANARY, CAUDRA, CLIENT, RELEASE, spacesHub, TEST_SPACES, testItem, written, type SentEdit, type SpacesHub } from "@/test/spaces"
+import { CANARY, CAUDRA, CLIENT, RELEASE, spacesHub, TEST_SPACES, testItem, WITHOUT_CLIENT, written, type SentEdit, type SpacesHub } from "@/test/spaces"
 
 const NODE = "node_hub"
 const NEXT_REVISION = TEST_SPACES.revision + 1
 const PROFILES_PATH = `${nodePrefix(SELF_NODE)}/browser/profiles`
+const MANY = 60
+/** How often a page of {@link MANY} things may read each. While every row searched through all of them, it was 150 times or more. */
+const READS_EACH = 10
 
 interface Thing {
   name: string
@@ -81,14 +88,11 @@ const agent = (id: string, { name, home }: Thing): AgentView => ({
   agent: { id, node: NODE, lifecycle: "active", seen_ms: 0 }, alias: { alias: name, requires_agent_id: false }, conversation: null, space: home, revision: null,
 })
 
-const memory = (collections: Partial<MemoryCollection>[], projects: unknown[] = []) => ({
+const memory = (collections: Partial<MemoryCollection>[]) => ({
   [collectionsPath(HUB_MEMORY)]: { revision: "1", collections: collections.map((collection) => ({
     kind: "shared", description: "", belongs: "", excludes: "", sensitive: false, everywhere: true, targets: [], created_by: "operator", origin_node: null, generation: "1", created_ms: 0, updated_ms: 0, revision: 1, note_count: 0, tokens: 0, members: [], ...collection,
   })) },
-  [HUB_PROJECTS_PATH]: { projects, unbound: [] },
 })
-const projectId = ({ name }: Thing) => `prj_${name}`
-const stateDirectory = ({ name }: Thing) => `${name}-0123456789abcdef`
 
 const RUNTIME: RuntimeStatus = { installed: true, install: { state: "idle" }, failed: [] }
 const computer = (id: string, { name }: Thing): Computer => ({
@@ -120,11 +124,8 @@ const COLLECTIONS: Listed = {
   answers: (things) => memory(things.map(({ name }) => ({ id: name }))),
 }
 const PROJECT_NOTES: Listed = {
-  kind: "project", page: "memory", search: { tab: "local" }, row: "memory-collection", idOf: projectId,
-  answers: (things) => memory(things.map((thing) => ({ id: `local:${thing.name}`, kind: "local", project: stateDirectory(thing) })), things.map((thing) => ({
-    id: projectId(thing), name: thing.name, description: "", kind: "git", issued_by: "self", revision: 1, created_ms: 0, aliases: [], evidence: { remotes: [], roots: 0, names: [], packages: [] },
-    folders: [{ node: null, managed: false, local_id: stateDirectory(thing), path: `/work/${thing.name}`, state: "bound", candidates: [] }],
-  }))),
+  kind: "project", page: "memory", search: { tab: "local" }, row: "memory-collection", idOf: ({ name }) => `prj_${name}`,
+  answers: (things) => memory(things.map((thing) => ({ id: `local:${thing.name}`, kind: "local", project: `${thing.name}-0123456789abcdef`, project_id: PROJECT_NOTES.idOf(thing) }))),
 }
 const COMPUTERS: Listed = {
   kind: "computer", page: "computers", row: "computer-row", idOf: ({ name }) => `cmp_${name}`,
@@ -162,6 +163,14 @@ async function open(listed: Listed, space: SpaceId | null, { things = THINGS, se
   return { hub, store, router }
 }
 
+async function goBack(router: AppRouter) {
+  await act(async () => {
+    router.history.back()
+    await router.load()
+  })
+  await flush()
+}
+
 const NAMES = THINGS.map(({ name }) => name)
 const nameIn = (row: HTMLElement) => NAMES.find((name) => row.textContent!.includes(name))
 /** The rows of the page, each by the name of its thing and what it says of where that is from. */
@@ -169,6 +178,7 @@ const rows = ({ row }: Listed) => testIds(row).map((shown) => [nameIn(shown), te
 const names = (listed: Listed) => rows(listed).map(([name]) => name)
 const menuIn = (row: HTMLElement | undefined) => row?.querySelector<HTMLElement>('[aria-haspopup="menu"]') ?? null
 const foot = () => testId("page-foot")?.textContent
+const asksSomething = () => document.querySelector('[role="dialog"]') !== null
 const linkIn = (space: string) => [...testId("page-foot-inside")!.querySelectorAll("a")].find(({ textContent }) => textContent!.endsWith(space))!
 
 test.each(EVERY_KIND)("%s: the page of a space lists its own, then those shared with it, and tells what else there is", async (_, listed) => {
@@ -186,10 +196,7 @@ test.each(EVERY_KIND)("%s: behind each number of the foot is a list of as many",
   for (const space of ["Release", "Canary"]) {
     await click(linkIn(space))
     behind[space] = rows(listed).length
-    await act(async () => {
-      router.history.back()
-      await router.load()
-    })
+    await goBack(router)
   }
   expect(foot()).toStartWith(`${alsoInside("Caudra")} ${countIn(behind.Release!, "Release")}, ${countIn(behind.Canary!, "Canary")}`)
 
@@ -261,6 +268,47 @@ test.each(WITH_MENU)("%s: the focus goes back to the row after a dialog, and to 
   expect([names(listed), document.activeElement === list]).toEqual([[], true])
 })
 
+test.each<[string, Listed, () => Promise<void>]>([
+  [COMPOSE, AGENTS, () => click(testId("messaging-compose"))],
+  [NEW_COLLECTION, COLLECTIONS, () => click(testId("memory-new-collection-open"))],
+  [MOVE_ITEM, APPS, () => pickFromMenu(menuIn(testIds(APPS.row)[0]), MOVE_ITEM)],
+])("%s: Back to the page of another space leaves the dialog behind", async (_, listed, ask) => {
+  const { router } = await open(listed, CLIENT)
+  await act(() => router.navigate({ to: pageAddress(pageNamed(listed.page), CAUDRA), search: listed.search ?? {} }))
+  await flush()
+  await ask()
+  expect([names(listed), asksSomething()]).toEqual([["echo", "bravo"], true])
+
+  await goBack(router)
+  expect([names(listed), asksSomething()]).toEqual([["bravo", "golf"], false])
+})
+
+const createGroup = async () => {
+  await click(buttonNamed("New group"))
+  await type(document.querySelector<HTMLElement>('input[placeholder="ci.*, builds.**"]'), "ci.*")
+}
+const createTopic = async () => {
+  await click(testId("messaging-new-topic"))
+  await type(testId("topic-name"), "builds")
+}
+
+test.each<[string, Listed, MessagingSearch, () => Promise<void>, () => HTMLElement | null, string | null]>([
+  ["group", AGENTS, { view: "work" }, createGroup, () => document.querySelector<HTMLElement>('[role="dialog"] [type="submit"]'), GROUP_SPACE],
+  ["topic", TOPICS, {}, createTopic, () => testId("topic-save"), null],
+  ["collection", COLLECTIONS, {}, () => click(testId("memory-new-collection-open")), () => testId("memory-new-save"), null],
+  ["secret", SECRETS, {}, () => click(testId("env-secret-add")), () => testId("env-secret-save"), SECRET_SPACE_HINT],
+])("a new %s does not go to a picked space that is deleted, but to one picked then", async (_, listed, search, ask, save, hint) => {
+  const { hub, store } = await open(listed, null, { search })
+  await ask()
+  await choose(testId("new-thing-space"), "Client")
+  expect(saidOfNewHome(save())).toEqual([hint, false])
+
+  await changeElsewhere(hub, store, WITHOUT_CLIENT)
+  expect(saidOfNewHome(save())).toEqual([SPACE_GONE, true])
+  await choose(testId("new-thing-space"), "Caudra")
+  expect(saidOfNewHome(save())).toEqual([hint, false])
+})
+
 test("what the spaces hold is told to load and to fail, and is read again when asked", async () => {
   const { hub, store } = await open(COLLECTIONS, CAUDRA, { down: [SPACE_ITEMS_PATH] })
   expect([testId("space-contents-failed")?.textContent, names(COLLECTIONS)]).toEqual([CONTENTS_FAILED, []])
@@ -282,6 +330,18 @@ test("the page of every space waits for nothing, and names the spaces once they 
   hub.down = []
   await click(buttonNamed(TRY_AGAIN))
   expect(rows(COLLECTIONS)[1]).toEqual(["bravo", inAndSharedWith("Client", ["Caudra"])])
+})
+
+test.each(EVERY_KIND)("%s: no row of a page searches through everything that the spaces hold", async (_, listed) => {
+  const things = Array.from({ length: MANY }, (_, index): Thing => ({ name: `thing${index}`, home: CAUDRA }))
+  const { store } = await open(listed, CAUDRA, { things })
+  let reads = 0
+  const counted = <T extends object>(entries: T[], key: keyof T) => entries.map((entry) => Object.defineProperty({ ...entry }, key, { get: () => { reads++; return entry[key] } }))
+  const projects = things.map((thing): Project => ({ id: thing.name, project_id: PROJECT_NOTES.idOf(thing), name: thing.name, root: `/work/${thing.name}`, worktrees: null, sessions: [], spaces: [thing.home] }))
+  await act(async () => store.setState({ spaceItems: { revision: NEXT_REVISION, items: counted(itemsOf(listed, things), "item") }, projectTree: counted(projects, "project_id") }))
+
+  expect(testIds(listed.row)).toHaveLength(MANY)
+  expect(reads).toBeLessThanOrEqual(MANY * READS_EACH)
 })
 
 test("a thing that the hub does not place yet counts as one of General, and is asked for once more", async () => {

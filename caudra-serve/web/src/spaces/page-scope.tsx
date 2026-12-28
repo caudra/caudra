@@ -12,14 +12,16 @@ import { LoadFailed, SpaceSelect } from "#web/spaces/parts"
 import { openList, pageAddress, pageNamed, usePageSpace, usePickedSpace, useSpaceAddress, type SpacePageId } from "#web/spaces/space-pages"
 import { pathText } from "#web/spaces/switch"
 import { useKeptFocus } from "#web/spaces/use-kept-focus"
+import type { Computer } from "@/computers/api"
 import { inSpace } from "@/env/text"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import type { LinkedNode } from "@/nodes/api"
+import type { Project } from "@/projects/api"
 import { ALL_SPACES, GENERAL, type ItemKind, type ItemRef, type SpaceId, type SpaceItem, type SpacesView, type SpaceView } from "@/spaces/api"
-import { divided, isMovable, spaceOf, staysHere, within } from "@/spaces/model"
+import { divided, isMovable, itemKey, spaceOf, staysHere, within } from "@/spaces/model"
 import { splitName } from "@/spaces/names"
 import { pickedSpaces } from "@/spaces/scope"
-import { alsoInside, CONTENTS_FAILED, countIn, fromSpace, inAndSharedWith, moreElsewhere, MOVE_ITEM, READING_CONTENTS, SHARE_ITEM, sharedWith, SPACE, spaceLabel, STOP_SHARING, stopSharingWith } from "@/spaces/text"
+import { alsoInside, CONTENTS_FAILED, countIn, fromSpace, inAndSharedWith, moreElsewhere, MOVE_ITEM, READING_CONTENTS, SHARE_ITEM, sharedWith, SPACE, SPACE_GONE, spaceLabel, STOP_SHARING, stopSharingWith } from "@/spaces/text"
 import { followsSpaces, remoteMachines, useApp } from "@/store"
 
 export const LINK = "text-foreground underline decoration-muted-foreground/50 underline-offset-2 hover:decoration-current focus-visible:outline-2 focus-visible:outline-ring pointer-coarse:inline-flex pointer-coarse:min-h-11 pointer-coarse:items-center"
@@ -48,27 +50,44 @@ export function ScopedPage({ id, children }: { id: SpacePageId; children: ReactN
   )
 }
 
+/** Looks up the first entry of a list with a key. Every row of a page looks one up, so each list is indexed once. */
+function indexed<T>(keyOf: (entry: T) => string): (list: readonly T[]) => ReadonlyMap<string, T> {
+  const indexes = new WeakMap<readonly T[], ReadonlyMap<string, T>>()
+  return (list) => {
+    const index = indexes.get(list) ?? new Map<string, T>(list.toReversed().map((entry) => [keyOf(entry), entry]))
+    indexes.set(list, index)
+    return index
+  }
+}
+const itemsByKey = indexed<SpaceItem>(itemKey)
+const computersById = indexed<Computer>(({ id }) => id)
+/** By the ID the spaces know a project by, or by the one of its folder where the machine tells no other. */
+const projectsById = indexed<Project>(({ project_id, id }) => project_id ?? id)
+
 /** Whether a machine has the spaces of this server, as it last said. It keeps them while it is offline. */
-const hasTheseSpaces = ({ spaces }: LinkedNode) => spaces != null && spaces.blocked === null && spaces.confirmed !== null
+const hasTheseSpaces = ({ spaces }: LinkedNode) => spaces?.blocked === null && spaces.confirmed !== null
 
 /** What the hub lists of a thing, and the spaces whose pages have it: its own first, then those it is shared with. The name
  * of a topic or secret tells its space, also where the hub lists none. A listed project tells its spaces itself, also before
  * the hub lists it. The hub knows a computer of a linked machine only once it was moved or shared, and then by its ID alone.
- * So the machine tells its name, and one that the hub does not know is in General if its machine has these spaces. */
+ * So the machine tells its name, and one that the hub does not know is in General if its machine has these spaces. While a
+ * machine does not follow them, its computers are in none. */
 function useItems(): Pick<Held, "itemOf" | "spacesOf"> {
-  const items = useApp((state) => state.spaceItems?.items)
+  const items = useApp((state) => state.spaceItems && itemsByKey(state.spaceItems.items))
   const machines = useApp(useShallow(remoteMachines))
   const listings = useApp(useShallow((state) => machines.map(({ id }) => state.computers[id]?.listing)))
   const trees = useApp(useShallow((state) => [state.projectTree, ...machines.filter(hasTheseSpaces).map(({ id }) => state.nodeProjects[id])]))
   const linked = (kind: ItemKind, id: string) => {
     if (kind !== "computer") return null
-    const at = listings.findIndex((listing) => listing?.some((computer) => computer.id === id))
-    const computer = listings[at]?.find((computer) => computer.id === id)
-    return computer ? { name: computer.name, machine: machines[at]! } : null
+    for (const [at, listing] of listings.entries()) {
+      const computer = listing && computersById(listing).get(id)
+      if (computer) return { name: computer.name, machine: machines[at]! }
+    }
+    return null
   }
   const itemOf = (kind: ItemKind, id: string): SpaceItem | undefined => {
-    const item = items?.find((known) => known.kind === kind && known.item === id)
-    const project = kind === "project" ? trees.flatMap((tree) => tree ?? []).find(({ project_id }) => project_id === id) : undefined
+    const item = items?.get(itemKey({ kind, item: id }))
+    const project = kind === "project" ? trees.map((tree) => tree && projectsById(tree).get(id)).find(Boolean) : undefined
     const [home, ...others] = project?.spaces ?? []
     if (project && home) {
       const shared = others.map((space) => item?.shared.find((share) => share.space === space) ?? { space, access: "use" as const })
@@ -80,9 +99,9 @@ function useItems(): Pick<Held, "itemOf" | "spacesOf"> {
     }
     const computer = linked(kind, id)
     if (computer === null) return item
-    const named = { name: computer.name, detail: computer.machine.label }
-    if (item) return { ...item, ...named }
-    return items && hasTheseSpaces(computer.machine) ? { kind, item: id, ...named, home: GENERAL, shared: [] } : undefined
+    const { name, machine } = computer
+    const placed = item ?? (items && hasTheseSpaces(machine) ? { kind, item: id, home: GENERAL, shared: [] } : undefined)
+    return placed && !machine.spaces?.blocked ? { ...placed, name, detail: machine.label } : undefined
   }
   const spacesOf = (kind: ItemKind, id: string): SpaceId[] => {
     const item = itemOf(kind, id)
@@ -133,17 +152,19 @@ export function useHeld(at: "page" | "sidebar" = "page"): Held {
 export function useInPicked(kind: ItemKind): (id: string) => boolean {
   const space = usePickedSpace()
   const spaces = useApp((state) => state.spaces)
-  const items = useApp((state) => state.spaceItems?.items)
+  const items = useApp((state) => state.spaceItems && itemsByKey(state.spaceItems.items))
   const picked = pickedSpaces({ space, spaces })
   return (id) => {
-    const item = items?.find((known) => known.kind === kind && known.item === id)
+    const item = items?.get(itemKey({ kind, item: id }))
     return picked === null || [item?.home ?? GENERAL, ...(item?.shared ?? []).map((share) => share.space)].some((held) => picked.has(held))
   }
 }
 
 /** The space a new thing goes to. */
-interface NewHome {
+export interface NewHome {
   into: SpaceId
+  /** Whether the picked space is deleted. Its field says so, and the form saves nothing until another one is picked. */
+  gone: boolean
   /** What a request says of it: nothing where the server takes that space anyway, as older machines know no spaces. */
   space: SpaceId | undefined
   /** Picks another one. */
@@ -154,22 +175,24 @@ interface NewHome {
   title: (words: string) => string
 }
 
-/** Where a new thing of the open page goes to: the space the page shows, or the one its field picks on a page of every space.
- * There it is General at first, or the space `original` of what the new thing copies. A machine `node` that does not follow
- * these spaces is asked for none. */
-export function useNewHome({ hint, node = SELF_NODE, original = GENERAL }: { hint?: string; node?: NodeId; original?: SpaceId } = {}): NewHome {
-  const { view, space } = useHeld()
+/** Where a new thing goes to: the space that the page shows, or that the sidebar does for a form on no page (`at`). While
+ * that is every space, its field picks one, which is General at first, or the space `original` of what the new thing copies.
+ * A machine `node` that does not follow these spaces is asked for none. */
+export function useNewHome({ hint, node = SELF_NODE, original = GENERAL, at }: { hint?: string; node?: NodeId; original?: SpaceId; at?: "page" | "sidebar" } = {}): NewHome {
+  const { view, space } = useHeld(at)
   const follows = useApp((state) => followsSpaces(state, node))
   const [picked, setPicked] = useState<SpaceId | null>(null)
-  const into = follows ? (picked ?? space?.id ?? original) : original
+  const into = view && follows ? (picked ?? space?.id ?? original) : original
+  const gone = view !== null && into === picked && spaceOf(view, picked) === undefined
   const home = view && space && spaceOf(view, into)
   return {
     into,
+    gone,
     space: into === original ? undefined : into,
     move: setPicked,
     title: (words) => inSpace(words, view && home ? pathText(view, home) : null),
     field: view !== null && space === null && follows && (
-      <SpaceSelect label={SPACE} hint={hint} value={into} onChange={setPicked} spaces={view.spaces.filter(({ id }) => id !== ALL_SPACES)} problem={null} testId="new-thing-space" />
+      <SpaceSelect label={SPACE} hint={hint} value={gone ? undefined : into} onChange={setPicked} spaces={view.spaces.filter(({ id }) => id !== ALL_SPACES)} problem={gone ? SPACE_GONE : null} testId="new-thing-space" />
     ),
   }
 }
@@ -259,10 +282,13 @@ export function PageFoot({ rows, view: listedIn }: { rows: readonly SpaceId[][];
   const list = useRouterState({ select: ({ location }) => address && openList(address, { ...location.search, ...(listedIn && { view: listedIn }) }), structuralSharing: true })
   if (view === null || space === null || !page) return null
   const left = rows.filter((spaces) => !spaces.includes(space.id))
-  const inside = within(view, space.id)
-  const inner = view.spaces.filter(({ id }) => id !== space.id && inside.has(id) && left.some((spaces) => spaces.includes(id)))
-  const elsewhere = left.filter((spaces) => !inner.some(({ id }) => spaces.includes(id))).length
   if (left.length === 0) return null
+  const counts = new Map<SpaceId, number>()
+  for (const id of rows.flat()) counts.set(id, (counts.get(id) ?? 0) + 1)
+  const inside = within(view, space.id)
+  const leftOut = new Set(left.flat().filter((id) => inside.has(id)))
+  const inner = view.spaces.filter(({ id }) => leftOut.has(id))
+  const elsewhere = left.filter((spaces) => !spaces.some((id) => leftOut.has(id))).length
   return (
     <footer className="flex flex-col gap-1 border-t pt-3 text-sm text-muted-foreground" data-testid="page-foot">
       {inner.length > 0 && (
@@ -271,7 +297,7 @@ export function PageFoot({ rows, view: listedIn }: { rows: readonly SpaceId[][];
           {inner.map(({ id }, index) => (
             <Fragment key={id}>
               {index > 0 && ", "}
-              <Link to={pageAddress(page, id)} search={list ?? {}} className={LINK}>{countIn(rows.filter((spaces) => spaces.includes(id)).length, spaceLabel(view, id) ?? "")}</Link>
+              <Link to={pageAddress(page, id)} search={list ?? {}} className={LINK}>{countIn(counts.get(id)!, spaceLabel(view, id) ?? "")}</Link>
             </Fragment>
           ))}
         </p>

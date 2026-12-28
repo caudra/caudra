@@ -172,7 +172,7 @@ export function NewCollectionDialog({ memory, projects, onClose }: { memory: Mem
           </DialogBody>
           <DialogFooter>
             <Button type="button" variant="outline" onClick={onClose} className="pointer-coarse:min-h-11"><XIcon />{CANCEL}</Button>
-            <Button type="submit" disabled={saving} className="pointer-coarse:min-h-11" data-testid="memory-new-save"><BusyIcon busy={saving} icon={PlusIcon} />{saving ? SAVING : CREATE}</Button>
+            <Button type="submit" disabled={saving || home.gone} className="pointer-coarse:min-h-11" data-testid="memory-new-save"><BusyIcon busy={saving} icon={PlusIcon} />{saving ? SAVING : CREATE}</Button>
           </DialogFooter>
         </form>
       </DialogContent>

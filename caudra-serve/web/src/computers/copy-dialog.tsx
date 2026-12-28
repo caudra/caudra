@@ -97,7 +97,7 @@ export function CopyDialog({ node, computer: listed, keep, close }: { node: Node
   const { lifecycle } = computer
   const kind = lifecycle?.kind ?? "independent"
   const running = isUp(computer)
-  const ready = !busy && launches && lifecycle !== null && lifecycle !== undefined && name.trim() !== ""
+  const ready = !busy && !home.gone && launches && lifecycle !== null && lifecycle !== undefined && name.trim() !== ""
   const submit = async (event: FormEvent) => {
     event.preventDefault()
     if (!ready || !lifecycle) return

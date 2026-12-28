@@ -229,7 +229,7 @@ export function StartDisposableSheet({ machines, start, close }: { machines: Nod
   const admin = restricts && fromImage && restricted ? { admin: "restricted" as const } : {}
   const needsFirewall = !firewalls && chosenPolicy.mode !== "offline"
   const needsAdmin = read && !restricts && fromImage && restricted
-  const ready = read && !busy && unavailable === null && !gone && !needsFirewall && !needsAdmin && option !== undefined && sized !== null && (view !== "task" || command.trim() !== "") && (!caudra || archive !== null) && (consented || !widens(OFFLINE_POLICY, policy))
+  const ready = read && !busy && unavailable === null && !gone && !home.gone && !needsFirewall && !needsAdmin && option !== undefined && sized !== null && (view !== "task" || command.trim() !== "") && (!caudra || archive !== null) && (consented || !widens(OFFLINE_POLICY, policy))
   const choose = (key: string) => {
     setPicked(node)
     setConsentedFor(null)

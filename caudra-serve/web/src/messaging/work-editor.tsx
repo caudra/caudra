@@ -101,7 +101,7 @@ export function GroupEditor({ edit, close, data, refresh, go }: Pick<MessagingPr
         </DialogBody>
         <DialogFooter>
           <Button type="button" variant="outline" disabled={busy} onClick={close}>Back</Button>
-          <Button type="submit" variant={action === "delete" ? "destructive" : "default"} disabled={busy || (editing && !patterns.length)}>{ACTIONS[action]}</Button>
+          <Button type="submit" variant={action === "delete" ? "destructive" : "default"} disabled={busy || home.gone || (editing && !patterns.length)}>{ACTIONS[action]}</Button>
         </DialogFooter>
       </DialogForm>
     </DialogContent>

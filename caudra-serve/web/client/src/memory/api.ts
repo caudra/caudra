@@ -42,9 +42,6 @@ const targetProjectSchema = z.object({
   name: z.string(),
   description: z.string().optional(),
   aliases: z.array(z.string()),
-  /** The folders bound to it on each machine, which only the hub tells. `node` is null for the hub itself, and `local_id`
-   * the name of the folder's state directory there. */
-  folders: z.array(z.object({ node: z.string().nullable(), local_id: z.string() })).optional(),
 })
 const targetProjectsSchema = z.object({ projects: z.array(targetProjectSchema) })
 export type TargetProject = z.infer<typeof targetProjectSchema>

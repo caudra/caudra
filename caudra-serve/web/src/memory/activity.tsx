@@ -13,7 +13,6 @@ import { MemoryLink, useMemoryNavigate, useMemoryTab } from "#web/memory/links"
 import { MemoryTopBar } from "#web/memory/quick-search"
 import { relativeTime } from "@/apps/text"
 import { useMemoryActivity, type ActivityFilter } from "@/headless/use-memory-activity"
-import type { MemoryProjects } from "@/headless/use-memory-collection"
 import type { MemoryCollections } from "@/headless/use-memory-collections"
 import { ACTIVITY_ACTION_KINDS, ACTIVITY_WRITERS, HUB_MEMORY, type MemoryActivityEntry, type MemoryCollection, type MemoryOwner } from "@/memory/api"
 import {
@@ -165,12 +164,12 @@ export function ActivitySection(props: ListProps) {
 }
 
 /** Every collection's activity on the hub, which the hub's Memory page shows in place of its collections. */
-export function HubActivity({ memory, projects }: { memory: MemoryCollections; projects: MemoryProjects }) {
+export function HubActivity({ memory }: { memory: MemoryCollections }) {
   const navigate = useMemoryNavigate(HUB_MEMORY)
   const tab = useMemoryTab(HUB_MEMORY)
   return (
     <div className="flex flex-col gap-4" data-testid="memory-activity-page">
-      <MemoryTopBar owner={HUB_MEMORY} collections={memory.collections} projects={projects}>
+      <MemoryTopBar owner={HUB_MEMORY} collections={memory.collections}>
         <Button size="sm" variant="ghost" className="pointer-coarse:min-h-11" onClick={() => navigate.list(tab)} data-testid="memory-back">
           <ArrowLeftIcon />{BACK_TO_MEMORY}
         </Button>

@@ -1,9 +1,15 @@
 import { afterEach, expect, mock, test } from "bun:test"
 import { act } from "react"
-import { createRoot, type Root } from "react-dom/client"
 
+import { changeElsewhere, choose, mount as mountOn, saidOfNewHome, shows, testId, unmount } from "#web/test/spaces"
 import type { BrowserExtension, BrowserProfile, BrowserStatus, CookieReport, DomainCookies } from "@/browser/schema"
+import { inSpace } from "@/env/text"
 import { Refused } from "@/lib/api"
+import { SELF_NODE } from "@/lib/node"
+import type { LinkedNode } from "@/nodes/api"
+import type { SpaceId } from "@/spaces/api"
+import { SPACE_GONE } from "@/spaces/text"
+import { CLIENT, ONLY_GENERAL, RELEASE, spacesHub, TEST_SPACES, testMachine, WITHOUT_CLIENT } from "@/test/spaces"
 import {
   FILTER_LIST_SOURCE, FILTER_LISTS, NEW_PROFILE, NO_FILTER_LISTS, PROFILE_NAME, PROJECT_PROFILE, ProfilePicker,
 } from "./profile-picker"
@@ -36,22 +42,14 @@ const PREVIEWED: CookieReport = {
   notes: [NO_KEY],
 }
 const IMPORTED: CookieReport = { format: "chrome", domains: [{ ...counts(KEPT, 11), refused: 1 }], notes: [] }
+const FOLLOWS = testMachine([], { spaces: { confirmed: TEST_SPACES.revision, blocked: null } })
+const APART = testMachine([], { spaces: { confirmed: null, blocked: "gpu has spaces of its own." } })
 
-declare global {
-  var IS_REACT_ACT_ENVIRONMENT: boolean
-}
-
-globalThis.IS_REACT_ACT_ENVIRONMENT = true
-const mounted: Root[] = []
-
-afterEach(() => {
-  for (const root of mounted.splice(0)) act(() => root.unmount())
-  document.body.replaceChildren()
-})
+afterEach(unmount)
 
 async function mount(
   profile: string | null,
-  createProfile = async (name: string) => ({ ...WORK, name }),
+  createProfile = async (name: string, _space?: SpaceId) => ({ ...WORK, name }),
   {
     filterLists = [] as string[],
     setFilterLists = async (name: string, lists: string[]) => ({ ...WORK, name, filterLists: lists }),
@@ -59,6 +57,9 @@ async function mount(
     setExtensions = async (name: string, directories: string[]) =>
       ({ ...WORK, name, extensions: directories.map((path) => (path === MARKER_DIR ? MARKER : { ...GONE, path })) }),
     previewCookies = async (_from: string, _domains: string[]) => PREVIEWED,
+    view = ONLY_GENERAL,
+    picked = null as SpaceId | null,
+    machine = null as LinkedNode | null,
   } = {},
 ) {
   const client = {
@@ -72,19 +73,17 @@ async function mount(
   }
   const chosen = mock(() => undefined)
   const setError = mock((_error: string | null) => undefined)
-  const host = document.createElement("div")
-  document.body.append(host)
-  const root = createRoot(host)
-  mounted.push(root)
-  await act(async () =>
-    root.render(
-      <ProfilePicker profile={profile} filterLists={filterLists} extensions={extensions} client={client} chosen={chosen} setError={setError} />
-    )
+  const hub = spacesHub({ view })
+  const { store } = await mountOn(
+    hub,
+    <ProfilePicker node={machine?.id ?? SELF_NODE} profile={profile} filterLists={filterLists} extensions={extensions} client={client} chosen={chosen} setError={setError} />,
+    { nodes: machine ? [machine] : [] },
   )
+  await act(async () => store.getState().pickSpace(picked))
   await act(async () =>
     document.querySelector('[data-testid="browser-profile"]')!.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, button: 0 }))
   )
-  return { client, chosen, setError }
+  return { client, chosen, setError, hub, store }
 }
 
 function menuItem(name: string) {
@@ -94,15 +93,14 @@ function menuItem(name: string) {
 const select = (item: HTMLElement) =>
   act(async () => item.dispatchEvent(new KeyboardEvent("keydown", { bubbles: true, key: "Enter" })))
 
-async function createNamed(name: string) {
-  await select(menuItem(NEW_PROFILE))
-  const field = document.querySelector<HTMLInputElement>(`[aria-label="${PROFILE_NAME}"]`)!
-  await act(async () => {
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(field, name)
-    field.dispatchEvent(new Event("input", { bubbles: true }))
-  })
-  await act(async () => document.querySelector<HTMLFormElement>('[data-testid="browser-new-profile"]')!.requestSubmit())
+/** Opens the form of a new profile, names it `name` and picks `space` for it. */
+async function nameNew(name: string, space: string | null = null) {
+  await select(menuItem(`${NEW_PROFILE}…`))
+  await type(PROFILE_NAME, name)
+  if (space !== null) await choose(testId("new-thing-space"), space)
 }
+
+const create = () => act(async () => (testId("browser-new-profile") as HTMLFormElement).requestSubmit())
 
 function button(name: string) {
   return [...document.querySelectorAll<HTMLButtonElement>("button")].find(
@@ -321,9 +319,10 @@ test("choosing the profile in use changes nothing", async () => {
 test("a new profile is made and then used", async () => {
   const { client, chosen } = await mount(null)
 
-  await createNamed(CREATED)
+  await nameNew(CREATED)
+  await create()
 
-  expect(client.createProfile).toHaveBeenCalledWith(CREATED)
+  expect(client.createProfile).toHaveBeenCalledWith(CREATED, undefined)
   expect(client.useProfile).toHaveBeenCalledWith(CREATED)
   expect(chosen).toHaveBeenCalledTimes(1)
   expect(document.querySelector('[data-testid="browser-new-profile"]')).toBeNull()
@@ -334,8 +333,33 @@ test("a name the server refuses stays in the dialog with its reason", async () =
     throw new Refused(INVALID, 400)
   })
 
-  await createNamed(CREATED)
+  await nameNew(CREATED)
+  await create()
 
   expect(document.querySelector('[role="alert"]')?.textContent).toBe(INVALID)
   expect(client.useProfile).not.toHaveBeenCalled()
+})
+
+test.each<[string, Parameters<typeof mount>[2], string | null, string | null, SpaceId | undefined]>([
+  ["asks for its space while the sidebar shows every space", { view: TEST_SPACES }, null, "Client", CLIENT],
+  ["goes to the space that the sidebar shows", { view: TEST_SPACES, picked: RELEASE }, "Caudra / Release", null, RELEASE],
+  ["asks for a space on a linked machine that follows the spaces of the hub", { view: TEST_SPACES, machine: FOLLOWS }, null, "Client", CLIENT],
+  ["goes to General on a machine with spaces of its own", { view: TEST_SPACES, picked: RELEASE, machine: APART }, "General", null, undefined],
+  ["names no space while there is only General", {}, null, null, undefined],
+])("a new profile %s", async (_, spaces, named, picks, space) => {
+  const { client } = await mount(null, undefined, spaces)
+
+  await nameNew(CREATED, picks)
+  expect([document.querySelector("[role=dialog] h2")?.textContent, shows("new-thing-space")]).toEqual([inSpace(NEW_PROFILE, named), picks !== null])
+  await create()
+
+  expect(client.createProfile.mock.calls).toEqual([[CREATED, space]])
+})
+
+test("no profile is made in a space that is deleted while the form has it", async () => {
+  const { hub, store } = await mount(null, undefined, { view: TEST_SPACES })
+  await nameNew(CREATED, "Client")
+  await changeElsewhere(hub, store, WITHOUT_CLIENT)
+
+  expect(saidOfNewHome(document.querySelector('[data-testid="browser-new-profile"] [type="submit"]'))).toEqual([SPACE_GONE, true])
 })

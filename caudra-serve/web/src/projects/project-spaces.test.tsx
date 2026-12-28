@@ -137,6 +137,14 @@ test.each<[string, Partial<SpacesHub>]>([
   expect(said()).toEqual([[movedItems(["app"], "Client"), true]])
 })
 
+test("a project that the hub does not list goes by its own name, not by that of a folder inside it", async () => {
+  const { store } = await open([APP], { items: NO_ITEMS })
+  const [app] = listed([APP])
+  await act(async () => store.setState({ projectTree: [app!, { ...app!, id: "folder-inside", root: `${app!.root}/docs`, name: "docs" }] }))
+  await ask(APP, `${STOP_SHARING} with Client`)
+  expect(document.querySelector("[role=dialog] h2")?.textContent).toBe(stopSharingTitle("app", "Client"))
+})
+
 test("sharing a project says that its browser is shared too, and can let the space only read it", async () => {
   const said = toastsSaid()
   const { hub } = await open()

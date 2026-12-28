@@ -6,15 +6,17 @@ import { createAppStore, DEVICE_TOKEN, StoreContext, webhooksOn, type AppStore }
 import { inSpace } from "@/env/text"
 import { GENERAL } from "@/spaces/api"
 import { spaceOf } from "@/spaces/model"
-import { moreElsewhere } from "@/spaces/text"
-import { CLIENT, RELEASE, TEST_SPACES } from "@/test/spaces"
+import { moreElsewhere, SPACE_GONE, TRY_AGAIN } from "@/spaces/text"
+import { CLIENT, RELEASE, spacesHub, TEST_SPACES, WITHOUT_CLIENT, type SpacesHub } from "@/test/spaces"
 import { INVALID_TOKEN, REFUSED_SETTINGS, tokenPath, TOKENS_PATH, type MailToken, type NewMailToken } from "@/webhooks/api"
 import { DEFAULT_SETTINGS, LABEL_REQUIRED, SCOPE_REQUIRED } from "#web/webhooks/model"
+import { TOKEN_SPACE } from "#web/messaging/space-field"
 import { CreateWebhook, MESSAGING_UNAVAILABLE, NEVER_USED, NO_WEBHOOKS, POLICIES, REVOKED, SHOWN_ONCE, SIGNED, WebhookList } from "#web/webhooks/webhooks-panel"
 import { pageAddress, pageNamed } from "#web/spaces/space-pages"
+import type { AppRouter } from "#web/router"
 import { pathText } from "#web/spaces/switch"
 import { Routed } from "#web/test/router"
-import { choose as pick } from "#web/test/spaces"
+import { buttonNamed, changeElsewhere, choose as pick, mount as mountPage, saidOfNewHome, unmount } from "#web/test/spaces"
 
 const SECRET = "secret-0123456789abcdef"
 const SIGNING_KEY = "signing-key-fedcba9876543210"
@@ -25,6 +27,7 @@ const CREATED = 201
 const NO_CONTENT = 204
 const BAD_REQUEST = 400
 const NOT_FOUND = 404
+const SERVER_ERROR = 500
 const UNAVAILABLE = 503
 const USED = Date.UTC(2026, 10, 1, 12)
 const CARD = '[data-testid="webhook-card"]'
@@ -49,7 +52,7 @@ const mounted: Root[] = []
 afterEach(() => {
   localStorage.clear()
   for (const root of mounted.splice(0)) act(() => root.unmount())
-  document.body.replaceChildren()
+  unmount()
 })
 
 type Asked = { method: string; path: string; body?: unknown }
@@ -173,6 +176,25 @@ test.each([
   expect(webhooksOn(store.getState())).toBe(false)
   expect(document.body.textContent).toContain(MESSAGING_UNAVAILABLE)
   expect(byTestId("webhooks-error")).toBeNull()
+})
+
+test("tokens that could not be listed are listed again when asked, which a refused revocation does not offer", async () => {
+  const hub = fakeHub([TOKEN])
+  let isDown = true
+  const store = hubStore(async (path, init) => (isDown ? new Response("down", { status: SERVER_ERROR }) : hub.fetch(path, init)))
+  mount(store, <WebhookList />)
+  await act(() => store.getState().refreshWebhooks())
+  const shown = () => [byTestId("webhooks-error") !== null, buttonNamed(TRY_AGAIN) !== null, document.querySelectorAll(CARD).length]
+  expect(shown()).toEqual([true, true, 0])
+
+  isDown = false
+  await click(buttonNamed(TRY_AGAIN))
+  expect(shown()).toEqual([false, false, 1])
+
+  isDown = true
+  await choose(document.querySelector(CARD)!, "revoke-webhook")
+  await click(byTestId("confirm-revoke-webhook"))
+  expect(shown()).toEqual([true, false, 1])
 })
 
 test("going online asks the hub for its tokens, so the menu knows whether to offer webhooks", async () => {
@@ -314,6 +336,46 @@ test.each<[string, string | null, string | null, { space?: string }]>([
   await submit()
 
   expect(hub.asked.filter(({ method }) => method === "POST").map(({ body }) => (body as NewMailToken).scopes)).toEqual([{ aliases: [ALIAS], topics: [], ...expected }])
+})
+
+const titleIn = (space: string) => inSpace(NEW_TOKEN, pathText(TEST_SPACES, spaceOf(TEST_SPACES, space)!))
+const formTitle = () => document.querySelector('[role="dialog"] h2')?.textContent
+
+test.each<[string, (page: { hub: SpacesHub; store: AppStore; router: AppRouter }) => Promise<unknown>, string]>([
+  ["the page behind it is that of another space", ({ router }) => act(() => router.navigate({ to: page(RELEASE) })), titleIn(RELEASE)],
+  ["its space is deleted", ({ hub, store }) => changeElsewhere(hub, store, WITHOUT_CLIENT), NEW_TOKEN],
+])("the form of a new token starts anew once %s", async (_, change, title) => {
+  const hub = spacesHub()
+  const opened = await mountPage(hub, <CreateWebhook />, { at: page(CLIENT) })
+  await click(byTestId("new-webhook"))
+  await type("Label", LABEL)
+  expect([formTitle(), field("Label").value]).toEqual([titleIn(CLIENT), LABEL])
+
+  await change({ hub, ...opened })
+  expect([formTitle(), field("Label").value]).toEqual([title, ""])
+})
+
+test("the secret of a new token stays when the page behind it is that of another space", async () => {
+  const hub = spacesHub({ answers: { [TOKENS_PATH]: [] }, write: () => Response.json({ token: TOKEN, secret: SECRET }, { status: CREATED }) })
+  const { router } = await mountPage(hub, <CreateWebhook />, { at: page(CLIENT) })
+  await click(byTestId("new-webhook"))
+  await type("Label", LABEL)
+  await type("Messaging names", ALIAS)
+  await submit()
+  await act(() => router.navigate({ to: page(RELEASE) }))
+
+  expect(byTestId("webhook-secret")?.textContent).toBe(SECRET)
+})
+
+test("a new token does not go to a picked space that is deleted", async () => {
+  const hub = spacesHub()
+  const { store } = await mountPage(hub, <CreateWebhook />, { at: page(null) })
+  await click(byTestId("new-webhook"))
+  await pick(byTestId("new-thing-space"), "Client")
+  expect(saidOfNewHome(byTestId("save-webhook"))).toEqual([TOKEN_SPACE, false])
+
+  await changeElsewhere(hub, store, WITHOUT_CLIENT)
+  expect(saidOfNewHome(byTestId("save-webhook"))).toEqual([SPACE_GONE, true])
 })
 
 test("a refused create keeps the form and says why in words", async () => {

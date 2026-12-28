@@ -3,17 +3,18 @@ import { act } from "react"
 
 import { ShellContext, type Shell } from "#web/components/shell"
 import { MessagingPage, VIEW_LABELS } from "#web/messaging/page"
+import { ownedBy } from "#web/messaging/participants"
 import { MESSAGING_PATH, SPACE_VIEWS } from "#web/messaging/search"
 import { BROADCAST_SPACE, GROUP_SPACE } from "#web/messaging/space-field"
 import { pageAddress, pageNamed } from "#web/spaces/space-pages"
-import { choose, click, cutAfter, flush, htmlWith, mount, offeredBy, shows, testId, testIds, type, unmount } from "#web/test/spaces"
+import { choose, click, cutAfter, flush, htmlWith, menuOf, mount, offeredBy, shows, testId, testIds, type, unmount } from "#web/test/spaces"
 import type { SessionStatus } from "@/events/stream"
 import { COMMISSIONS_PATH, type CommissionView } from "@/inbox/api"
 import { GENERAL, type SpaceId, type SpaceItem, type SpacesView } from "@/spaces/api"
 import { scopedName } from "@/spaces/names"
-import { fromSpace } from "@/spaces/text"
+import { fromSpace, inAndSharedWith, SHARE_ITEM, sharedWith, STOP_SHARING, stopSharingWith } from "@/spaces/text"
 import type { AppStore } from "@/store"
-import type { Activity, AgentView, Participant, Snapshot, WorkGroup } from "@/store/messaging"
+import type { Activity, AgentView, Participant, Snapshot, Topic, WorkGroup } from "@/store/messaging"
 import { CAUDRA, CLIENT, NEW_SPACE, ONLY_GENERAL, RELEASE, spacesHub, TEST_SPACES, testItem, testStatus, TWO_RELEASES, type SentEdit } from "@/test/spaces"
 
 const TOPIC = "ci.failures"
@@ -122,7 +123,7 @@ function open(search: Record<string, string>, ...spaces: SpaceId[]) {
     agents: [agent("agt_docs", "docs"), ...(space ? [agent("agt_qa", "qa", space)] : [])],
     topics: named(TOPIC, [GENERAL, ...spaces]),
     groups: named(JOBS, [GENERAL, ...spaces]),
-    items: [testItem("agent", "agt_docs", "docs"), ...(space ? [testItem("agent", "agt_qa", "qa", { home: space })] : []), SHARED_TOPIC],
+    items: [testItem("agent", "agt_docs", "docs"), ...(space ? [testItem("agent", "agt_qa", "qa", { home: space })] : [])],
     statuses: space ? { "s-writer": status("s-writer"), "s-builder": status("s-builder", space) } : {},
   })
 }
@@ -149,7 +150,23 @@ const field = (label: string) => document.querySelector<HTMLInputElement>(`input
 const listed = (row: string) => testIds(row).map((shown) => [shown.querySelector(".font-medium")!.textContent, testId("item-place", shown)?.textContent ?? ""])
 const topicsListed = () => listed("topic-row")
 const dialogTitle = () => document.querySelector('[role="dialog"] h2')?.textContent ?? ""
+const composeTopic = () => document.querySelector<HTMLInputElement>('input[list="compose-topics"]')
 const submit = () => act(async () => document.querySelector<HTMLFormElement>('[role="dialog"] form')!.requestSubmit())
+
+/** Opens the form of a message to a topic. */
+async function composeToTopic() {
+  await click(testId("messaging-compose"))
+  const audience = document.querySelector<HTMLSelectElement>('[role="dialog"] select')!
+  await act(async () => {
+    audience.value = "topic"
+    audience.dispatchEvent(new Event("change", { bubbles: true }))
+  })
+}
+
+async function previewMessage() {
+  await type(document.querySelector('[role="dialog"] textarea'), MESSAGE)
+  await click(button("Preview delivery"))
+}
 
 const lists = (store: AppStore, change: Partial<Snapshot>) =>
   act(async () => store.setState(({ messaging }) => ({ messaging: { ...messaging, data: { ...messaging.data!, ...change } } })))
@@ -215,8 +232,9 @@ test("a topic counts the subscribers and groups of its own space alone, and remo
 })
 
 test.each([RELEASES, "**"])("a topic counts who subscribes to %p in a space it is shared with, which has no topic of that name", async (pattern) => {
-  const { sent, store } = await open({ view: "topics", topic: RELEASES }, CLIENT)
-  await lists(store, { topics: [topic(RELEASES)], agents: [], participants: [{ ...live("s-builder", "Builder"), topics: [pattern] }] })
+  const { sent } = await openPage(null, { view: "topics", topic: RELEASES }, {
+    participants: [{ ...live("s-builder", "Builder"), topics: [pattern] }], topics: [RELEASES], items: [SHARED_TOPIC], statuses: { "s-builder": status("s-builder", CLIENT) },
+  })
   expect(topicsListed()).toEqual([[RELEASES, "General, shared with Client"]])
 
   await click(field("Select Builder on Laptop"))
@@ -263,6 +281,28 @@ test("a topic that only a subscription names is listed in the space of its subsc
   expect(topicsListed()).toEqual([[TOPIC, "General"], [TOPIC, "Client"]])
 })
 
+test.each<[string, SpaceId | null, string, string[]]>([
+  ["every space", null, inAndSharedWith("General", ["Client"]), ["Edit description…", SHARE_ITEM, stopSharingWith("Client"), "Archive…"]],
+  ["its own space", GENERAL, sharedWith(["Client"]), ["Edit description…", SHARE_ITEM, stopSharingWith("Client"), "Archive…"]],
+  ["the space it is shared with", CLIENT, fromSpace("General", "read"), [STOP_SHARING]],
+])("a shared topic that has no post and no subscriber is listed on the page of %s, where the share can end", async (_, page, place, offered) => {
+  await openPage(page, { view: "topics" }, { items: [SHARED_TOPIC] })
+
+  expect(topicsListed()).toEqual([[RELEASES, place]])
+  expect(await menuOf(testId("topic-menu"))).toEqual(offered)
+})
+
+test.each<[string, Partial<Topic>, string[]]>([
+  ["a subscription alone names", { revision: 0 }, []],
+  ["has a post", { revision: 0, count: 1 }, [SHARE_ITEM]],
+  ["has a description", {}, [SHARE_ITEM]],
+])("a topic that %s can be shared once the hub knows it", async (_, change, offered) => {
+  const { store } = await open({ view: "topics" }, CLIENT)
+  await lists(store, { topics: [{ ...topic(TOPIC), ...change }] })
+
+  expect(await menuOf(testId("topic-menu"))).toEqual(["Edit description…", ...offered, "Archive…"])
+})
+
 test("an agent names its topics after its space, and the hub gets them and its groups back bare", async () => {
   const { sent } = await open({ view: "participants", participant: "agt_qa" }, CLIENT)
   await click(document.querySelector<HTMLElement>('[aria-label="Unsubscribe from Client · ci.*"]'))
@@ -292,19 +332,28 @@ test.each<[string, SpacesView | null, string[]]>([
 ])("a message goes to the topic whose name it shows, also while %s", async (_, spaces, elsewhere) => {
   const { sent, store } = await open({ view: "topics" }, RELEASE, NEW_SPACE)
   await act(async () => store.setState({ spaces }))
-  await click(testId("messaging-compose"))
-  const audience = document.querySelector<HTMLSelectElement>('[role="dialog"] select')!
-  await act(async () => {
-    audience.value = "topic"
-    audience.dispatchEvent(new Event("change", { bubbles: true }))
-  })
+  await composeToTopic()
   expect([...document.querySelectorAll<HTMLOptionElement>("#compose-topics option")].map(({ value }) => value)).toEqual([TOPIC, ...elsewhere])
 
-  await type(document.querySelector('input[list="compose-topics"]'), elsewhere[1]!)
-  await type(document.querySelector('[role="dialog"] textarea'), MESSAGE)
-  await click(button("Preview delivery"))
+  await type(composeTopic(), elsewhere[1]!)
+  await previewMessage()
 
   expect(sent).toEqual([{ path: PREVIEW_PATH, body: { kind: "topic", target: `${NEW_SPACE}/${TOPIC}`, text: MESSAGE, key: expect.any(String) } }])
+})
+
+test.each<[string, string, string]>([
+  ["a new topic is one of the space", BUILDS, scopedName(CAUDRA, BUILDS)],
+  ["a topic of the space", TOPIC, scopedName(CAUDRA, TOPIC)],
+  ["a topic shared with the space", RELEASES, scopedName(CLIENT, RELEASES)],
+  ["a topic by the name it shows", `Client · ${RELEASES}`, scopedName(CLIENT, RELEASES)],
+])("on the page of a space a message goes to the topic that the user types: %s", async (_, typed, target) => {
+  const { sent } = await openCaudra({ view: "topics" })
+  await composeToTopic()
+  await type(composeTopic(), typed)
+  expect(composeTopic()!.value).toBe(typed)
+  await previewMessage()
+
+  expect(sent).toEqual([{ path: PREVIEW_PATH, body: expect.objectContaining({ kind: "topic", target }) }])
 })
 
 test("recent traffic sends a broadcast to everyone only while there are no other spaces", async () => {
@@ -341,6 +390,18 @@ test.each<[string, SpaceId | null, string | null, SpaceId]>([
     { path: GROUPS_PATH, body: { name: JOBS, patterns: ["ci.*"], policy: expect.any(Object), ...(space !== GENERAL && { space }) } },
     { path: TOPICS_PATH, body: { name: scopedName(space, BUILDS), description: "", archived: false, revision: 0 } },
   ])
+})
+
+test("a new group goes to General once every other space is deleted, also the picked one", async () => {
+  const { sent, store } = await openPage(null, { view: "work" }, {})
+  await click(button("New group"))
+  await choose(testId("new-thing-space"), "Client")
+  await type(document.querySelector<HTMLInputElement>('input[name="name"]'), JOBS)
+  await type(document.querySelector<HTMLInputElement>('input[placeholder="ci.*, builds.**"]'), "ci.*")
+  await htmlWith(store, ONLY_GENERAL)
+  await submit()
+
+  expect(sent).toEqual([{ path: GROUPS_PATH, body: { name: JOBS, patterns: ["ci.*"], policy: expect.any(Object) } }])
 })
 
 test("the form of a group offers every space but All spaces", async () => {
@@ -406,13 +467,33 @@ test("a search and a machine in the address stay within the space", async () => 
 test("an agent that another space shares is changed there, and not with the others of the list", async () => {
   const { sent } = await openCaudra({ view: "participants", participant: "agt_audit" })
   expect(["Edit agent", "Change memberships", "Turn on"].filter(button)).toEqual([])
-  expect(text()).toContain("It belongs to Client, where you can change it.")
+  expect(text()).toContain(ownedBy("Client"))
 
   await click(field("Select all you can change"))
   await click(button("Change memberships (3)"))
   await type(field("Topic pattern"), "news")
   await click(button("Apply to 3"))
   expect(sent.map(({ path }) => path)).toEqual([`${AGENTS_PATH}/agt_qa`, MEMBERSHIP_PATH, MEMBERSHIP_PATH])
+})
+
+/** Subscribes each listed agent to releases in its own space. */
+const subscribeAgents = (store: AppStore) => lists(store, {
+  agents: store.getState().messaging.data!.agents.map((listed) => ({ ...listed, revision: { ...listed.revision!, definition: { ...listed.revision!.definition, topics: [scopedName(listed.space ?? GENERAL, RELEASES)] } } })),
+})
+
+test.each<[string, (store: AppStore) => Promise<void>, string, string[]]>([
+  ["subscribed to", () => click(button("Attach participants")), "Attach (2)", [MEMBERSHIP_PATH, `${AGENTS_PATH}/agt_qa`]],
+  ["unsubscribed from", subscribeAgents, "Detach (1)", [`${AGENTS_PATH}/agt_qa`]],
+])("an agent that another space shares is not %s a topic here, neither alone nor with the others", async (_, prepare, action, changed) => {
+  const { sent, store } = await openCaudra({ view: "topics", topic: scopedName(CLIENT, RELEASES) })
+  await prepare(store)
+  expect(["@audit", "@qa"].map((name) => field(`Select ${name} on Laptop`)!.disabled)).toEqual([true, false])
+  expect(text()).toContain(ownedBy("Client"))
+
+  await click([...document.querySelectorAll("label")].find(({ textContent }) => textContent!.trim() === "Select all editable")!.querySelector("input"))
+  await click(button(action))
+  await click(button(`Apply to ${changed.length}`))
+  expect(sent.map(({ path }) => path)).toEqual(changed)
 })
 
 test("the note on a shared agent leads to it in its own space", async () => {

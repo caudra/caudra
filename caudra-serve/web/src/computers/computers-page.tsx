@@ -18,7 +18,7 @@ import { useComputerTransfers } from "@/headless/use-computer-transfers"
 import { useComputerUpdate } from "@/headless/use-computer-updates"
 import { useNodeFirewalls } from "@/headless/use-firewalls"
 import { SELF_NODE, type NodeId } from "@/lib/node"
-import { GENERAL } from "@/spaces/api"
+import { GENERAL, type SpaceId } from "@/spaces/api"
 import { COMPUTERS_AWAY } from "@/spaces/text"
 import { everyMachine, followsSpaces, machineLabel, nodeComputers, nodeOffline, useApp } from "@/store"
 import { ActionCard } from "#web/components/surfaces/action-card"
@@ -72,11 +72,24 @@ function HowComputersWork() {
 const NO_TASKS: LaunchedTask[] = []
 export const DROP_TO_MOVE = "Drop to move here"
 
-/** The tasks this page started on `node`, on the page of a space only those started there. */
+/** The spaces whose pages have what a machine was asked for in `space`. There is none when it does not follow these spaces. */
+const askedIn = ({ space = GENERAL }: { space?: SpaceId }, follows: boolean) => (follows ? [space] : [])
+
+/** Tells the spaces whose pages have a task that this page started: those of its computer, or the one it was started in
+ * while the hub names no such computer, as at first and once it is gone. */
+function useSpacesOfTask(): (task: LaunchedTask, follows: boolean) => SpaceId[] {
+  const { spacesOf } = useHeld()
+  const items = useApp((state) => state.spaceItems?.items) ?? []
+  return (task, follows) => (items.some(({ kind, item }) => kind === "computer" && item === task.id) ? spacesOf("computer", task.id) : askedIn(task, follows))
+}
+
+/** The tasks this page started on `node`, on the page of a space only those it has. */
 function useStartedTasks(node: NodeId): LaunchedTask[] {
   const { space } = useHeld()
+  const spacesOfTask = useSpacesOfTask()
+  const follows = useApp((state) => followsSpaces(state, node))
   const started = useApp((state) => state.computerTasks[node] ?? NO_TASKS)
-  return space === null ? started : started.filter((task) => (task.space ?? GENERAL) === space.id)
+  return space === null ? started : started.filter((task) => spacesOfTask(task, follows).includes(space.id))
 }
 
 /** The tasks `started` by this page, then those `listing` runs, which a reload left unnamed. */
@@ -141,7 +154,7 @@ function MachineComputers({ node, offline, unavailable, selection, updating, upd
   const retry = () => void refresh(node)
   const newComputer = useNewComputer()
   const installed = runtime?.installed ?? false
-  const failed = runtime?.failed ?? []
+  const failed = (runtime?.failed ?? []).filter(({ space: into = GENERAL }) => space === null || into === space.id)
   const hasTasks = useStartedTasks(node).length > 0
   const machine = useApp((state) => machineLabel(state, node))
   const available = useComputerUpdate(node, !offline && listing !== null && installed)
@@ -232,7 +245,17 @@ function ComputersTab({ machines, grouped }: { machines: NodeId[]; grouped: bool
   const offline = useApp(useShallow((state) => machines.map((node) => nodeOffline(state, node))))
   const follows = useApp(useShallow((state) => machines.map((node) => followsSpaces(state, node))))
   const listings = every.map((listing) => listing && pick("computer", listing, idOf))
-  const rows = useSpacesOf("computer", every.flatMap((listing) => (listing ?? []).map(idOf)))
+  const spacesOfTask = useSpacesOfTask()
+  const started = useApp(useShallow((state) => machines.map((node) => state.computerTasks[node] ?? NO_TASKS)))
+  const failed = useApp(useShallow((state) => machines.map((node) => nodeComputers(state, node).runtime?.failed)))
+  const reachable = [...machines.keys()].filter((index) => every[index] && !offline[index])
+  const tasks = reachable.flatMap((index) => started[index]!.map((task) => ({ id: task.id, spaces: spacesOfTask(task, follows[index]!) })))
+  const ids = every.flatMap((listing) => (listing ?? []).map(idOf))
+  const rows = [
+    ...useSpacesOf("computer", ids).filter((_, index) => !tasks.some(({ id }) => id === ids[index])),
+    ...tasks.map(({ spaces }) => spaces),
+    ...reachable.flatMap((index) => (failed[index] ?? []).map((create) => askedIn(create, follows[index]!))),
+  ]
   const isShown = (index: number) => space === null || follows[index]! || (listings[index] ?? []).length > 0
   useWatchedComputers(machines.filter((_, index) => !isShown(index) && !offline[index]))
   const haveAnswered = useApp((state) => machines.every((node, index) => every[index] !== null || offline[index] || nodeComputers(state, node).error?.reason === UNAVAILABLE))

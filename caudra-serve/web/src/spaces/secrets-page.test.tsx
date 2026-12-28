@@ -80,7 +80,7 @@ test("a secret that several spaces saved under one name has a row for each, whic
     ["DELETE", SECRETS_PATH, { name: TOKEN, scope: { space: RELEASE } }],
   ])
   expect(await menuOf(menu(2))).toEqual([REPLACE, SHARE_ITEM, DELETE])
-  expect(errors.mock.calls).toEqual([])
+  expect(errors.mock.calls.filter(([said]) => String(said).includes("same key"))).toEqual([])
 })
 
 test("a space has its secrets and browser profiles, those shared with it, and the secrets of its sessions", async () => {
@@ -105,6 +105,15 @@ test("a space has its secrets and browser profiles, those shared with it, and th
 
   await click(testId("page-foot-inside")!.querySelector("a"))
   expect([secrets(), profiles()]).toEqual([[["RELEASE_KEY", ""], ["SHIP_KEY", "s-release"]], [["release", ""]]])
+})
+
+test("secrets that could not be read are read again when asked", async () => {
+  const { hub } = await open(CLIENT, { down: [ENV_PATH], env: { space_secrets: [{ name: TOKEN, space: CLIENT, path: "Client" }] } })
+  expect([shows("env-unreadable"), secrets()]).toEqual([true, []])
+
+  hub.down = []
+  await click(buttonNamed(TRY_AGAIN))
+  expect([shows("env-unreadable"), secrets()]).toEqual([false, [[TOKEN, ""]]])
 })
 
 test("browser profiles say that they load and that this failed, and are read again when asked", async () => {

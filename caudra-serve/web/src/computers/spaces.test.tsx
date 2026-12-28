@@ -6,8 +6,8 @@ import { ComputersPage, OFFLINE_LISTED } from "#web/computers/computers-page"
 import { NEW_COMPUTER } from "#web/computers/create-dialog"
 import { TemplatePage } from "#web/computers/template-page"
 import { pageAddress, pageNamed } from "#web/spaces/space-pages"
-import { choose, click, flush, menuOf, mount, offeredBy, pause, pickFromMenu, shows, testId, testIds, type, unmount } from "#web/test/spaces"
-import { computersPath, LAUNCH_PROTOCOL, type Computer, type Lifecycle, type RuntimeStatus } from "@/computers/api"
+import { changeElsewhere, choose, click, flush, menuOf, mount, offeredBy, pause, pickFromMenu, saidOfNewHome, shows, testId, testIds, type, unmount } from "#web/test/spaces"
+import { computersPath, LAUNCH_PROTOCOL, type Computer, type FailedCreate, type Lifecycle, type RuntimeStatus } from "@/computers/api"
 import { selectedLabel } from "@/computers/bulk"
 import { CLONE, START_DISPOSABLE } from "@/computers/launches"
 import { TEMPLATE } from "@/computers/templates"
@@ -16,9 +16,9 @@ import { inSpace } from "@/env/text"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import type { LinkedNode } from "@/nodes/api"
 import { GENERAL, SPACE_ITEMS_PATH, type SpaceId, type SpacesView } from "@/spaces/api"
-import { alsoInside, COMPUTERS_AWAY, countIn, moreElsewhere, MOVE_ITEM, STOP_SHARING } from "@/spaces/text"
+import { alsoInside, COMPUTERS_AWAY, countIn, moreElsewhere, MOVE_ITEM, SPACE_GONE, STOP_SHARING } from "@/spaces/text"
 import { testNodeId } from "@/test/ids"
-import { CAUDRA, CLIENT, ONLY_GENERAL, RELEASE, spacesHub, TEST_SPACES, testItem, testMachine, type SentEdit, type SpacesHub } from "@/test/spaces"
+import { CAUDRA, CLIENT, ONLY_GENERAL, RELEASE, spacesHub, TEST_SPACES, testItem, testMachine, WITHOUT_CLIENT, type SentEdit, type SpacesHub } from "@/test/spaces"
 
 const PAGE = pageNamed("computers")
 const GPU = testMachine([], { spaces: { confirmed: TEST_SPACES.revision, blocked: null } })
@@ -27,6 +27,7 @@ const RUNTIME: RuntimeStatus = { installed: true, install: { state: "idle" }, fa
 const NEW = "fresh"
 const DRAFT = "web-dev"
 const IMAGE = "docker.io/library/debian:stable"
+const SHELL_COMMAND = "make test"
 const NO_SPACE = "This machine does not know this space."
 const NOT_FOUND = 404
 
@@ -47,10 +48,10 @@ const VERSION = { id: 1, template: TEMPLATE_DRAFT.id, version: 1, state: "publis
 const FROM_DRAFT = { id: TEMPLATE_DRAFT.id, name: DRAFT, current: 1, revision: 9, created_ms: 1, source: "local", mirrors: [], systems: [VERSION] }
 const BUILDS = { version: "1.0.0", protocol: 1, archives: [[7, 8]], url: "https://example.test/caudra.tar.gz", download: { state: "idle" } }
 
-/** What a machine with a template answers while it has `computers`. */
-const machine = (node: NodeId, computers: Computer[]) => ({
+/** What a machine with a template answers while it has `computers`, and creations of others `failed`. */
+const machine = (node: NodeId, computers: Computer[], failed: FailedCreate[] = []) => ({
   [computersPath(node)]: computers,
-  [`${computersPath(node)}/runtime`]: RUNTIME,
+  [`${computersPath(node)}/runtime`]: { ...RUNTIME, failed },
   [`${computersPath(node)}/images`]: [],
   [`${computersPath(node)}/_templates`]: { protocol: 1, supported: true, launches: LAUNCH_PROTOCOL, templates: [FROM_DRAFT] },
 })
@@ -58,6 +59,10 @@ const THIS_MACHINE = machine(SELF_NODE, [TEMPLATE_DRAFT, WEB])
 /** The hub knows a computer of another machine by its ID alone, and none that no space got yet, as `runner` and `builder`. */
 const LINKED = { ...machine(SELF_NODE, [WEB]), ...machine(GPU.id, [RUNNER, TRAINER]), ...machine(APART.id, [BUILDER]) }
 const ITEMS = [testItem("computer", WEB.id, WEB.name, { home: CAUDRA }), testItem("computer", TRAINER.id, "", { home: RELEASE })]
+/** The creation of a computer that was to belong to `space`, which a machine leaves out for General. */
+const failure = (name: string, space?: SpaceId): FailedCreate => ({ id: name, name, image: IMAGE, space, error: "The disk is full.", downloaded: false })
+/** A creation failed on each of those machines. */
+const FAILED = { ...LINKED, ...machine(SELF_NODE, [WEB], [failure("api", CAUDRA)]), ...machine(GPU.id, [RUNNER, TRAINER], [failure("docs")]), ...machine(APART.id, [BUILDER], [failure("tests")]) }
 
 /** Every launch makes {@link MADE}, or {@link TASK} for a command, which is done at once. */
 function accept({ path, body }: SentEdit): Response {
@@ -113,12 +118,35 @@ test("no computer is said to be in a space while it cannot be read what the spac
   expect(sections()).toEqual([[SELF_NODE, ["web", undefined]], [GPU.id, ["runner", undefined], ["trainer", undefined]], [APART.id, ["builder", undefined]]])
 })
 
-test("a linked machine that goes offline keeps its computers in their spaces", async () => {
-  const { store } = await openLinked(GENERAL)
-  await act(async () => store.setState({ nodeListing: { kind: "listed", nodes: [{ ...GPU, online: false }, APART] } }))
+test.each<[string, SpaceId | null, ReturnType<typeof sections>, string | undefined]>([
+  ["every space", null, [[SELF_NODE, ["web", "Caudra"], ["api", undefined]], [GPU.id, ["runner", "General"], ["trainer", "Release"], ["docs", undefined]], [APART.id, ["builder", undefined], ["tests", undefined]]], undefined],
+  ["General", GENERAL, [[SELF_NODE], [GPU.id, ["runner", undefined], ["docs", undefined]]], moreElsewhere(5)],
+  ["Caudra", CAUDRA, [[SELF_NODE, ["web", undefined], ["api", undefined]], [GPU.id]], `${alsoInside("Caudra")} ${countIn(1, "Release")}${moreElsewhere(4)}`],
+])("a creation that failed shows on the page of %s when the computer was to belong there", async (_, space, machines, foot) => {
+  await openLinked(space, { answers: FAILED })
+
+  expect([sections(), testId("page-foot")?.textContent]).toEqual([machines, foot])
+})
+
+test.each<[string, SpaceId, LinkedNode["spaces"], string]>([
+  ["", GENERAL, GPU.spaces, RUNNER.name],
+  [", and is not back since the hub restarted,", RELEASE, { confirmed: null, blocked: null }, TRAINER.name],
+])("a linked machine that goes offline%s keeps its computers in their spaces", async (_, space, spaces, kept) => {
+  const { store } = await openLinked(space)
+  await act(async () => store.setState({ nodeListing: { kind: "listed", nodes: [{ ...GPU, online: false, spaces }, APART] } }))
   await flush()
 
-  expect([sections(), testId("computers-offline")?.textContent]).toEqual([[[SELF_NODE], [GPU.id, ["runner", undefined]]], OFFLINE_LISTED])
+  expect([sections(), testId("computers-offline")?.textContent]).toEqual([[[SELF_NODE], [GPU.id, [kept, undefined]]], OFFLINE_LISTED])
+})
+
+test("a computer that was put in a space before its machine left these spaces is in none of them, and does not move", async () => {
+  const placed = testItem("computer", BUILDER.id, "", { home: CLIENT })
+  const { router } = await openLinked(CLIENT, { items: { revision: TEST_SPACES.revision, items: [...ITEMS, placed] } })
+  expect([sections(), shows("computers-away"), testId("page-foot")?.textContent]).toEqual([[[SELF_NODE], [GPU.id]], false, moreElsewhere(4)])
+
+  await act(() => router.navigate({ to: pageAddress(PAGE, null), search: {} }))
+  expect(sections().at(-1)).toEqual([APART.id, ["builder", undefined]])
+  expect(await menuOf(testId("computer-menu", testIds("computer-row").at(-1)))).not.toContain(MOVE_ITEM)
 })
 
 test.each<[string, Computer[] | null, string[], boolean]>([
@@ -196,7 +224,7 @@ const COMMAND: Form = {
   ...DISPOSABLE,
   fill: async () => {
     await click(testId("template-choice-task"))
-    await type(testId("disposable-command"), "make test")
+    await type(testId("disposable-command"), SHELL_COMMAND)
   },
 }
 const FORMS: [string, Form][] = [
@@ -237,6 +265,19 @@ test.each(FORMS)("a computer %s goes to the space picked on the page of every sp
   await click(testId(submit))
 
   expect(askedSpace(hub)).toBe(CLIENT)
+})
+
+test.each<[string, Pick<Form, "search" | "fill" | "submit">]>([
+  ...FORMS,
+  ["that is a copy", { search: "", fill: () => pickFromMenu(testId("computer-menu", testIds("computer-row").at(-1)), CLONE), submit: "copy-confirm" }],
+])("a computer %s does not go to a picked space that is deleted", async (_, { search, fill, submit }) => {
+  const { hub, store } = await open(null, {}, search)
+  await fill()
+  await choose(testId("new-thing-space"), "Client")
+  expect(saidOfNewHome(testId(submit))).toEqual([null, false])
+
+  await changeElsewhere(hub, store, WITHOUT_CLIENT)
+  expect(saidOfNewHome(testId(submit))).toEqual([SPACE_GONE, true])
 })
 
 test.each([["from an image", FROM_IMAGE], ["linked to a template", LINKED_TO_IT], ["that is disposable", DISPOSABLE]] as const)("a computer %s that the machine refuses for its space says why in the form, which stays open", async (_, { search, dialog, fill, submit, failed }) => {
@@ -287,6 +328,41 @@ test("the page of a space makes computers only on machines that have it", async 
   const offered = await offeredBy(testId("computer-create-machine"))
 
   expect([offered.length, offered.includes(GPU.label), offered.includes(APART.label)]).toEqual([2, true, false])
+})
+
+test("a command goes where its computer is moved, and is where it was started once that is gone", async () => {
+  const { hub, store, router } = await open(CAUDRA, {}, COMMAND.search)
+  await COMMAND.fill()
+  await click(testId(COMMAND.submit))
+  /** The commands on the pages of Caudra and Client, each page with what its foot says of the rest. */
+  const pages = async (computers: Computer[], home?: SpaceId) => {
+    hub.answers = machine(SELF_NODE, computers)
+    hub.items = { revision: TEST_SPACES.revision, items: [...ITEMS, ...(home ? [testItem("computer", TASK.id, TASK.name, { home })] : [])] }
+    await act(async () => void (await Promise.all([store.getState().refreshSpaceItems(), store.getState().refreshComputers(SELF_NODE)])))
+    const shown: unknown[] = []
+    for (const space of [CAUDRA, CLIENT]) {
+      await act(() => router.navigate({ to: pageAddress(PAGE, space), search: {} }))
+      await flush()
+      shown.push([testIds("task-row").map((row) => row.querySelector("code")?.textContent), testId("page-foot")?.textContent])
+    }
+    return shown
+  }
+
+  expect(await pages([WEB, TASK], CAUDRA)).toEqual([[[SHELL_COMMAND], undefined], [[], moreElsewhere(2)]])
+  expect(await pages([WEB, TASK], CLIENT)).toEqual([[[], moreElsewhere(1)], [[SHELL_COMMAND], moreElsewhere(1)]])
+  expect(await pages([WEB])).toEqual([[[SHELL_COMMAND], undefined], [[], moreElsewhere(2)]])
+})
+
+test("a command on a machine with spaces of its own is in none of these spaces", async () => {
+  const { router } = await openLinked(null, {}, COMMAND.search)
+  await choose(testId("disposable-machine"), APART.label)
+  await COMMAND.fill()
+  await click(testId(COMMAND.submit))
+  expect(testIds("task-row")).toHaveLength(1)
+
+  await act(() => router.navigate({ to: pageAddress(PAGE, GENERAL), search: {} }))
+  await flush()
+  expect([shows("task-row"), testId("page-foot")?.textContent]).toEqual([false, moreElsewhere(4)])
 })
 
 test("a command shows on the page of the space it was started in and on that of every space", async () => {

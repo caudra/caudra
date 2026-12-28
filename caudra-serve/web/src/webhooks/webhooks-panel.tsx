@@ -29,7 +29,9 @@ import type { PanelSheet } from "#web/devices/devices-panel"
 import { formatTime } from "@/devices/text"
 import { useFocusReturn } from "#web/hooks/use-focus-return"
 import { TOKEN_SPACE } from "#web/messaging/space-field"
-import { LINK, useHeld, useNewHome } from "#web/spaces/page-scope"
+import { LINK, useHeld, useNewHome, type NewHome } from "#web/spaces/page-scope"
+import { LoadFailed } from "#web/spaces/parts"
+import { usePageSpace } from "#web/spaces/space-pages"
 import { GENERAL } from "@/spaces/api"
 import { spaceOf } from "@/spaces/model"
 import { moreElsewhere, placeInSpace, SPACE } from "@/spaces/text"
@@ -115,7 +117,7 @@ function TokenEditor({
   title,
   initial,
   creating,
-  space,
+  home,
   action,
   busy,
   submit,
@@ -123,7 +125,7 @@ function TokenEditor({
   title: string
   initial: TokenForm
   creating: boolean
-  space?: ReactNode
+  home?: NewHome
   action: string
   busy: boolean
   submit: (token: NewMailToken) => Promise<void>
@@ -158,7 +160,7 @@ function TokenEditor({
             <Field label="Label" note="Recipients see this as the sender name." problem={problems.label}>
               <Input value={form.label} onChange={(event) => edit({ label: event.target.value })} aria-invalid={problems.label !== undefined} />
             </Field>
-            {space}
+            {home?.field}
             <Field label="Messaging names" note={SCOPES_HINT}>
               <Input value={form.aliases} placeholder="@ci-watcher" onChange={(event) => edit({ aliases: event.target.value })} aria-invalid={problems.scopes !== undefined} />
             </Field>
@@ -202,7 +204,7 @@ function TokenEditor({
           )}
         </DialogBody>
         <DialogFooter>
-          <Button type="submit" disabled={busy} data-testid="save-webhook">
+          <Button type="submit" disabled={busy || home?.gone} data-testid="save-webhook">
             {action}
           </Button>
         </DialogFooter>
@@ -214,7 +216,7 @@ function TokenEditor({
 function NewToken({ busy, submit }: { busy: boolean; submit: (token: NewMailToken) => Promise<void> }) {
   const home = useNewHome({ hint: TOKEN_SPACE })
   const create = (token: NewMailToken) => submit({ ...token, scopes: { ...token.scopes, space: home.space } })
-  return <TokenEditor title={home.title("New token")} initial={formOf()} creating space={home.field} action="Create" busy={busy} submit={create} />
+  return <TokenEditor title={home.title("New token")} initial={formOf()} creating home={home} action="Create" busy={busy} submit={create} />
 }
 
 /** Creates a token, then shows its secret until the dialog closes. Nothing
@@ -222,6 +224,7 @@ function NewToken({ busy, submit }: { busy: boolean; submit: (token: NewMailToke
  * the answer has somewhere to show. */
 export function CreateWebhook() {
   const create = useApp((state) => state.createWebhook)
+  const space = usePageSpace()
   const [open, setOpen] = useState(false)
   const [busy, setBusy] = useState(false)
   const [created, setCreated] = useState<CreatedMailToken | null>(null)
@@ -247,7 +250,7 @@ export function CreateWebhook() {
         </Button>
       </DialogTrigger>
       <DialogContent className="sm:max-w-md" showCloseButton={!busy} onInteractOutside={(event) => created !== null && event.preventDefault()}>
-        {created ? <Created created={created} /> : <NewToken busy={busy} submit={submit} />}
+        {created ? <Created created={created} /> : <NewToken key={space?.id} busy={busy} submit={submit} />}
       </DialogContent>
     </Dialog>
   )
@@ -392,6 +395,7 @@ function TokenCards({ tokens, onDetails }: { tokens: MailToken[]; onDetails: (id
 export function WebhookList() {
   const listing = useApp((state) => state.webhookListing)
   const error = useApp((state) => state.webhooksError)
+  const relist = useApp((state) => state.refreshWebhooks)
   const [shown, setShown] = useState<string | null>(null)
   const { space } = useHeld()
   const all = listing?.kind === "listed" ? listing.tokens : []
@@ -403,7 +407,9 @@ export function WebhookList() {
   const revoked = tokens.filter((token) => token.revoked_ms !== null)
   return (
     <SheetBody className="flex flex-col gap-3">
-      {error && <Notice tone="danger" role="alert" data-testid="webhooks-error">{error}</Notice>}
+      {error && (listing === null
+        ? <LoadFailed retry={() => void relist()} data-testid="webhooks-error">{error}</LoadFailed>
+        : <Notice tone="danger" role="alert" data-testid="webhooks-error">{error}</Notice>)}
       {listing?.kind === "unavailable" && <EmptyState icon={WebhookIcon}>{MESSAGING_UNAVAILABLE}</EmptyState>}
       {listing?.kind === "listed" && live.length === 0 && <EmptyState icon={WebhookIcon}>{NO_WEBHOOKS}</EmptyState>}
       {live.length > 0 && <TokenCards tokens={live} onDetails={setShown} />}

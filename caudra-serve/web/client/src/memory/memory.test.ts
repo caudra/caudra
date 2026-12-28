@@ -1,11 +1,11 @@
 import { expect, test } from "bun:test"
 
 import { accessChange, collisionsOf } from "@/headless/use-memory-bulk"
-import { addedTargets, collectionItem, draftOf, matchingNotes, patchOf, projectChoices, projectNames, saveImpact, targetProblems, targetsOf } from "@/headless/use-memory-collection"
+import { addedTargets, draftOf, matchingNotes, patchOf, projectChoices, projectNames, saveImpact, targetProblems, targetsOf } from "@/headless/use-memory-collection"
 import { localCollections, refusedOutcome } from "@/headless/use-memory-collections"
 import { memberPlan, memberRows } from "@/headless/use-memory-assignments"
 import { Refused } from "@/lib/api"
-import { activityPath, HUB_MEMORY, type CollectionPatch, memoryClient, type MemoryCollection, type MemoryNode, type MemoryNote, type MemorySearchReply, type NoteHit, searchPath, type TargetProject } from "@/memory/api"
+import { activityPath, HUB_MEMORY, type CollectionPatch, memoryClient, type MemoryCollection, type MemoryNode, type MemoryNote, type MemorySearchReply, type NoteHit, searchPath } from "@/memory/api"
 import { highlightParts, movedActive } from "@/memory/search"
 import {
   activityActor,
@@ -33,7 +33,7 @@ import {
   visibleTo,
   whereShown,
 } from "@/memory/text"
-import { GENERAL, type ItemRef } from "@/spaces/api"
+import { GENERAL } from "@/spaces/api"
 import { testNodeId } from "@/test/ids"
 
 const GPU = testNodeId("gpu")
@@ -129,18 +129,6 @@ test("project choices list the hub's projects by name, number a shared name, and
     { id: "prj_gone", label: UNKNOWN_PROJECT, known: false },
   ])
   expect(projectNames(projects).get("prj_merged")).toBe("api")
-})
-
-const NOTES_OF_WEB = collection("local:web", { kind: "local", project: "web-0123456789abcdef" })
-const folderOn = (node: string | null) => ({ node, local_id: "web-0123456789abcdef" })
-
-test.each<[string, MemoryCollection, TargetProject[] | null, ItemRef | null]>([
-  ["a shared collection by its name", collection("work"), null, { kind: "memory", item: "work" }],
-  ["the notes of a project by the project that has their folder on the hub", NOTES_OF_WEB, [project("prj_api", "api"), { ...project("prj_web", "web"), folders: [folderOn(GPU), folderOn(null)] }], { kind: "project", item: "prj_web" }],
-  ["notes by no project while only another machine has a folder of that name", NOTES_OF_WEB, [{ ...project("prj_web", "web"), folders: [folderOn(GPU)] }], { kind: "project", item: "" }],
-  ["no notes until the projects are read", NOTES_OF_WEB, null, null],
-])("the spaces know %s", (_, listed, projects, item) => {
-  expect(collectionItem(listed, { projects })).toEqual(item)
 })
 
 test.each([

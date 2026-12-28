@@ -87,9 +87,10 @@ import {
 import { NODES_PATH } from "@/nodes/api"
 import { SELF_NODE } from "@/lib/node"
 import { capabilitiesPath } from "@/settings/api"
+import { GENERAL } from "@/spaces/api"
 import { createAppStore, StoreContext } from "@/store"
 import { testNodeId } from "@/test/ids"
-import { TEST_SPACES } from "@/test/spaces"
+import { ONLY_GENERAL, TEST_SPACES, withSpace } from "@/test/spaces"
 
 const GPU = testNodeId("gpu")
 const NAS = testNodeId("nas")
@@ -909,11 +910,14 @@ test("Manage nodes lists each node the hub refused, and warns inline on default"
   expect(testId("memory-members-result")!.dataset.outcome).toBe("refused")
 })
 
-test.each([true, false])("Manage nodes says where a node without the spaces of this hub keeps the collection, once spaces are in use: %p", async (used) => {
+test.each([
+  ["once there is a space besides General", TEST_SPACES, GENERAL_ELSEWHERE],
+  ["but not while a paused General is the only one", { ...withSpace(ONLY_GENERAL, GENERAL, { paused: true }), used: true }, null],
+])("Manage nodes says where a node without the spaces of this hub keeps the collection, %s", async (_, spaces, said) => {
   const { store } = await mount(<HubMemoryPage />)
-  act(() => store.setState({ spaces: { ...TEST_SPACES, used } }))
+  act(() => store.setState({ spaces }))
   await menu(actionsFor("work"), "memory-manage-nodes")
-  expect(testId("memory-members-spaces")?.textContent ?? null).toBe(used ? GENERAL_ELSEWHERE : null)
+  expect(testId("memory-members-spaces")?.textContent ?? null).toBe(said)
 })
 
 test.each(["added", "removed", "refused"] as const)("This hub reviews a self-only memory change and shows its %s result", async (outcome) => {

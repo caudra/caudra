@@ -7,7 +7,6 @@ import type { ComputerImage, CreateComputer, ImageArchive } from "@/computers/ap
 import { policyOf } from "@/computers/firewall"
 import { GIB_NUMBER, sizeValue } from "@/computers/size"
 import type { NodeId } from "@/lib/node"
-import type { SpaceId } from "@/spaces/api"
 import { isComputerRefusal, machineLabel, nodeComputers, useApp } from "@/store"
 import { ServerText } from "#web/components/server-text"
 import { Notice } from "#web/components/surfaces/notice"
@@ -18,6 +17,7 @@ import { Select, SelectContent, SelectItem, SelectSeparator, SelectTrigger, Sele
 import { Field } from "#web/env/env-sections"
 import { formatBytes } from "@/lib/bytes"
 import { MachineMark } from "#web/nodes/machine-mark"
+import type { NewHome } from "#web/spaces/page-scope"
 import { RestrictAdminField } from "./admin-access"
 import { FailedRead, MemoryNotice, sentence } from "./parts"
 import { useStartingFirewall } from "./launch-network"
@@ -150,15 +150,14 @@ export function MachineSelect({ machines, node, pick, disabled, testId }: { mach
 /** Creates a computer on `node` from a catalog image, an image archive on that machine, or any OCI reference, with
  * `before` above its fields. Leaves once the machine accepts the create, which goes on in the list, and stays on why the
  * machine refused it. */
-export function ImageForm({ node, name, setName, busy, setBusy, before, space, leave }: {
+export function ImageForm({ node, name, setName, busy, setBusy, before, home, leave }: {
   node: NodeId
   name: string
   setName: (name: string) => void
   busy: boolean
   setBusy: (busy: boolean) => void
   before: (busy: boolean) => ReactNode
-  /** The space it goes to, undefined for General. */
-  space: SpaceId | undefined
+  home: NewHome
   leave: () => void
 }) {
   const id = useId()
@@ -188,14 +187,14 @@ export function ImageForm({ node, name, setName, busy, setBusy, before, space, l
   const source = custom ? reference.trim() : fromArchive ? (archive && archiveImage(archive)) ?? "" : image
   const recommended = fromArchive ? archive?.recommended_memory_mib : images?.find((candidate) => candidate.id === source)?.recommended_memory_mib
   const { firewall, ready: allowed, editor } = useStartingFirewall(node, network === "public" ? INTERNET : null, [source, archivePath, name], busy)
-  const ready = allowed && !busy && !unavailable && name.trim() !== "" && source !== "" && Object.values(sizes).every((value) => value !== null)
+  const ready = allowed && !busy && !home.gone && !unavailable && name.trim() !== "" && source !== "" && Object.values(sizes).every((value) => value !== null)
   const submit = async (event: FormEvent) => {
     event.preventDefault()
     if (!ready) return
     const request: CreateComputer = {
       name: name.trim(),
       image: source,
-      space,
+      space: home.space,
       ...(network && { network: firewall ?? network }),
       ...(fromArchive && { archive: archivePath.trim() }),
       ...(sizes.cpus && { cpus: sizes.cpus }),

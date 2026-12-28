@@ -19,7 +19,7 @@ import { DeleteCollectionDialog } from "#web/memory/delete-collection-dialog"
 import { MemoryQuickSearch } from "#web/memory/quick-search"
 import { Dotted, WhereShown } from "#web/memory/where-shown"
 import { ItemPlace, PageFoot, ScopedPage, useHeld, useItemMenu, useSpacesOf } from "#web/spaces/page-scope"
-import { collectionItem, useMemoryProjects, type MemoryProjects } from "@/headless/use-memory-collection"
+import { useMemoryProjects, type MemoryProjects } from "@/headless/use-memory-collection"
 import { useMemoryCollections, type MemoryCollections } from "@/headless/use-memory-collections"
 import { DEFAULT_COLLECTION, HUB_MEMORY, type MemoryCollection, type MemoryNode, type MemoryOwner } from "@/memory/api"
 import {
@@ -32,7 +32,6 @@ import {
   localName,
   LOCAL_DETAIL,
   LOCAL_SECTION,
-  LOCAL_UNPLACED,
   MANAGE_NODES,
   MEMORY_READ_ONLY,
   MEMORY_TITLE,
@@ -54,8 +53,8 @@ import {
 } from "@/memory/text"
 
 const firstLine = (text: string) => text.split("\n", 1)[0] ?? ""
-/** The project whose own notes `collection` holds. */
-const projectOf = (collection: MemoryCollection, projects: MemoryProjects) => collectionItem(collection, projects)?.item ?? ""
+/** The project whose own notes a collection holds. It is empty for those of none, which are in General. */
+const projectOf = ({ project_id = "" }: MemoryCollection) => project_id
 
 function memberLabel(member: MemoryNode) {
   const notes = [!member.online && OFFLINE_MEMBER, !member.memory_allowed && NO_MEMORY_GRANT].filter(Boolean)
@@ -114,9 +113,8 @@ function CollectionRow({ memory, projects, collection, title, place, project, cr
   )
 }
 
-/** The collections `memory` lists, by kind. `unplaced` tells that they leave out all project notes, as the page of a space
- * cannot tell which ones it has. */
-function MemoryCollectionsBody({ memory, projects, unplaced = false }: { memory: MemoryCollections; projects: MemoryProjects; unplaced?: boolean }) {
+/** The collections `memory` lists, by kind. */
+function MemoryCollectionsBody({ memory, projects }: { memory: MemoryCollections; projects: MemoryProjects }) {
   const hub = memory.owner === HUB_MEMORY
   const nodeLabel = useNodeLabel()
   const tab = useMemoryTab(memory.owner)
@@ -140,7 +138,7 @@ function MemoryCollectionsBody({ memory, projects, unplaced = false }: { memory:
         <Tabs value={tab} onValueChange={(value) => navigate.list(value === "local" ? "local" : "shared")} className="gap-4">
           {!view.canWrite && <Notice tone="info" data-testid="memory-read-only">{MEMORY_READ_ONLY}</Notice>}
           <TabsList aria-label="Memory collections" variant="line" className="pointer-coarse:min-h-11">
-            <TabsTrigger value="local" data-testid="memory-tab-local">{LOCAL_SECTION}{!unplaced && ` · ${memory.local.length}`}</TabsTrigger>
+            <TabsTrigger value="local" data-testid="memory-tab-local">{LOCAL_SECTION} · {memory.local.length}</TabsTrigger>
             <TabsTrigger value="shared" data-testid="memory-tab-shared">{SHARED_SECTION} · {memory.shared.length}</TabsTrigger>
           </TabsList>
           <TabsContent value="shared" onFocus={inSpaces.keepFocus} className="space-y-3" data-testid="memory-shared">
@@ -166,12 +164,10 @@ function MemoryCollectionsBody({ memory, projects, unplaced = false }: { memory:
           </TabsContent>
           <TabsContent value="local" className="space-y-3" data-testid="memory-local">
             <p className="text-muted-foreground">{LOCAL_DETAIL}</p>
-            {unplaced && <Notice tone="warning" data-testid="memory-unplaced">{LOCAL_UNPLACED}</Notice>}
-            {!unplaced && memory.local.length === 0 && <EmptyState compact icon={BrainIcon}>{NO_LOCAL}</EmptyState>}
-            {memory.local.length > 0 && (
+            {memory.local.length === 0 ? <EmptyState compact icon={BrainIcon}>{NO_LOCAL}</EmptyState> : (
               <ul className="flex flex-col gap-2">
                 {memory.local.map((collection) => (
-                  <CollectionRow key={collection.id} memory={memory} projects={projects} collection={collection} title={localName(collection, memory.collections)} place={hub && <ItemPlace kind="project" id={projectOf(collection, projects)} />} project={projectName(collection.project ?? collection.id)} />
+                  <CollectionRow key={collection.id} memory={memory} projects={projects} collection={collection} title={localName(collection, memory.collections)} place={hub && <ItemPlace kind="project" id={projectOf(collection)} />} project={projectName(collection.project ?? collection.id)} />
                 ))}
               </ul>
             )}
@@ -200,18 +196,15 @@ function MemoryCollectionsBody({ memory, projects, unplaced = false }: { memory:
 
 /** What the page lists of `everything`: the collections of its space, those shared with it, and the notes of its projects.
  * `rows` gives the spaces of all collections of the tab `kind`. */
-function useMemoryHere(everything: MemoryCollections, projects: MemoryProjects, kind: MemoryCollection["kind"]) {
-  const { space, pick, spacesOf } = useHeld()
+function useMemoryHere(everything: MemoryCollections, kind: MemoryCollection["kind"]) {
+  const { pick, spacesOf } = useHeld()
   const held = useSpacesOf("memory", everything.shared.map(({ id }) => id))
-  const unread = space !== null && projects.projects === null
-  const notes = unread ? [] : everything.local
   const memory: MemoryCollections = {
     ...everything,
-    view: unread && !projects.failed && everything.view.state === "ready" ? { state: "loading" } : everything.view,
     shared: pick("memory", everything.shared, ({ id }) => id),
-    local: pick("project", notes, (collection) => projectOf(collection, projects)),
+    local: pick("project", everything.local, projectOf),
   }
-  return { memory, unplaced: unread, rows: kind === "shared" ? held : notes.map((collection) => spacesOf("project", projectOf(collection, projects))) }
+  return { memory, rows: kind === "shared" ? held : everything.local.map((collection) => spacesOf("project", projectOf(collection))) }
 }
 
 /** The hub's memory: what its learners and dreamers filed, for auditing and correcting by hand. */
@@ -220,10 +213,10 @@ export function HubMemoryPage() {
   const notice = useRouterState({ select: (state) => state.location.state.memoryNotice })
   const view = useRouterState({ select: (state) => state.location.search.view })
   const projects = useMemoryProjects(HUB_MEMORY)
-  const { memory, unplaced, rows } = useMemoryHere(useMemoryCollections(HUB_MEMORY, notice ?? null), projects, tab)
+  const { memory, rows } = useMemoryHere(useMemoryCollections(HUB_MEMORY, notice ?? null), tab)
   const { space } = useHeld()
   const [creating, setCreating] = useState(false)
-  if (view === ACTIVITY_VIEW && space === null) return <HubActivity memory={memory} projects={projects} />
+  if (view === ACTIVITY_VIEW && space === null) return <HubActivity memory={memory} />
   return (
     <ScopedPage id="memory">
       <PageHeader
@@ -255,8 +248,8 @@ export function HubMemoryPage() {
           </>
         }
       />
-      <MemoryQuickSearch owner={HUB_MEMORY} collections={memory.collections} projects={projects} />
-      <MemoryCollectionsBody memory={memory} projects={projects} unplaced={unplaced} />
+      <MemoryQuickSearch owner={HUB_MEMORY} collections={memory.collections} />
+      <MemoryCollectionsBody memory={memory} projects={projects} />
       <PageFoot rows={rows} />
       {creating && <NewCollectionDialog memory={memory} projects={projects} onClose={() => setCreating(false)} />}
     </ScopedPage>
@@ -269,7 +262,7 @@ export function NodeMemoryPage({ node }: { node: MemoryOwner }) {
   const projects = useMemoryProjects(node)
   return (
     <div className="flex flex-col gap-3" data-testid="node-memory">
-      {memory.view.state === "ready" && <MemoryQuickSearch owner={node} collections={memory.collections} projects={projects} />}
+      {memory.view.state === "ready" && <MemoryQuickSearch owner={node} collections={memory.collections} />}
       <MemoryCollectionsBody memory={memory} projects={projects} />
     </div>
   )
