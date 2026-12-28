@@ -10,6 +10,7 @@ import { errorMessage } from "@/lib/error-message"
 import { EmptyState } from "#web/components/surfaces/empty-state"
 import { ListCard } from "#web/components/surfaces/list-card"
 import { Notice } from "#web/components/surfaces/notice"
+import { Sticky } from "#web/components/surfaces/sticky"
 import { Button } from "#web/components/ui/button"
 import { Switch } from "#web/components/ui/switch"
 import { HelpButton } from "#web/docs/help-button"
@@ -111,10 +112,12 @@ function TriggerCard({ app, trigger, setPaused, openRun }: { app: string; trigge
           </span>
         )}
       </div>
-      <Button size="xs" variant="ghost" className="mt-1 self-start pointer-coarse:min-h-11" aria-expanded={open} onClick={() => setOpen(!open)} data-testid="trigger-history-toggle">
-        <Chevron aria-hidden />
-        {HISTORY}
-      </Button>
+      <Sticky className="-mb-1.25 flex py-1 [--sticky-surface:var(--card)]">
+        <Button size="xs" variant="ghost" className="pointer-coarse:min-h-11" aria-expanded={open} onClick={() => setOpen(!open)} data-testid="trigger-history-toggle">
+          <Chevron aria-hidden />
+          {HISTORY}
+        </Button>
+      </Sticky>
       {open && <Occurrences app={app} trigger={trigger.name} openRun={openRun} />}
     </ListCard>
   )
