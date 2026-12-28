@@ -2,6 +2,7 @@ import { useEffect, useId, useRef, useState, type ComponentProps } from "react"
 import { CheckIcon, ChevronDownIcon } from "lucide-react"
 import { cn } from "cn"
 
+import { Sticky, StickyScope } from "#web/components/surfaces/sticky"
 import { Input } from "#web/components/ui/input"
 import { matchingOptions, type OptionGroup } from "@/lib/options"
 
@@ -100,7 +101,7 @@ export function Combobox({ value, current = value, groups, listLabel, strict = f
           id={id}
           role="listbox"
           aria-label={listLabel}
-          className="absolute inset-x-0 top-full z-20 mt-1 max-h-64 overflow-y-auto overscroll-contain rounded-lg bg-popover p-1 text-sm text-popover-foreground shadow-md ring-1 ring-foreground/10"
+          className="absolute inset-x-0 top-full z-20 mt-1 max-h-64 overflow-y-auto overscroll-contain rounded-lg bg-popover p-1 text-sm text-popover-foreground shadow-md ring-1 ring-foreground/10 [--sticky-inset:-0.25rem] [--sticky-surface:var(--popover)]"
           onMouseDown={(event) => event.preventDefault()}
         >
           {shown.map((group, at) => {
@@ -126,7 +127,7 @@ export function Combobox({ value, current = value, groups, listLabel, strict = f
             if (group.label === undefined) return rows
             return (
               <div key={group.label} role="group" aria-labelledby={`${id}-group-${at}`}>
-                <div id={`${id}-group-${at}`} className="px-2 pt-2 pb-1 text-xs font-medium text-muted-foreground">{group.label}</div>
+                <StickyScope><Sticky id={`${id}-group-${at}`} className="-mx-1 -mb-px px-3 pt-2 pb-1 text-xs font-medium text-muted-foreground">{group.label}</Sticky></StickyScope>
                 {rows}
               </div>
             )

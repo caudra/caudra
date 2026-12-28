@@ -51,6 +51,7 @@ import { ReorderList } from "#web/provider-accounts/reorder-list"
 import { RenameProviderAccountDialog } from "#web/provider-accounts/rename-dialog"
 import { Notice } from "#web/components/surfaces/notice"
 import { StatusPill, type PillTone } from "#web/components/surfaces/status-pill"
+import { Sticky } from "#web/components/surfaces/sticky"
 import { Badge } from "#web/components/ui/badge"
 import { Button } from "#web/components/ui/button"
 import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "#web/components/ui/card"
@@ -339,13 +340,15 @@ function AcrossCard({ providerAccounts, editor }: { providerAccounts: ProviderAc
   const left = providerAccounts.providers.map((provider) => provider.provider).filter((provider) => !chosen.includes(provider))
   const problem = acrossProblem(chosen)
   return (
-    <Card role="region" aria-labelledby={id} data-testid="across-providers" className="gap-3">
-      <CardHeader>
-        <CardTitle id={id} className="flex items-center gap-1 text-base">
-          {ACROSS}
-          <HelpButton topic="provider-account-across" label={ACROSS} className="size-6 pointer-coarse:size-11" />
-        </CardTitle>
-      </CardHeader>
+    <Card role="region" aria-labelledby={id} data-testid="across-providers" className="gap-3 overflow-clip [--sticky-surface:var(--card)]">
+      <Sticky className="-mt-1 -mb-1.25 py-1">
+        <CardHeader>
+          <CardTitle id={id} className="flex items-center gap-1 text-base">
+            {ACROSS}
+            <HelpButton topic="provider-account-across" label={ACROSS} className="size-6 pointer-coarse:size-11" />
+          </CardTitle>
+        </CardHeader>
+      </Sticky>
       <CardContent className="flex flex-col gap-3">
         <p className="text-xs text-muted-foreground">{ACROSS_DETAIL}</p>
         {chosen.length === 0 && <p className="text-sm text-muted-foreground" data-testid="across-off">{ACROSS_OFF}</p>}

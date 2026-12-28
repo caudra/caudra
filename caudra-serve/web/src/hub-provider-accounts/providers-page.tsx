@@ -11,6 +11,7 @@ import { ListCard } from "#web/components/surfaces/list-card"
 import { Notice } from "#web/components/surfaces/notice"
 import { RefreshButton } from "#web/components/surfaces/panel-header"
 import { StatusPill } from "#web/components/surfaces/status-pill"
+import { Sticky } from "#web/components/surfaces/sticky"
 import { Button } from "#web/components/ui/button"
 import { Input } from "#web/components/ui/input"
 import { PageHeader } from "#web/fleet/layout"
@@ -231,7 +232,7 @@ function FleetModels({ models, access, label }: { models: ReturnType<typeof useF
   const own = useHubOwnModels(reload)
   return (
     <section aria-label={HUB_MODELS} className="flex flex-col gap-2" data-testid="hub-models">
-      <h2 className="font-medium">{HUB_MODELS}</h2>
+      <Sticky className="-mx-4 -mt-1 -mb-1.25 px-4 py-1"><h2 className="font-medium">{HUB_MODELS}</h2></Sticky>
       <p className="text-sm text-muted-foreground">
         {`${HUB_MODELS_DETAIL} `}
         <Link to="/nodes/$node/models" params={{ node: SELF_NODE }} className="text-primary underline-offset-2 hover:underline" data-testid="hub-models-own">{OWN_MODELS}</Link>
@@ -392,7 +393,9 @@ function HubProviderGroup({ provider, name, hasAccounts, children }: { provider:
   const focus = useQuotaFocusPool(provider)
   return (
     <section aria-label={name} className={cn("flex flex-col gap-2 rounded-lg", focus.focused && FOCUSED_RING)} {...focus.attributes}>
-      <h2 className="flex flex-wrap items-center gap-2 font-medium wrap-anywhere">{name}<AttentionMark path={`pool:${HUB_PAGE}:${provider}`} /></h2>
+      <Sticky className={cn("-mb-1.25 pb-1", focus.focused ? "rounded-t-lg" : "-mx-4 -mt-1 px-4 pt-1")}>
+        <h2 className="flex flex-wrap items-center gap-2 font-medium wrap-anywhere">{name}<AttentionMark path={`pool:${HUB_PAGE}:${provider}`} /></h2>
+      </Sticky>
       {hasAccounts && <h3 className="text-sm text-muted-foreground">{ACCOUNTS}</h3>}
       {focus.note}
       {children}

@@ -13,6 +13,7 @@ import { EmptyState } from "#web/components/surfaces/empty-state"
 import { ListCard } from "#web/components/surfaces/list-card"
 import { Notice } from "#web/components/surfaces/notice"
 import { StatusPill, type PillTone } from "#web/components/surfaces/status-pill"
+import { Sticky, StickyStack } from "#web/components/surfaces/sticky"
 import { Button } from "#web/components/ui/button"
 import { Dialog, DialogBody, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "#web/components/ui/dialog"
 import { useFleetProviderAccounts } from "@/headless/use-provider-accounts"
@@ -63,11 +64,13 @@ function ProviderAccountsGroup({ node, provider }: { node: NodeId; provider: Pro
   const focus = useQuotaFocusPool(provider.provider)
   return (
     <section aria-label={provider.name} className={cn("flex flex-col gap-2 rounded-lg", focus.focused && FOCUSED_RING)} {...focus.attributes}>
-      <h4 className="flex flex-wrap items-center gap-2 font-medium">
-        {provider.name}
-        {provider.auto && <StatusPill size="sm" label="Auto" />}
-        <AttentionMark path={`pool:${node}:${provider.provider}`} />
-      </h4>
+      <Sticky className={cn("-mb-1.25 pb-1", focus.focused ? "rounded-t-lg" : "-mx-4 -mt-1 px-4 pt-1")}>
+        <h4 className="flex flex-wrap items-center gap-2 font-medium">
+          {provider.name}
+          {provider.auto && <StatusPill size="sm" label="Auto" />}
+          <AttentionMark path={`pool:${node}:${provider.provider}`} />
+        </h4>
+      </Sticky>
       {focus.note}
       <ul className="flex flex-col gap-2">
         {provider.accounts.map((providerAccount) => (
@@ -94,14 +97,20 @@ export function MachineProviderAccounts({ row, named, onOpen }: { row: NodeProvi
   const Icon = own ? ServerIcon : MonitorIcon
   return (
     <section aria-label={row.label} data-testid="machine-provider-accounts" className="flex flex-col gap-3">
-      <h3 className="flex items-center gap-2 text-sm font-semibold">
-        <Icon aria-hidden className="size-4 text-muted-foreground" />
-        {onOpen ? (
-          <button type="button" className="min-w-0 text-left break-words underline-offset-2 hover:underline pointer-coarse:min-h-11" onClick={() => onOpen(row.node)} data-testid="open-machine-provider-accounts">{row.label}</button>
-        ) : row.label}
-        <AttentionMark path={`node:${row.node}`} compact />
-      </h3>
-      {content}
+      <StickyStack
+        className="-mx-4 -mt-0.5 -mb-1.25 px-4 pt-0.5 pb-1"
+        header={
+          <h3 className="flex items-center gap-2 text-sm font-semibold">
+            <Icon aria-hidden className="size-4 text-muted-foreground" />
+            {onOpen ? (
+              <button type="button" className="min-w-0 text-left break-words underline-offset-2 hover:underline pointer-coarse:min-h-11" onClick={() => onOpen(row.node)} data-testid="open-machine-provider-accounts">{row.label}</button>
+            ) : row.label}
+            <AttentionMark path={`node:${row.node}`} compact />
+          </h3>
+        }
+      >
+        {content}
+      </StickyStack>
     </section>
   )
 }
