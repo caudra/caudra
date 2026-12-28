@@ -752,7 +752,7 @@ Each truncation correction uses one `rules.truncation.max_attempts` attempt and 
 |-------|------|---------|-----|-----|-------------|
 | `max_log_bytes_mb` | u64 | `200` | - | 1 | Max total log size (MB). Global config only |
 | `max_log_files` | u32 | `10` | - | 1 | Max number of log files to keep. Global config only |
-| `max_eager_load_mb` | u64 | `1024` | `CAUDRA_MAX_EAGER_LOAD_MB` | 64 | Largest session Caudra loads when opening one (MB), counted in uncompressed payload bytes rather than disk or memory. A larger session refuses to load, so trim it or raise this |
+| `max_eager_load_mb` | u64 | `1024` | `CAUDRA_MAX_EAGER_LOAD_MB` | 64 | Largest session Caudra loads all at once (MB), as the terminal UI and forks do, counted in uncompressed payload bytes rather than disk or memory. A larger session refuses to load there, so trim it, raise this, or open it in the web UI |
 | `log_level` | string | `info` | - | - | Minimum severity written to the log file: trace, debug, info, warn, or error. RUST_LOG overrides it |
 | `input_history_size` | usize | `100` | - | 10 | Number of input history entries to retain. Global config only |
 | `ephemeral` | bool | `false` | - | - | Store session data in a temporary directory removed when Caudra exits |

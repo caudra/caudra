@@ -7,7 +7,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use caudra_acp::native::{LinkControllers, NativeLink};
-use caudra_acp::{AcpHost, ActivityChange, Open, TabParams};
+use caudra_acp::{AcpHost, ActivityChange, Open, TabParams, error_text};
 use caudra_serve::VERSION;
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::{OpenSession, SessionDatabase};
@@ -255,7 +255,7 @@ impl Runtime {
                     self.host
                         .open_native(Open::Load { session, cwd }, TabParams::default()),
                 )
-                .map_err(|error| color_eyre::Report::msg(error.to_string()))?;
+                .map_err(|error| color_eyre::Report::msg(error_text(&error)))?;
                 wire::reply(stream, Ok(self.status(false)))
             }
             Request::Chat {
@@ -278,7 +278,7 @@ impl Runtime {
                     self.host
                         .open_native(Open::Running { session }, TabParams::default()),
                 )
-                .map_err(|error| color_eyre::Report::msg(error.to_string()))?;
+                .map_err(|error| color_eyre::Report::msg(error_text(&error)))?;
                 let link = NativeLink::admit(attached, None, read_only)
                     .map_err(color_eyre::Report::msg)?;
                 wire::reply(stream, Ok(self.status(false)))?;

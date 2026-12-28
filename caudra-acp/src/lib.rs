@@ -103,7 +103,7 @@ pub use btw::IncognitoSteps;
 pub use catalog::ListedModels;
 pub use changes::reported_edit_counts;
 pub use claims::{Activity, IdleClose, WorktreeClaim};
-pub use errors::{OBSERVING, still_stopping_notice};
+pub use errors::{OBSERVING, error_text, still_stopping_notice};
 pub use holder::{HolderStatus, session_holder};
 pub use lifecycle::{FinishDelete, PrepareDelete, STOP_WITHIN};
 pub use native::HostLua;

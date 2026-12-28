@@ -74,6 +74,15 @@ fn described(code: ErrorCode, text: &str, data: Value) -> AcpError {
     AcpError::new(code.into(), text).data(data)
 }
 
+/// `error` as text for a person. Its own `Display` appends `data` even when
+/// `data.details` only repeats the message.
+pub fn error_text(error: &AcpError) -> String {
+    match &error.data {
+        Some(data) if data[DATA_DETAILS] == error.message => error.message.clone(),
+        _ => error.to_string(),
+    }
+}
+
 pub(crate) fn internal(e: &(impl Display + ?Sized)) -> AcpError {
     let text = e.to_string();
     described(
@@ -380,6 +389,18 @@ mod tests {
     const UNKNOWN_CALL: &str = "call-missing";
     const DOLLARS: f64 = 2.5;
     const TOKENS: u64 = 200_000;
+
+    #[test]
+    fn error_text_says_repeated_details_once() {
+        assert_eq!(error_text(&internal(BROKEN)), BROKEN);
+    }
+
+    #[test_case(stop_failed(BROKEN) ; "details_that_differ")]
+    #[test_case(AcpError::resource_not_found(None).data(json_str(BROKEN)) ; "the_reason_is_only_in_data")]
+    #[test_case(session_ended() ; "no_data")]
+    fn error_text_keeps_what_the_message_leaves_out(error: AcpError) {
+        assert_eq!(error_text(&error), error.to_string());
+    }
 
     #[test_case(LOGIN_MISSING, ErrorCode::AuthRequired, None ; "missing_credentials_ask_for_sign_in")]
     #[test_case(REJECTED, ErrorCode::AuthRequired, None ; "rejected_credentials_ask_for_sign_in")]

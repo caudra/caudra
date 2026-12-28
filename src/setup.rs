@@ -59,6 +59,13 @@ pub fn load_session(id: SessionId, storage: &StateDir) -> Result<StoredSession> 
     caudra_agent::open_stored_session(id, storage).context("load persisted session")
 }
 
+/// [`load_session`] without tool outputs or subagent histories, for a resume
+/// that reads the session and never saves it back. No size ceiling applies.
+pub fn load_session_conversation(id: SessionId, storage: &StateDir) -> Result<StoredSession> {
+    caudra_agent::open_stored_session_shown(id, storage, |_| Vec::new())
+        .context("load persisted session")
+}
+
 /// The resume paths, which hand the cursor to the storage writer so the first
 /// save of the session is a delta rather than a rewrite of every payload.
 pub fn load_session_with_cursor(
@@ -297,6 +304,7 @@ mod tests {
     use caudra_config::spaces::SpaceContext;
     use caudra_config::{ModelPolicy, ProviderConfig};
     use caudra_providers::{ContentBlock, Message, Role, project_messages};
+    use caudra_storage::sessions::eager_load_limit;
     use serde_json::{Value, json};
     use test_case::test_case;
 
@@ -363,6 +371,33 @@ mod tests {
         session.save(&storage).unwrap();
 
         assert_eq!(load_session(id, &storage).unwrap().messages(), items);
+    }
+
+    #[test]
+    fn a_resume_reads_the_conversation_of_a_session_past_the_load_ceiling() {
+        let temp = tempfile::tempdir().unwrap();
+        let storage = StateDir::from_path(temp.path().to_path_buf());
+        let items = History::new(messages()).into_items();
+        let mut session = StoredSession::new(MODEL_SPEC, CWD);
+        let id = session.id;
+        session.replace_messages(items.clone());
+        session.save(&storage).unwrap();
+        let ceiling = eager_load_limit();
+        set_eager_load_limit(1);
+
+        let full = load_session(id, &storage);
+        let conversation = load_session_conversation(id, &storage);
+        set_eager_load_limit(ceiling);
+
+        assert!(full.is_err());
+        let conversation = conversation.unwrap();
+        assert_eq!(conversation.messages(), items);
+        assert_eq!(
+            conversation.persisted_write_version(),
+            load_session(id, &storage)
+                .unwrap()
+                .persisted_write_version()
+        );
     }
 
     #[test]
