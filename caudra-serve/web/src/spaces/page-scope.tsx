@@ -12,10 +12,11 @@ import { LoadFailed, SpaceSelect } from "#web/spaces/parts"
 import { openList, pageAddress, pageNamed, usePageSpace, usePickedSpace, useSpaceAddress, type SpacePageId } from "#web/spaces/space-pages"
 import { pathText } from "#web/spaces/switch"
 import { useKeptFocus } from "#web/spaces/use-kept-focus"
+import type { Computer } from "@/computers/api"
 import { inSpace } from "@/env/text"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import { ALL_SPACES, GENERAL, type ItemKind, type ItemRef, type SpaceId, type SpaceItem, type SpacesView, type SpaceView } from "@/spaces/api"
-import { divided, isMovable, spaceOf, staysHere, within } from "@/spaces/model"
+import { divided, isMovable, itemKey, spaceOf, staysHere, within } from "@/spaces/model"
 import { splitName } from "@/spaces/names"
 import { pickedSpaces } from "@/spaces/scope"
 import { alsoInside, CONTENTS_FAILED, countIn, fromSpace, inAndSharedWith, moreElsewhere, MOVE_ITEM, READING_CONTENTS, SHARE_ITEM, sharedWith, SPACE, SPACE_GONE, spaceLabel, STOP_SHARING, stopSharingWith } from "@/spaces/text"
@@ -40,22 +41,36 @@ export function ScopedPage({ id, children }: { id: SpacePageId; children: ReactN
   )
 }
 
+/** Looks the entries of a list up by key. Every row of a page looks one up, so each list is indexed once. */
+function indexed<T>(keyOf: (entry: T) => string): (list: readonly T[]) => ReadonlyMap<string, T> {
+  const indexes = new WeakMap<readonly T[], ReadonlyMap<string, T>>()
+  return (list) => {
+    const index = indexes.get(list) ?? new Map<string, T>(list.map((entry) => [keyOf(entry), entry]))
+    indexes.set(list, index)
+    return index
+  }
+}
+const itemsByKey = indexed<SpaceItem>(itemKey)
+const computersById = indexed<Computer>(({ id }) => id)
+
 /** What the hub lists of a thing, and the spaces whose pages have it: its own first, then those it is shared with. The name
  * of a topic or secret tells its space, also where the hub lists none. The hub knows a computer of a linked machine only
  * once it was moved or shared, and then by its ID alone. So the machine tells its name, and one that the hub does not know
  * is in General once its machine took these spaces. While a machine does not follow them, its computers are in none. */
 function useItems(): Pick<Held, "itemOf" | "spacesOf"> {
-  const items = useApp((state) => state.spaceItems?.items)
+  const items = useApp((state) => state.spaceItems && itemsByKey(state.spaceItems.items))
   const machines = useApp(useShallow(remoteMachines))
   const listings = useApp(useShallow((state) => machines.map(({ id }) => state.computers[id]?.listing)))
   const linked = (kind: ItemKind, id: string) => {
     if (kind !== "computer") return null
-    const at = listings.findIndex((listing) => listing?.some((computer) => computer.id === id))
-    const computer = listings[at]?.find((computer) => computer.id === id)
-    return computer ? { name: computer.name, machine: machines[at]! } : null
+    for (const [at, listing] of listings.entries()) {
+      const computer = listing && computersById(listing).get(id)
+      if (computer) return { name: computer.name, machine: machines[at]! }
+    }
+    return null
   }
   const itemOf = (kind: ItemKind, id: string): SpaceItem | undefined => {
-    const item = items?.find((known) => known.kind === kind && known.item === id)
+    const item = items?.get(itemKey({ kind, item: id }))
     if (!item && !isMovable(kind)) {
       const { space, name } = splitName(id)
       return { kind, item: id, name, detail: "", home: space, shared: [] }
@@ -115,10 +130,10 @@ export function useHeld(at: "page" | "sidebar" = "page"): Held {
 export function useInPicked(kind: ItemKind): (id: string) => boolean {
   const space = usePickedSpace()
   const spaces = useApp((state) => state.spaces)
-  const items = useApp((state) => state.spaceItems?.items)
+  const items = useApp((state) => state.spaceItems && itemsByKey(state.spaceItems.items))
   const picked = pickedSpaces({ space, spaces })
   return (id) => {
-    const item = items?.find((known) => known.kind === kind && known.item === id)
+    const item = items?.get(itemKey({ kind, item: id }))
     return picked === null || [item?.home ?? GENERAL, ...(item?.shared ?? []).map((share) => share.space)].some((held) => picked.has(held))
   }
 }
@@ -245,10 +260,13 @@ export function PageFoot({ rows, view: listedIn }: { rows: readonly SpaceId[][];
   const list = useRouterState({ select: ({ location }) => address && openList(address, { ...location.search, ...(listedIn && { view: listedIn }) }), structuralSharing: true })
   if (view === null || space === null || !page) return null
   const left = rows.filter((spaces) => !spaces.includes(space.id))
-  const inside = within(view, space.id)
-  const inner = view.spaces.filter(({ id }) => id !== space.id && inside.has(id) && left.some((spaces) => spaces.includes(id)))
-  const elsewhere = left.filter((spaces) => !inner.some(({ id }) => spaces.includes(id))).length
   if (left.length === 0) return null
+  const counts = new Map<SpaceId, number>()
+  for (const id of rows.flat()) counts.set(id, (counts.get(id) ?? 0) + 1)
+  const inside = within(view, space.id)
+  const leftOut = new Set(left.flat().filter((id) => inside.has(id)))
+  const inner = view.spaces.filter(({ id }) => leftOut.has(id))
+  const elsewhere = left.filter((spaces) => !spaces.some((id) => leftOut.has(id))).length
   return (
     <footer className="flex flex-col gap-1 border-t pt-3 text-sm text-muted-foreground" data-testid="page-foot">
       {inner.length > 0 && (
@@ -257,7 +275,7 @@ export function PageFoot({ rows, view: listedIn }: { rows: readonly SpaceId[][];
           {inner.map(({ id }, index) => (
             <Fragment key={id}>
               {index > 0 && ", "}
-              <Link to={pageAddress(page, id)} search={list ?? {}} className={LINK}>{countIn(rows.filter((spaces) => spaces.includes(id)).length, spaceLabel(view, id) ?? "")}</Link>
+              <Link to={pageAddress(page, id)} search={list ?? {}} className={LINK}>{countIn(counts.get(id)!, spaceLabel(view, id) ?? "")}</Link>
             </Fragment>
           ))}
         </p>

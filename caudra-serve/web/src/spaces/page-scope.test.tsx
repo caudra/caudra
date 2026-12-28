@@ -30,6 +30,9 @@ import { CANARY, CAUDRA, CLIENT, RELEASE, spacesHub, TEST_SPACES, testItem, WITH
 const NODE = "node_hub"
 const NEXT_REVISION = TEST_SPACES.revision + 1
 const PROFILES_PATH = `${nodePrefix(SELF_NODE)}/browser/profiles`
+const MANY = 60
+/** What goes through everything that the spaces hold: the index that the rows use, and the list of browser profiles. */
+const READERS = 2
 
 interface Thing {
   name: string
@@ -333,6 +336,17 @@ test("the page of every space waits for nothing, and names the spaces once they 
   hub.down = []
   await click(buttonNamed(TRY_AGAIN))
   expect(rows(COLLECTIONS)[1]).toEqual(["bravo", inAndSharedWith("Client", ["Caudra"])])
+})
+
+test.each(EVERY_KIND)("%s: a page reads what the spaces hold once, and not for each of its rows", async (_, listed) => {
+  const things = Array.from({ length: MANY }, (_, index): Thing => ({ name: `thing${index}`, home: CAUDRA }))
+  const { store } = await open(listed, CAUDRA, { things })
+  let reads = 0
+  const counted = itemsOf(listed, things).map((known) => Object.defineProperty({ ...known }, "item", { get: () => { reads++; return known.item } }))
+  await act(async () => store.setState({ spaceItems: { revision: NEXT_REVISION, items: counted } }))
+
+  expect(testIds(listed.row)).toHaveLength(MANY)
+  expect(reads).toBeLessThanOrEqual(MANY * READERS)
 })
 
 test("a thing that the hub does not place yet counts as one of General, and is asked for once more", async () => {
