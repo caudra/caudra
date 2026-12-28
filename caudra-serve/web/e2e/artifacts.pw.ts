@@ -1,19 +1,20 @@
-import { expect, test, type Page } from "@playwright/test"
+import { expect, test, type Page, type TestInfo } from "@playwright/test"
 import { execFile } from "node:child_process"
-import { mkdir, readFile } from "node:fs/promises"
+import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
 
 import { ARTIFACTS_AUTO_OPEN_KEY } from "../src/media/auto-open-setting"
-import { startSession } from "./actions"
-import { revealEarlier } from "./timeline"
-import { ARTIFACTS_LIVE_SECONDS, ARTIFACTS_PROMPT, ARTIFACTS_REPLY, ARTIFACTS_TITLE, artifactPage, SCROLL_VISUALS, VISUALS_PROMPT, VISUALS_REPLY, VISUAL_SVG } from "./model"
+import { saveToProject, startSession } from "./actions"
+import { revealEarlier, shoot } from "./timeline"
+import { ARTIFACTS_LIVE_SECONDS, ARTIFACTS_PROMPT, ARTIFACTS_REPLY, ARTIFACTS_TITLE, artifactPage, README_PROMPT, README_REPLY, SCROLL_VISUALS, VISUALS_PROMPT, VISUALS_REPLY, VISUAL_SVG } from "./model"
 
 const exec = promisify(execFile)
 const SAVED = "dashboard.html"
 const LIVE_MS = ARTIFACTS_LIVE_SECONDS * 1000
 const EXPECT_TIMEOUT_MS = 15_000
 const TEST_TIMEOUT_MS = 60_000 + LIVE_MS
+const SHOTS = "artifacts"
 const LAST_CODE_CARD = '[data-testid="tool-card"][data-tool="code"]:not([data-nested])'
 
 async function openSession(page: Page, name: string) {
@@ -26,6 +27,13 @@ async function openSession(page: Page, name: string) {
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
   await startSession(page, root)
   return root
+}
+
+/** Opens the Artifacts panel from its tab, or from the bottom bar on a phone. */
+async function openArtifacts(page: Page, info: TestInfo) {
+  const phone = info.project.name === "phone"
+  if (!phone) await page.getByRole("button", { name: /^Open right panel/ }).click()
+  await page.getByRole("navigation", { name: phone ? "Workspace" : "Right panel", exact: true }).getByRole("button", { name: /^Artifacts/ }).click()
 }
 
 test("scrolling away and back keeps a recent inline table and its filter", async ({ page }, info) => {
@@ -107,7 +115,7 @@ test("inline charts, tables and standalone SVGs survive replay without opening A
   expect(await readFile(await saved.path(), "utf8")).toBe(VISUAL_SVG)
   await card.getByRole("button", { name: "Expand" }).click()
   await expect(panel.locator("iframe")).toHaveAttribute("sandbox", "")
-  await panel.getByRole("button", { name: "Save to project", exact: true }).click()
+  await saveToProject(panel)
   const dialog = page.getByTestId("save-as")
   const file = dialog.getByRole("textbox", { name: "File name" })
   await expect(file).toHaveValue("Stages.svg")
@@ -144,7 +152,7 @@ test("a page the agent renders opens in Artifacts beside the chat, versioned and
   await panel.getByRole("button", { name: "Show latest", exact: true }).click()
   await expect(panel.locator("iframe").contentFrame().locator("#version")).toHaveText("Dashboard version 2")
 
-  await panel.getByRole("button", { name: "Save to project", exact: true }).click()
+  await saveToProject(panel)
   const dialog = page.getByTestId("save-as")
   await expect(dialog.getByRole("textbox", { name: "File name" })).toHaveValue(`${ARTIFACTS_TITLE}.html`)
   await dialog.getByRole("textbox", { name: "File name" }).fill(SAVED)
@@ -153,7 +161,7 @@ test("a page the agent renders opens in Artifacts beside the chat, versioned and
   expect(await readFile(join(root, SAVED), "utf8"), "the stored page, with the policy render.html gave it").toContain(artifactPage(2))
 
   await version.selectOption({ label: "Version 1" })
-  await panel.getByRole("button", { name: "Save to project", exact: true }).click()
+  await saveToProject(panel)
   await dialog.getByRole("textbox", { name: "File name" }).fill(SAVED)
   await dialog.getByRole("button", { name: "Save", exact: true }).click()
   await dialog.getByRole("button", { name: "Replace", exact: true }).click()
@@ -164,4 +172,58 @@ test("a page the agent renders opens in Artifacts beside the chat, versioned and
   await page.reload()
   await expect(page.getByText(ARTIFACTS_REPLY, { exact: true })).toBeVisible()
   await expect(page.getByTestId("media-panel"), "a replayed page leaves the panel closed").toHaveCount(0)
+})
+
+test("the gallery shows what the agent made, and fullscreen turns through it with the arrow keys", async ({ page }, info) => {
+  test.setTimeout(TEST_TIMEOUT_MS)
+  await openSession(page, `gallery-${info.project.name}`)
+  await page.getByTestId("prompt").fill(VISUALS_PROMPT)
+  await page.getByTestId("send").click()
+  await expect(page.getByText(VISUALS_REPLY, { exact: true })).toBeVisible({ timeout: EXPECT_TIMEOUT_MS })
+  await openArtifacts(page, info)
+
+  const panel = page.getByTestId("media-panel")
+  const gallery = panel.getByRole("list", { name: "Artifacts", exact: true })
+  await expect(gallery.getByRole("button")).toHaveText([/^Stages/, /^Measurements/, /^Timing/])
+  await expect(gallery.locator("iframe[data-loaded]").first()).toBeVisible()
+  await shoot(page, info, SHOTS, "gallery")
+
+  await gallery.getByRole("button", { name: /^Timing/ }).click()
+  const position = panel.getByTestId("media-position")
+  await expect(position).toHaveText("3 / 3")
+  await shoot(page, info, SHOTS, "viewer")
+  await panel.getByRole("button", { name: "Fullscreen", exact: true }).click()
+  const dialog = page.getByRole("dialog")
+  await expect(dialog.getByRole("heading", { name: "Timing", exact: true })).toBeVisible()
+  await expect(dialog.locator("iframe").contentFrame().getByRole("button", { name: /view as table/i })).toBeVisible()
+  await shoot(page, info, SHOTS, "fullscreen")
+  await page.keyboard.press("ArrowLeft")
+  await expect(dialog.getByRole("heading", { name: "Measurements", exact: true })).toBeVisible()
+  await page.keyboard.press("Home")
+  await expect(dialog.getByRole("heading", { name: "Stages", exact: true })).toBeVisible()
+  await page.keyboard.press("ArrowRight")
+  await expect(dialog.getByRole("heading", { name: "Measurements", exact: true })).toBeVisible()
+  await page.keyboard.press("Escape")
+  await expect(dialog).toHaveCount(0)
+  await expect(position).toHaveText("2 / 3")
+
+  await panel.getByRole("button", { name: "All artifacts", exact: true }).click()
+  await expect(gallery.getByRole("button", { name: /^Measurements/ })).toBeFocused()
+  await panel.getByRole("radio", { name: "List", exact: true }).click()
+  await shoot(page, info, SHOTS, "list")
+})
+
+test("a file the agent only reads leaves Artifacts closed and stays behind the Viewed filter", async ({ page }, info) => {
+  const root = await openSession(page, `viewed-${info.project.name}`)
+  await writeFile(join(root, "README.md"), "# Release notes\n\nRead me first.\n")
+  await page.getByTestId("prompt").fill(README_PROMPT)
+  await page.getByTestId("send").click()
+  await expect(page.getByText(README_REPLY, { exact: true })).toBeVisible({ timeout: EXPECT_TIMEOUT_MS })
+  const panel = page.getByTestId("media-panel")
+  await expect(panel).toHaveCount(0)
+  await openArtifacts(page, info)
+  await panel.getByRole("button", { name: "Show viewed files", exact: true }).click()
+  await expect(panel.getByRole("list", { name: "Artifacts", exact: true }).getByRole("button")).toHaveText([/^README\.md/])
+  await expect(panel.locator("pre")).toContainText("Read me first.")
+  await shoot(page, info, SHOTS, "viewed")
 })

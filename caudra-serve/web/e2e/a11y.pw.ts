@@ -15,7 +15,7 @@ const TAB_LIMIT = 400
 const REDUCED_MOTION_MS = 1
 const MIN_TOUCH_TARGET = 44
 const DESKTOP_STOPS = ["Toggle Sidebar", "Search everything", "New session", "Open right panel", "Search sessions", "Settings", "Resize sidebar", "New tab", "Tab actions", "Message", ATTACH_LABEL, "Controls", "Session menu"]
-const PHONE_STOPS = ["Toggle Sidebar", `${ALL_TABS}, 2`, "Menu", "Message", ATTACH_LABEL, "Session menu", "Tabs", "Files", "Changes", "Tasks"]
+const PHONE_STOPS = ["Toggle Sidebar", `${ALL_TABS}, 2`, "Menu", "Message", ATTACH_LABEL, "Session menu", "Tabs", "Files", "Changes", "Artifacts", "Tasks"]
 
 type CspWindow = Window & { violations: string[] }
 
