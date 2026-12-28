@@ -392,7 +392,7 @@ export function HubProvidersPage() {
 function HubProviderGroup({ provider, name, hasAccounts, children }: { provider: string; name: string; hasAccounts: boolean; children: ReactNode }) {
   const focus = useQuotaFocusPool(provider)
   return (
-    <section aria-label={name} className={cn("flex flex-col gap-2 rounded-lg", focus.focused && FOCUSED_RING)} {...focus.attributes}>
+    <section aria-label={name} className={cn("relative flex flex-col gap-2 rounded-lg", focus.focused && FOCUSED_RING)} {...focus.attributes}>
       <Sticky className={cn("-mb-1.25 pb-1", focus.focused ? "rounded-t-lg" : "-mx-4 -mt-1 px-4 pt-1")}>
         <h2 className="flex flex-wrap items-center gap-2 font-medium wrap-anywhere">{name}<AttentionMark path={`pool:${HUB_PAGE}:${provider}`} /></h2>
       </Sticky>

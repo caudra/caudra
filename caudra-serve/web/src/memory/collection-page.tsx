@@ -212,7 +212,7 @@ function Notes({ owner, page, bulk }: { owner: MemoryOwner; page: MemoryCollecti
           {search.state === "failed" && <Notice tone="warning" data-testid="memory-note-search-failed">{search.message}</Notice>}
           {reply?.truncated && <p className="text-xs text-muted-foreground" data-testid="memory-note-search-limited">{TEXT_MATCHES_LIMITED}</p>}
           {shown.length === 0 ? <p role="status" className="text-sm text-muted-foreground" data-testid="memory-note-none">{searching ? SEARCHING_TEXT : NO_MATCH}</p> : (
-            <div className="overflow-x-auto">
+            <div className="relative overflow-x-auto">
               <table className="w-full text-sm">
                 <thead className="text-left text-xs text-muted-foreground">
                   <tr className="border-b">

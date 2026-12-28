@@ -154,7 +154,7 @@ export function ManageNodesDialog({ resource, name, lendable, unlendable, sharin
             ))}
           </ol>
         </DialogHeader>
-        <DialogBody className="flex flex-col gap-3">
+        <DialogBody className="relative flex flex-col gap-3">
           {flow.step !== "targets" && <h3 ref={heading} tabIndex={-1} className="sr-only">{STEP_LABELS[flow.step]}</h3>}
           {flow.failure && <Notice tone="danger" role="alert" data-testid="manage-nodes-failed">{flow.failure}</Notice>}
           {flow.reply === null && !flow.failure && <p role="status" className="text-muted-foreground">{LOADING_NODES}</p>}

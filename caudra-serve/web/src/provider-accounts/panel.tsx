@@ -63,7 +63,7 @@ function ProviderAccountCard({ node, provider, providerAccount, thresholds }: { 
 function ProviderAccountsGroup({ node, provider }: { node: NodeId; provider: ProviderAccountPool }) {
   const focus = useQuotaFocusPool(provider.provider)
   return (
-    <section aria-label={provider.name} className={cn("flex flex-col gap-2 rounded-lg", focus.focused && FOCUSED_RING)} {...focus.attributes}>
+    <section aria-label={provider.name} className={cn("relative flex flex-col gap-2 rounded-lg", focus.focused && FOCUSED_RING)} {...focus.attributes}>
       <Sticky className={cn("-mb-1.25 pb-1", focus.focused ? "rounded-t-lg" : "-mx-4 -mt-1 px-4 pt-1")}>
         <h4 className="flex flex-wrap items-center gap-2 font-medium">
           {provider.name}

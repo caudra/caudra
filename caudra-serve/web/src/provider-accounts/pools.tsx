@@ -148,7 +148,7 @@ function PoolCard({ node, provider, editor, definition, renamed }: { node: NodeI
     return providerAccount ? providerAccountName(providerAccount) : selection
   }
   return (
-    <Card role="region" aria-label={provider.name} data-testid="provider-pool" data-provider={provider.provider} className={cn("gap-4 overflow-clip [--sticky-surface:var(--card)]", focus.focused && FOCUSED_RING)} {...focus.attributes}>
+    <Card role="region" aria-label={provider.name} data-testid="provider-pool" data-provider={provider.provider} className={cn("relative gap-4 overflow-clip [--sticky-surface:var(--card)]", focus.focused && FOCUSED_RING)} {...focus.attributes}>
       <Sticky className="-mt-1 -mb-4 py-1">
         <CardHeader>
           <CardTitle className="flex flex-wrap items-center gap-2 text-base">{provider.name}<AttentionMark path={`pool:${node}:${provider.provider}`} /></CardTitle>
@@ -344,7 +344,7 @@ function AcrossCard({ providerAccounts, editor }: { providerAccounts: ProviderAc
   const left = providerAccounts.providers.map((provider) => provider.provider).filter((provider) => !chosen.includes(provider))
   const problem = acrossProblem(chosen)
   return (
-    <Card role="region" aria-labelledby={id} data-testid="across-providers" className="gap-3 overflow-clip [--sticky-surface:var(--card)]">
+    <Card role="region" aria-labelledby={id} data-testid="across-providers" className="relative gap-3 overflow-clip [--sticky-surface:var(--card)]">
       <Sticky className="-mt-1 -mb-1.25 py-1">
         <CardHeader>
           <CardTitle id={id} className="flex items-center gap-1 text-base">
