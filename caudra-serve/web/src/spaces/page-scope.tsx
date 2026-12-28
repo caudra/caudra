@@ -24,8 +24,14 @@ import { followsSpaces, remoteMachines, useApp } from "@/store"
 
 export const LINK = "text-foreground underline decoration-muted-foreground/50 underline-offset-2 hover:decoration-current focus-visible:outline-2 focus-visible:outline-ring pointer-coarse:inline-flex pointer-coarse:min-h-11 pointer-coarse:items-center"
 
-/** The page `id`, once it is known what its space holds. A page of every space leaves nothing out, so it does not wait.
- * What the user typed or ticked on the page of one space does not come along to that of the next. */
+/** Reads what the spaces hold as the caller opens, and again for each `page` it shows. Nothing tells of a thing that is new
+ * in General, so what was read before may lack it, and stays until the answer is here. */
+export function useReadItems(page?: string) {
+  const reread = useApp((state) => state.refreshSpaceItems)
+  useEffect(() => void reread(), [page, reread])
+}
+
+/** The page `id`, once it is known what its space holds. A page of every space leaves nothing out, so it does not wait. */
 export function ScopedPage({ id, children }: { id: SpacePageId; children: ReactNode }) {
   const space = usePageSpace()
   const several = useApp(({ spaces }) => spaces !== null && divided(spaces))
@@ -36,7 +42,7 @@ export function ScopedPage({ id, children }: { id: SpacePageId; children: ReactN
   return (
     <>
       {several && failed && <LoadFailed retry={() => void reread()} data-testid="space-contents-failed">{CONTENTS_FAILED}</LoadFailed>}
-      {shown ? <Fragment key={space?.id}>{children}</Fragment> : <PageHeader title={pageNamed(id).label} />}
+      {shown ? children : <PageHeader title={pageNamed(id).label} />}
       {!shown && !failed && <p role="status" className="text-sm text-muted-foreground">{READING_CONTENTS}</p>}
     </>
   )
@@ -46,13 +52,14 @@ export function ScopedPage({ id, children }: { id: SpacePageId; children: ReactN
 const hasTheseSpaces = ({ spaces }: LinkedNode) => spaces != null && spaces.blocked === null && spaces.confirmed !== null
 
 /** What the hub lists of a thing, and the spaces whose pages have it: its own first, then those it is shared with. The name
- * of a topic or secret tells its space, also where the hub lists none. The hub knows a computer of a linked machine only
- * once it was moved or shared, and then by its ID alone. So the machine tells its name, and one that the hub does not know
- * is in General if its machine has these spaces. */
+ * of a topic or secret tells its space, also where the hub lists none. A listed project tells its spaces itself, also before
+ * the hub lists it. The hub knows a computer of a linked machine only once it was moved or shared, and then by its ID alone.
+ * So the machine tells its name, and one that the hub does not know is in General if its machine has these spaces. */
 function useItems(): Pick<Held, "itemOf" | "spacesOf"> {
   const items = useApp((state) => state.spaceItems?.items)
   const machines = useApp(useShallow(remoteMachines))
   const listings = useApp(useShallow((state) => machines.map(({ id }) => state.computers[id]?.listing)))
+  const trees = useApp(useShallow((state) => [state.projectTree, ...machines.filter(hasTheseSpaces).map(({ id }) => state.nodeProjects[id])]))
   const linked = (kind: ItemKind, id: string) => {
     if (kind !== "computer") return null
     const at = listings.findIndex((listing) => listing?.some((computer) => computer.id === id))
@@ -61,6 +68,12 @@ function useItems(): Pick<Held, "itemOf" | "spacesOf"> {
   }
   const itemOf = (kind: ItemKind, id: string): SpaceItem | undefined => {
     const item = items?.find((known) => known.kind === kind && known.item === id)
+    const project = kind === "project" ? trees.flatMap((tree) => tree ?? []).find(({ project_id }) => project_id === id) : undefined
+    const [home, ...others] = project?.spaces ?? []
+    if (project && home) {
+      const shared = others.map((space) => item?.shared.find((share) => share.space === space) ?? { space, access: "use" as const })
+      return { kind, item: id, name: project.name, detail: project.root, ...item, home, shared }
+    }
     if (!item && !isMovable(kind)) {
       const { space, name } = splitName(id)
       return { kind, item: id, name, detail: "", home: space, shared: [] }
@@ -69,7 +82,7 @@ function useItems(): Pick<Held, "itemOf" | "spacesOf"> {
     if (computer === null) return item
     const named = { name: computer.name, detail: computer.machine.label }
     if (item) return { ...item, ...named }
-    return hasTheseSpaces(computer.machine) ? { kind, item: id, ...named, home: GENERAL, shared: [] } : undefined
+    return items && hasTheseSpaces(computer.machine) ? { kind, item: id, ...named, home: GENERAL, shared: [] } : undefined
   }
   const spacesOf = (kind: ItemKind, id: string): SpaceId[] => {
     const item = itemOf(kind, id)

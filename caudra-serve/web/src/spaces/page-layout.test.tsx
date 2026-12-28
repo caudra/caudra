@@ -1,14 +1,15 @@
 import { act } from "react"
 import { afterEach, expect, test } from "bun:test"
 
-import { pageAddress, pageNamed, SPACE_PAGES } from "#web/spaces/space-pages"
+import { OVERVIEW, pageAddress, pageNamed, SPACE_PAGES } from "#web/spaces/space-pages"
 import { buttonNamed, changeElsewhere, click, flush, openPage, pause, pickFromMenu, saveButton, shows, testId, toastsSaid, unmount } from "#web/test/spaces"
 import { projectGroup, type Project } from "@/projects/api"
-import { GENERAL, SPACES_PATH, type SpaceId } from "@/spaces/api"
-import { BACK_TO_SPACES, DELETE, deletedSpace, READING_SPACES, SPACE_GONE, SPACES_FAILED, TRY_AGAIN } from "@/spaces/text"
+import { ALL_SPACES, GENERAL, SPACES_PATH, type SpaceId } from "@/spaces/api"
+import { BACK_TO_SPACES, DELETE, deletedSpace, NEW_SPACE_INSIDE, READING_SPACES, SPACE_GONE, SPACES_FAILED, TRY_AGAIN } from "@/spaces/text"
 import { CANARY, CAUDRA, CLIENT, NEW_SPACE, ONLY_GENERAL, RELEASE, saves, spacesHub, TEST_SPACES, unknownSpace, WITHOUT_CLIENT, type SpacesHub } from "@/test/spaces"
 
 const LIMITS = pageNamed("limits")
+const ACTIVITY = pageNamed("activity")
 const MEMORY = pageNamed("memory")
 const limitsOf = (space: string) => pageAddress(LIMITS, space)
 const memoryOf = (space: string | null) => pageAddress(MEMORY, space)
@@ -65,7 +66,11 @@ test("a space that was not read yet shows once it is, and is said to be gone onl
   expect([shows("spaces-failed"), shows("space-gone")]).toEqual([false, true])
 })
 
-test("while the spaces are read, the page of a space shows nothing of every space", async () => {
+test.each([
+  ["memory of a space shows nothing of every space", MEMORY, RELEASE],
+  ["limits of every space say so", LIMITS, null],
+  ["activity of every space says so", ACTIVITY, null],
+])("while the spaces are read, the %s", async (_, page, space) => {
   const hub = spacesHub()
   const { fetch } = hub
   const answer = Promise.withResolvers<void>()
@@ -74,14 +79,27 @@ test("while the spaces are read, the page of a space shows nothing of every spac
     if (slow && path === SPACES_PATH) await answer.promise
     return fetch(path, init)
   }
-  const { store } = await openPage(hub, memoryOf(RELEASE))
+  const { store } = await openPage(hub, pageAddress(page, space))
   slow = true
   await act(async () => store.setState({ spaces: null }))
   await flush()
-  expect(said()).toBe(`${MEMORY.label}${READING_SPACES}`)
+  expect(said()).toBe(`${page.label}${READING_SPACES}`)
   await act(async () => answer.resolve())
   await flush()
   expect(said()).not.toContain(READING_SPACES)
+})
+
+test.each([
+  [limitsOf(ALL_SPACES), "limits-page"],
+  [pageAddress(ACTIVITY, null), "activity-page"],
+  [OVERVIEW, "space-tree"],
+])("%s says that the spaces could not be read, and shows them after another try", async (address, content) => {
+  const hub = spacesHub({ down: [SPACES_PATH] })
+  await openPage(hub, address)
+  expect([testId("spaces-failed")?.textContent, shows(content)]).toEqual([SPACES_FAILED, false])
+  hub.down = []
+  await click(buttonNamed(TRY_AGAIN))
+  expect([shows("spaces-failed"), shows(content)]).toEqual([false, true])
 })
 
 test("a page that lists things picks the space of its address, and so do Back and Forward", async () => {
@@ -99,6 +117,23 @@ test("a page that lists things picks the space of its address, and so do Back an
   expect(picked).toEqual([RELEASE, CAUDRA, null, CLIENT, CLIENT, CLIENT])
   expect(await go(() => router.history.go(-4))).toBe(CAUDRA)
   expect(await go(() => router.history.forward())).toBeNull()
+})
+
+test.each([
+  [NEW_SPACE_INSIDE, "space-new"],
+  [DELETE, "space-delete"],
+])("Back to the page of another space leaves the dialog of %s behind", async (action, dialog) => {
+  const { router } = await openPage(spacesHub(), limitsOf(CLIENT))
+  await act(() => router.navigate({ to: limitsOf(RELEASE) }))
+  await flush()
+  await pickFromMenu(testId("space-more"), action)
+  expect(shows(dialog)).toBe(true)
+  await act(async () => {
+    router.history.back()
+    await router.load()
+  })
+  await flush()
+  expect([testId("limits-page")?.dataset.space, shows(dialog)]).toEqual([CLIENT, false])
 })
 
 test.each<[string, SpaceId, string, SpaceId | null]>([

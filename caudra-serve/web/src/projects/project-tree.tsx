@@ -590,9 +590,9 @@ function MachineProjects({ node, alone, all }: { node: NodeId; alone: boolean; a
   const { view, space, itemOf } = useHeld("sidebar")
   const inSpaces = useItemMenu("sidebar")
   const keepFocus = useKeptFocus(Boolean(inSpaces.dialogs))
-  const homeOf = ({ id }: Project) => {
-    const home = itemOf("project", id)?.home
-    return view !== null && home !== undefined && home !== space?.id ? spaceLabel(view, home) : undefined
+  const homeOf = ({ project_id }: Project) => {
+    const home = project_id && itemOf("project", project_id)?.home
+    return view !== null && home && home !== space?.id ? spaceLabel(view, home) : undefined
   }
   const projectsError = useApp((state) => (node === SELF_NODE ? state.projectsError : null))
   const reachable = useApp((state) => machineReachable(state, node))
@@ -664,7 +664,7 @@ function MachineProjects({ node, alone, all }: { node: NodeId; alone: boolean; a
                 reachable={reachable}
                 duplicate={projects.some(other => other !== project && other.name === project.name)}
                 home={homeOf(project)}
-                inSpaces={inSpaces.actions("project", project.id)}
+                inSpaces={project.project_id ? inSpaces.actions("project", project.project_id) : []}
               />
             ))}
           </SidebarMenu>

@@ -30,7 +30,7 @@ export function LimitsPage() {
       <MachineNotes view={view} id={space.id} />
       <SpentHere space={space} />
       <LimitsTab view={view} space={space} edit={changeable ? (part) => go({ edit: part }) : null} />
-      {changeable && search.edit !== undefined && <LimitDialog key={`${space.id} ${search.edit}`} view={view} space={space} part={search.edit} close={() => go({ edit: undefined }, true)} />}
+      {changeable && search.edit !== undefined && <LimitDialog key={search.edit} view={view} space={space} part={search.edit} close={() => go({ edit: undefined }, true)} />}
       {changeable && parent !== null && <NewSpaceDialog view={view} parent={parent} close={() => setParent(null)} made={open} />}
     </div>
   )

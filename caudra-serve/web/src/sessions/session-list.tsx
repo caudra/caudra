@@ -1,7 +1,6 @@
 import { CheckCheckIcon, SearchIcon, XIcon } from "lucide-react"
 import { cn } from "cn"
 import { createContext, Fragment, lazy, Suspense, useCallback, useContext, useLayoutEffect, useRef, useState, type DragEvent, type FormEvent, type KeyboardEvent, type ReactNode } from "react"
-import { useShallow } from "zustand/react/shallow"
 
 import { Button } from "#web/components/ui/button"
 import { Input } from "#web/components/ui/input"
@@ -31,7 +30,7 @@ import { RECENT_SHELF, SHELF_CLOSED, SHELF_KEY, SHELF_OPEN } from "#web/sessions
 import { useOrganized } from "@/sessions/use-organized"
 import { SpaceLine } from "#web/spaces/space-line"
 import { usePageShown } from "#web/spaces/space-pages"
-import { pickedHome, pickedName, sessionPlace } from "@/spaces/place"
+import { pickedName, useListedPlace } from "@/spaces/place"
 import { useApp } from "@/store"
 
 const ArchivedRows = lazy(() => import("#web/sessions/archived"))
@@ -128,7 +127,7 @@ function MatchRow({ match }: { match: SessionMatch }) {
   const open = useApp((state) => state.open)
   const covered = usePageShown()
   const active = useApp((state) => state.activeSessionId === match.id && !covered)
-  const { space, place } = useApp(useShallow((state) => sessionPlace(state, match, pickedHome(state))))
+  const { space, place } = useListedPlace(match)
   return (
     <SidebarMenuItem>
       <SidebarMenuButton

@@ -38,7 +38,7 @@ import { activity, age } from "@/sessions/organization"
 import { useSessionLabel } from "#web/sessions/session-row"
 import SessionStarter from "#web/sessions/session-starter"
 import { SetupChecklist } from "#web/home/setup-checklist"
-import { pickedHome, sessionPlace } from "@/spaces/place"
+import { useListedPlace } from "@/spaces/place"
 import { machineReachable, remoteMachines, useApp } from "@/store"
 import { useWorkbenchClient } from "#web/workbench/use-worktree"
 
@@ -70,7 +70,7 @@ function SessionItem({ session }: { session: ListedSession }) {
   const open = useApp((state) => state.open)
   const title = useSessionLabel(session)
   const mark = useApp(useShallow((state) => activity(state, [session.id])))
-  const { space, place } = useApp(useShallow((state) => sessionPlace(state, session, pickedHome(state))))
+  const { space, place } = useListedPlace(session)
   return (
     <Row
       testId="home-session"

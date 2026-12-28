@@ -157,9 +157,13 @@ test("a middle click on a session with a stuck subagent opens its chat in a tab 
 
 const APPS_AT = { revision: 1, items: [testItem("app", APP, APP, { home: RELEASE }), testItem("app", OTHER_APP, OTHER_APP)] }
 
-test("an app that fails names its space and leads to its page", async () => {
-  const { router } = await list([], { appsListing: [failing(APP)], spaceItems: APPS_AT })
-  expect(others().map(({ textContent }) => textContent)).toEqual([`${APP} needs attentionCaudra/Release`])
+test.each<[string, AppState["spaceItems"], string]>([
+  ["its space", APPS_AT, "Caudra/Release"],
+  ["General while no space lists it, as one that is new", { revision: 1, items: [] }, "General"],
+  ["no space until it is read what the spaces hold", null, ""],
+])("an app that fails names %s, and leads to its page", async (_, spaceItems, place) => {
+  const { router } = await list([], { appsListing: [failing(APP)], spaceItems })
+  expect(others().map(({ textContent }) => textContent)).toEqual([`${APP} needs attention${place}`])
 
   await click(others()[0]!)
   expect(router.latestLocation.pathname).toBe(`/hub/apps/${APP}`)

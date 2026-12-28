@@ -1,4 +1,4 @@
-import { useState } from "react"
+import { useState, type ReactNode } from "react"
 import { FolderInputIcon, PlusIcon, Share2Icon, UnlinkIcon } from "lucide-react"
 
 import { Notice } from "#web/components/surfaces/notice"
@@ -95,13 +95,14 @@ export function StopSharingDialog({ space, item, close }: Omit<ItemDialogProps, 
   return <ReviewedDialog title={stopSharingTitle(item.name, space.name)} action={STOP_SHARING} icon={UnlinkIcon} review={review} close={close} testId="space-item-stop" />
 }
 
-/** Moves some of `items`, which live elsewhere, into `space` or shares them with it, all in one change. */
-export function AddItemsDialog({ view, space, items, close }: { view: SpacesView; space: SpaceView; items: SpaceItem[]; close: () => void }) {
+/** Moves some of `items`, which live elsewhere, into `space` or shares them with it, all in one change. They are null until
+ * they are read, and `children` say how that goes. */
+export function AddItemsDialog({ view, space, items, close, children }: { view: SpacesView; space: SpaceView; items: SpaceItem[] | null; close: () => void; children: ReactNode }) {
   const said = useSaidSaved()
   const [way, setWay] = useState<keyof typeof ADD_WAYS>("move")
   const [checked, setChecked] = useState<string[]>([])
   const [asked, setAsked] = useState<Access | null>(null)
-  const offered = items.filter(({ kind, shared }) => (way === "move" ? isMovable(kind) : !shared.some((share) => share.space === space.id)))
+  const offered = items?.filter(({ kind, shared }) => (way === "move" ? isMovable(kind) : !shared.some((share) => share.space === space.id))) ?? []
   const ticked = offered.filter((item) => checked.includes(tickOf(item)))
   const access = asked ?? (ticked.every(({ kind }) => isReadable(kind)) ? proposedAccess(ticked) : "use")
   const isOff = (kind: ItemKind) => way === "share" && access === "read" && !isReadable(kind)
@@ -121,7 +122,8 @@ export function AddItemsDialog({ view, space, items, close }: { view: SpacesView
         <Choice label={MOVE_OR_SHARE} value={way} choices={ADD_WAYS} onChange={setWay} testId="space-add-way" />
         {way === "share" && <Choice label={ACCESS} value={access} choices={ACCESS_NAMES} off={chosen.every(({ kind }) => isReadable(kind)) ? undefined : "read"} onChange={setAsked} testId="space-item-access" />}
       </div>
-      {offered.length === 0 && <p className="text-muted-foreground">{NOTHING_TO_ADD[way]}</p>}
+      {children}
+      {items !== null && offered.length === 0 && <p className="text-muted-foreground">{NOTHING_TO_ADD[way]}</p>}
       {ITEM_KINDS.map((kind) => {
         const some = offered.filter((item) => item.kind === kind)
         return some.length > 0 && (
