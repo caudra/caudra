@@ -123,7 +123,6 @@ class ToolCardTest {
         ui.onNodeWithText("passed").assertIsDisplayed()
         for (text in listOf("crates/web", "Exit 0", "<0.1s", "1.2s", DETAILS)) ui.onNodeWithText(text, substring = true).assertDoesNotExist()
         header.performTouchInput { swipe(center, center - Offset(80.dp.toPx(), 0f)) }
-        ui.onNodeWithText("More").performClick()
         ui.onNodeWithText(DETAILS).performClick()
         ui.onNodeWithText("1.2s").assertIsDisplayed()
         for (text in listOf("1 · ${child.heading()}", "<0.1s", "Exit code", "0", "crates/web")) {

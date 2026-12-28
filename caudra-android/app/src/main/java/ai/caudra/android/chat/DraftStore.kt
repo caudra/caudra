@@ -26,14 +26,14 @@ internal enum class DraftProblem(val message: String) {
     Write("Couldn’t save your draft. Copy it before closing the app."),
 }
 
-internal interface DraftFile {
+internal interface RowFile {
     fun read(): JSONArray
     fun write(rows: JSONArray)
     fun erase()
 }
 
-internal class SealedDraftFile(context: Context, server: String) : DraftFile {
-    private val file = EncryptedFile(context, "drafts-$server.v1")
+internal class SealedRows(context: Context, name: String) : RowFile {
+    private val file = EncryptedFile(context, name)
 
     override fun read() = file.read()
 
@@ -70,7 +70,7 @@ private class SavedDraft(val draft: Draft, val at: Long) {
     }
 }
 
-internal class DraftStore(private val file: DraftFile, io: CoroutineDispatcher = Dispatchers.IO, private val clock: () -> Long = System::currentTimeMillis) {
+internal class DraftStore(private val file: RowFile, io: CoroutineDispatcher = Dispatchers.IO, private val clock: () -> Long = System::currentTimeMillis) {
     private val scope = CoroutineScope(SupervisorJob() + io)
     private val changes = Channel<Unit>(Channel.CONFLATED)
     private val routes = MutableStateFlow<Set<String>?>(null)
@@ -173,9 +173,11 @@ internal class DraftStore(private val file: DraftFile, io: CoroutineDispatcher =
 internal object DraftStores {
     private val open = mutableMapOf<String, DraftStore>()
 
-    @Synchronized fun of(context: Context, server: String) = open.getOrPut(server) { DraftStore(SealedDraftFile(context.applicationContext, server)) }
+    @Synchronized fun of(context: Context, server: String) = open.getOrPut(server) { DraftStore(file(context, server)) }
 
     @Synchronized fun forget(context: Context, server: String) {
-        open.remove(server)?.forget() ?: SealedDraftFile(context.applicationContext, server).erase()
+        open.remove(server)?.forget() ?: file(context, server).erase()
     }
+
+    private fun file(context: Context, server: String) = SealedRows(context.applicationContext, "drafts-$server.v1")
 }

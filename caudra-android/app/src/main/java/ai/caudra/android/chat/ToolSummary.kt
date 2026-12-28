@@ -65,7 +65,7 @@ internal data class ToolSummary(
     val detail get() = state.takeIf { tone == ToolTone.Approval || !tone.active && tone != ToolTone.Done }
 }
 
-internal val ToolCall.expandable: Boolean get() = body != null || output != null || deferred != null || script != null
+internal val ToolCall.expandable: Boolean get() = body !is ToolBody.Folded && (body != null || output != null || deferred != null || script != null)
 internal val ToolCall.shell: Boolean get() = tool == "shell" || hints?.family == "shell" || body is ToolBody.Shell || kind == "execute" && tool == null
 
 internal fun ToolBody?.hasArtifact(): Boolean = when (this) {
@@ -103,6 +103,7 @@ private fun List<NestedCall>.problem(): String? {
 }
 
 internal fun ToolCall.summary(): ToolSummary {
+    if (body is ToolBody.Folded) return body.summary
     val problem = body.problem()
     val name = if (shell) "shell" else tool ?: hints?.family?.takeIf { it in ACTIONS }
         ?: title.takeIf { it in ACTIONS || it in TOOL_NAMES || kind == "other" && TOOL_ID.matches(it) }

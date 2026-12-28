@@ -82,6 +82,8 @@ internal data class CardHints(
 }
 
 internal sealed interface ToolBody {
+    /** What the card of a call says, where the phone kept no more of it. */
+    data class Folded(val summary: ToolSummary) : ToolBody
     data class Text(val text: Clip, val prose: Boolean) : ToolBody
     data class Read(val path: String, val start: Int, val text: Clip, val total: Int) : ToolBody
     data class Changes(val files: List<FileChange>, val applied: Boolean, val proposed: Boolean) : ToolBody

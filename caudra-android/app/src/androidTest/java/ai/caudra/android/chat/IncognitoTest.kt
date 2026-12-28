@@ -100,7 +100,6 @@ class IncognitoTest {
         ui.onNode(read).performScrollTo().performClick()
         ui.onNodeWithText("fn main() {").performScrollTo().assertIsDisplayed()
         ui.onNode(read).performTouchInput { swipeLeft() }
-        ui.onNodeWithText("More").performClick()
         ui.onNodeWithText("Execution details").assertIsDisplayed()
         ui.onNodeWithText("Review passages").assertDoesNotExist()
     }

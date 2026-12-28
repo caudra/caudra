@@ -164,7 +164,7 @@ class ConversationTest {
         val actions = ui.onNode(SemanticsMatcher.keyIsDefined(SemanticsActions.CustomActions))
         actions.performCustomAccessibilityActionWithLabel("Reply actions")
         ui.onNodeWithText("Copy as Markdown").assertIsDisplayed()
-        ui.onNodeWithText("Cite in composer").performClick()
+        ui.onNodeWithText(CITE).performClick()
         val citation = "Draft\n\n> first\n> second\n> third"
         ui.runOnIdle { assertEquals(citation, draft) }
         actions.performCustomAccessibilityActionWithLabel("Reply actions")
