@@ -66,11 +66,11 @@ fn opened_through(marker: &Path, root: &Path) -> Option<Vec<PathBuf>> {
     if !is_head(&git_dir.join(HEAD_FILE)) || !common.join(REFS_DIR).is_dir() {
         return None;
     }
-    let mut opened = object_stores(&common.join(OBJECTS_DIR))?;
+    let mut opened = vec![root.to_path_buf(), git_dir.clone(), common.clone()];
+    opened.extend(object_stores(&common.join(OBJECTS_DIR))?);
     for config in [common.join(CONFIG_FILE), git_dir.join(CHECKOUT_CONFIG_FILE)] {
         opened.extend(worktrees(&config, &git_dir)?);
     }
-    opened.extend([root.to_path_buf(), git_dir, common]);
     Some(opened)
 }
 

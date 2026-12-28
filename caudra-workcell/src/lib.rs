@@ -63,7 +63,7 @@ use caudra_agent::tools::native::browser;
 use caudra_agent::tools::shell_result::shell_result;
 use caudra_agent::tools::{
     BoxFuture, DEADLINE_EXCEEDED, DescriptionContext, ExecFuture, HeaderFuture, HeaderResult,
-    PYTHON_EXECUTION_TOOL_NAME, ParseError, PartialOutputFilter, PermissionIntent,
+    NotRead, PYTHON_EXECUTION_TOOL_NAME, ParseError, PartialOutputFilter, PermissionIntent,
     PermissionScopes, PlanModeAccess, RegistryError, SHELL_TOOL_NAME, Tool, ToolAudience,
     ToolContext, ToolEffect, ToolError, ToolExecResult, ToolFailure, ToolInvocation, ToolLive,
     ToolRegistry, ToolSource, expand_tilde, output_so_far,
@@ -1340,6 +1340,18 @@ impl WorkcellInvocation {
             })
     }
 
+    /// What `read` finds in the prepared shell line, or `None` for another tool.
+    fn prepared_shell<T>(&self, read: impl FnOnce(&PreparedShell) -> T) -> Option<T> {
+        let prepared = self
+            .prepared
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        match &prepared.as_ref()?.execution {
+            PreparedExecution::Shell(_, shell, _) => Some(read(shell)),
+            _ => None,
+        }
+    }
+
     fn prepared_targets(&self, select: impl Fn(&PreparedInvocation) -> &[PathBuf]) -> Vec<PathBuf> {
         self.prepared
             .lock()
@@ -1536,19 +1548,8 @@ impl ToolInvocation for WorkcellInvocation {
     }
 
     fn partial_output_filter(&self) -> Option<PartialOutputFilter> {
-        match self
-            .prepared
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .as_ref()
-            .map(|prepared| &prepared.execution)
-        {
-            Some(PreparedExecution::Shell(_, shell, _)) => {
-                let filter = shell.output_filter();
-                Some(Arc::new(move |text: &str| filter.apply(text)))
-            }
-            _ => None,
-        }
+        let filter = self.prepared_shell(PreparedShell::output_filter)?;
+        Some(Arc::new(move |text: &str| filter.apply(text)))
     }
 
     fn start_header(&self, _root: &Path) -> HeaderFuture {
@@ -1572,18 +1573,8 @@ impl ToolInvocation for WorkcellInvocation {
         if !matches!(self.input, Input::Shell(_)) {
             return RecordScope::of_files(&self.mutation_targets(ctx), root);
         }
-        match self
-            .prepared
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .as_ref()
-            .map(|prepared| &prepared.execution)
-        {
-            Some(PreparedExecution::Shell(_, shell, _)) => {
-                shell_record_scope::prepared_shell_record_scope(shell, root)
-            }
-            _ => Some(RecordScope::Workspace),
-        }
+        self.prepared_shell(|shell| shell_record_scope::prepared_shell_record_scope(shell, root))
+            .unwrap_or(Some(RecordScope::Workspace))
     }
 
     fn read_targets(&self, _ctx: &ToolContext) -> Vec<PathBuf> {
@@ -1614,18 +1605,19 @@ impl ToolInvocation for WorkcellInvocation {
     }
 
     fn read_only_refusal(&self) -> Option<String> {
-        let prepared = self
-            .prepared
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let Some(PreparedExecution::Shell(_, shell, _)) =
-            prepared.as_ref().map(|prepared| &prepared.execution)
-        else {
-            return None;
-        };
-        let program = shell.bash_program().ok()?;
-        let contexts = shell.bash_command_contexts().ok()?;
-        read_only_shell::refusal(&pattern_analysis::shell_facts(program, &contexts))
+        self.prepared_shell(|shell| {
+            let program = shell.bash_program().ok()?;
+            let contexts = shell.bash_command_contexts().ok()?;
+            read_only_shell::refusal(&pattern_analysis::shell_facts(program, &contexts))
+        })?
+    }
+
+    fn check_read_only(&self, ctx: &ToolContext) -> Result<(), NotRead> {
+        if !matches!(self.input, Input::Shell(_)) {
+            return Ok(());
+        }
+        self.prepared_shell(|shell| read_only_shell::check_read_only(shell, &ctx.permissions))
+            .unwrap_or_else(|| Err(NotRead::Unproven(read_only_shell::UNPARSED_REFUSAL.into())))
     }
 
     fn preflight<'a>(
@@ -5118,6 +5110,17 @@ mod tests {
     /// has parsed the line: before that the invocation cannot tell a confined
     /// read from a build, so it keeps the registered worst case.
     fn shell_call_effect(root: &Path, command: &str, preflight: bool) -> ToolEffect {
+        judged_shell_call(root, command, preflight, |invocation, _| {
+            invocation.call_effect(ToolEffect::Mutating)
+        })
+    }
+
+    fn judged_shell_call<T>(
+        root: &Path,
+        command: &str,
+        preflight: bool,
+        judge: impl FnOnce(&dyn ToolInvocation, &ToolContext) -> T,
+    ) -> T {
         let (_host, registry) = host_and_registry(root);
         let ctx = context(root, Arc::clone(&registry), CancelToken::none());
         let invocation = registry
@@ -5129,7 +5132,7 @@ mod tests {
         if preflight {
             smol::block_on(invocation.preflight(&ctx)).expect("shell preflight");
         }
-        invocation.call_effect(ToolEffect::Mutating)
+        judge(invocation.as_ref(), &ctx)
     }
 
     #[test_case("rg needle src", true => ToolEffect::ReadOnly ; "a confined read")]
@@ -5149,6 +5152,16 @@ mod tests {
     ) -> ToolEffect {
         let root = TempDir::new().expect("tempdir");
         shell_call_effect(root.path(), command, preflight)
+    }
+
+    #[test_case("cat notes.md", true => true; "a_read")]
+    #[test_case("touch notes.md", true => false; "a_write")]
+    #[test_case("cat notes.md", false => false; "a_line_nobody_has_parsed")]
+    fn a_shell_line_passes_the_read_only_check(command: &str, preflight: bool) -> bool {
+        let root = TempDir::new().expect("tempdir");
+        judged_shell_call(root.path(), command, preflight, |invocation, ctx| {
+            invocation.check_read_only(ctx).is_ok()
+        })
     }
 
     const RECORDED_FILE: &str = "notes.md";

@@ -1,7 +1,8 @@
-//! Classifies shell commands that only observe, so planning can run them.
+//! Classifies shell commands that only observe, and finds what they open.
 //!
-//! The allowlist is deliberately small. Anything it does not recognize is not
-//! refused, it is prompted, so the list never has to be exhaustive to be safe.
+//! The allowlist is deliberately small. Anything it does not recognize is
+//! prompted, or refused to an agent that may only read, so the list never has
+//! to be exhaustive to be safe.
 //!
 //! Workcell decodes each word; this module only decides policy over the result.
 //! Deciding what a word means from its raw text is what leaked `$HOME`, then a
@@ -11,21 +12,23 @@ use std::iter;
 use std::path::{Component, Path, PathBuf};
 
 use caudra_agent::permissions::{
+    PermissionManager, PermissionResource, PermissionResourceAccess, PermissionResourceKind,
     ReadRoots, ShellOpacity,
     executables::{
         command_flag, denies, git_globals, hides_in_cluster, name_lookup, versioned_interpreter,
     },
-    sed_only_prints,
+    filesystem_permission_resource, opened_by_git, sed_only_prints,
 };
+use caudra_agent::tools::NotRead;
 #[cfg(test)]
 use workcell::shell::ShellCommandAnalysis;
 use workcell::shell::{
-    ShellCommandScope, ShellWord,
+    PreparedShell, ShellCommandScope, ShellWord,
     bash::{BashCwdSet, VariableEffect, logical_path, variable_effect},
 };
 
-use crate::pattern_analysis::{CommandFacts, ShellFacts};
-use crate::shell_glob::expand_glob;
+use crate::pattern_analysis::{CommandFacts, NULL_DEVICE, ShellFacts, shell_facts};
+use crate::shell_glob::{Expansion, expand_glob};
 
 const VERSION_FLAG: &str = "--version";
 const VERSION_ONLY: &[&str] = &[VERSION_FLAG];
@@ -325,6 +328,7 @@ const RG_OPTIONS: Options = Options::switches(
         "--column",
         "--count",
         "--count-matches",
+        "--files",
         "--files-with-matches",
         "--files-without-match",
         "--fixed-strings",
@@ -384,10 +388,15 @@ const RG_OPTIONS: Options = Options::switches(
 /// Flags that give grep or ripgrep its patterns some other way, or none at
 /// all, so that its first operand is a path.
 const PATTERN_SOURCES: &[&str] = &["-e", "-f", "--regexp", "--file", "--files", "--type-list"];
+/// Only what finds the folders among the words of `ls`, all of whose flags read.
+const LS_OPTIONS: Options = Options::switches("1ACFRSadhilrstu", &["--all", "--recursive"]);
 const FIND: &str = "find";
 /// Flags that follow links or read a list of paths nobody reviewed, beside
 /// those that run a command or write, which `command_flag` finds.
 const FIND_DENIED_FLAGS: &[&str] = &["-L", "-H", "-files0-from"];
+/// What can stand first in a `find` that names no folder: an option or a part
+/// of its expression.
+const FIND_WITHOUT_START: [char; 3] = ['-', '(', '!'];
 const SORT: &str = "sort";
 /// `-o`, `-T`, and `--compress-program` write or run something, and
 /// `--files0-from` and `--random-source` read a path nobody reviewed, so all
@@ -413,6 +422,9 @@ const SORT_OPTIONS: Options = Options::switches(
 )
 .valued("kt", &["--key", "--field-separator"]);
 const SED: &str = "sed";
+const DIFF: &str = "diff";
+const LS: &str = "ls";
+const PS: &str = "ps";
 const ECHO: &str = "echo";
 const PRINTF: &str = "printf";
 const TR: &str = "tr";
@@ -434,7 +446,15 @@ const WRAPPER_REFUSAL: &str =
 const INLINE_SCRIPT_REFUSAL: &str = "It runs inline code through an interpreter.";
 const INDIRECT_REFUSAL: &str = "It runs code through `eval` or `source`.";
 const PRIVILEGE_REFUSAL: &str = "It runs with elevated privileges.";
-const UNPARSED_REFUSAL: &str = "Caudra couldn't read it. Run each command on its own.";
+pub(crate) const UNPARSED_REFUSAL: &str = "Caudra couldn't read it. Run each command on its own.";
+const UNKNOWN_SHELL_REFUSAL: &str = "Caudra can't read the commands of this machine's shell.";
+const PS_REFUSAL: &str = "`ps` shows the commands of every space.";
+const SPELL_OUT: &str = "Name each path in full, as a word of its own.";
+const DEVICE_REFUSAL: &str = "is a device or a pipe. Reading it can take input that another \
+     program waits for. Name only files and folders.";
+const LEAVING_REFUSAL: &str = "can leave the folders it names through a link or a submodule. \
+     Name single files, or drop the flag that follows them.";
+const REPOSITORY_REFUSAL: &str = "Run git in a checkout, or read the files with file_read.";
 const URL_SCHEME_END: &str = "://";
 const URL_SCHEME_PUNCTUATION: &str = "+.-";
 const HOME_PREFIX: char = '~';
@@ -452,8 +472,61 @@ pub(crate) const SHELL_STATE_VARIABLES: &[&str] = &[
 /// same is true of `sed`, which is why `sed` is recognized by its script rather
 /// than by its flags and is not in the list below.
 const READ_ONLY_COMMANDS: &[&str] = &[
-    "[", "basename", "cat", "cd", "df", "dirname", ECHO, "head", "ls", "ps", "pwd", "readlink",
+    "[", "basename", "cat", "cd", "df", "dirname", ECHO, "head", LS, PS, "pwd", "readlink",
     "realpath", "stat", "tail", "test", "true", "uname", "which",
+];
+/// Commands that open what they name and nothing below it, unless one of
+/// `RECURSIVE_FLAGS` says so. Every other command counts as one that opens
+/// all of a folder.
+const NAMED_ONLY: &[&str] = &[
+    "[",
+    "basename",
+    "cat",
+    CD,
+    "cmp",
+    LOOKUP_COMMAND,
+    "comm",
+    "cut",
+    "date",
+    "df",
+    "dirname",
+    ECHO,
+    "file",
+    GREP,
+    "head",
+    LS,
+    "md5sum",
+    "nl",
+    "paste",
+    PRINTF,
+    "pwd",
+    "readlink",
+    "realpath",
+    SED,
+    SET,
+    "sha1sum",
+    "sha256sum",
+    SORT,
+    "stat",
+    "tail",
+    "test",
+    TR,
+    "true",
+    LOOKUP_TYPE,
+    "uname",
+    UNIQ,
+    UNSET,
+    "wc",
+    "which",
+];
+const RECURSIVE_FLAGS: &[(&str, &[&str])] =
+    &[(GREP, &["-r", "--recursive"]), (LS, &["-R", "--recursive"])];
+/// Flags that lead a command out of the folders it names, through the links in
+/// them or into submodules.
+const LEAVING_FLAGS: &[(&str, &[&str])] = &[
+    (FIND, &["-follow"]),
+    (GIT, &["--recurse-submodules"]),
+    (LS, &["-L", "--dereference"]),
 ];
 /// Readers that take every operand as a path to read, so a safe glob among
 /// them only names more of the same. `echo` and the name tools print or
@@ -463,11 +536,11 @@ const GLOB_READERS: &[&str] = &[
     "cmp",
     "comm",
     "cut",
-    "diff",
+    DIFF,
     "du",
     "file",
     "head",
-    "ls",
+    LS,
     "md5sum",
     "nl",
     "paste",
@@ -638,7 +711,7 @@ const READERS: &[(&str, Options)] = &[
         ),
     ),
     (
-        "diff",
+        DIFF,
         Options::switches(
             "Nqru",
             &[
@@ -817,6 +890,18 @@ pub(crate) fn shell_read_only_verdict(
     scope: &ShellCommandScope,
     globs: &[Option<&str>],
 ) -> Result<(), NotReadOnly> {
+    let arguments = decoded_arguments(scope, globs)?;
+    if version_probe(&scope.executable, &arguments) {
+        return Ok(());
+    }
+    only_reads(&scope.executable, &arguments)
+}
+
+/// The words of a command that names its program as the rules here do.
+fn decoded_arguments<'a>(
+    scope: &'a ShellCommandScope,
+    globs: &[Option<&'a str>],
+) -> Result<Vec<&'a str>, NotReadOnly> {
     if scope.source != scope.normalized {
         return Err(NotReadOnly::SourceMismatch);
     }
@@ -824,35 +909,37 @@ pub(crate) fn shell_read_only_verdict(
     // observers, and a word that does not mean its own text could be any of the
     // denied ones. Plan mode gates on this answer alone, so it cannot defer the
     // question to the confinement check the way the permission path does.
-    let arguments = reviewed_arguments(scope, globs)
+    reviewed_arguments(scope, globs)
         .filter(|arguments| globs_name_read_paths(&scope.executable, arguments, globs))
-        .ok_or(NotReadOnly::UndecodableWord)?;
-    let read_only = match scope.executable.as_str() {
-        executable if version_probe(executable, &arguments) => true,
-        GIT => git_is_read_only(&arguments),
+        .ok_or(NotReadOnly::UndecodableWord)
+}
+
+fn only_reads(executable: &str, arguments: &[&str]) -> Result<(), NotReadOnly> {
+    let read_only = match executable {
+        GIT => git_is_read_only(arguments),
         RG => {
-            !runs_flagged_command(RG, &arguments)
-                && !denies(&arguments, RG_DENIED_FLAGS)
-                && !attaches(&arguments, PATTERN_FILE_FLAG)
+            !runs_flagged_command(RG, arguments)
+                && !denies(arguments, RG_DENIED_FLAGS)
+                && !attaches(arguments, PATTERN_FILE_FLAG)
         }
-        GREP => GREP_OPTIONS.admits(&arguments),
+        GREP => GREP_OPTIONS.admits(arguments),
         executable if let Some(options) = reader_options(executable) => {
-            options.admits(&arguments)
+            options.admits(arguments)
                 && (executable != UNIQ
                     || options
-                        .parse(&arguments)
+                        .parse(arguments)
                         .is_some_and(|parsed| parsed.operands.len() <= UNIQ_MAX_OPERANDS))
         }
-        FIND => !runs_flagged_command(FIND, &arguments) && !denies(&arguments, FIND_DENIED_FLAGS),
-        SED => sed_only_prints(&arguments),
+        FIND => !runs_flagged_command(FIND, arguments) && !denies(arguments, FIND_DENIED_FLAGS),
+        SED => sed_only_prints(arguments),
         "date" => arguments.iter().all(|argument| {
             matches!(*argument, "-u" | "--utc" | "--universal") || argument.starts_with('+')
         }),
         PRINTF => arguments
             .first()
             .is_some_and(|format| !format.starts_with('-') || *format == "--"),
-        executable @ (LOOKUP_COMMAND | LOOKUP_TYPE) => name_lookup(executable, &arguments),
-        executable @ (UNSET | SET) => inert_variables(executable, &arguments),
+        LOOKUP_COMMAND | LOOKUP_TYPE => name_lookup(executable, arguments),
+        UNSET | SET => inert_variables(executable, arguments),
         executable if READ_ONLY_COMMANDS.contains(&executable) => true,
         _ => return Err(NotReadOnly::UnknownCommand),
     };
@@ -866,15 +953,184 @@ pub(crate) fn shell_read_only_verdict(
 /// Why a line is not a read, as a read-only agent is told when its call is
 /// refused, or `None` when it is one.
 pub(crate) fn refusal(facts: &ShellFacts) -> Option<String> {
-    unproven_read(facts).map(|reason| format!("{REFUSAL_LEAD} {reason}"))
+    let reason = match facts.read_opacity {
+        Some(cause) => opacity_refusal(cause),
+        None => facts.commands.iter().find_map(|command| {
+            let cause = shell_read_only_verdict(&command.scope, &command.globs).err()?;
+            Some(command_refusal(&command.scope, &cause))
+        })?,
+    };
+    Some(format!("{REFUSAL_LEAD} {reason}"))
 }
 
-/// Why Caudra can't tell that a line only reads, or `None` when it can.
-fn unproven_read(facts: &ShellFacts) -> Option<String> {
-    match facts.read_opacity {
-        Some(cause) => Some(opacity_refusal(cause)),
-        None => facts.commands.iter().find_map(command_refusal),
+/// Refuses a line unless each of its commands only reads, and only what the
+/// file tools may open for the same agent.
+pub(crate) fn check_read_only(
+    shell: &PreparedShell,
+    permissions: &PermissionManager,
+) -> Result<(), NotRead> {
+    let program = shell
+        .bash_program()
+        .map_err(|_| NotRead::Unproven(UNPARSED_REFUSAL.into()))?;
+    let contexts = shell
+        .bash_command_contexts()
+        .map_err(|_| NotRead::Unproven(format!("{UNKNOWN_SHELL_REFUSAL} {FILE_TOOLS}")))?;
+    check_commands(&shell_facts(program, &contexts), permissions)
+}
+
+fn check_commands(facts: &ShellFacts, permissions: &PermissionManager) -> Result<(), NotRead> {
+    if let Some(cause) = facts.read_opacity {
+        return Err(NotRead::Unproven(opacity_refusal(cause)));
     }
+    let mut opened = Opened::default();
+    for command in &facts.commands {
+        opened.add(command).map_err(NotRead::Unproven)?;
+    }
+    permissions
+        .check_reads(opened.resources(&permissions.project_cwd()))
+        .map_err(|refusal| NotRead::Closed(refusal.to_string()))
+}
+
+/// What the commands of a line open: a path alone, or all that is below it too.
+#[derive(Default)]
+struct Opened {
+    alone: Vec<PathBuf>,
+    whole: Vec<PathBuf>,
+}
+
+impl Opened {
+    /// Adds what `command` opens, or says why Caudra can't tell that it only
+    /// reads. A version probe does not count as a read: a file of the project
+    /// can name the program that answers it.
+    fn add(&mut self, command: &CommandFacts) -> Result<(), String> {
+        let scope = &command.scope;
+        let executable = scope.executable.as_str();
+        let arguments = decoded_arguments(scope, &command.globs)
+            .and_then(|arguments| only_reads(executable, &arguments).map(|()| arguments))
+            .map_err(|cause| command_refusal(scope, &cause))?;
+        if executable == PS {
+            return Err(PS_REFUSAL.into());
+        }
+        let Some(BashCwdSet::Known(directories)) = command.context.map(|context| &context.incoming)
+        else {
+            return Err(untold(&scope.source));
+        };
+        let whole = opens_whole_folders(executable, &arguments);
+        let names_start = names_its_start(executable, &arguments);
+        let leaves = leaves_its_folders(executable, &arguments);
+        for directory in directories {
+            let CommandPaths {
+                mut paths,
+                git_folder,
+            } = command_paths(scope, &command.globs, &command.reads, directory)?;
+            if let Some(device) = paths.iter().find(|path| is_device(path)) {
+                return Err(format!("`{}` {DEVICE_REFUSAL}", device.display()));
+            }
+            if leaves && (!names_start || paths.iter().any(|path| path.is_dir())) {
+                return Err(format!("`{}` {LEAVING_REFUSAL}", scope.source));
+            }
+            self.alone.push(directory.clone());
+            // Ahead of the matches, so that no refusal names a file of a
+            // closed folder. Bash expands a glob where it runs, not where git does.
+            for pattern in command.globs.iter().flatten() {
+                self.alone.extend(expand(pattern, directory)?.listed);
+            }
+            if let Some(folder) = &git_folder {
+                self.whole.extend(opened_by_git(folder).ok_or_else(|| {
+                    format!(
+                        "Caudra can't tell which repository git opens in {}. {REPOSITORY_REFUSAL}",
+                        folder.display()
+                    )
+                })?);
+            }
+            if whole && !names_start {
+                self.whole
+                    .push(git_folder.unwrap_or_else(|| directory.clone()));
+            }
+            let opened = if whole {
+                &mut self.whole
+            } else {
+                &mut self.alone
+            };
+            opened.append(&mut paths);
+        }
+        // A name that is not UTF-8 reaches the walls as another name.
+        let told = |path: &PathBuf| path.to_str().is_some();
+        if self.alone.iter().chain(&self.whole).all(told) {
+            Ok(())
+        } else {
+            Err(untold(&scope.source))
+        }
+    }
+
+    fn resources(&self, cwd: &Path) -> Vec<PermissionResource> {
+        let alone = self.alone.iter().map(|path| {
+            filesystem_permission_resource(
+                PermissionResourceKind::File,
+                path,
+                PermissionResourceAccess::Read,
+                cwd,
+            )
+        });
+        let whole = self.whole.iter().map(|path| {
+            filesystem_permission_resource(
+                PermissionResourceKind::Directory,
+                path,
+                PermissionResourceAccess::Search,
+                cwd,
+            )
+        });
+        alone.chain(whole).collect()
+    }
+}
+
+fn opens_whole_folders(executable: &str, arguments: &[&str]) -> bool {
+    !NAMED_ONLY.contains(&executable) || takes_flag(RECURSIVE_FLAGS, executable, arguments)
+}
+
+/// Whether a command surely names the folder it starts in. Without a name it
+/// starts in the one it runs in.
+fn names_its_start(executable: &str, arguments: &[&str]) -> bool {
+    let options = match executable {
+        FIND => {
+            return arguments
+                .first()
+                .is_some_and(|word| !word.starts_with(FIND_WITHOUT_START));
+        }
+        GREP => Some(&GREP_OPTIONS),
+        LS => Some(&LS_OPTIONS),
+        RG => Some(&RG_OPTIONS),
+        executable => reader_options(executable),
+    };
+    let text = text_arguments(executable, arguments);
+    options
+        .and_then(|options| options.parse(arguments))
+        .is_some_and(|parsed| {
+            parsed
+                .operands
+                .iter()
+                .any(|operand| !text.contains(operand))
+        })
+}
+
+/// Whether a command can leave the folders it names. `diff` follows every link
+/// it finds in them.
+fn leaves_its_folders(executable: &str, arguments: &[&str]) -> bool {
+    executable == DIFF || takes_flag(LEAVING_FLAGS, executable, arguments)
+}
+
+fn takes_flag(table: &[(&str, &[&str])], executable: &str, arguments: &[&str]) -> bool {
+    table
+        .iter()
+        .any(|(command, flags)| *command == executable && denies(arguments, flags))
+}
+
+/// Whether `path` is one the file tools do not read because it is no file.
+fn is_device(path: &Path) -> bool {
+    path != Path::new(NULL_DEVICE)
+        && path
+            .metadata()
+            .is_ok_and(|found| !found.is_file() && !found.is_dir())
 }
 
 fn opacity_refusal(cause: ShellOpacity) -> String {
@@ -890,28 +1146,26 @@ fn opacity_refusal(cause: ShellOpacity) -> String {
     }
 }
 
-fn command_refusal(command: &CommandFacts) -> Option<String> {
-    let source = &command.scope.source;
-    let executable = command.scope.executable.as_str();
-    Some(
-        match shell_read_only_verdict(&command.scope, &command.globs).err()? {
-            NotReadOnly::UnknownCommand => format!(
-                "Caudra doesn't know whether `{executable}` only reads. {}",
-                pointer(executable)
-            ),
-            NotReadOnly::UnsupportedInvocation => format!(
-                "Caudra doesn't know whether `{source}` only reads. One of its subcommands or \
-                 flags isn't on the read-only list. {FILE_TOOLS}"
-            ),
-            NotReadOnly::UndecodableWord => {
-                format!("`{source}` has a word that is only known when it runs. Spell it out.")
-            }
-            NotReadOnly::SourceMismatch => format!(
-                "`{source}` names its program by a path or in quotes. Use the bare name, \
-                 `{executable}`."
-            ),
-        },
-    )
+fn command_refusal(scope: &ShellCommandScope, cause: &NotReadOnly) -> String {
+    let source = &scope.source;
+    let executable = scope.executable.as_str();
+    match cause {
+        NotReadOnly::UnknownCommand => format!(
+            "Caudra doesn't know whether `{executable}` only reads. {}",
+            pointer(executable)
+        ),
+        NotReadOnly::UnsupportedInvocation => format!(
+            "Caudra doesn't know whether `{source}` only reads. One of its subcommands or flags \
+             isn't on the read-only list. {FILE_TOOLS}"
+        ),
+        NotReadOnly::UndecodableWord => {
+            format!("`{source}` has a word that is only known when it runs. Spell it out.")
+        }
+        NotReadOnly::SourceMismatch => format!(
+            "`{source}` names its program by a path or in quotes. Use the bare name, \
+             `{executable}`."
+        ),
+    }
 }
 
 /// The tool that does what an unknown command was likely reached for.
@@ -1176,9 +1430,7 @@ fn command_paths(
 }
 
 fn untold(word: &str) -> String {
-    format!(
-        "Caudra can't tell which files `{word}` opens. Spell out each path as a word of its own."
-    )
+    format!("Caudra can't tell which files `{word}` opens. {SPELL_OUT}")
 }
 
 /// Where a `cd` leaves the shell, or `None` when the command does not say.
@@ -1248,12 +1500,16 @@ fn search_text(arguments: &[&str], options: &Options) -> Vec<usize> {
 
 /// Bash passes what a glob matches, or the pattern itself when nothing does.
 fn glob_paths(pattern: &str, workdir: &Path) -> Result<Vec<PathBuf>, String> {
-    let matches = expand_glob(pattern, workdir).ok_or_else(|| untold(pattern))?;
+    let matches = expand(pattern, workdir)?.matches;
     if matches.is_empty() {
         Ok(vec![workdir.join(pattern)])
     } else {
         Ok(matches)
     }
+}
+
+fn expand(pattern: &str, workdir: &Path) -> Result<Expansion, String> {
+    expand_glob(pattern, workdir).ok_or_else(|| untold(pattern))
 }
 
 /// The parts of an argument that can each name a path. A flag carrying an
@@ -1353,15 +1609,27 @@ fn named_path(word: &str, workdir: &Path) -> Result<PathBuf, String> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
     use std::path::{Path, PathBuf};
+    use std::sync::Arc;
 
     use super::{
-        CODE_TOOL, CommandPaths, DYNAMIC_REFUSAL, FILE_TOOLS, FIND, GIT, NotReadOnly,
-        REDIRECT_REFUSAL, REFUSAL_LEAD, RG, ReadRoots, SED, UNPARSED_REFUSAL, WEB_TOOL,
-        WRAPPER_REFUSAL, command_paths, confined_read, is_read_only, refusal, scope_is_read_only,
-        shell_read_only_verdict, untold,
+        CODE_TOOL, CONTROL_FLOW_REFUSAL, CommandPaths, DEVICE_REFUSAL, DYNAMIC_REFUSAL, FILE_TOOLS,
+        FIND, GIT, LEAVING_REFUSAL, NotRead, NotReadOnly, PS_REFUSAL, REDIRECT_REFUSAL,
+        REFUSAL_LEAD, REPOSITORY_REFUSAL, RG, ReadRoots, SED, SPELL_OUT, UNPARSED_REFUSAL,
+        WEB_TOOL, WRAPPER_REFUSAL, check_commands, command_paths, confined_read, is_read_only,
+        refusal, scope_is_read_only, shell_read_only_verdict, untold,
     };
     use crate::pattern_analysis::shell_facts;
+    use caudra_agent::permissions::PermissionManager;
+    use caudra_agent::projects::client_space;
+    use caudra_config::PermissionsConfig;
+    use caudra_config::spaces::SpaceContext;
+    use caudra_storage::StateDir;
+    use caudra_storage::sessions::SessionDatabase;
+    use tempfile::TempDir;
     use test_case::test_case;
     use workcell::shell::bash::{
         BashCommandContexts, BashContextAssumptions, BashProgram, parse_bash,
@@ -1372,6 +1640,11 @@ mod tests {
     const DENIAL_IS_LOAD_BEARING: &str = "a denied flag must keep disqualifying its command";
     const COMMAND_SEPARATOR: &str = " && ";
     const NOTES: &str = "notes.md";
+    const OPEN: &str = "open";
+    const CLOSED: &str = "closed";
+    const CLOSED_REFUSAL: &str = "is not open to the agents of this space";
+    const HOLDS_CLOSED_REFUSAL: &str =
+        "holds a folder that is not open to the agents of this space; search a narrower one";
 
     #[test_case("git diff HEAD~1", Ok(()); "unquoted_revision")]
     #[test_case("cat ~dev/notes.md", Err(NotReadOnly::UndecodableWord); "another_accounts_home")]
@@ -2135,5 +2408,210 @@ mod tests {
             &roots.project,
             &roots.roots,
         )
+    }
+
+    /// An agent works in the repository `open`. The one in `closed` beside it is
+    /// of another space.
+    struct Neighbors {
+        _folders: [TempDir; 2],
+        base: PathBuf,
+        permissions: PermissionManager,
+    }
+
+    impl Neighbors {
+        fn new() -> Self {
+            let [folders, kept] = [(); 2].map(|()| tempfile::tempdir().expect("folder"));
+            let base = folders.path().canonicalize().expect("canonical base");
+            for repository in [OPEN, CLOSED].map(|name| base.join(name)) {
+                for folder in ["src", ".git/objects", ".git/refs"] {
+                    fs::create_dir_all(repository.join(folder)).expect("folder");
+                }
+                for (file, text) in [
+                    (NOTES, "needle"),
+                    ("src/lib.rs", "needle"),
+                    (".git/HEAD", "ref: refs/heads/main"),
+                ] {
+                    fs::write(repository.join(file), text).expect("file");
+                }
+            }
+            let open = base.join(OPEN);
+            fs::create_dir_all(open.join("broken/.git")).expect("broken repository");
+            fs::create_dir(open.join("lent")).expect("lent checkout");
+            let git_dir = base.join(CLOSED).join(".git");
+            fs::write(
+                open.join("lent/.git"),
+                format!("gitdir: {}", git_dir.display()),
+            )
+            .expect("git file");
+            #[cfg(unix)]
+            symlink(base.join(CLOSED).join(NOTES), open.join("link.md")).expect("link");
+
+            let state = StateDir::from_path(kept.path().to_path_buf());
+            client_space(&state, &base.join(CLOSED));
+            let space = SessionDatabase::open_state(&state)
+                .expect("database")
+                .spaces()
+                .made("Support");
+            let permissions = PermissionManager::new_nonpersistent(
+                PermissionsConfig::default(),
+                open,
+                Arc::default(),
+            );
+            permissions.enter(&SpaceContext::enter(&state, None, space).expect("space"));
+            Self {
+                _folders: [folders, kept],
+                base,
+                permissions,
+            }
+        }
+
+        fn check(&self, command: &str) -> Result<(), NotRead> {
+            self.check_in(OPEN, command)
+        }
+
+        fn check_in(&self, folder: &str, command: &str) -> Result<(), NotRead> {
+            let program = parse_bash(command).expect("program");
+            let contexts = assumed_contexts(&program, &self.base.join(folder));
+            check_commands(&shell_facts(&program, &contexts), &self.permissions)
+        }
+    }
+
+    fn closed(path: &Path, refusal: &str) -> Result<(), NotRead> {
+        Err(NotRead::Closed(format!("{} {refusal}", path.display())))
+    }
+
+    #[test_case("ls -la"; "a_listing")]
+    #[test_case("cat notes.md src/lib.rs | head -3"; "a_pipe")]
+    #[test_case("cat < notes.md"; "an_input_redirect")]
+    #[test_case("cat src/*"; "a_glob")]
+    #[test_case("diff notes.md /dev/null"; "a_comparison_with_nothing")]
+    #[test_case("rg needle src && rg needle && grep -rn needle"; "searches")]
+    #[test_case("find . -name lib.rs"; "find")]
+    #[test_case("git log -3 && git -C src diff"; "git")]
+    #[test_case("cd .. && ls -ltr"; "beside_a_closed_folder")]
+    #[test_case("cd .. && cat open/notes.md && grep needle open/notes.md"; "a_file_named_from_there")]
+    #[test_case("cd .. && rg needle open && rg --files open && rg -e needle open"; "ripgrep_from_there")]
+    #[test_case("cd .. && grep -rn needle open && find open -name x"; "other_searches_from_there")]
+    #[test_case("cd .. && du -sh open && tree open && ls -R open"; "listings_from_there")]
+    fn a_line_may_read_what_is_open(command: &str) {
+        assert_eq!(Neighbors::new().check(command), Ok(()));
+    }
+
+    #[test_case("cat ../closed/notes.md", "closed/notes.md"; "a_file")]
+    #[test_case("cat ../closed/n*", CLOSED; "a_glob")]
+    #[test_case("cat ../*/n*", CLOSED; "a_glob_through_a_glob")]
+    #[test_case("git -C src log -- ../closed/n*", CLOSED; "a_glob_for_git_that_runs_elsewhere")]
+    #[test_case("cat < ../closed/notes.md", "closed/notes.md"; "an_input_redirect")]
+    #[cfg_attr(unix, test_case("cat link.md", "closed/notes.md"; "a_link"))]
+    #[test_case("test -f ../closed/notes.md", "closed/notes.md"; "whether_there_is_a_file")]
+    #[test_case("rg --file=../closed/notes.md", "closed/notes.md"; "a_file_of_patterns")]
+    #[test_case("cd ../closed && ls", CLOSED; "a_move")]
+    #[test_case("ls ../closed", CLOSED; "a_listing")]
+    #[test_case("rg needle ../closed", CLOSED; "a_search")]
+    #[test_case("find ../closed -name x", CLOSED; "find")]
+    #[test_case("du -sh ../closed", CLOSED; "a_size")]
+    #[test_case("git -C ../closed log -3", CLOSED; "git_moved_there")]
+    #[test_case("git -C lent log", "closed/.git"; "a_git_file_that_leads_there")]
+    #[test_case("git diff --no-index notes.md ../closed/notes.md", "closed/notes.md"; "git_outside_its_repository")]
+    fn a_line_may_not_read_what_is_closed(command: &str, path: &str) {
+        let neighbors = Neighbors::new();
+        assert_eq!(
+            neighbors.check(command),
+            closed(&neighbors.base.join(path), CLOSED_REFUSAL)
+        );
+    }
+
+    #[test]
+    fn a_line_may_not_run_in_a_closed_folder() {
+        let neighbors = Neighbors::new();
+        assert_eq!(
+            neighbors.check_in(CLOSED, "ls"),
+            closed(&neighbors.base.join(CLOSED), CLOSED_REFUSAL)
+        );
+    }
+
+    #[test_case("rg needle"; "ripgrep")]
+    #[test_case("rg -e needle"; "ripgrep_with_its_pattern_in_a_flag")]
+    #[test_case("rg --files"; "ripgrep_that_lists")]
+    #[test_case("grep -rn needle"; "grep")]
+    #[test_case("git grep --no-index needle"; "git_grep")]
+    #[test_case("find"; "find")]
+    #[test_case("find -name x"; "find_with_a_test")]
+    #[test_case("find '(' -name x ')'"; "find_with_a_group")]
+    #[test_case("find . -name x"; "find_in_a_named_folder")]
+    #[test_case("ls -R"; "ls")]
+    #[test_case("ls --recurs"; "ls_with_a_shortened_flag")]
+    #[test_case("du"; "du")]
+    #[test_case("tree"; "tree")]
+    fn a_line_may_not_search_a_folder_that_holds_a_closed_one(command: &str) {
+        let neighbors = Neighbors::new();
+        assert_eq!(
+            neighbors.check(&format!("cd .. && {command}")),
+            closed(&neighbors.base, HOLDS_CLOSED_REFUSAL)
+        );
+    }
+
+    #[test_case("ps aux", PS_REFUSAL; "the_processes_of_every_space")]
+    #[test_case("bun test src/mail", "Caudra doesn't know whether `bun` only reads. Read files with file_read, file_grep, or file_glob instead."; "a_test_run")]
+    #[test_case("node --version", CODE_TOOL; "a_version_probe")]
+    #[test_case("cargo --version", FILE_TOOLS; "a_version_probe_through_a_toolchain")]
+    #[test_case("git --version", FILE_TOOLS; "a_version_probe_of_git")]
+    #[test_case("./cat notes.md", "Use the bare name, `cat`."; "a_program_given_by_its_path")]
+    #[test_case("rg --pre cat needle", WRAPPER_REFUSAL; "a_search_that_runs_a_program")]
+    #[test_case("GIT_DIR=../closed/.git git log", DYNAMIC_REFUSAL; "a_variable_for_git")]
+    #[test_case("RIPGREP_CONFIG_PATH=notes.md rg needle", DYNAMIC_REFUSAL; "a_variable_for_ripgrep")]
+    #[test_case("ls() { cat notes.md; }; ls", DYNAMIC_REFUSAL; "a_function_named_like_a_reader")]
+    #[test_case("PATH=.; ls", DYNAMIC_REFUSAL; "a_variable_of_the_shell")]
+    #[test_case("cat < ../closed/n*", DYNAMIC_REFUSAL; "a_redirect_from_a_glob")]
+    #[test_case("> found.txt", UNPARSED_REFUSAL; "a_redirect_alone")]
+    #[test_case("while true; do ls; done", CONTROL_FLOW_REFUSAL; "a_loop")]
+    #[test_case("rg -l needle > found.txt", REDIRECT_REFUSAL; "an_output_redirect")]
+    #[test_case("cat <> found.txt", UNPARSED_REFUSAL; "a_redirect_that_makes_its_file")]
+    #[test_case("{ cat; } < ../closed/notes.md", UNPARSED_REFUSAL; "a_redirect_of_a_group")]
+    #[test_case("cat $HOME/notes.md", DYNAMIC_REFUSAL; "a_variable")]
+    #[test_case("cd && ls", DYNAMIC_REFUSAL; "a_move_home")]
+    #[test_case("cd - && ls", DYNAMIC_REFUSAL; "a_move_back")]
+    #[test_case("cat '~/notes.md'", SPELL_OUT; "a_quoted_home")]
+    #[test_case("cat missing/../notes.md", SPELL_OUT; "a_climb_out_of_a_missing_folder")]
+    #[test_case("git grep -f../closed/notes.md", SPELL_OUT; "a_file_of_patterns_for_git")]
+    #[test_case("git blame -S../closed/notes.md notes.md", SPELL_OUT; "a_file_of_revisions")]
+    #[test_case("rg -f../closed/notes.md", FILE_TOOLS; "a_file_of_patterns_for_ripgrep")]
+    #[test_case("wc --files0-from=notes.md", FILE_TOOLS; "a_file_of_names")]
+    #[test_case("git --git-dir=../closed/.git log", FILE_TOOLS; "another_git_directory")]
+    #[test_case("git --work-tree=../closed diff", FILE_TOOLS; "another_checkout")]
+    #[test_case("grep -R needle", FILE_TOOLS; "grep_through_links")]
+    #[test_case("rg -L needle", FILE_TOOLS; "ripgrep_through_links")]
+    #[test_case("find -L . -name x", FILE_TOOLS; "find_through_links")]
+    #[test_case("find src -follow", LEAVING_REFUSAL; "find_that_follows")]
+    #[test_case("ls -L src", LEAVING_REFUSAL; "ls_through_links")]
+    #[test_case("ls --deref", LEAVING_REFUSAL; "ls_through_links_with_a_shortened_flag")]
+    #[test_case("diff src broken", LEAVING_REFUSAL; "a_comparison_of_folders")]
+    #[test_case("git grep --recurse-submodules needle", LEAVING_REFUSAL; "git_in_submodules")]
+    #[test_case("git -C broken log", REPOSITORY_REFUSAL; "a_repository_git_passes_over")]
+    #[cfg_attr(unix, test_case("head -c 1 /dev/zero", DEVICE_REFUSAL; "a_device"))]
+    fn a_line_that_may_do_more_than_read_is_refused(command: &str, reason: &str) {
+        let checked = Neighbors::new().check(command);
+        let Err(NotRead::Unproven(refusal)) = checked else {
+            panic!("{command}: {checked:?}");
+        };
+        assert!(refusal.contains(reason), "{refusal}");
+    }
+
+    /// The walls would judge another name than the one the command opens.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_line_may_not_open_a_name_that_is_no_text() {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+        let neighbors = Neighbors::new();
+        let odd = neighbors.base.join(OPEN).join("odd");
+        fs::create_dir(&odd).expect("folder");
+        let link = odd.join(OsStr::from_bytes(b"n\xff"));
+        symlink(neighbors.base.join(CLOSED).join(NOTES), link).expect("link");
+
+        assert_eq!(
+            neighbors.check("cat odd/n*"),
+            Err(NotRead::Unproven(untold("cat odd/n*")))
+        );
     }
 }

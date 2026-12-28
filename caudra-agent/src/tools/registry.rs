@@ -589,6 +589,15 @@ impl PermissionIntent {
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+/// Why a command may not run where only commands that read may.
+#[derive(Debug, PartialEq, Eq)]
+pub enum NotRead {
+    /// Caudra can't tell that it only reads.
+    Unproven(String),
+    /// It opens what the file tools may not, in the words that refuse it to them.
+    Closed(String),
+}
+
 /// Holds the parsed input so start-event and `execute` share one parse pass.
 /// Permission and mutation metadata belongs here because only the parsed call
 /// knows which authorities and files it will touch.
@@ -668,6 +677,11 @@ pub trait ToolInvocation: Send + Sync {
     /// more than the call's effect. Consulted after `preflight`.
     fn read_only_refusal(&self) -> Option<String> {
         None
+    }
+    /// Refuses a call that runs commands, unless each of them only reads, and
+    /// only what the file tools may open. Consulted after `preflight`.
+    fn check_read_only(&self, _ctx: &ToolContext) -> Result<(), NotRead> {
+        Ok(())
     }
     /// Performs non-effectful native inspection before plan and boundary
     /// checks. Legacy tools leave this unset and retain the existing

@@ -51,27 +51,38 @@ fn literal(character: char) -> bool {
     character.is_ascii_alphanumeric() || LITERAL_PUNCTUATION.contains(character)
 }
 
-/// The paths bash passes for `pattern` run from `workdir` with its default
-/// options: no dotglob, so only a component that starts with `.` matches a
-/// name that does, and no component crosses `/`. Each directory's matches come
-/// in sorted order, and none at all means bash passes the pattern itself.
+/// How bash expands a pattern.
+pub(crate) struct Expansion {
+    /// The folders it lists on the way.
+    pub(crate) listed: Vec<PathBuf>,
+    /// The paths it passes. None at all means it passes the pattern itself.
+    pub(crate) matches: Vec<PathBuf>,
+}
+
+/// The expansion of `pattern` run from `workdir` with bash's default options:
+/// no dotglob, so only a component that starts with `.` matches a name that
+/// does, and no component crosses `/`. Each directory's matches come in sorted
+/// order.
 ///
 /// `None` when the expansion reads more than `MAX_SCANNED_ENTRIES` entries or
 /// yields more than `MAX_MATCHES` paths, when globset cannot read a component,
 /// or when a component matches `..`, which bash before 5.2 lists.
-pub(crate) fn expand_glob(pattern: &str, workdir: &Path) -> Option<Vec<PathBuf>> {
+pub(crate) fn expand_glob(pattern: &str, workdir: &Path) -> Option<Expansion> {
     let start = if pattern.starts_with(SEPARATOR) {
         Path::new(FILESYSTEM_ROOT)
     } else {
         workdir
     };
     let mut budget = MAX_SCANNED_ENTRIES;
-    pattern
+    let mut listed = Vec::new();
+    let matches = pattern
         .split(SEPARATOR)
         .filter(|component| !component.is_empty())
         .try_fold(vec![start.to_path_buf()], |paths, component| {
             let expanded = if component.contains(GLOB_CHARACTERS) {
-                matching_entries(component, &paths, &mut budget)?
+                let entries = matching_entries(component, &paths, &mut budget)?;
+                listed.extend(paths);
+                entries
             } else {
                 paths
                     .into_iter()
@@ -80,7 +91,8 @@ pub(crate) fn expand_glob(pattern: &str, workdir: &Path) -> Option<Vec<PathBuf>>
                     .collect()
             };
             (expanded.len() <= MAX_MATCHES).then_some(expanded)
-        })
+        })?;
+    Some(Expansion { listed, matches })
 }
 
 /// The entries of `directories` one glob component matches, charging every
@@ -168,7 +180,7 @@ mod tests {
         }
 
         assert_eq!(
-            expand_glob(pattern, root.path()),
+            expand_glob(pattern, root.path()).map(|expansion| expansion.matches),
             expected.map(|paths| paths.iter().map(|path| root.path().join(path)).collect())
         );
     }
@@ -183,6 +195,6 @@ mod tests {
             fs::write(root.path().join(format!("f{entry}")), FIXTURE).expect("entry");
         }
 
-        expand_glob(pattern, root.path()).map(|paths| paths.len())
+        expand_glob(pattern, root.path()).map(|expansion| expansion.matches.len())
     }
 }
