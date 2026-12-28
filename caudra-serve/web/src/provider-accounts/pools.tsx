@@ -176,7 +176,7 @@ function PoolCard({ node, provider, editor, definition, renamed }: { node: NodeI
         <Group title={SELECTION} topic="provider-account-selection" id={`${ids}-selection`}>
           <div className="flex flex-wrap items-center gap-2">
             <ToggleGroup
-              type="single" variant="outline" size="sm" spacing={0} aria-labelledby={`${ids}-selection`} value={pinned ? PINNED : AUTO}
+              className="isolate" type="single" variant="outline" size="sm" spacing={0} aria-labelledby={`${ids}-selection`} value={pinned ? PINNED : AUTO}
               onValueChange={(chosen) => {
                 if (chosen === AUTO) edit({ selection: AUTO })
                 else if (chosen === PINNED && !pinned) edit({ selection: firstPin(provider) ?? AUTO })

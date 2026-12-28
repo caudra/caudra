@@ -127,7 +127,7 @@ export function Combobox({ value, current = value, groups, listLabel, strict = f
             if (group.label === undefined) return rows
             return (
               <div key={group.label} role="group" aria-labelledby={`${id}-group-${at}`}>
-                <StickyScope><Sticky id={`${id}-group-${at}`} className="-mx-1 -mb-px px-3 pt-2 pb-1 text-xs font-medium text-muted-foreground">{group.label}</Sticky></StickyScope>
+                <StickyScope><Sticky id={`${id}-group-${at}`} className="-mx-1 px-3 pt-2 pb-0.75 text-xs font-medium text-muted-foreground">{group.label}</Sticky></StickyScope>
                 {rows}
               </div>
             )

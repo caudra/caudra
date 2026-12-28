@@ -231,7 +231,7 @@ function MachineSection({ node, tools }: { node: NodeId; tools: RowTools }) {
   return (
     <section className="flex min-w-0 flex-col gap-2" data-testid="templates-machine" data-node={node}>
       <StickyStack
-        className="-mx-4 -mt-1.5 -mb-1.75 px-4 py-1.5"
+        className="-mx-4 -mt-1.5 -mb-1.25 px-4 pt-1.5 pb-1"
         header={
           <h2 className="flex items-center gap-1.5 text-sm font-medium">
             <MachineMark node={node} className="size-3.5" />

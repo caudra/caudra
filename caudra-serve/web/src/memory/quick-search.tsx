@@ -186,7 +186,7 @@ export function MemoryQuickSearch({ owner, collections, at, className }: QuickSe
     if (rows.length === 0) return null
     return (
       <div role="group" aria-labelledby={`${id}-${kind}`} className="flex flex-col">
-        <Sticky id={`${id}-${kind}`} role="presentation" className="-mx-1 -mb-px px-3 pt-1.5 pb-1 text-xs font-medium text-muted-foreground">{label}</Sticky>
+        <Sticky id={`${id}-${kind}`} role="presentation" className="-mx-1 px-3 pt-1.5 pb-0.75 text-xs font-medium text-muted-foreground">{label}</Sticky>
         {rows.map(({ result, index }) => (
           <div
             key={resultKey(result)}

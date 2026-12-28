@@ -208,7 +208,7 @@ function MachineFolders({ folders, reply, project, run }: { folders: ProjectFold
         const name = <h4 className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground"><MachineMark node={machine.node ?? SELF_NODE} className="size-3" />{machine.name}</h4>
         return (
           <div key={machine.node ?? ""} className="flex min-w-0 flex-col" data-testid="hub-project-machine" data-node={machine.node ?? ""}>
-            {project === null ? <Sticky className="-mx-4 -mt-1 -mb-1.25 px-4 py-1">{name}</Sticky> : name}
+            {project === null ? <Sticky className="-mx-4 -mt-1 -mb-px px-4 pt-1">{name}</Sticky> : name}
             {machine.folders.every((folder) => !folder.managed) && <p className="text-xs text-muted-foreground" data-testid="hub-project-folder-unmanaged">{NOT_MANAGED}</p>}
             <ul className="flex flex-col divide-y">
               {machine.folders.map((folder) => (

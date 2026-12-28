@@ -473,7 +473,7 @@ function ValueControl({ id, labelId, field, input, invalid, disabled, set }: Val
       )
     case "choice":
       return segmented(field) ? (
-        <ToggleGroup id={id} aria-labelledby={labelId} type="single" variant="outline" size="sm" spacing={0} disabled={disabled} value={String(input)} onValueChange={(chosen) => { if (chosen) set(chosen) }} aria-invalid={invalid} className="flex-wrap">
+        <ToggleGroup id={id} aria-labelledby={labelId} type="single" variant="outline" size="sm" spacing={0} disabled={disabled} value={String(input)} onValueChange={(chosen) => { if (chosen) set(chosen) }} aria-invalid={invalid} className="isolate flex-wrap">
           {field.choices.map((choice) => <ToggleGroupItem key={choice} value={choice} className="px-3 text-muted-foreground data-[state=on]:bg-primary data-[state=on]:text-primary-foreground pointer-coarse:min-h-11">{choice}</ToggleGroupItem>)}
         </ToggleGroup>
       ) : (
