@@ -15,7 +15,7 @@ import { ADD_SELECTION, ADD_SLIDE, COUNTDOWN_MINUTES, DRAW, DROP_REFUSED, EDIT_N
 import { AGENT_EDITING, RELOAD, SAVED, STOP } from "../src/media/sheet-words"
 import { CALL_CHANGES } from "../src/media/summary-words"
 import { EDITOR_SAVE } from "../client/src/acp/wire"
-import { addedToast, addToSession, startSession } from "./actions"
+import { addedToast, addToSession, saveToProject, startSession } from "./actions"
 import { recordPrompts, type Block } from "./annotate"
 import {
   DRAWING_AGENT_FILL,
@@ -1197,7 +1197,7 @@ test("an agent's drawing between 8 and 16 MiB keeps a whole stored version, whic
   const panel = page.getByTestId("media-panel")
   const viewer = panel.getByTestId("drawing-viewer")
   await expect(viewer.getByRole("status"), "too heavy to draw, it shows as its text").toHaveText(shownAsText(`${TOO_COMPLEX} images`))
-  await panel.getByRole("button", { name: "Save to project", exact: true }).click()
+  await saveToProject(panel)
   const dialog = page.getByTestId("save-as")
   const name = dialog.getByRole("textbox", { name: "File name" })
   // The phone opens the dialog unfocused, and the first focus selects only the name's stem.

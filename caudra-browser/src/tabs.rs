@@ -36,6 +36,7 @@ use crate::emulation::{Calls, Emulation};
 use crate::filters::{
     COSMETIC_BINDING, COSMETIC_SCRIPT, COSMETIC_WORLD, FilterEngine, cosmetic_answer,
 };
+use crate::frames::Frames;
 use crate::hold::{
     self, HANDOFF_NEEDS_SESSION, HandBack, Held, Hold, NOT_WAITER, PageMark, Resolution,
     USED_MEANWHILE,
@@ -72,6 +73,8 @@ const TITLE_BINDING: &str = "__caudraTitle";
 const PAGE_SCRIPT: &str = include_str!("../assets/page.js");
 const MAX_UPLOAD_NAME: usize = 200;
 const WINDOW_NORMAL: &str = "normal";
+const INTERCEPT_FILE_CHOOSER: &str = "Page.setInterceptFileChooserDialog";
+const FILE_CHOOSER_OPENED: &str = "Page.fileChooserOpened";
 const WINDOW_MINIMIZED: &str = "minimized";
 const CAPTURE: &str = "Page.captureScreenshot";
 /// How long the tab list waits after a blocked request before it tells of the new count, so a
@@ -267,7 +270,9 @@ pub(crate) struct Tab {
     pub(crate) emulation: Emulation,
     /// The dedicated workers and frames of other sites its page runs, by the session Chromium
     /// attached each to.
-    children: HashMap<String, TabChild>,
+    pub(crate) children: HashMap<String, TabChild>,
+    /// The frames of other origins that observations of its page read.
+    pub(crate) read_frames: Frames,
     /// Whether the network log takes what the page sends as the user's: from the user's
     /// takeover until the tab's watcher reads every event Chromium sent before the hand-back.
     network_held: bool,
@@ -326,6 +331,7 @@ impl Tab {
             interception_order: Arc::default(),
             emulation: Emulation::default(),
             children: HashMap::new(),
+            read_frames: Frames::default(),
             network_held: owner == Owner::User,
             handbacks: 0,
         }
@@ -337,7 +343,7 @@ impl Tab {
     }
 
     /// The policy its requests are held to now: none while the user controls the tab.
-    fn policy(&self) -> Option<&Arc<dyn RequestPolicy>> {
+    pub(crate) fn policy(&self) -> Option<&Arc<dyn RequestPolicy>> {
         self.policy.as_ref().filter(|_| self.owner != Owner::User)
     }
 
@@ -666,9 +672,10 @@ struct Enforced {
 }
 
 /// A worker or frame of a tab's page.
-struct TabChild {
-    kind: ChildKind,
-    target: String,
+pub(crate) struct TabChild {
+    pub(crate) kind: ChildKind,
+    /// Chromium's id of it, which a frame's own id is too.
+    pub(crate) target: String,
     /// The session that Chromium attached it to: the tab's own, or another child's.
     parent: String,
     enforced: Enforced,
@@ -2336,10 +2343,7 @@ impl Browser {
             ),
             ("Debugger.setBreakpointsActive", json!({ "active": false })),
             ("Page.setLifecycleEventsEnabled", json!({ "enabled": true })),
-            (
-                "Page.setInterceptFileChooserDialog",
-                json!({ "enabled": true }),
-            ),
+            (INTERCEPT_FILE_CHOOSER, json!({ "enabled": true })),
             (
                 "Runtime.addBinding",
                 json!({ "name": SELECTION_BINDING, "executionContextName": PAGE_WORLD }),
@@ -2422,7 +2426,7 @@ impl Browser {
             let Some(tab) = registry.tab_mut(id) else {
                 return;
             };
-            if from != tab.session {
+            if from != tab.session && method != FILE_CHOOSER_OPENED {
                 if let Some(kind) = tab.children.get(from).map(|child| child.kind)
                     && method.starts_with(NETWORK_EVENTS)
                 {
@@ -2468,6 +2472,7 @@ impl Browser {
                     tabs_changed = tab.blocked > 0;
                     tab.blocked = 0;
                     tab.blocked_requests.clear();
+                    tab.read_frames.clear();
                 }
                 "Runtime.consoleAPICalled" => {
                     let text: Vec<String> = params["args"]
@@ -2530,9 +2535,10 @@ impl Browser {
                     tab.dialog = None;
                     tabs_changed = true;
                 }
-                "Page.fileChooserOpened" => {
+                FILE_CHOOSER_OPENED => {
                     tab.file_chooser = Some(FileChooser {
                         mode: params["mode"].as_str().unwrap_or_default().to_owned(),
+                        session: from.to_owned(),
                         backend_node_id: params["backendNodeId"].as_i64().unwrap_or_default(),
                     });
                     tabs_changed = true;
@@ -2662,6 +2668,12 @@ impl Browser {
         let session = Some(child);
         self.cdp
             .notify(NETWORK_ENABLE, network::enable_params(), session);
+        if kind == ChildKind::Frame {
+            // Without it, an upload button in the frame opens a native dialog on this machine.
+            self.cdp.notify("Page.enable", json!({}), session);
+            self.cdp
+                .notify(INTERCEPT_FILE_CHOOSER, json!({ "enabled": true }), session);
+        }
         self.sync_sockets(id);
         if kind == ChildKind::Frame {
             self.sync_interception(id).await;
@@ -3460,13 +3472,12 @@ impl Browser {
             .flatten()
             .ok_or_else(|| BrowserError::Refused("no file chooser is open".to_owned()))?;
         let paths = self.staged(files)?;
-        let session = self.session_of(id)?;
         let chosen = self
             .cdp
             .call(
                 "DOM.setFileInputFiles",
                 json!({ "files": paths, "backendNodeId": chooser.backend_node_id }),
-                Some(&session),
+                Some(&chooser.session),
             )
             .await;
         self.publish_tabs();
@@ -4570,10 +4581,12 @@ mod tests {
             value: None,
             label: None,
             role: None,
+            at: None,
+            to: None,
         };
         let gate = Gate::Op {
-            action,
-            element: None,
+            action: Box::new(action),
+            subject: None,
         };
         Approval::new(WAITER, REASON, gate, 0)
     }

@@ -11,13 +11,16 @@ import {
   useSyncExternalStore,
   type ReactNode
 } from "react"
+import { PanelRightIcon } from "lucide-react"
 
+import { usePanel } from "#web/router"
 import { itemsOf } from "@/chat/reducer"
 import type { TranscriptSource } from "@/chat/transcript"
 import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
 import { machineReachable, projectsOf, sessionNode, StoreContext, type AppState } from "@/store"
 import { selectedWorktree } from "@/workbench/model"
-import { sessionMedia, type MediaItem } from "@/media/model"
+import { ARTIFACTS_PANEL, CLEARED_ARTIFACT_CHOICE } from "@/media/artifacts"
+import { mediaKey, sessionMedia, type MediaItem } from "@/media/model"
 import { InterruptedRead } from "./client"
 import "./media.css"
 
@@ -54,15 +57,41 @@ export function MediaProvider({
             </p>
           }
         >
-          <Lightbox
-            item={selected}
-            items={sessionMedia(transcripts.flatMap((transcript) => itemsOf(transcript.get())))}
-            select={setSelected}
-            close={() => setSelected(null)}
-          />
+          <OpenedMedia item={selected} transcripts={transcripts} select={setSelected} close={() => setSelected(null)} />
         </Suspense>
       )}
     </MediaContext>
+  )
+}
+
+/** `item` in the lightbox, which turns an image to the conversation's other images. */
+function OpenedMedia({ item, transcripts, select, close }: { item: MediaItem; transcripts: readonly TranscriptSource[]; select: (item: MediaItem) => void; close: () => void }) {
+  const { setPanel } = usePanel()
+  const { source } = item
+  const images = sessionMedia(transcripts.flatMap((transcript) => itemsOf(transcript.get()))).filter((entry) => entry.kind === "image")
+  const index = images.findIndex((entry) => mediaKey(entry) === mediaKey(item))
+  const at = (place: number) => images[(place + images.length) % images.length]
+  return (
+    <Lightbox
+      item={item}
+      viewKey={mediaKey(item)}
+      browse={index < 0 ? undefined : { noun: "image", index, count: images.length, go: (place) => select(at(place)), previous: at(index - 1), next: at(index + 1) }}
+      actions={
+        source?.type === "media" && (
+          <button
+            className="media-action"
+            aria-label="Open in Artifacts"
+            onClick={() => {
+              setPanel(ARTIFACTS_PANEL, { ...CLEARED_ARTIFACT_CHOICE, media: source.sha256 })
+              close()
+            }}
+          >
+            <PanelRightIcon className="size-4" />
+          </button>
+        )
+      }
+      close={close}
+    />
   )
 }
 

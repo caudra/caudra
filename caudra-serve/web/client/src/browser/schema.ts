@@ -2,7 +2,7 @@ import { z } from "zod"
 import { NODE_ID_SOURCE } from "@/lib/node"
 
 /** The viewer socket protocol and frame format this client speaks: `caudra-browser/src/wire.rs`. */
-export const STREAM_PROTOCOL_VERSION = 14
+export const STREAM_PROTOCOL_VERSION = 15
 export const FRAME_FORMAT_VERSION = 1
 
 /** The longest note a hand-back carries: `MAX_NOTE_CHARS` in `caudra-browser/src/hold.rs`. */
@@ -26,7 +26,7 @@ export const cursorSchema = z.enum([
 ])
 export type PageCursor = z.infer<typeof cursorSchema>
 /** What the agent does on a page: `Op` in `caudra-browser/src/observe.rs`. */
-export const opSchema = z.enum(["click", "type", "select", "press", "scroll_up", "scroll_down", "wait"])
+export const opSchema = z.enum(["click", "type", "select", "press", "scroll_up", "scroll_down", "drag", "wait"])
 /** What an approval does: an op on the page, or `reveal`, which shows the agent one request's
  * secrets: `ApprovalOp` in `caudra-browser/src/wire.rs`. */
 export const approvalOpSchema = z.union([opSchema, z.literal("reveal")])
