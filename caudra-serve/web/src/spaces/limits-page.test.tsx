@@ -82,11 +82,12 @@ test("while there is only General, its own page resumes and pauses it, and says 
 
 test.each([
   [ALL_SPACES, false, [NEW_SPACE_INSIDE]],
-  [GENERAL, true, [NEW_SPACE_INSIDE]],
+  [GENERAL, true, null],
   [RELEASE, true, [NEW_SPACE_INSIDE, RENAME, MOVE_SPACE, DELETE]],
 ])("the page of %s can pause it: %p, and its menu offers %j", async (space, pauses, actions) => {
   await openPage(spacesHub(), addressOf("limits", space))
-  expect([shows("space-pause-start"), await menuOf(testId("space-more"))]).toEqual([pauses, actions])
+  const menu = testId("space-more")
+  expect([shows("space-pause-start"), menu && (await menuOf(menu))]).toEqual([pauses, actions])
 })
 
 test("the dialog of a limit says that nobody loses anything by its change, and when the limit changed elsewhere", async () => {
