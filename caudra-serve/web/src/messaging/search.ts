@@ -1,5 +1,5 @@
 import type { MessagingSearch } from "#web/messaging/model"
-import { itemKindSchema, type ItemKind } from "@/inbox/api"
+import { itemKindSchema } from "@/inbox/api"
 
 export const MESSAGING = "Agents and topics"
 export const MESSAGING_PATH = "/hub/messaging"
@@ -46,11 +46,6 @@ export function messagingSearch(search: Record<string, unknown>): MessagingSearc
     kind: itemKindSchema.safeParse(search.kind).data,
   }
   return Object.fromEntries(Object.entries(parsed).filter(([, value]) => value !== undefined)) as MessagingSearch
-}
-
-/** The address of `kind`'s own queue in Inbox, where a shortcut to it leads. */
-export function reviewQueue(kind: ItemKind): MessagingSearch {
-  return { view: "inbox", kind }
 }
 
 /** The view `search` shows. */

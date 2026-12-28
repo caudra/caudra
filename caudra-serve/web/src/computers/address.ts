@@ -52,12 +52,6 @@ export function useOpenTemplate(): (node: NodeId, template: string) => void {
   return (node, template) => void router?.navigate({ to: "/hub/computers/$node/templates/$template", params: { node, template } })
 }
 
-/** Shows the Templates tab, from a component that may render outside the router, where it does nothing. */
-export function useShowTemplates(): () => void {
-  const router = useRouter({ warn: false }) as AppRouter | undefined
-  return () => void router?.navigate({ to: COMPUTERS_PATH, search: { tab: TEMPLATES_TAB } })
-}
-
 /** Shows the Computers page with the dialog that makes a computer or template open, on machine `node` when given, from
  * a component that may render outside the router, as in its own tests, where it does nothing. The computers of a space
  * stay open. */
