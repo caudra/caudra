@@ -3,9 +3,11 @@
 
 use std::{
     fs,
+    io::{self, ErrorKind},
     path::{Path, PathBuf},
 };
 
+use caudra_agent::permissions::entered_process;
 use globset::Glob;
 
 const GLOB_CHARACTERS: [char; 3] = ['*', ANY_CHARACTER, CLASS_OPEN];
@@ -23,6 +25,8 @@ const SEPARATOR: char = '/';
 const FILESYSTEM_ROOT: &str = "/";
 const HIDDEN_PREFIX: &str = ".";
 const PARENT_DIRECTORY: &str = "..";
+/// The name of a process, which any other could have in its place.
+const ANY_PROCESS: &str = "1";
 const MAX_SCANNED_ENTRIES: usize = 4096;
 const MAX_MATCHES: usize = 1024;
 
@@ -83,7 +87,8 @@ pub(crate) struct Expansion {
 ///
 /// `None` when the expansion reads more than `MAX_SCANNED_ENTRIES` entries or
 /// yields more than `MAX_MATCHES` words, when globset cannot read a component,
-/// or when a component matches `..`, which bash before 5.2 lists.
+/// when a component matches `..`, which bash before 5.2 lists, or when it leads
+/// through a process, where bash finds itself and what started since.
 pub(crate) fn expand_glob(pattern: &str, workdir: &Path) -> Option<Expansion> {
     let start = if pattern.starts_with(SEPARATOR) {
         FILESYSTEM_ROOT
@@ -96,15 +101,19 @@ pub(crate) fn expand_glob(pattern: &str, workdir: &Path) -> Option<Expansion> {
         .split(SEPARATOR)
         .filter(|component| !component.is_empty())
         .try_fold(vec![PathBuf::from(start)], |words, component| {
-            let expanded = if component.contains(GLOB_CHARACTERS) {
+            let globs = component.contains(GLOB_CHARACTERS);
+            let name = if globs { ANY_PROCESS } else { component };
+            let processes = words
+                .iter()
+                .any(|word| entered_process(&workdir.join(word).join(name)).is_some());
+            if processes {
+                return None;
+            }
+            let expanded = if globs {
                 listed.extend(words.iter().map(|word| workdir.join(word)));
                 matching_entries(component, &words, workdir, &mut budget)?
             } else {
-                words
-                    .into_iter()
-                    .map(|word| word.join(component))
-                    .filter(|word| workdir.join(word).symlink_metadata().is_ok())
-                    .collect()
+                named_entries(component, &words, workdir)?
             };
             (expanded.len() <= MAX_MATCHES).then_some(expanded)
         })?;
@@ -115,6 +124,29 @@ pub(crate) fn expand_glob(pattern: &str, workdir: &Path) -> Option<Expansion> {
         matches.push(pattern.into());
     }
     Some(Expansion { listed, matches })
+}
+
+/// The entries of `directories` in `workdir` one literal component names.
+fn named_entries(component: &str, directories: &[PathBuf], workdir: &Path) -> Option<Vec<PathBuf>> {
+    let mut entries = Vec::new();
+    for directory in directories {
+        let entry = directory.join(component);
+        match workdir.join(&entry).symlink_metadata() {
+            Ok(_) => entries.push(entry),
+            Err(error) if is_absent(&error) => {}
+            Err(_) => return None,
+        }
+    }
+    Some(entries)
+}
+
+/// Whether bash finds nothing there either. After any other error it still may,
+/// because its paths start where it runs and are shorter.
+fn is_absent(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        ErrorKind::NotFound | ErrorKind::NotADirectory | ErrorKind::PermissionDenied
+    )
 }
 
 /// The entries of `directories` in `workdir` one glob component matches,
@@ -133,8 +165,10 @@ fn matching_entries(
     }
     let mut matches = Vec::new();
     for directory in directories {
-        let Ok(entries) = fs::read_dir(workdir.join(directory)) else {
-            continue;
+        let entries = match fs::read_dir(workdir.join(directory)) {
+            Ok(entries) => entries,
+            Err(error) if is_absent(&error) => continue,
+            Err(_) => return None,
         };
         let mut names = Vec::new();
         for entry in entries {
@@ -159,10 +193,16 @@ fn matching_entries(
 #[cfg(test)]
 mod tests {
     use std::fs;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+    #[cfg(target_os = "linux")]
+    use std::path::Path;
     use std::path::PathBuf;
 
     use test_case::test_case;
 
+    #[cfg(target_os = "linux")]
+    use super::FILESYSTEM_ROOT;
     use super::{MAX_MATCHES, MAX_SCANNED_ENTRIES, expand_glob, safe_glob};
 
     const FIXTURE: &str = "fixture";
@@ -208,6 +248,33 @@ mod tests {
         assert_eq!(
             expand_glob(pattern, root.path()).map(|expansion| expansion.matches),
             expected.map(|words| words.iter().map(PathBuf::from).collect())
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test_case("/proc/s*/cwd" => false; "the_one_that_looks")]
+    #[test_case("/pro?/self/cwd" => false; "that_one_by_its_name")]
+    #[test_case("/proc/99999999?/cwd" => false; "one_that_starts_later")]
+    #[test_case("/pro?/999999999/cwd" => false; "such_a_one_by_its_name")]
+    #[test_case("/proc/sys/kernel/host*" => true; "none")]
+    fn a_glob_may_not_lead_through_a_process(pattern: &str) -> bool {
+        expand_glob(pattern, Path::new(FILESYSTEM_ROOT)).is_some()
+    }
+
+    #[cfg(unix)]
+    #[test_case("locked/n*"; "that_it_lists")]
+    #[test_case("l*/notes.md"; "that_it_matches")]
+    fn a_glob_finds_nothing_in_a_folder_nobody_may_enter(pattern: &str) {
+        let root = tempfile::tempdir().expect("root");
+        let folder = root.path().join("locked");
+        fs::create_dir(&folder).expect("folder");
+        let [locked, open] = [0o000, 0o700].map(fs::Permissions::from_mode);
+        fs::set_permissions(&folder, locked).expect("locked");
+        let expansion = expand_glob(pattern, root.path());
+        fs::set_permissions(&folder, open).expect("open");
+        assert_eq!(
+            expansion.expect("an expansion").matches,
+            Vec::<PathBuf>::new()
         );
     }
 

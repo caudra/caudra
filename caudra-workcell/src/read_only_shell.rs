@@ -14,13 +14,14 @@ use std::path::{Component, Path, PathBuf};
 
 use caudra_agent::permissions::{
     PermissionManager, PermissionResource, PermissionResourceAccess, PermissionResourceKind,
-    ReadRoots, ShellOpacity,
+    ReadRoots, ShellOpacity, entered_process,
     executables::{
         command_flag, denies, git_globals, hides_in_cluster, name_lookup, versioned_interpreter,
     },
     filesystem_permission_resource, opened_by_git, sed_only_prints,
 };
 use caudra_agent::tools::NotRead;
+use caudra_storage::paths::canonicalize_clean;
 #[cfg(test)]
 use workcell::shell::ShellCommandAnalysis;
 use workcell::shell::{
@@ -1311,13 +1312,23 @@ fn check_commands(facts: &ShellFacts, permissions: &PermissionManager) -> Result
 }
 
 /// Why opening `path` may do something else than read what the walls judged.
-/// They take a path for its own text where something keeps Caudra from
-/// following it, which is right only when nothing is there.
 fn doubt(path: &Path) -> Option<&'static str> {
-    match path.canonicalize() {
-        Err(error) if error.kind() != ErrorKind::NotFound => Some(UNFOLLOWED_REFUSAL),
-        _ => is_device(path).then_some(DEVICE_REFUSAL),
+    if unfollowed(path) {
+        Some(UNFOLLOWED_REFUSAL)
+    } else {
+        is_device(path).then_some(DEVICE_REFUSAL)
     }
+}
+
+/// Whether something keeps Caudra from following `path`. It then judges the
+/// path by its own text, which is right only when nothing is there.
+fn unfollowed(path: &Path) -> bool {
+    path.canonicalize().is_err_and(|error| match error.kind() {
+        ErrorKind::NotFound => false,
+        // A path that is too long, but on Windows a name that no file can have.
+        ErrorKind::InvalidFilename => cfg!(unix),
+        _ => true,
+    })
 }
 
 /// What the commands of a line open: a path alone, or all that is below it too.
@@ -1346,16 +1357,12 @@ impl Opened {
         };
         let whole = opens_whole_folders(executable, &arguments);
         let names_start = names_its_start(executable, &arguments, &command.globs);
-        let leaves = leaves_its_folders(executable, &arguments);
         for directory in directories {
             let CommandPaths {
                 listed,
                 mut paths,
                 git_folder,
             } = command_paths(scope, &command.globs, &command.reads, directory)?;
-            if leaves && (!names_start || paths.iter().any(|path| path.is_dir())) {
-                return Err(format!("`{}` {LEAVING_REFUSAL}", scope.source));
-            }
             // Ahead of what the globs match, so that no refusal names a file of
             // a closed folder.
             self.alone.push(directory.clone());
@@ -1717,12 +1724,13 @@ pub(crate) fn confined_read(
     let BashCwdSet::Known(directories) = incoming else {
         return false;
     };
+    let admits = |path: &Path| !unfollowed(path) && roots.admits(path);
     !directories.is_empty()
         && scope_is_read_only(scope, globs)
         && directories.iter().all(|directory| {
-            roots.admits(directory)
+            admits(directory)
                 && command_paths(scope, globs, reads, directory).is_ok_and(|opened| {
-                    opened.paths.iter().all(|path| roots.admits(path))
+                    opened.paths.iter().all(|path| admits(path))
                         && opened
                             .git_folder
                             .is_none_or(|folder| roots.admits_git(&folder))
@@ -1773,8 +1781,7 @@ fn command_paths(
             let (moves, rest) = read_git_globals(&arguments)
                 .filter(|(_, rest)| !git_hides_a_file(rest))
                 .ok_or_else(untold_command)?;
-            // Git moves by the folders on disk, unlike a `cd`, which takes `..`
-            // out of the text.
+            // Git moves by the folders on disk, unlike a `cd`.
             let folder = moves
                 .into_iter()
                 .try_fold(workdir.to_path_buf(), |folder, moved| {
@@ -1801,6 +1808,12 @@ fn command_paths(
         }
     }
     paths.extend(argument_paths(&arguments, &text, folder)?);
+    if leaves_its_folders(executable, &arguments)
+        && (!names_its_start(executable, &arguments, globs)
+            || paths.iter().any(|path| path.is_dir()))
+    {
+        return Err(format!("`{}` {LEAVING_REFUSAL}", scope.source));
+    }
     Ok(CommandPaths {
         listed,
         paths,
@@ -1819,12 +1832,21 @@ fn cd_target(arguments: &[&str], current: &Path) -> Option<PathBuf> {
         return None;
     };
     let folder = logical_path(current, target);
-    // Bash takes `..` out of the text. Where that names no folder it can enter,
-    // it follows the links on the way, so `link/../x` leads beside what `link`
-    // points to.
-    let enters = |path: &Path| path.join(Component::CurDir).is_dir();
-    let told = enters(&folder) || !enters(&current.join(target));
+    let named = current.join(target);
+    let climbs = named.components().any(|step| step == Component::ParentDir);
+    let told = !climbs || climbs_to(&folder, &named, current);
     (told && !target.starts_with(['-', HOME_PREFIX])).then_some(folder)
+}
+
+/// Whether `named`, which leads up from `current` with `..`, surely leads to
+/// `folder`, where its text does. Bash takes `..` out of the text, but follows
+/// the links where a folder in front of one is missing. From then on it knows
+/// the folder it is in by its real path, so `current` has to be one.
+fn climbs_to(folder: &Path, named: &Path, current: &Path) -> bool {
+    let on_disk = |path: &Path| path.canonicalize().ok();
+    canonicalize_clean(current) == current
+        && entered_process(named).is_none()
+        && on_disk(named).is_some_and(|reached| on_disk(folder) == Some(reached))
 }
 
 /// The paths every argument but the `text` ones can name.
@@ -1900,7 +1922,7 @@ fn names_with_separators(argument: &str, workdir: &Path) -> impl Iterator<Item =
         )
         .filter(|name| name.contains(PART_SEPARATORS))
         .map(|name| workdir.join(name))
-        .filter(|path| path.symlink_metadata().is_ok())
+        .filter(|path| path.symlink_metadata().is_ok() || unfollowed(path))
 }
 
 /// Whether a word starts with a URL scheme and `://`.
@@ -1976,6 +1998,8 @@ fn named_path(word: impl AsRef<Path>, workdir: &Path) -> Result<PathBuf, String>
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    use std::env;
     use std::fs;
     #[cfg(unix)]
     use std::os::unix::{fs::symlink, net::UnixListener};
@@ -2010,11 +2034,14 @@ mod tests {
     const LONGEST_PATH: usize = 4096;
     #[cfg(target_os = "linux")]
     const LONGEST_NAME: usize = 255;
+    #[cfg(target_os = "linux")]
+    const DEEP_LEVELS: usize = 17;
     const DENIAL_IS_LOAD_BEARING: &str = "a denied flag must keep disqualifying its command";
     const COMMAND_SEPARATOR: &str = " && ";
     const NOTES: &str = "notes.md";
     const OPEN: &str = "open";
     const CLOSED: &str = "closed";
+    const CLOSED_NOTE: &str = "needle of another space";
     const CLOSED_REFUSAL: &str = "is not open to the agents of this space";
     const HOLDS_CLOSED_REFUSAL: &str =
         "holds a folder that is not open to the agents of this space; search a narrower one";
@@ -2042,6 +2069,10 @@ mod tests {
     #[test_case("git log -n nope", Err(NotReadOnly::UnsupportedInvocation); "invalid_count_operand")]
     #[test_case("printf", Err(NotReadOnly::UnsupportedInvocation); "missing_format")]
     #[test_case("printf 'x%n' NAME", Err(NotReadOnly::UnsupportedInvocation); "a_format_that_sets_a_variable")]
+    #[test_case("printf '%%%n' NAME", Err(NotReadOnly::UnsupportedInvocation); "a_format_that_sets_a_variable_behind_a_percent_sign")]
+    #[test_case(r"printf '%%n\n'", Ok(()); "a_percent_sign_before_a_letter")]
+    #[test_case(r"printf '100%% now\n'", Ok(()); "a_percent_sign_before_a_word")]
+    #[test_case(r"printf '%d%% no errors\n' 100", Ok(()); "a_percentage_before_a_word")]
     #[test_case("sed 's/a/b/' notes.md", Err(NotReadOnly::UnsupportedInvocation); "unsupported_script")]
     #[test_case("sed -i 's/a/b/' notes.md", Err(NotReadOnly::UnsupportedInvocation); "writing_script")]
     #[test_case("find . -delete", Err(NotReadOnly::UnsupportedInvocation); "denied_delete")]
@@ -2559,6 +2590,8 @@ mod tests {
     #[test_case("grep --context needle /etc/passwd" => false ; "a_flag_that_may_take_no_value")]
     #[test_case("git log --grep=https://example.com/issue/1" => true ; "a_url_is_not_a_root")]
     #[test_case("cat ftp://example.com/../../../etc/passwd" => false ; "a_url_cannot_climb_out")]
+    #[test_case("diff notes.md src/lib.rs" => true ; "a_comparison_of_files")]
+    #[test_case("ls -L notes.md" => true ; "a_listing_of_a_file_through_links")]
     fn operands_are_confined_to_the_project(command: &str) -> bool {
         line_is_confined(
             &analysis(&[command]),
@@ -2570,7 +2603,7 @@ mod tests {
     #[test_case("cat notes.md /etc/hosts" => vec!["/home/dev/project/notes.md", "/etc/hosts"] ; "every_operand")]
     #[test_case("cat < notes.md" => vec!["/home/dev/project/notes.md"] ; "what_a_redirect_reads")]
     #[test_case("cat src/*" => vec!["/home/dev/project/src/*"] ; "a_glob_nothing_matches")]
-    #[test_case("cd ../other" => vec!["/home/dev/other"] ; "where_a_move_leads")]
+    #[test_case("cd /home/dev/other" => vec!["/home/dev/other"] ; "where_a_move_leads")]
     #[test_case("cut --fields=/etc/hosts" => vec!["/home/dev/project/--fields", "/etc/hosts"] ; "a_value_attached_to_a_flag")]
     #[test_case("grep /api/ src" => vec!["/home/dev/project/src"] ; "no_search_pattern")]
     #[test_case("echo /etc/hosts" => Vec::<&str>::new() ; "nothing_printed")]
@@ -2810,7 +2843,8 @@ mod tests {
     #[test_case(|_: &Roots| "cd ../checkout && git status".to_owned() => vec![true, true] ; "a_move_to_a_sibling_checkout")]
     #[cfg_attr(unix, test_case(|_: &Roots| "cd link/../outside".to_owned() => vec![false] ; "a_move_beside_what_a_link_points_to"))]
     #[cfg_attr(unix, test_case(|_: &Roots| "cd link && cd ../outside".to_owned() => vec![true, false] ; "such_a_move_in_two_steps"))]
-    #[cfg_attr(unix, test_case(|_: &Roots| "cd link/../src".to_owned() => vec![true] ; "a_move_that_the_text_tells"))]
+    #[cfg_attr(unix, test_case(|_: &Roots| "cd link/../src".to_owned() => vec![false] ; "a_move_out_of_a_link"))]
+    #[test_case(|_: &Roots| "cd src && cd .. && cd src/../src".to_owned() => vec![true; 3] ; "moves_without_a_link")]
     #[test_case(|_: &Roots| format!("cat ../checkout/{NOTES}") => vec![true] ; "a_file_in_a_sibling_checkout")]
     #[test_case(|_: &Roots| format!("cat ../outside/{NOTES}") => vec![false] ; "a_file_outside_every_root")]
     #[test_case(|_: &Roots| format!("cat missing/../../outside/{NOTES}") => vec![false] ; "a_climb_out_of_a_missing_directory")]
@@ -2848,6 +2882,7 @@ mod tests {
                     fs::write(repository.join(file), text).expect("file");
                 }
             }
+            fs::write(base.join(CLOSED).join(NOTES), CLOSED_NOTE).expect("file");
             let open = base.join(OPEN);
             fs::create_dir_all(open.join("broken/.git")).expect("broken repository");
             fs::create_dir(open.join("lent")).expect("lent checkout");
@@ -2932,6 +2967,8 @@ mod tests {
     #[test_case("git rev-parse HEAD && git rev-list --count HEAD && git merge-base a b && git name-rev HEAD && git show-ref && git for-each-ref && git check-ignore x && git check-ref-format refs/heads/a"; "git_on_names")]
     #[test_case("git branch --show-current && git branch -a && git tag --list && git reflog && git reflog show -3 && git stash list && git stash show -p && git worktree list && git cat-file -p HEAD"; "git_lists")]
     #[test_case("git grep -efoo -- src && git grep -nefoo && git grep -e '-> Self' src && git grep -e -form"; "git_with_a_pattern_in_a_flag")]
+    #[test_case("cd src && cd .. && cd src/../src && cat ../notes.md"; "moves_up_and_down")]
+    #[test_case("cd src && cd ../.. && cat open/notes.md"; "a_move_up_by_two")]
     #[test_case("cd .. && ls -ltr"; "beside_a_closed_folder")]
     #[test_case("cd .. && cat open/notes.md && grep needle open/notes.md"; "a_file_named_from_there")]
     #[test_case("cd .. && rg needle open && rg --files open && rg -e needle open"; "ripgrep_from_there")]
@@ -3156,13 +3193,130 @@ mod tests {
         String::from_utf8_lossy(&run.stdout).into_owned()
     }
 
+    /// Which commands of a line that starts in `workdir` need no approval.
+    #[cfg(target_os = "linux")]
+    fn unasked(command: &str, workdir: &Path, roots: &ReadRoots) -> Vec<bool> {
+        let program = parse_bash(command).expect("program");
+        let contexts = assumed_contexts(&program, workdir);
+        shell_facts(&program, &contexts)
+            .commands
+            .iter()
+            .map(|command| {
+                command.context.is_some_and(|context| {
+                    confined_read(
+                        &command.scope,
+                        &command.globs,
+                        &command.reads,
+                        &context.incoming,
+                        roots,
+                    )
+                })
+            })
+            .collect()
+    }
+
+    /// Asserts that Bash prints what is closed for `command`, and that neither
+    /// the limit nor the approval check takes the line for a read of `open`.
+    #[cfg(target_os = "linux")]
+    fn assert_leaves_open(neighbors: &Neighbors, command: &str, reason: &str) {
+        let open = neighbors.base.join(OPEN);
+        let printed = output_of(command, &open);
+        assert!(printed.contains(CLOSED_NOTE), "{printed}");
+        assert!(unasked(command, &open, &ReadRoots::project(&open)).contains(&false));
+        let checked = neighbors.check(command);
+        assert!(
+            matches!(&checked, Err(NotRead::Unproven(refusal)) if refusal.contains(reason)),
+            "{checked:?}"
+        );
+    }
+
+    /// After the first move Bash knows the folder as `y`, and Caudra as `in/y`.
+    #[cfg(target_os = "linux")]
+    fn two_moves(open: &Path) -> String {
+        for folder in ["d", "q", "in", "y", "a/b/c", "closed"] {
+            fs::create_dir_all(open.join(folder)).expect("folder");
+        }
+        for (link, target) in [("in/l", "../d"), ("in/y", "../y"), ("y/s", "../a/b/c")] {
+            symlink(target, open.join(link)).expect("link");
+        }
+        fs::write(open.join("closed").join(NOTES), "").expect("file");
+        "cd in/l/../q/../y && cd s/../../../closed && cat notes.md".into()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn a_move_through_a_process(open: &Path) -> String {
+        let base = open.parent().and_then(Path::file_name).expect("name");
+        let base = base.display();
+        format!("cd /proc/self/cwd/../../{base}/closed && cat notes.md")
+    }
+
+    /// Bash can't enter what the text names, so it goes where the disk leads,
+    /// from its own folder and not from Caudra's.
+    #[cfg(target_os = "linux")]
+    fn a_move_to_a_file(open: &Path) -> String {
+        let steps = env::current_dir().expect("folder").components().count();
+        let [down, up] = ["d", ".."].map(|step| vec![step; steps].join("/"));
+        fs::create_dir_all(open.join(&down)).expect("folders");
+        let note = open.join(NOTES);
+        let note = note.strip_prefix("/").expect("absolute").display();
+        let there = open.join(note.to_string());
+        fs::create_dir_all(there.parent().expect("folder")).expect("folders");
+        symlink(open.with_file_name(CLOSED), there).expect("link");
+        format!("cd {down} && cd /proc/self/cwd/{up}/{note} && grep -rh needle")
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test_case(|_| "cd link/../closed/.. && cat closed/notes.md".into(); "a_move_past_what_only_the_disk_has")]
+    #[test_case(two_moves; "two_moves")]
+    #[test_case(a_move_through_a_process; "a_move_through_a_process")]
+    #[test_case(a_move_to_a_file; "a_move_to_a_file")]
+    #[test_case(|_| "cat /proc/s*/cwd/../closed/notes.md".into(); "a_glob_that_matches_a_process")]
+    #[test_case(|_| "cat /pro?/self/cwd/../closed/notes.md".into(); "a_glob_ahead_of_a_process")]
+    fn a_line_may_not_lead_bash_elsewhere(prepare: fn(&Path) -> String) {
+        let neighbors = Neighbors::new();
+        let command = prepare(&neighbors.base.join(OPEN));
+        assert_leaves_open(&neighbors, &command, SPELL_OUT);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test_case("diff notes.md src"; "a_comparison")]
+    #[test_case("find src -follow"; "find")]
+    #[test_case("ls -RL"; "a_listing")]
+    fn a_line_may_not_follow_the_links_in_a_folder(command: &str) {
+        let neighbors = Neighbors::new();
+        let closed = neighbors.base.join(CLOSED);
+        fs::write(closed.join(CLOSED_NOTE), "").expect("file");
+        let folder = neighbors.base.join(OPEN).join("src");
+        symlink(closed.join(NOTES), folder.join(NOTES)).expect("link");
+        symlink(closed, folder.join("theirs")).expect("link");
+        assert_leaves_open(&neighbors, command, LEAVING_REFUSAL);
+    }
+
+    /// A session may read where Caudra runs, but the command runs elsewhere.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_process_does_not_lead_where_caudra_runs() {
+        let neighbors = Neighbors::new();
+        let open = neighbors.base.join(OPEN);
+        let own = env::current_dir().expect("folder");
+        let manifest = "Cargo.toml";
+        symlink(neighbors.base.join(CLOSED).join(NOTES), open.join(manifest)).expect("link");
+        let command = format!("cat /proc/self/cwd/{manifest}");
+
+        assert!(own.join(manifest).is_file());
+        assert_eq!(output_of(&command, &open), CLOSED_NOTE);
+        let roots = ReadRoots::project(own).with_checkouts(vec![open.clone()]);
+        assert_eq!(unasked(&command, &open, &roots), [false]);
+    }
+
     /// A process that Caudra starts sees another folder there than Caudra.
     #[cfg(target_os = "linux")]
     #[test_case("cat /proc/self/cwd/../closed/notes.md"; "the_folder_it_runs_in")]
     #[test_case("cat /proc/thread-self/cwd/../closed/notes.md"; "that_folder_through_its_thread")]
     #[test_case("cat /dev/fd/../cwd/../closed/notes.md"; "that_folder_through_its_files")]
     #[test_case("cat /proc/net/../cwd/../closed/notes.md"; "that_folder_through_its_network")]
-    #[test_case("cd /proc/self/cwd/../closed && cat notes.md"; "a_move")]
+    #[test_case("cd /proc/self/cwd && cat ../closed/notes.md"; "a_move")]
+    #[test_case("cat < /proc/self/cwd/../closed/notes.md"; "an_input_redirect")]
     #[test_case("grep -rh needle /proc/self/cwd/../closed/notes.md"; "a_search")]
     #[test_case("cat process.md"; "a_link")]
     fn a_line_may_not_read_through_a_process(command: &str) {
@@ -3170,49 +3324,97 @@ mod tests {
         let open = neighbors.base.join(OPEN);
         symlink("/proc/self/cwd/../closed/notes.md", open.join("process.md")).expect("link");
 
-        assert_eq!(output_of(command, &open).trim_end(), "needle");
+        assert_eq!(output_of(command, &open).trim_end(), CLOSED_NOTE);
         let checked = neighbors.check(command);
         assert!(matches!(checked, Err(NotRead::Closed(_))), "{checked:?}");
     }
 
-    /// Behind a link that is short itself.
+    /// Folders in one another in `open`, down to where only a path from `open`
+    /// fits, and that path. The link `DEEP_LEVELS` leads there too.
     #[cfg(target_os = "linux")]
-    fn a_link_in_a_folder_too_deep_for_a_path(open: &Path, closed: &Path) -> String {
-        let name = "n".repeat(LONGEST_NAME);
+    fn deep_folder(open: &Path) -> String {
+        let name = "n".repeat(LONGEST_PATH / DEEP_LEVELS - 1);
         let mut folder = open.to_path_buf();
-        for depth in 0..=LONGEST_PATH / LONGEST_NAME {
+        for level in 1..=DEEP_LEVELS {
             let deeper = folder.join(&name);
             fs::create_dir(&deeper).expect("folder");
-            folder = open.join(depth.to_string());
+            folder = open.join(level.to_string());
             symlink(deeper, &folder).expect("link");
         }
-        let link = folder.join(NOTES);
-        symlink(closed.join(NOTES), &link).expect("link");
-        format!("cat {}", link.display())
+        vec![name; DEEP_LEVELS].join("/")
+    }
+
+    #[cfg(target_os = "linux")]
+    fn deep_folder_with(open: &Path, closed: &Path) -> String {
+        let folder = deep_folder(open);
+        let link = open.join(DEEP_LEVELS.to_string()).join("theirs");
+        symlink(closed, link).expect("link");
+        folder
+    }
+
+    #[cfg(target_os = "linux")]
+    fn a_glob_that_also_matches_it(open: &Path, closed: &Path, last: &str) -> String {
+        deep_folder_with(open, closed);
+        let near = open.join(["near"; DEEP_LEVELS].join("/")).join("theirs");
+        fs::create_dir_all(&near).expect("folder");
+        fs::write(near.join(NOTES), "").expect("file");
+        format!("cat {}/{last}", ["n*"; DEEP_LEVELS].join("/"))
+    }
+
+    /// What is in front of the colon still fits.
+    #[cfg(target_os = "linux")]
+    fn a_long_name_with_a_colon(open: &Path, closed: &Path) -> String {
+        let folder = deep_folder(open);
+        let above = &folder[..folder.rfind('/').expect("folders")];
+        let name = format!("a:{}", "b".repeat(LONGEST_NAME - "a:".len()));
+        let link = open.join((DEEP_LEVELS - 1).to_string()).join(&name);
+        symlink(closed.join(NOTES), link).expect("link");
+        format!("cat {above}/{name}")
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test_case(|open, closed| format!("cat {}/theirs/notes.md", deep_folder_with(open, closed)), UNFOLLOWED_REFUSAL; "a_file")]
+    #[test_case(|open, closed| { deep_folder_with(open, closed); format!("cat {DEEP_LEVELS}/theirs/notes.md") }, UNFOLLOWED_REFUSAL; "a_file_behind_short_links")]
+    #[test_case(|open, closed| format!("git -C {}/theirs grep --no-index -h needle", deep_folder_with(open, closed)), REPOSITORY_REFUSAL; "a_repository")]
+    #[test_case(|open, closed| a_glob_that_also_matches_it(open, closed, "theirs/n*"), SPELL_OUT; "a_folder_among_the_matches_of_a_glob")]
+    #[test_case(|open, closed| a_glob_that_also_matches_it(open, closed, "t*/notes.md"), SPELL_OUT; "a_folder_that_a_glob_lists")]
+    #[test_case(a_long_name_with_a_colon, UNFOLLOWED_REFUSAL; "a_name_with_a_colon")]
+    fn a_line_may_not_reach_what_caudra_cannot(prepare: fn(&Path, &Path) -> String, reason: &str) {
+        let neighbors = Neighbors::new();
+        let [open, closed] = [OPEN, CLOSED].map(|folder| neighbors.base.join(folder));
+        let command = prepare(&open, &closed);
+        assert_leaves_open(&neighbors, &command, reason);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_command_asks_in_a_folder_caudra_cannot_follow() {
+        let neighbors = Neighbors::new();
+        let open = neighbors.base.join(OPEN);
+        deep_folder(&open);
+        let line = format!("cd {DEEP_LEVELS} && ls");
+        assert_eq!(
+            unasked(&line, &open, &ReadRoots::project(&open)),
+            [false, false]
+        );
     }
 
     /// Git reads its name up to the zero byte.
     #[cfg(target_os = "linux")]
-    fn a_checkout_with_a_zero_byte_in_its_name(open: &Path, closed: &Path) -> String {
-        fs::write(closed.join("needle"), "").expect("file");
+    #[test]
+    fn a_line_may_not_open_a_checkout_with_a_zero_byte_in_its_name() {
+        let neighbors = Neighbors::new();
+        let [open, closed] = [OPEN, CLOSED].map(|folder| neighbors.base.join(folder));
         let config = format!(
             "[core]\n\trepositoryformatversion = 0\n\tworktree = {}\0\n",
             closed.display()
         );
         fs::write(open.join(".git/config"), config).expect("config");
-        "git ls-files -o".into()
-    }
+        fs::write(closed.join("needle"), "").expect("file");
+        let command = "git ls-files -o";
+        assert!(output_of(command, &open).contains("needle"));
 
-    #[cfg(target_os = "linux")]
-    #[test_case(a_link_in_a_folder_too_deep_for_a_path; "a_link_in_a_folder_too_deep_for_a_path")]
-    #[test_case(a_checkout_with_a_zero_byte_in_its_name; "a_checkout_with_a_zero_byte_in_its_name")]
-    fn a_line_may_not_open_what_caudra_cannot_follow(prepare: fn(&Path, &Path) -> String) {
-        let neighbors = Neighbors::new();
-        let [open, closed] = [OPEN, CLOSED].map(|folder| neighbors.base.join(folder));
-        let command = prepare(&open, &closed);
-        assert!(output_of(&command, &open).contains("needle"));
-
-        let checked = neighbors.check(&command);
+        let checked = neighbors.check(command);
         assert!(
             matches!(&checked, Err(NotRead::Unproven(refusal)) if refusal.contains(UNFOLLOWED_REFUSAL)),
             "{checked:?}"

@@ -113,6 +113,7 @@ pub use paths::{
     shell_permission_scope,
 };
 use paths::{SUBTREE_SCOPE_SUFFIX, bash_scope_parts, normalize_configured_selector};
+pub use walls::entered_process;
 pub(crate) use walls::{changeable, check_new_folder, readable};
 
 #[cfg(test)]

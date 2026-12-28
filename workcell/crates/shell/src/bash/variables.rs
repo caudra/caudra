@@ -26,6 +26,8 @@ const SUBSCRIPT: char = '[';
 const PRINTF_VARIABLE_FLAG: &str = "-v";
 /// `printf %n NAME` assigns the number of characters before it to a variable.
 const PRINTF_COUNT: char = 'n';
+/// `printf %%` prints a percent sign, which starts no directive.
+const PRINTF_PERCENT: &str = "%%";
 /// What stands between the `%` of a `printf` directive and its letter, besides digits.
 const PRINTF_MODIFIERS: &str = "#'-+ .*hjlLtz";
 /// The flag letter with which `wait -p NAME` assigns a variable.
@@ -185,6 +187,7 @@ pub fn tests_or_prints(argv: &[&str]) -> bool {
 
 /// Whether a `printf` format holds a `PRINTF_COUNT` directive.
 fn counts_characters(format: &str) -> bool {
+    let format = format.replace(PRINTF_PERCENT, "");
     format.split('%').skip(1).any(|directive| {
         directive
             .trim_start_matches(|letter: char| {
@@ -509,6 +512,8 @@ mod tests {
     #[test_case("printf -vout x", false; "printf_into_an_attached_name")]
     #[test_case("printf -- -vout", true; "printf_of_a_format_that_looks_like_a_flag")]
     #[test_case("printf %d%%\\n 5", true; "printf_of_a_percentage")]
+    #[test_case("printf %%n", true; "printf_of_a_percent_sign")]
+    #[test_case("printf %%%n name", false; "printf_counting_behind_a_percent_sign")]
     #[test_case("printf %sx%n a name", false; "printf_counting_into_a_name")]
     #[test_case("printf -- %-05.3lln name", false; "printf_counting_with_modifiers")]
     #[test_case("echo x", false; "echo")]

@@ -522,7 +522,7 @@ fn shows_a_process(path: &Path) -> bool {
 
 /// The folder of the first process that `path` leads through. Behind it lies
 /// what that process sees, and `/proc/self` is another one for each that looks.
-pub(super) fn entered_process(path: &Path) -> Option<PathBuf> {
+pub fn entered_process(path: &Path) -> Option<PathBuf> {
     let mut place = PathBuf::new();
     let mut rest = path.to_path_buf();
     for _ in 0..MAX_LINKS {
