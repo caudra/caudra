@@ -270,7 +270,7 @@ Rules:
 
 `/fork` forks the current session without Message Actions.
 
-- When the session is idle, `/fork` forks at the latest message, so the child gets the whole conversation.
+- When the session is idle, the child gets the whole conversation, including a last prompt that got no answer.
 - While a turn is running, `/fork` forks at the prompt that started the turn. The child stops before that prompt and gets it in its composer, and the running turn carries on in the parent.
 - A prompt you send to steer the turn counts as a new prompt, so the fork stops before it.
 - With no message to fork at, `/fork` says `Nothing to fork yet`.

@@ -161,6 +161,8 @@ pub const OPEN_TODOS_PROMPT: &str = include_str!("prompts/open_todos.md");
 pub const OPEN_TODOS_SLOT: &str = "{open}";
 pub const TOTAL_TODOS_SLOT: &str = "{total}";
 pub const TODOS_SLOT: &str = "{todos}";
+/// Shows the todo list after a compaction, whose summary leaves it out.
+pub const TODO_LIST_PROMPT: &str = include_str!("prompts/todo_list.md");
 /// Follows a compaction once a request has outlasted enough of them with no
 /// work started, one wording per mode because each has its own way to act.
 pub const WORK_NUDGE_BUILD_PROMPT: &str = include_str!("prompts/work_nudge_build.md");
@@ -278,6 +280,9 @@ pub const RESEARCH_PROMPT: &str = include_str!("prompts/research.md");
 pub const GENERAL_PROMPT: &str = include_str!("prompts/general.md");
 pub const COMPACTION_SYSTEM: &str = include_str!("prompts/compaction.md");
 pub const COMPACTION_USER: &str = include_str!("prompts/compaction_user.md");
+pub const COMPACTION_LIMIT: &str = include_str!("prompts/compaction_limit.md");
+pub const TOKENS_SLOT: &str = "{tokens}";
+pub const WORDS_SLOT: &str = "{words}";
 pub const COMPACTION_MERGE: &str = include_str!("prompts/compaction_merge.md");
 pub const GOAL_EVALUATOR: &str = include_str!("prompts/goal_evaluator.md");
 pub const TITLE_SYSTEM: &str = include_str!("prompts/title.md");
@@ -1170,6 +1175,7 @@ mod tests {
 
     #[test_case(COMPACTION_SYSTEM)]
     #[test_case(COMPACTION_USER)]
+    #[test_case(COMPACTION_LIMIT)]
     #[test_case(COMPACTION_MERGE)]
     fn compaction_guidance_does_not_advertise_execution_modes(template: &str) {
         for forbidden in ["background", "async", "foreground", "receipt"] {

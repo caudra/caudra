@@ -3301,7 +3301,7 @@ mod tests {
         let persisted = crate::load_app_session(reserved.id(), &sessions[0].app.storage).unwrap();
         assert_eq!(persisted.cwd, expected_cwd);
         assert_eq!(persisted.workspace_binding(), Some(&expected_binding));
-        assert_eq!(persisted.messages(), &items[..2]);
+        assert_eq!(persisted.messages(), items);
         for runtime in sessions {
             runtime.handles.cancel();
         }

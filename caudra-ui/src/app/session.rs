@@ -50,14 +50,14 @@ use caudra_agent::session::scheduler::WakeSuppression;
 use caudra_agent::session::{RunningBuffers, SessionSnapshot};
 use caudra_agent::session_fork::{
     BeforePrompt, ForkTarget, before_prompt, fork_title, forked_task_runs, history_output_ids,
-    last_prompt,
+    last_prompt, running_prompt,
 };
 use caudra_agent::spaces;
 use caudra_agent::types::LEARNING_EVENT_RUN_ID;
 use caudra_agent::worktree::ClosePlan;
 use caudra_providers::{
     AgentError, HistoryItem, HistoryItemKind, HistoryProjectionError, ImageSource, Model,
-    TokenUsage, UserOrigin, active_history_items, project_messages,
+    TokenUsage, active_history_items, project_messages,
 };
 use caudra_storage::engine_decisions::StoredEngineDecision;
 use caudra_storage::id::{ItemId, MessageId, SessionId, SessionRef};
@@ -1938,26 +1938,23 @@ impl App {
     ) -> Result<ForkedSession, ControlError> {
         let messages = self.state.session.messages();
         let current_head = crate::session_history_head(&self.state.session);
+        let at = match at {
+            None if self.status == Status::Streaming || self.awaiting_input() => {
+                crate::active_session_history(&self.state.session)
+                    .ok()
+                    .and_then(|active| running_prompt(&active))
+                    .map(|prompt| HistoryAnchor::Prompt {
+                        message: prompt.message,
+                    })
+            }
+            at => at,
+        };
         let target = match at {
             Some(at) => resolve_anchor_target(messages, current_head, &at)
                 .map_err(|error| ControlError::Rewind(error.into()))?,
-            None => {
-                let item = if self.status == Status::Streaming || self.awaiting_input() {
-                    crate::active_session_history(&self.state.session)
-                        .ok()
-                        .and_then(|history| {
-                            history
-                                .iter()
-                                .rev()
-                                .find(|item| starts_run(&item.kind))
-                                .map(|item| item.id)
-                        })
-                } else {
-                    current_head
-                };
-                let item = item.ok_or_else(|| ControlError::Failed(NOTHING_TO_FORK.into()))?;
-                resolve_revert_target(messages, current_head, item).map_err(ControlError::Failed)?
-            }
+            None => RevertTarget::kept(
+                current_head.ok_or_else(|| ControlError::Failed(NOTHING_TO_FORK.into()))?,
+            ),
         };
         let mut forked = self.fork_to(target, into).map_err(ControlError::Failed)?;
         if let Some(draft) = &forked.draft {
@@ -2377,16 +2374,6 @@ impl App {
             }
         }
     }
-}
-
-fn starts_run(kind: &HistoryItemKind) -> bool {
-    matches!(
-        kind,
-        HistoryItemKind::User {
-            origin: UserOrigin::Turn | UserOrigin::Observation,
-            ..
-        }
-    )
 }
 
 pub(crate) fn source_target_id(source: DisplaySource) -> ItemId {

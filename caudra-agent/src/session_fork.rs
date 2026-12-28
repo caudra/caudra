@@ -23,6 +23,7 @@ use serde_json::Value;
 use thiserror::Error;
 
 use crate::background::forked_record;
+use crate::prompt::{HOOKS_MARKER, STANDING_KINDS};
 use crate::session::anchor::{AnchorError, HistoryAnchor};
 use crate::session::changes::{RevertTarget, resolve_anchor_target};
 use crate::session::control::{ForkDraft, ForkPlace};
@@ -275,6 +276,35 @@ pub fn last_prompt(items: &[HistoryItem]) -> Option<MessageId> {
         } => Some(item.group_id),
         _ => None,
     })
+}
+
+/// The prompt that started the run going on `items`, the session's live conversation, past the
+/// standing reminders the run announced after it.
+pub fn running_prompt(items: &[HistoryItem]) -> Option<BeforePrompt> {
+    let started = items.iter().rev().find(|item| match &item.kind {
+        HistoryItemKind::User {
+            origin: UserOrigin::Turn,
+            ..
+        } => true,
+        HistoryItemKind::User {
+            origin: UserOrigin::Observation,
+            standing_reminder: None,
+            text,
+            ..
+        } => !standing_reminder(text),
+        _ => false,
+    })?;
+    before_prompt(items, started.group_id)
+}
+
+/// Whether `text` is a standing reminder a run announces, such as its environment.
+fn standing_reminder(text: &str) -> bool {
+    STANDING_KINDS
+        .iter()
+        .copied()
+        .flatten()
+        .chain(&[HOOKS_MARKER])
+        .any(|marker| text.contains(marker))
 }
 
 /// Copies the active branch of `source`, the subagent histories it reaches,
@@ -988,7 +1018,9 @@ fn collect_task_metadata(content: &str, ids: &mut HashSet<String>) {
 
 #[cfg(test)]
 mod tests {
-    use caudra_providers::{ContentBlock, ImageMediaType, Message, Role, TaskEventOrigin};
+    use caudra_providers::{
+        ContentBlock, ImageMediaType, Message, Role, StandingReminderKind, TaskEventOrigin,
+    };
     use caudra_storage::background::{
         BackgroundLookup, JobOwner, StoredTranscript, TaskRecord, TranscriptWrite,
     };
@@ -1005,6 +1037,7 @@ mod tests {
 
     use super::*;
     use crate::permissions::{PermissionLifetime, PermissionRequest};
+    use crate::prompt::TODO_LIST_PROMPT;
     use crate::spaces::tests::space;
     use crate::stored_session::open_stored_session_selective_with_cursor;
     use crate::tools::{BATCH_TOOL_NAME, TASK_TOOL_NAME};
@@ -1016,6 +1049,10 @@ mod tests {
     const FORK_HISTORY: &str = "history retained without source authority";
     const FORK_REPLY: &str = "the reply the fork keeps";
     const LATER_PROMPT: &str = "the prompt the fork leaves out";
+    const STANDING_REMINDER: &str = "<system-reminder>\n# Environment\n</system-reminder>";
+    const HOOKS_REMINDER: &str =
+        "<system-reminder>\n# Hooks\n\nNo hooks are armed.\n</system-reminder>";
+    const TASK_OBSERVATION: &str = "Task done: success.";
     const DRAFT_IMAGE: &str = "aGVsbG8=";
     const TURN_TOKENS: u64 = 12;
     const TURN_COST_USD: f64 = 0.75;
@@ -1068,6 +1105,25 @@ mod tests {
         expected: &str,
     ) {
         assert_eq!(fork_title(title, siblings.iter().copied()), expected);
+    }
+
+    /// A fork asked during a run drafts the prompt the run started on and cuts before it,
+    /// past the standing reminders the run announced after it, and still takes an
+    /// observation that started the run.
+    #[test_case(Message::observation(STANDING_REMINDER.into()) => (LATER_PROMPT.to_owned(), Some(0)) ; "past_a_reminder")]
+    #[test_case(Message::observation(HOOKS_REMINDER.into()) => (LATER_PROMPT.to_owned(), Some(0)) ; "past_the_hooks")]
+    #[test_case(Message::standing_reminder(TODO_LIST_PROMPT.into(), StandingReminderKind::OpenTodos) => (LATER_PROMPT.to_owned(), Some(0)) ; "past_the_todo_list_a_compaction_left")]
+    #[test_case(Message::observation(TASK_OBSERVATION.into()) => (TASK_OBSERVATION.to_owned(), Some(1)) ; "woken_by_a_task")]
+    fn the_running_prompt_is_the_one_the_run_started_on(
+        observed: Message,
+    ) -> (String, Option<usize>) {
+        let items = History::new(vec![Message::user(LATER_PROMPT.into()), observed]).into_items();
+
+        let running = running_prompt(&items).unwrap();
+        let cut = items
+            .iter()
+            .position(|item| item.group_id == running.message);
+        (running.text, cut)
     }
 
     fn history_messages(items: Vec<HistoryItem>) -> Vec<Message> {

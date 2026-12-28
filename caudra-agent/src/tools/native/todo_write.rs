@@ -80,16 +80,21 @@ impl Tool for TodoWrite {
     }
 
     fn parse(&self, input: &Value) -> Result<Box<dyn ToolInvocation>, ParseError> {
-        let input = validate(&SCHEMA, input.clone())?;
-        let todos = input
-            .get("todos")
-            .and_then(Value::as_array)
-            .ok_or_else(|| ParseError::custom("todos is required"))?
-            .iter()
-            .map(parse_item)
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(Box::new(TodoCall { todos }))
+        Ok(Box::new(TodoCall {
+            todos: parse_list(input)?,
+        }))
     }
+}
+
+/// The list a call with `input` sets.
+pub(crate) fn parse_list(input: &Value) -> Result<Vec<TodoItem>, ParseError> {
+    validate(&SCHEMA, input.clone())?
+        .get("todos")
+        .and_then(Value::as_array)
+        .ok_or_else(|| ParseError::custom("todos is required"))?
+        .iter()
+        .map(parse_item)
+        .collect()
 }
 
 /// What a call's header says about the list it carries, the same whether the

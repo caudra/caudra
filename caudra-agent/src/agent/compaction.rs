@@ -23,11 +23,13 @@ pub use self::retention::Retention;
 use self::retention::{RetentionPlan, rank_tool_results};
 use super::budget::RequestSpend;
 use super::call_ids::CallIds;
-use super::history::{History, is_user_turn, remove_orphaned_tool_results, repair_tool_pairs};
+use super::history::{History, is_user_turn, repair_tool_pairs};
 use super::requirements::{
     self, REQUIREMENTS_MARKER, REQUIREMENTS_OUTPUT_TOKENS, RequirementsInput,
 };
-use super::run::{estimate_message_tokens, standing_kind, stranded_reminders};
+use super::run::{
+    estimate_message_tokens, last_shown_todos, restated_todos, standing_kind, stranded_reminders,
+};
 use super::side_model::{self, SideModel};
 use super::streaming::{StreamError, StreamRetry, stream_with_retry};
 use crate::cancel::CancelToken;
@@ -39,7 +41,10 @@ use crate::{
     AgentError, AgentEvent, BackgroundReminderContext, DoneReason, EventSender, TurnCompleteEvent,
 };
 
-pub(super) const CONTINUE_AFTER_COMPACT: &str = "Continue if you have next steps, or stop and ask for clarification if you are unsure how to proceed. If the summary contains a todo list, restore it with todo_write and keep it updated. If you learned important project context during this session, consider saving it to memory before it's lost.";
+/// Opens the message that follows a compaction. Stored messages are recognized
+/// by it, those of older builds included, so its text never changes.
+pub(super) const CONTINUE_OPENING: &str = "Continue if you have next steps, or stop and ask for clarification if you are unsure how to proceed.";
+const CONTINUE_GUIDANCE: &str = "If a todo list is shown above, its latest version is current, so keep it updated with todo_write. If you learned important project context during this session, consider saving it to memory before it's lost.";
 /// The turn the summary answers. It has to be in the history for the roles to
 /// alternate, and the transcript already draws that seam as a border, so the
 /// UI skips it by this exact text rather than drawing it twice.
@@ -55,6 +60,15 @@ const PRESERVE_RECENT_MIN_TOKENS: u32 = 2_000;
 const PRESERVE_RECENT_MAX_TOKENS: u32 = 15_000;
 /// The share of the usable window the preserved tail may claim.
 const PRESERVE_RECENT_FRACTION: u32 = 4;
+const SUMMARY_MIN_TOKENS: u32 = 2_000;
+const SUMMARY_MAX_TOKENS: u32 = 10_000;
+/// The share of the usable window a summary may take.
+const SUMMARY_FRACTION: u32 = 16;
+/// What a word of a summary costs. Plain prose stays below it, but the paths
+/// and identifiers a summary is full of come close to it.
+const SUMMARY_TOKENS_PER_WORD: u32 = 2;
+/// The share of a request that did not fit to drop before sending it again.
+const RETRY_CUT_FRACTION: u32 = 4;
 /// The window divided by this caps what the reply allowance adds to the
 /// compaction reserve. An allowance past half the window is a provider
 /// fallback that does not fit the model, such as a 16k output cap on an 8k
@@ -159,6 +173,17 @@ impl PreparedCompaction {
         session: BackgroundReminderContext<'_>,
     ) -> Result<CompactionSpend, AgentError> {
         self.validate()?;
+        // The live list, which may have changed while the summary was written. A fork or a
+        // resumed subagent starts without one, so the last list its messages show counts.
+        let todos = history
+            .todos()
+            .map(Cow::Borrowed)
+            .or_else(|| last_shown_todos(history.as_slice()).map(Cow::Owned));
+        if let Some(reminder) =
+            todos.and_then(|todos| restated_todos(&todos, self.history.as_slice()))
+        {
+            self.history.push(reminder);
+        }
         let reminders = self.history.as_slice()[self.reminders_from..].to_vec();
         let mut ids: Vec<_> = self
             .history
@@ -167,7 +192,7 @@ impl PreparedCompaction {
             .take(reminders.len())
             .collect();
         ids.reverse();
-        history.install(std::mem::take(&mut self.history));
+        history.install_compacted(std::mem::take(&mut self.history));
         event_tx.send(AgentEvent::CompactionDone {
             rewrite_generation: history.rewrite_generation(),
         })?;
@@ -247,9 +272,10 @@ pub async fn resolve_extractor(
 }
 
 pub(super) fn continue_message(config: &AgentConfig) -> String {
+    let message = format!("{CONTINUE_OPENING} {CONTINUE_GUIDANCE}");
     match normalize(&config.post_compaction_instructions) {
-        Some(extra) => format!("{CONTINUE_AFTER_COMPACT}\n\n{extra}"),
-        None => CONTINUE_AFTER_COMPACT.to_string(),
+        Some(extra) => format!("{message}\n\n{extra}"),
+        None => message,
     }
 }
 
@@ -283,8 +309,8 @@ pub(super) async fn compact_history(
         .as_ref()
         .is_some_and(|session| session.had_context(history));
     let mut prepared = prepare_compaction(
-        provider, model, history, event_tx, config, space, extractor, retention, None, cancel,
-        retry_now,
+        provider, model, model, history, event_tx, config, space, extractor, retention, None,
+        cancel, retry_now,
     )
     .await?;
     prepared.had_background = had_background;
@@ -332,10 +358,13 @@ enum CachedSummary {
     Unusable(Option<RequestSpend>),
 }
 
+/// Has `model` summarize `history`. `chat_model` goes on with what this leaves,
+/// so its window sizes both the summary and the kept tail.
 #[allow(clippy::too_many_arguments)]
 pub async fn prepare_compaction(
     provider: &dyn Provider,
     model: &Model,
+    chat_model: &Model,
     history: &History,
     event_tx: &EventSender,
     config: &AgentConfig,
@@ -347,12 +376,19 @@ pub async fn prepare_compaction(
     retry_now: &Nudge,
 ) -> Result<PreparedCompaction, AgentError> {
     let compact_start = std::time::Instant::now();
-    let head_end = head_end(
-        history.as_slice(),
-        preserve_recent_budget(model, config.compaction_buffer),
-    );
-    let cached = cache
-        .and_then(|prefix| cached_request(prefix, history.as_slice(), head_end, model, config));
+    let usable = usable_window(chat_model, config.compaction_buffer);
+    let head_end = head_end(history.as_slice(), preserve_recent_budget(usable));
+    let summary_limit = summary_budget(usable, model);
+    let cached = cache.and_then(|prefix| {
+        cached_request(
+            prefix,
+            history.as_slice(),
+            head_end,
+            model,
+            config,
+            summary_limit,
+        )
+    });
     // Read before the summary runs and across every seam: the requirements
     // are what the user said, not what the last summary kept of it.
     let input = extractor.map(|_| RequirementsInput::from_items(&history.transcript_items()));
@@ -395,7 +431,11 @@ pub async fn prepare_compaction(
             None => (None, None),
         };
         strip_old_tool_results(&mut compaction_history, plan.as_ref());
-        compaction_history.push(Message::user(summary_prompt(&compaction_history, config)));
+        compaction_history.push(Message::user(summary_prompt(
+            &compaction_history,
+            config,
+            summary_limit,
+        )));
         let empty_tools = serde_json::json!([]);
         let max_attempts = 3;
         let mut last_error = None;
@@ -436,8 +476,10 @@ pub async fn prepare_compaction(
                 Err(StreamError::Other(e))
                     if e.is_context_overflow() && attempt < max_attempts - 1 =>
                 {
+                    if !drop_oldest_messages(&mut compaction_history) {
+                        return Err(e);
+                    }
                     last_error = Some(e);
-                    truncate_oldest_round(&mut compaction_history);
                 }
                 Err(e) => return Err(AgentError::from(e)),
             }
@@ -482,6 +524,9 @@ pub async fn prepare_compaction(
         note,
         discarded,
     } = summary?;
+    // Signed over the summary request, which no later request repeats.
+    strip_thinking(slice::from_mut(&mut response.message));
+    let summary_tokens = estimate_message_tokens(slice::from_ref(&response.message));
     let (requirements, extraction) = match extraction {
         Some((text, spend)) => (text, Some(spend)),
         None => (None, None),
@@ -507,7 +552,16 @@ pub async fn prepare_compaction(
     let stranded = stranded_reminders(history.as_slice(), head_end);
     let unanswered = unanswered_resume(history, head_end);
     let mut staged = history.staged();
-    let completed = finish_compact(response, &mut staged, head_end, compact_start, model, fast);
+    let completed = finish_compact(
+        response,
+        &mut staged,
+        head_end,
+        compact_start,
+        model,
+        fast,
+        summary_tokens,
+        summary_limit,
+    );
     match unanswered {
         Some((reminder, Some(id))) => staged.push_in(reminder, id),
         Some((reminder, None)) => staged.push(reminder),
@@ -567,8 +621,17 @@ fn append_requirements(message: &mut Message, section: &str) -> Option<String> {
     Some(suffix)
 }
 
-fn summary_prompt(head: &[Message], config: &AgentConfig) -> String {
-    let mut prompt = String::from(crate::prompt::COMPACTION_USER);
+fn limit_prompt(limit: u32) -> String {
+    crate::prompt::COMPACTION_LIMIT
+        .replace(crate::prompt::TOKENS_SLOT, &limit.to_string())
+        .replace(
+            crate::prompt::WORDS_SLOT,
+            &(limit / SUMMARY_TOKENS_PER_WORD).to_string(),
+        )
+}
+
+fn summary_prompt(head: &[Message], config: &AgentConfig, limit: u32) -> String {
+    let mut prompt = [crate::prompt::COMPACTION_USER, &limit_prompt(limit)].join("\n\n");
     if head.iter().any(|message| message.is_compaction_summary) {
         prompt.push_str("\n\n");
         prompt.push_str(crate::prompt::COMPACTION_MERGE);
@@ -589,8 +652,9 @@ fn cached_request<'a>(
     head_end: usize,
     model: &Model,
     config: &AgentConfig,
+    limit: u32,
 ) -> Option<(CachePrefix<'a>, Vec<Message>)> {
-    let instruction = Message::user(cached_summary_prompt(history, head_end, config)?);
+    let instruction = Message::user(cached_summary_prompt(history, head_end, config, limit)?);
     let estimated = estimate_context_usage(model, prefix.system, prefix.tools, prefix.messages)
         .used()
         .saturating_add(estimate_message_tokens(slice::from_ref(&instruction)));
@@ -616,11 +680,12 @@ fn cached_summary_prompt(
     history: &[Message],
     head_end: usize,
     config: &AgentConfig,
+    limit: u32,
 ) -> Option<String> {
     let mut prompt = format!(
         "{}\n\n{CACHED_SUMMARY_TEXT_ONLY}\n\n{}",
         crate::prompt::COMPACTION_SYSTEM.trim_end(),
-        summary_prompt(&history[..head_end], config),
+        summary_prompt(&history[..head_end], config, limit),
     );
     let Some(kept) = history.get(head_end) else {
         return Some(prompt);
@@ -711,12 +776,19 @@ async fn summarize_from_cache(
 /// How many trailing tokens survive compaction verbatim. Summarizing the whole
 /// session throws away the turns most likely to matter next, so the newest ones
 /// are kept as they are and only what precedes them is summarized.
-fn preserve_recent_budget(model: &Model, buffer: Option<CompactionBuffer>) -> u32 {
-    let usable = model
-        .context_window
-        .saturating_sub(compaction_reserve(model, buffer));
+fn preserve_recent_budget(usable: u32) -> u32 {
     (usable / PRESERVE_RECENT_FRACTION)
         .clamp(PRESERVE_RECENT_MIN_TOKENS, PRESERVE_RECENT_MAX_TOKENS)
+}
+
+/// The most tokens a summary may take. Every later request carries it, and the
+/// next summary builds on it, so without a maximum it grows with each
+/// compaction. Never more than `writer` can put out.
+fn summary_budget(usable: u32, writer: &Model) -> u32 {
+    let share = (usable / SUMMARY_FRACTION).clamp(SUMMARY_MIN_TOKENS, SUMMARY_MAX_TOKENS);
+    writer
+        .max_output_tokens
+        .map_or(share, |allowance| share.min(allowance))
 }
 
 /// Index where the preserved tail begins. A cut is only legal at a genuine user
@@ -760,6 +832,7 @@ fn unanswered_resume(history: &History, head_end: usize) -> Option<(Message, Opt
     Some((messages[at].clone(), id))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finish_compact(
     mut response: StreamResponse,
     history: &mut History,
@@ -767,9 +840,9 @@ fn finish_compact(
     compact_start: std::time::Instant,
     model: &Model,
     fast: bool,
+    summary_tokens: u32,
+    summary_limit: u32,
 ) -> TurnCompleteEvent {
-    // Signed over the summary request, which no later request repeats.
-    strip_thinking(slice::from_mut(&mut response.message));
     // Set before the clone below: the event is how every surface learns the
     // turn was a summary, and one that denies it gets drawn as an ordinary
     // reply.
@@ -818,6 +891,8 @@ fn finish_compact(
         duration_ms = compact_start.elapsed().as_millis() as u64,
         summarized = head_end,
         preserved,
+        summary_tokens,
+        summary_limit,
         "compaction completed"
     );
 
@@ -968,15 +1043,19 @@ pub(crate) fn output_allowance(model: &Model) -> u32 {
     }
 }
 
+/// How far a conversation may fill the window before it is compacted.
+fn usable_window(model: &Model, buffer: Option<CompactionBuffer>) -> u32 {
+    model
+        .context_window
+        .saturating_sub(compaction_reserve(model, buffer))
+}
+
 pub(super) fn is_overflow(
     usage: &TokenUsage,
     model: &Model,
     buffer: Option<CompactionBuffer>,
 ) -> bool {
-    let usable = model
-        .context_window
-        .saturating_sub(compaction_reserve(model, buffer));
-    usage.context_tokens() >= u64::from(usable)
+    usage.context_tokens() >= u64::from(usable_window(model, buffer))
 }
 
 /// Whether `usage` is within a [`NEAR_OVERFLOW_DIVISOR`]th of the window of
@@ -986,10 +1065,8 @@ pub(super) fn nears_overflow(
     model: &Model,
     buffer: Option<CompactionBuffer>,
 ) -> bool {
-    let usable = model
-        .context_window
-        .saturating_sub(compaction_reserve(model, buffer));
-    let near = usable.saturating_sub(model.context_window / NEAR_OVERFLOW_DIVISOR);
+    let near =
+        usable_window(model, buffer).saturating_sub(model.context_window / NEAR_OVERFLOW_DIVISOR);
     usage.context_tokens() >= u64::from(near)
 }
 
@@ -1106,32 +1183,28 @@ fn utf8_suffix_start(text: &str, max_bytes: usize) -> usize {
     start
 }
 
-fn truncate_oldest_round(messages: &mut Vec<Message>) {
-    if messages.len() <= 1 {
-        return;
+/// Drops the oldest messages of a request that did not fit until a quarter of its tokens is
+/// gone, and returns whether any went. An earlier summary stays, since nothing else tells what
+/// it covers, and so does the last message before the instructions. A user message has to
+/// follow that summary or open the request, so the oldest one goes only after its replies.
+fn drop_oldest_messages(messages: &mut Vec<Message>) -> bool {
+    let first = messages
+        .iter()
+        .position(|message| message.is_compaction_summary)
+        .map_or(0, |summary| summary + 1);
+    let sent = messages.len();
+    let mut wanted = estimate_message_tokens(messages) / RETRY_CUT_FRACTION;
+    while wanted > 0 && messages.len() > first + 2 {
+        let oldest = first + usize::from(!is_user_turn(&messages[first + 1]));
+        // Results go with the call they answer.
+        let end = oldest + 1 + usize::from(messages[oldest].has_tool_calls());
+        if end + 2 > messages.len() {
+            break;
+        }
+        wanted = wanted.saturating_sub(estimate_message_tokens(&messages[oldest..end]));
+        messages.drain(oldest..end);
     }
-
-    let removed_user = matches!(messages.remove(0).role, Role::User);
-    if removed_user
-        && messages.len() > 1
-        && matches!(
-            messages.first().map(|message| &message.role),
-            Some(Role::Assistant)
-        )
-    {
-        messages.remove(0);
-    }
-    remove_orphaned_tool_results(messages);
-
-    while messages.len() > 1
-        && matches!(
-            messages.first().map(|message| &message.role),
-            Some(Role::Assistant)
-        )
-    {
-        messages.remove(0);
-        remove_orphaned_tool_results(messages);
-    }
+    messages.len() < sent
 }
 
 pub fn auto_compact_enabled() -> bool {
@@ -1150,15 +1223,22 @@ mod tests {
         Model, ModelPricing, ProviderEvent, ReasoningSource, RequestOptions, Role, StopReason,
         StreamResponse, TokenUsage,
     };
-    use caudra_storage::id::SessionId;
+    use caudra_storage::StateDir;
+    use caudra_storage::id::{SessionId, SessionRef};
     use caudra_storage::tool_outputs::ToolOutputRef;
     use serde_json::Value;
+    use tempfile::TempDir;
     use test_case::test_case;
 
     use super::*;
+    use crate::agent::history::remove_orphaned_tool_results;
     use crate::mcp::code::catalog::Helpers;
+    use crate::session_fork::{ForkTarget, fork_stored_session};
+    use crate::tools::TODOWRITE_TOOL_NAME;
+    use crate::tools::native::todo_write;
     use crate::tools::test_support::{SERVING_ACCOUNT, api_key_account, subscription_account};
-    use crate::{AgentConfig, AgentMode};
+    use crate::types::{TodoItem, TodoPriority, TodoStatus};
+    use crate::{AgentConfig, AgentMode, StoredSession, ToolDoneEvent, ToolOutput};
 
     const KEPT_THINKING: &str = "weighing the kept turn";
     const NOTICE_KEPT_TYPED: &str = "the plan notice stays a harness notice across compaction";
@@ -1231,6 +1311,12 @@ mod tests {
         model
     }
 
+    fn sized_model(context_window: u32, max_output_tokens: u32) -> Model {
+        let mut model = small_context_model(context_window);
+        model.max_output_tokens = Some(max_output_tokens);
+        model
+    }
+
     fn input_budget_model(context_window: u32) -> Model {
         let mut model = small_context_model(context_window);
         model.window_excludes_output = true;
@@ -1274,6 +1360,32 @@ mod tests {
             stop_reason: Some(stop_reason),
             ..Default::default()
         }
+    }
+
+    async fn prepare(
+        provider: &MockProvider,
+        writer: &Model,
+        chat_model: &Model,
+        history: &History,
+        cache: Option<CachePrefix<'_>>,
+        events: &EventSender,
+    ) -> PreparedCompaction {
+        prepare_compaction(
+            provider,
+            writer,
+            chat_model,
+            history,
+            events,
+            &AgentConfig::default(),
+            &SpaceContext::detached(),
+            None,
+            None,
+            cache,
+            &CancelToken::none(),
+            &Nudge::default(),
+        )
+        .await
+        .unwrap()
     }
 
     #[test]
@@ -1752,22 +1864,8 @@ mod tests {
             let provider = MockProvider::new(vec![Ok(text_response(StopReason::EndTurn))]);
             let (raw_tx, rx) = flume::unbounded();
             let events = EventSender::new(raw_tx, 0);
-            let config = AgentConfig::default();
-            let mut prepared = prepare_compaction(
-                &provider,
-                &default_model(),
-                &history,
-                &events,
-                &config,
-                &SpaceContext::detached(),
-                None,
-                None,
-                None,
-                &CancelToken::none(),
-                &Nudge::default(),
-            )
-            .await
-            .unwrap();
+            let model = default_model();
+            let mut prepared = prepare(&provider, &model, &model, &history, None, &events).await;
             assert_eq!(history.item_head(), old_head);
             assert_eq!(mirror.load().epoch, old_epoch);
             assert!(
@@ -1799,7 +1897,7 @@ mod tests {
                 .finish(
                     &mut history,
                     &events,
-                    &config,
+                    &AgentConfig::default(),
                     BackgroundReminderContext::default(),
                 )
                 .unwrap();
@@ -1852,22 +1950,9 @@ mod tests {
             let head = history.item_head();
             let provider = MockProvider::new(vec![Ok(text_response(StopReason::EndTurn))]);
             let (raw_tx, rx) = flume::unbounded();
-            let prepared = prepare_compaction(
-                &provider,
-                &default_model(),
-                &history,
-                &EventSender::new(raw_tx, 0),
-                &AgentConfig::default(),
-                &SpaceContext::detached(),
-                None,
-                None,
-                None,
-                &CancelToken::none(),
-                &Nudge::default(),
-            )
-            .await
-            .unwrap();
-            drop(prepared);
+            let events = EventSender::new(raw_tx, 0);
+            let model = default_model();
+            drop(prepare(&provider, &model, &model, &history, None, &events).await);
             assert_eq!(history.epoch(), epoch);
             assert_eq!(history.item_head(), head);
             let events: Vec<_> = rx
@@ -1882,6 +1967,245 @@ mod tests {
                     ..
                 }]
             ));
+        });
+    }
+
+    const LIST_SHOWN_ONCE: &str =
+        "after a compaction the model sees each item of the current todo list once";
+    const TODO_CALL: &str = "todo-call";
+    const QUOTED_LIST_OPEN: &str = "{\"todos\"";
+    const FORKED_CWD: &str = "/repo";
+
+    fn todo(content: &str, status: TodoStatus) -> TodoItem {
+        TodoItem {
+            content: content.into(),
+            status,
+            priority: TodoPriority::Medium,
+        }
+    }
+
+    fn first_todos() -> Vec<TodoItem> {
+        vec![
+            todo("design the limit", TodoStatus::InProgress),
+            todo("write the docs", TodoStatus::Pending),
+        ]
+    }
+
+    fn changed_todos() -> Vec<TodoItem> {
+        vec![
+            todo("design the limit", TodoStatus::Completed),
+            todo("write the docs", TodoStatus::InProgress),
+            todo("run the suite", TodoStatus::Pending),
+        ]
+    }
+
+    fn commit_todo_call(history: &mut History, todos: Vec<TodoItem>) {
+        history.push(Message {
+            role: Role::Assistant,
+            content: vec![ContentBlock::tool_use(
+                TODO_CALL,
+                TODOWRITE_TOOL_NAME,
+                serde_json::json!({ "todos": todos }),
+            )],
+            ..Default::default()
+        });
+        history.record_results(&[ToolDoneEvent {
+            output: ToolOutput::TodoList(todos),
+            is_error: false,
+            ..ToolDoneEvent::error(TODO_CALL.into(), String::new())
+        }]);
+        history.push(tool_result_carrier(TODO_CALL));
+    }
+
+    /// The todo items `messages` show the model, in calls and in quoted lists.
+    fn shown_todos(messages: &[Message]) -> Vec<TodoItem> {
+        messages
+            .iter()
+            .flat_map(|message| &message.content)
+            .filter_map(|block| match block {
+                ContentBlock::ToolUse { input, .. } => Some(input.clone()),
+                ContentBlock::Text { text } => {
+                    let quoted = &text[text.find(QUOTED_LIST_OPEN)?..=text.rfind('}')?];
+                    Some(serde_json::from_str(quoted).unwrap())
+                }
+                _ => None,
+            })
+            .flat_map(|input: Value| todo_write::parse_list(&input).unwrap())
+            .collect()
+    }
+
+    /// A prompt between the two compactions makes the second one keep the call
+    /// that changed the list. Without it, that call is summarized as well.
+    #[test_case(true ; "the_second_keeps_the_call_that_changed_it")]
+    #[test_case(false ; "the_second_summarizes_the_call_that_changed_it")]
+    fn each_compaction_leaves_the_current_todo_list_shown_once(prompted: bool) {
+        smol::block_on(async {
+            let provider = MockProvider::new(vec![
+                Ok(text_response(StopReason::EndTurn)),
+                Ok(text_response(StopReason::EndTurn)),
+            ]);
+            let model = default_model();
+            let config = AgentConfig::default();
+            let (raw_tx, _rx) = flume::unbounded();
+            let events = EventSender::new(raw_tx, 0);
+            let mut history = History::new(vec![Message::user("work".into())]);
+            commit_todo_call(&mut history, first_todos());
+
+            compact(&provider, &model, &mut history, &events, &config, None)
+                .await
+                .unwrap();
+            assert_eq!(
+                shown_todos(history.as_slice()),
+                first_todos(),
+                "{LIST_SHOWN_ONCE}"
+            );
+
+            if prompted {
+                history.push(Message::user("go on".into()));
+            }
+            commit_todo_call(&mut history, changed_todos());
+            compact(&provider, &model, &mut history, &events, &config, None)
+                .await
+                .unwrap();
+            let reopened = History::restored(history.active_items().to_vec()).unwrap();
+            for history in [&history, &reopened] {
+                assert_eq!(
+                    shown_todos(history.as_slice()),
+                    changed_todos(),
+                    "{LIST_SHOWN_ONCE}"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn a_todo_list_changed_while_the_summary_was_written_is_the_one_shown() {
+        smol::block_on(async {
+            let provider = MockProvider::new(vec![Ok(text_response(StopReason::EndTurn))]);
+            let model = default_model();
+            let (raw_tx, _rx) = flume::unbounded();
+            let events = EventSender::new(raw_tx, 0);
+            let history =
+                History::new(vec![Message::user("work".into())]).with_todos(Some(first_todos()));
+            let prepared = prepare(&provider, &model, &model, &history, None, &events).await;
+            let mut history = history.with_todos(Some(changed_todos()));
+
+            prepared
+                .finish(
+                    &mut history,
+                    &events,
+                    &AgentConfig::default(),
+                    BackgroundReminderContext::default(),
+                )
+                .unwrap();
+
+            assert_eq!(
+                shown_todos(history.as_slice()),
+                changed_todos(),
+                "{LIST_SHOWN_ONCE}"
+            );
+            assert_eq!(history.todos(), Some(changed_todos().as_slice()));
+        });
+    }
+
+    fn forked(history: &History) -> History {
+        let temp = TempDir::new().unwrap();
+        let storage = StateDir::from_path(temp.path().join("state"));
+        let mut source = StoredSession::new(CACHING_MODEL_SPEC, FORKED_CWD);
+        source.replace_messages(history.active_items().to_vec());
+        let id = SessionRef::generate();
+        let target = ForkTarget::placed(&id, &source, None, None);
+        History::restored(fork_stored_session(&storage, &source, target).unwrap()).unwrap()
+    }
+
+    fn resumed_subagent(history: &History) -> History {
+        History::restored(History::new(history.as_slice().to_vec()).into_items()).unwrap()
+    }
+
+    #[test_case(forked ; "in_a_fork")]
+    #[test_case(resumed_subagent ; "in_a_resumed_subagent")]
+    fn a_todo_list_only_the_messages_tell_outlives_a_compaction(reopen: fn(&History) -> History) {
+        smol::block_on(async {
+            let provider = MockProvider::new(vec![
+                Ok(text_response(StopReason::EndTurn)),
+                Ok(text_response(StopReason::EndTurn)),
+            ]);
+            let model = default_model();
+            let config = AgentConfig::default();
+            let (raw_tx, _rx) = flume::unbounded();
+            let events = EventSender::new(raw_tx, 0);
+            let mut history = History::new(vec![Message::user("work".into())]);
+            commit_todo_call(&mut history, first_todos());
+            compact(&provider, &model, &mut history, &events, &config, None)
+                .await
+                .unwrap();
+
+            let mut reopened = reopen(&history);
+            assert_eq!(reopened.todos(), None);
+            compact(&provider, &model, &mut reopened, &events, &config, None)
+                .await
+                .unwrap();
+
+            assert_eq!(
+                shown_todos(reopened.as_slice()),
+                first_todos(),
+                "{LIST_SHOWN_ONCE}"
+            );
+        });
+    }
+
+    /// The transcript of a fork begins at the summary, so only the section in it tells what was
+    /// asked before.
+    #[test]
+    fn a_fork_keeps_the_requirements_from_before_it() {
+        smol::block_on(async {
+            const EXTRACTED_IN_FORK: &str = "## Requirements\n- add the north wing";
+
+            let provider = MockProvider::new(
+                (0..3)
+                    .map(|_| Ok(text_response(StopReason::EndTurn)))
+                    .collect(),
+            );
+            let extracting = Arc::new(MockProvider::new(
+                [EXTRACTED, EXTRACTED_IN_FORK, EXTRACTED_IN_FORK]
+                    .map(|section| Ok(text_of(section)))
+                    .into(),
+            ));
+            let extractor = SideModel {
+                provider: extracting.clone(),
+                model: default_model(),
+            };
+            let extractor = Some(&extractor);
+            let model = default_model();
+            let config = AgentConfig::default();
+            let (raw_tx, _rx) = flume::unbounded();
+            let events = EventSender::new(raw_tx, 0);
+            let mut history = History::new(vec![Message::user("work".into())]);
+            compact(&provider, &model, &mut history, &events, &config, extractor)
+                .await
+                .unwrap();
+
+            let mut fork = forked(&history);
+            for prompt in ["add the north wing", "add the south wing"] {
+                fork.push(Message::user(prompt.into()));
+                compact(&provider, &model, &mut fork, &events, &config, extractor)
+                    .await
+                    .unwrap();
+            }
+
+            let requests = extracting.requests.lock().unwrap();
+            let sections_read: Vec<_> = requests
+                .iter()
+                .map(|request| {
+                    let read = request[0].user_text().unwrap();
+                    [EXTRACTED, EXTRACTED_IN_FORK].map(|section| read.contains(section))
+                })
+                .collect();
+            assert_eq!(
+                sections_read,
+                [[false, false], [true, false], [false, true]],
+                "each compaction in the fork reads the section of the summary before it"
+            );
         });
     }
 
@@ -2026,10 +2350,65 @@ mod tests {
         let prompt = summary_prompt(
             &[Message::user("work".into()), summary],
             &AgentConfig::default(),
+            SUMMARY_MIN_TOKENS,
         );
 
         assert!(prompt.starts_with(crate::prompt::COMPACTION_USER));
-        assert_eq!(prompt.contains(crate::prompt::COMPACTION_MERGE), expected);
+        assert_eq!(prompt.ends_with(crate::prompt::COMPACTION_MERGE), expected);
+    }
+
+    #[test_case(sized_model(32_000, 16_000), sized_model(32_000, 16_000) => 2_000 ; "a_small_window")]
+    #[test_case(sized_model(200_000, 64_000), sized_model(200_000, 64_000) => 8_500 ; "a_normal_window")]
+    #[test_case(sized_model(1_000_000, 64_000), sized_model(1_000_000, 64_000) => 10_000 ; "a_million_token_window")]
+    #[test_case(sized_model(1_000_000, 64_000), small_context_model(200_000) => SMALL_REPLY_ALLOWANCE ; "a_writer_with_a_small_allowance")]
+    #[test_case(sized_model(1_000_000, 64_000), input_budget_model(200_000) => SMALL_REPLY_ALLOWANCE ; "a_writer_whose_window_excludes_that_allowance")]
+    fn the_summary_limit_follows_the_usable_window(chat_model: Model, writer: Model) -> u32 {
+        summary_budget(usable_window(&chat_model, None), &writer)
+    }
+
+    /// The window of the model that goes on counts, whichever model writes and
+    /// whichever way it is asked.
+    #[test_case(sized_model(200_000, 64_000), sized_model(200_000, 64_000), false, "8500 tokens, about 4250 words" ; "in_the_trimmed_copy")]
+    #[test_case(sized_model(200_000, 64_000), sized_model(200_000, 64_000), true, "8500 tokens, about 4250 words" ; "in_the_cached_conversation")]
+    #[test_case(sized_model(1_000_000, 64_000), sized_model(32_000, 16_000), false, "2000 tokens, about 1000 words" ; "a_larger_model_writes")]
+    #[test_case(sized_model(32_000, 16_000), sized_model(1_000_000, 64_000), false, "10000 tokens, about 5000 words" ; "a_smaller_model_writes")]
+    fn the_summary_request_states_the_limit(
+        writer: Model,
+        chat_model: Model,
+        cached: bool,
+        limit: &str,
+    ) {
+        smol::block_on(async {
+            let provider = MockProvider::new(vec![Ok(text_response(StopReason::EndTurn))]);
+            let (raw_tx, _rx) = flume::unbounded();
+            let history = History::new(vec![Message::user("work".into()), assistant_text("reply")]);
+            let no_tools = serde_json::json!([]);
+            let cache = cached.then(|| CachePrefix {
+                system: "",
+                tools: &no_tools,
+                options: RequestOptions::for_purpose(
+                    LedgerPurpose::Compaction.storage_name(),
+                    &SpaceContext::detached(),
+                ),
+                cache_key: None,
+                messages: history.as_slice(),
+            });
+
+            prepare(
+                &provider,
+                &writer,
+                &chat_model,
+                &history,
+                cache,
+                &EventSender::new(raw_tx, 0),
+            )
+            .await;
+
+            let requests = provider.requests.lock().unwrap();
+            let prompt = requests[0].last().unwrap().first_text_content().unwrap();
+            assert_eq!(prompt.contains(CACHED_SUMMARY_TEXT_ONLY), cached);
+            assert!(prompt.contains(limit), "{prompt}");
+        });
     }
 
     #[test_case(vec![] ; "no_content")]
@@ -2588,24 +2967,6 @@ mod tests {
         );
     }
 
-    #[track_caller]
-    fn assert_tool_results_have_calls(messages: &[Message]) {
-        for (index, message) in messages.iter().enumerate() {
-            for block in &message.content {
-                let ContentBlock::ToolResult { tool_use_id, .. } = block else {
-                    continue;
-                };
-                assert!(matches!(message.role, Role::User));
-                assert!(index > 0);
-                assert!(
-                    messages[index - 1]
-                        .tool_uses()
-                        .any(|(id, _, _)| id == tool_use_id)
-                );
-            }
-        }
-    }
-
     #[test]
     fn compact_history_retries_without_reproduced_orphan() {
         smol::block_on(async {
@@ -2623,6 +2984,7 @@ mod tests {
                     content: vec![tool_result(TOOL_USE_ID)],
                     ..Default::default()
                 },
+                assistant_text("reply"),
                 Message::user("prompt".into()),
             ]);
             let (raw_tx, _rx) = flume::unbounded();
@@ -2658,6 +3020,151 @@ mod tests {
                     .iter()
                     .flat_map(|message| &message.content)
                     .any(|block| matches!(block, ContentBlock::ToolResult { .. }))
+            );
+        });
+    }
+
+    /// Small enough that no round below stays outside the summarized head.
+    const CRAMPED_WINDOW: u32 = 16_000;
+    const ROUNDS: usize = 4;
+    /// Makes a quarter of a request more than one round and less than two.
+    const ROUND_WORDS: usize = 2_500;
+    const EARLIER_SUMMARY_WORDS: usize = 400;
+    const NEWER_REPLY_WORDS: usize = 100;
+
+    fn words(count: usize) -> String {
+        "word ".repeat(count)
+    }
+
+    fn refused() -> Result<StreamResponse, AgentError> {
+        Err(AgentError::api(413, "prompt is too long"))
+    }
+
+    fn summarized_before(later: Vec<Message>) -> History {
+        let mut summary = assistant_text(&words(EARLIER_SUMMARY_WORDS));
+        summary.is_compaction_summary = true;
+        let mut messages = vec![Message::synthetic(COMPACTION_ANCHOR.into()), summary];
+        messages.extend(later);
+        History::new(messages)
+    }
+
+    fn prompted_rounds() -> Vec<Message> {
+        (0..ROUNDS)
+            .flat_map(|round| {
+                [
+                    Message::user(round.to_string()),
+                    assistant_text(&format!("{round} {}", words(ROUND_WORDS))),
+                ]
+            })
+            .collect()
+    }
+
+    /// A run hears of its background work between its rounds.
+    fn one_run(opening: Message, reply: &str, result: &str) -> Vec<Message> {
+        let mut messages = vec![opening];
+        for round in 0..ROUNDS {
+            let id = round.to_string();
+            let mut call = tool_use(&id);
+            call.content
+                .insert(0, ContentBlock::Text { text: reply.into() });
+            messages.extend([
+                call,
+                Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::ToolResult {
+                        tool_use_id: id,
+                        content: result.into(),
+                        is_error: false,
+                        output_ref: None,
+                    }],
+                    ..Default::default()
+                },
+                Message::observation(format!("[monitor] {round} failed")),
+            ]);
+        }
+        messages
+    }
+
+    fn large_results_before_a_reply() -> Vec<Message> {
+        let mut messages = one_run(Message::user("work".into()), "look", &words(ROUND_WORDS));
+        messages.push(assistant_text(&words(NEWER_REPLY_WORDS)));
+        messages
+    }
+
+    /// Where each message of `request` stood in the request before it.
+    fn positions(request: &[Message], before: &[Message]) -> Vec<usize> {
+        let content = |message: &Message| serde_json::to_value(&message.content).unwrap();
+        request
+            .iter()
+            .map(|kept| {
+                before
+                    .iter()
+                    .position(|sent| content(sent) == content(kept))
+                    .unwrap()
+            })
+            .collect()
+    }
+
+    #[test_case(History::new(prompted_rounds()), &[2, 4, 5, 6, 7, 8] ; "of_several_prompts")]
+    #[test_case(History::new(one_run(Message::user("work".into()), &words(ROUND_WORDS), "output")), &[0, 6, 7, 8, 9, 10, 11, 12, 13] ; "of_one_prompt_which_stays")]
+    #[test_case(summarized_before(prompted_rounds()), &[0, 1, 4, 6, 7, 8, 9, 10] ; "after_an_earlier_summary")]
+    #[test_case(summarized_before(one_run(Message::synthetic(CONTINUE_OPENING.into()), &words(ROUND_WORDS), "output")), &[0, 1, 2, 8, 9, 10, 11, 12, 13, 14, 15] ; "after_an_earlier_summary_without_a_prompt")]
+    #[test_case(summarized_before(large_results_before_a_reply()), &[0, 1, 2, 11, 12, 13, 14, 15, 16] ; "counting_the_results_that_go_with_a_call")]
+    fn a_retry_drops_the_oldest_quarter(mut history: History, kept: &[usize]) {
+        smol::block_on(async {
+            let provider =
+                MockProvider::new(vec![refused(), Ok(text_response(StopReason::EndTurn))]);
+            let (raw_tx, _rx) = flume::unbounded();
+
+            compact(
+                &provider,
+                &small_context_model(CRAMPED_WINDOW),
+                &mut history,
+                &EventSender::new(raw_tx, 0),
+                &AgentConfig::default(),
+                None,
+            )
+            .await
+            .unwrap();
+
+            let requests = provider.requests.lock().unwrap();
+            assert_eq!(positions(&requests[1], &requests[0]), kept);
+        });
+    }
+
+    #[test_case(summarized_before(vec![Message::user("go on".into())]), &[3] ; "with_only_an_earlier_summary")]
+    #[test_case(History::new(vec![Message::user("work".into()), assistant_text("reply")]), &[3] ; "with_only_a_prompt_and_its_reply")]
+    #[test_case(History::new(vec![Message::user("work".into()), tool_use("call"), tool_result_carrier("call")]), &[4] ; "with_only_a_prompt_and_its_call")]
+    #[test_case(History::new(prompted_rounds()), &[9, 6, 4] ; "after_every_retry")]
+    fn a_request_that_never_fits_fails_the_compaction(
+        mut history: History,
+        messages_sent: &[usize],
+    ) {
+        smol::block_on(async {
+            let provider = MockProvider::new(vec![refused(), refused(), refused()]);
+            let before = (history.len(), history.epoch(), history.item_head());
+            let (raw_tx, _rx) = flume::unbounded();
+
+            let error = compact(
+                &provider,
+                &small_context_model(CRAMPED_WINDOW),
+                &mut history,
+                &EventSender::new(raw_tx, 0),
+                &AgentConfig::default(),
+                None,
+            )
+            .await
+            .expect_err("no request fits");
+
+            assert!(error.is_context_overflow());
+            assert_eq!(
+                (history.len(), history.epoch(), history.item_head()),
+                before
+            );
+            let requests = provider.requests.lock().unwrap();
+            assert_eq!(
+                requests.iter().map(Vec::len).collect::<Vec<_>>(),
+                messages_sent
             );
         });
     }
@@ -2704,157 +3211,6 @@ mod tests {
         });
     }
 
-    #[test]
-    fn truncate_oldest_round_preserves_text_beside_orphan() {
-        let mut messages = vec![
-            Message::user("request".into()),
-            tool_use("expected"),
-            Message {
-                role: Role::User,
-                content: vec![
-                    tool_result("mismatched"),
-                    ContentBlock::Text {
-                        text: "keep me".into(),
-                    },
-                ],
-                ..Default::default()
-            },
-            Message::user("prompt".into()),
-        ];
-
-        truncate_oldest_round(&mut messages);
-        assert_tool_results_have_calls(&messages);
-
-        assert_eq!(messages.len(), 2);
-        assert!(
-            matches!(&messages[0].content[..], [ContentBlock::Text { text }] if text == "keep me")
-        );
-        assert_tool_results_have_calls(&messages);
-    }
-
-    #[test]
-    fn truncate_oldest_round_removes_single_user_message() {
-        let mut messages = vec![
-            Message::user("first".into()),
-            Message::user("second".into()),
-        ];
-        truncate_oldest_round(&mut messages);
-        assert_tool_results_have_calls(&messages);
-        assert_eq!(messages.len(), 1);
-        assert!(matches!(&messages[0].content[0], ContentBlock::Text { text } if text == "second"));
-    }
-
-    #[test]
-    fn truncate_oldest_round_removes_assistant_tool_pair() {
-        let mut messages = vec![
-            Message {
-                role: Role::Assistant,
-                content: vec![ContentBlock::tool_use("t1", "bash", serde_json::json!({}))],
-                ..Default::default()
-            },
-            Message {
-                role: Role::User,
-                content: vec![ContentBlock::ToolResult {
-                    tool_use_id: "t1".into(),
-                    content: "output".into(),
-                    is_error: false,
-                    output_ref: None,
-                }],
-                ..Default::default()
-            },
-            Message::user("keep me".into()),
-        ];
-        truncate_oldest_round(&mut messages);
-        assert_tool_results_have_calls(&messages);
-        assert_eq!(messages.len(), 1);
-        assert!(
-            matches!(&messages[0].content[0], ContentBlock::Text { text } if text == "keep me")
-        );
-    }
-
-    #[test]
-    fn truncate_oldest_round_removes_assistant_without_matching_tool_result() {
-        let mut messages = vec![
-            Message {
-                role: Role::Assistant,
-                content: vec![ContentBlock::tool_use("t1", "bash", serde_json::json!({}))],
-                ..Default::default()
-            },
-            Message::user("no tool result".into()),
-        ];
-        truncate_oldest_round(&mut messages);
-        assert_tool_results_have_calls(&messages);
-        assert_eq!(messages.len(), 1);
-        assert!(
-            matches!(&messages[0].content[0], ContentBlock::Text { text } if text == "no tool result")
-        );
-    }
-
-    #[test]
-    fn truncate_oldest_round_noop_on_single_message() {
-        let mut messages = vec![Message::user("only".into())];
-        truncate_oldest_round(&mut messages);
-        assert_tool_results_have_calls(&messages);
-        assert_eq!(messages.len(), 1);
-    }
-
-    #[test]
-    fn truncate_oldest_round_removes_plain_assistant() {
-        let mut messages = vec![
-            Message {
-                role: Role::Assistant,
-                content: vec![ContentBlock::Text {
-                    text: "reply".into(),
-                }],
-                ..Default::default()
-            },
-            Message::user("keep me".into()),
-        ];
-        truncate_oldest_round(&mut messages);
-        assert_tool_results_have_calls(&messages);
-        assert_eq!(messages.len(), 1);
-        assert!(
-            matches!(&messages[0].content[0], ContentBlock::Text { text } if text == "keep me")
-        );
-    }
-
-    #[test]
-    fn truncate_oldest_round_consecutive_assistants_drains_until_user() {
-        // [User, Assistant(no tools), Assistant(tools), User(results)] drains 2,
-        // leaving Assistant-first — keep draining until first is User.
-        let mut messages = vec![
-            Message {
-                role: Role::Assistant,
-                content: vec![ContentBlock::Text {
-                    text: "plain reply".into(),
-                }],
-                ..Default::default()
-            },
-            Message {
-                role: Role::Assistant,
-                content: vec![ContentBlock::tool_use("t1", "bash", serde_json::json!({}))],
-                ..Default::default()
-            },
-            Message {
-                role: Role::User,
-                content: vec![ContentBlock::ToolResult {
-                    tool_use_id: "t1".into(),
-                    content: "output".into(),
-                    is_error: false,
-                    output_ref: None,
-                }],
-                ..Default::default()
-            },
-            Message::user("keep me".into()),
-        ];
-        truncate_oldest_round(&mut messages);
-        assert_tool_results_have_calls(&messages);
-        assert_eq!(messages.len(), 1);
-        assert!(
-            matches!(&messages[0].content[..], [ContentBlock::Text { text }] if text == "keep me")
-        );
-    }
-
     fn caching_model() -> Model {
         let mut model = Model::from_spec(CACHING_MODEL_SPEC).unwrap();
         model.pricing.cache_read = CACHE_READ_RATE;
@@ -2892,7 +3248,13 @@ mod tests {
             messages.push(assistant_text("reply"));
         }
 
-        let prompt = cached_summary_prompt(&messages, head_end, &AgentConfig::default()).unwrap();
+        let prompt = cached_summary_prompt(
+            &messages,
+            head_end,
+            &AgentConfig::default(),
+            SUMMARY_MIN_TOKENS,
+        )
+        .unwrap();
 
         assert!(prompt.contains(crate::prompt::COMPACTION_USER));
         assert!(prompt.contains(CACHED_SUMMARY_TEXT_ONLY));
@@ -2904,8 +3266,13 @@ mod tests {
     #[test]
     fn cached_prompt_over_the_whole_conversation_names_no_tail() {
         let messages = vec![Message::user("first".into()), assistant_text("reply")];
-        let prompt =
-            cached_summary_prompt(&messages, messages.len(), &AgentConfig::default()).unwrap();
+        let prompt = cached_summary_prompt(
+            &messages,
+            messages.len(),
+            &AgentConfig::default(),
+            SUMMARY_MIN_TOKENS,
+        )
+        .unwrap();
         assert!(!prompt.contains(KEPT_TAIL_NOTICE));
     }
 
@@ -2923,7 +3290,7 @@ mod tests {
             },
         ];
         assert_eq!(
-            cached_summary_prompt(&messages, 2, &AgentConfig::default()),
+            cached_summary_prompt(&messages, 2, &AgentConfig::default(), SUMMARY_MIN_TOKENS),
             None
         );
     }
