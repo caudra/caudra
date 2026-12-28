@@ -82,13 +82,17 @@ In a space you pick by name, `New sessions start in` saves the [permission mode]
 | `Only these` | Everything you do not check is blocked, also what is added later. |
 | `All except these` | Everything you do not check is allowed, also what is added later. |
 
-Search the list or type a name and press `Enter`. Suggestions draw on [activity on this machine](#see-what-a-space-used-and-blocked). Choosing a suggestion or correction never saves a limit. Check the preview and select `Save`.
+Search the list and check what you need. It finds names, IDs and group headings, and keeps your search while you check several entries. To add a name the list does not have, type it and select `Add`. `Used here` comes from [activity on this machine](#see-what-a-space-used-and-blocked).
+
+The box beside a heading checks everything the search shows below it. For a whole tool module or provider Caudra saves one entry, such as `browser` or `openai/*`, which also covers what is added later. If you then clear one tool of that module, Caudra saves the others by name.
+
+Nothing is saved until you select `Save`. The preview above it shows which open sessions lose something.
 
 | Field | Example |
 | --- | --- |
 | `Websites` | Paste a link to `www.example.com`. Caudra fills in `example.com`, which covers that host and all its subdomains. To limit only `www.example.com` and its subdomains, type `www.example.com`. |
 | `Blocked commands` | Choose `git push origin main` from recent commands. `Only this command` keeps those arguments. `Every git push` fills in `git push *`, which also covers `git push` alone. Caudra never blocks a command just because you ran it. |
-| `Chat models`, `Image models` | Search by the name you see in the model picker. The list also shows the name the limit uses. |
+| `Chat models`, `Image models` | Search by provider or by the name you see in the model picker. The list also shows the name the limit uses. |
 | `Budget` | Compare what you spent today, this week and this month. Pick a suggested amount or enter your own. For `1,000` dollars, choose `Use 1000` or `Use 1.00`. |
 
 You can also change a limit from a chat, by [allowing what a space blocked](/docs/spaces/limits/#allow-something-from-a-chat) or [blocking the tool of a permission prompt](/docs/spaces/limits/#block-a-tool-from-a-permission-prompt).

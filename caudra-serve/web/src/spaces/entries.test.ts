@@ -3,7 +3,7 @@ import { expect, test } from "bun:test"
 import { budgetsNear, readDollars, readTokens, sayBudget } from "#web/spaces/budget-entry"
 import { patternWords, reachesOf, sayCommand } from "#web/spaces/command-entry"
 import { sayWebsite, siteOfLink } from "#web/spaces/website-entry"
-import { NO_DOLLARS, NO_TOKENS, NOT_DOLLARS, NOT_TOKENS } from "@/spaces/text"
+import { alreadyCovers, NO_DOLLARS, NO_TOKENS, NOT_DOLLARS, NOT_TOKENS } from "@/spaces/text"
 
 const EMPTY = { names: [], known: ["github.com"], only: true, link: null }
 const SPENT = { day: { usd: 0, tokens: 0 }, week: { usd: 46.2, tokens: 70 }, month: { usd: 184.6, tokens: 200 } }
@@ -33,13 +33,21 @@ test.each<[string, string | null, string?]>([
   ["*.github.com", null, "github.com"],
   ["github.com:443", null, "github.com"],
   ["github.com/docs", null, "github.com"],
-  ["github", null, "github.com"],
   ["name", null, undefined],
   ["a.test, b.test", null, undefined],
   ["999.0.0.1", null, undefined],
 ])("a website entered as %s and the correction it offers", (text, value, fix) => {
   const { said, name } = sayWebsite(text, EMPTY)
   expect([name, said.fixes?.[0]?.take]).toEqual([value, fix])
+})
+
+test("a part of a website finds those in the list and is none itself", () => {
+  expect(["github", "hub", "name"].map((text) => [sayWebsite(text, EMPTY).name, sayWebsite(text, EMPTY).said.finds])).toEqual([[null, true], [null, true], [null, undefined]])
+})
+
+test("a website within one of the list needs no entry of its own", () => {
+  const { name, held, said } = sayWebsite("docs.github.com", { ...EMPTY, names: ["github.com"] })
+  expect([name, held, said.text]).toEqual([null, true, alreadyCovers("github.com", "docs.github.com")])
 })
 
 test.each<[string, string | null, string | undefined]>([

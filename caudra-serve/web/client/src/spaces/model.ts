@@ -11,6 +11,10 @@ export const SHELL = "shell"
 const ASKS: Mode = "ask"
 const MODEL_PARTS = { "models.chat": "chat", "models.decisions": "decisions", "models.embeddings": "embeddings", "models.images": "images" } as const
 type ModelPart = keyof typeof MODEL_PARTS
+/** The parts whose names the server reads in upper and lower case alike. */
+const ANY_CASE: ReadonlySet<string> = new Set([...Object.keys(MODEL_PARTS), "repositories"])
+/** What a pattern takes for more than itself, but for `*`. */
+const SIGNS = /[\\^$.|?+()[\]{}]/g
 
 export interface PartValues extends Record<SetPart, ItemSet> {
   blocked: BlockedCall[]
@@ -44,6 +48,26 @@ export function withPart<P extends Part>(limits: Limits, part: P, value: PartVal
 
 /** The names in `set`, which it either allows alone or blocks. */
 export const namesIn = (set: ItemSet): string[] => ("only" in set ? set.only : set.except)
+
+/** Tells which items the entry `name` of `part` holds for, as the server reads it. Of the signs of a pattern it knows only `*`. */
+export function covering(part: SetPart, name: string): (item: string) => boolean {
+  if (part === "websites") return (item) => `.${item}`.endsWith(`.${name}`)
+  const pattern = name.replace(SIGNS, "\\$&").replaceAll("*", ".*")
+  const covered = new RegExp(`^${pattern}${part === "tools" ? "([:.].*)?" : ""}$`, ANY_CASE.has(part) ? "i" : "")
+  return (item) => covered.test(item)
+}
+
+/** `names` and each of `items` that none of them covers, without the names one of `items` covers. */
+export const withNames = (part: SetPart, names: string[], items: string[]): string[] =>
+  items.reduce((held, item) => (held.some((name) => covering(part, name)(item)) ? held : [...held.filter((name) => !covering(part, item)(name)), item]), names).toSorted()
+
+/** `names` without `items`. A name that holds for one of them and for more gives way to what else of `known` it holds for. */
+export function withoutNames(part: SetPart, names: string[], items: string[], known: string[]): string[] {
+  const gone = items.map((item) => covering(part, item))
+  const goes = (name: string) => gone.some((holds) => holds(name)) || items.some(covering(part, name))
+  const cut = names.filter(goes).map((name) => covering(part, name))
+  return [...new Set([...names, ...known.filter((name) => cut.some((holds) => holds(name)))].filter((name) => !goes(name)))].toSorted()
+}
 
 export function spaceOf(view: SpacesView, id: SpaceId): SpaceView | undefined {
   return view.spaces.find((space) => space.id === id)

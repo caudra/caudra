@@ -241,7 +241,7 @@ export function ReviewedDialog({ title, detail, action, icon = CheckIcon, destru
           </div>
           {fill && review.written === null && <div aria-hidden className="-mt-4 h-14.5 min-h-0 shrink-999999" />}
           </div>
-          <DialogFooter>
+          <DialogFooter className={cn(fill && "max-sm:flex-row max-sm:*:flex-1")}>
             <Button type="button" variant="outline" className="pointer-coarse:min-h-11" disabled={review.saving} onClick={close}><XIcon aria-hidden />{CANCEL}</Button>
             <Button type="submit" variant={destructive ? "destructive" : "default"} className="pointer-coarse:min-h-11" disabled={!review.ready} aria-busy={review.busy} data-testid="space-edit-save">
               <BusyIcon busy={review.busy} icon={icon} />

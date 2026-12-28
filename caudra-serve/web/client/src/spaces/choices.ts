@@ -11,8 +11,9 @@ const NO_CONNECTIONS = "The connections could not be loaded."
 /** The prompt profile Caudra comes with, which its library does not list. */
 const BUILTIN_PROFILE = "builtin"
 
-/** Names to choose from, under a heading unless that is empty. */
-export type ChoiceGroup = SpaceChoices["tools"][number] & { labels?: Record<string, string> }
+/** Names to choose from, under a heading unless that is empty. `whole` is the one name for all of them, also for those
+ * added later. */
+export type ChoiceGroup = SpaceChoices["tools"][number] & { labels?: Record<string, string>; whole?: string }
 
 const ungrouped = (names: string[]): ChoiceGroup[] => [{ group: "", names: [...new Set(names)] }]
 
@@ -30,6 +31,16 @@ function grouped<T>(items: T[], headed: (item: T) => string, named: (item: T) =>
   }
   return [...groups.values()]
 }
+
+/** `choices` with the pattern for all of their names, which start alike up to `sign`. */
+function withPattern(choices: ChoiceGroup, sign: string): ChoiceGroup {
+  const [start, ...others] = new Set(choices.names.map((name) => name.slice(0, name.indexOf(sign) + 1)))
+  return start && others.length === 0 ? { ...choices, whole: `${start}*` } : choices
+}
+
+/** The name of a module holds for everything in it, so it is not one choice among the others. */
+const asModule = ({ group, names }: ChoiceGroup): ChoiceGroup =>
+  names.length > 1 && names.includes(group) ? { group, names: names.filter((name) => name !== group), whole: group } : { group, names }
 
 const connectionLabel = ({ host, account }: Connection) => (account === null ? host : `${account.login} on ${host}`)
 
@@ -57,6 +68,7 @@ export async function choicesFor(part: Part, read: () => AppState, node: NodeId 
   const state = read()
   switch (part) {
     case "tools":
+      return (await state.spacesClient.choices()).tools.map(asModule)
     case "blocked":
       return (await state.spacesClient.choices()).tools
     case "effort":
@@ -83,7 +95,7 @@ export async function choicesFor(part: Part, read: () => AppState, node: NodeId 
       if (modelsOf(state, { node }) === null) await state.refreshModels({ node })
       const modelCatalog = modelsOf(read(), { node })
       if (modelCatalog === null) throw new Error(NO_MODELS)
-      return grouped(modelCatalog.models, ({ provider, providerName = provider }) => providerName, ({ id }) => id, ({ name }) => name)
+      return grouped(modelCatalog.models, ({ provider, providerName = provider }) => providerName, ({ id }) => id, ({ name }) => name).map((choices) => withPattern(choices, "/"))
     }
     case "models.decisions":
     case "models.embeddings": {
@@ -93,11 +105,11 @@ export async function choicesFor(part: Part, read: () => AppState, node: NodeId 
     }
     case "provider_accounts": {
       const { provider_accounts } = await state.hubProviderAccountsClient.fleet()
-      return grouped(provider_accounts, ({ provider_name }) => provider_name, ({ provider, provider_account }) => `${provider}:${provider_account}`)
+      return grouped(provider_accounts, ({ provider_name }) => provider_name, ({ provider, provider_account }) => `${provider}:${provider_account}`).map((choices) => withPattern(choices, ":"))
     }
     case "models.images": {
       const { choices } = await state.modelsClient.readImages(SELF_NODE)
-      return grouped(choices, ({ backend }) => backend, ({ model }) => model, ({ label }) => label)
+      return grouped(choices, ({ backend }) => backend, ({ model }) => model, ({ label }) => label).map((choices) => withPattern(choices, "/"))
     }
     case "websites":
     case "budget":

@@ -11,11 +11,15 @@ import { blockedBy, LIST_FAILED, READING_LIST, sessionsText } from "@/spaces/tex
 import { activityPath, CLIENT, NOTHING_DONE, ONLY_GENERAL, saves, spacesHub, TEST_SPACES, withSpace, written, type SpacesHub } from "@/test/spaces"
 
 const CHOICES = { tools: [{ group: "", names: ["file_read", "file_write", "shell"] }], efforts: [], computers_only: null }
+const MODULES = { ...CHOICES, tools: [...CHOICES.tools, { group: "browser", names: ["browser", "browser:click", "browser:open"] }] }
 const IMAGE = { model: "local/draw", label: "Studio Pencil", backend: "Local", login_hint: null, price: null }
 const FIRST = { id: "s", title: "Drawing", at: 1 }
 const USED = { ...NOTHING_DONE, used: [{ part: "models.images" as const, item: IMAGE.model, sessions: 2, first: FIRST }] }
 const field = (id: string) => testId(id) as HTMLInputElement
 const filter = () => field("set-filter")
+const option = (id: string) => testIds("set-filter-option").find(({ dataset }) => dataset.id === id) ?? null
+const group = (title: string) => testIds("set-filter-group").find(({ textContent }) => textContent!.startsWith(title)) ?? null
+const ticked = () => testIds("set-filter-option").filter((row) => row.getAttribute("aria-selected") === "true").map(({ dataset }) => dataset.id)
 const actual = (hub: SpacesHub) => hub.sent.filter(({ preview }) => !preview).map(({ body }) => body)
 
 afterEach(unmount)
@@ -62,6 +66,46 @@ test.each(["slow", "failed"])("a %s list leaves the used options and hand-writte
   await pause()
   await click(saveButton())
   expect(actual(hub)).toEqual([{ limits: { models: { images: { except: [IMAGE.model, "preview/paint"] } } } }])
+})
+
+test("the box of a module blocks all of it by its one name", async () => {
+  const hub = await open("tools", { choices: MODULES })
+  await click(testId("set-form-except"))
+  await click(option("browser:open"))
+  await click(option("shell"))
+  await click(group("browser"))
+  expect([group("browser")!.textContent, ticked()]).toEqual(["browserAll, also what is added later", ["shell", "browser:click", "browser:open"]])
+  await pause()
+  await click(saveButton())
+  expect(actual(hub)).toEqual([{ limits: { tools: { except: ["browser", "shell"] } } }])
+})
+
+test("leaving one tool out of a blocked module blocks the others by name", async () => {
+  const hub = await open("tools", { choices: MODULES, view: withSpace(TEST_SPACES, CLIENT, { limits: { tools: { except: ["browser", "shell"] } } }) })
+  await click(option("browser:open"))
+  expect([group("browser")!.textContent, ticked()]).toEqual(["browser1 of 2", ["shell", "browser:click"]])
+  await pause()
+  await click(saveButton())
+  expect(actual(hub)).toEqual([{ limits: { tools: { except: ["browser:click", "shell"] } } }])
+})
+
+test("a search stays while several of its matches are ticked and keeps nobody from saving, but a name that is not added does", async () => {
+  const hub = await open("tools")
+  await click(testId("set-form-only"))
+  await type(filter(), "file")
+  await pause()
+  expect(saveButton().disabled).toBe(true)
+  for (const id of ["file_read", "file_write"]) await click(option(id))
+  await pause()
+  expect([filter().value, ticked(), saveButton().disabled]).toEqual(["file", ["file_read", "file_write"], false])
+  await type(filter(), "file_mov")
+  await pause()
+  expect([field("set-filter-add").disabled, saveButton().disabled]).toEqual([false, true])
+  await type(filter(), "file_read")
+  await pause()
+  expect([testId("set-filter-said")?.textContent, field("set-filter-add").disabled, saveButton().disabled]).toEqual(["file_read is in the list already.", true, false])
+  await click(saveButton())
+  expect(actual(hub)).toEqual([{ limits: { tools: { only: ["file_read", "file_write"] } } }])
 })
 
 test("a failed activity read still leaves choices and picked names visible", async () => {

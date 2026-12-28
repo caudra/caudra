@@ -1,4 +1,6 @@
 import type { Said } from "#web/spaces/entry-field"
+import { covering } from "@/spaces/model"
+import { alreadyCovers } from "@/spaces/text"
 
 const SCHEME = /^[a-z][a-z\d+.-]*:\/\//i
 const PAGE = /^(?:[\w-]+(?:\.[\w-]+)+|localhost|\[[a-f\d:]+\])(?::\d+)?[/?#]/i
@@ -48,10 +50,11 @@ export function sayWebsite(text: string, { only, names, known, link }: SiteConte
   if (port && (HOST.test(port) || IP.test(port))) return wrong("A limit covers every port of a website.", port)
   if (/[\s,;]/.test(site)) return wrong("Write one website at a time.")
   if (!(HOST.test(site) || IP.test(site)) || site.includes("..") || !URL.canParse(`https://${site}`)) return wrong("Write a website such as github.com, with letters, digits, dots, dashes or underscores.")
-  if (names.includes(site)) return { said: { text: `${site} is in the list already.` }, name: null, held: true }
+  const holder = names.find((name) => covering("websites", name)(site))
+  if (holder !== undefined) return { said: { text: alreadyCovers(holder, site) }, name: null, held: true }
   if (!site.includes(".") && site !== LOCAL && !IP.test(site) && site !== link && !known.includes(site)) {
-    const right = known.find((name) => name.startsWith(`${site}.`))
-    return wrong("Pick one below, or write the whole name, such as github.com.", right)
+    if (!known.some((name) => name.includes(site))) return wrong("Write the whole name, such as github.com.")
+    return { said: { text: "Pick one below, or write the whole name, such as github.com.", finds: true }, name: null }
   }
   if (link === site) return say(`Taken from your link. Covers all of ${site}, not only this page.`)
   if (WWW.test(site)) {

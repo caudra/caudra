@@ -3,10 +3,10 @@ import { expect, test } from "bun:test"
 import { PERMISSIONS_OPTION } from "@/acp/wire"
 import { EVENTS_PATH, SNAPSHOT_EVENT, SPACES_EVENT, STATUS_EVENT } from "@/events/stream"
 import type { LinkedNode } from "@/nodes/api"
-import { ALL_SPACES, GENERAL, SPACES_PATH, spacesClient, type Allowance, type Limits, type Mode, type SpaceEdit, type SpaceItem, type SpaceItems, type SpacesView } from "@/spaces/api"
+import { ALL_SPACES, GENERAL, SPACES_PATH, spacesClient, type Allowance, type Limits, type Mode, type SpaceEdit, type SpaceItem, type SetPart, type SpaceItems, type SpacesView } from "@/spaces/api"
 import { choicesFor } from "@/spaces/choices"
 import refusals from "@/spaces/fixtures/refusals.json"
-import { allowanceOf, ancestors, askingSpace, countsBySpace, divided, inherited, isBySpace, limitToOpen, mayHoldComputer, modeCap, PARTS, partOf, pausedBy, spaceOf, spentShare, startSpace, within, withPart, type Part } from "@/spaces/model"
+import { allowanceOf, ancestors, askingSpace, countsBySpace, covering, divided, inherited, isBySpace, limitToOpen, mayHoldComputer, modeCap, PARTS, partOf, pausedBy, spaceOf, spentShare, startSpace, within, withNames, withoutNames, withPart, type Part } from "@/spaces/model"
 import { limitPartSchema, refusalSchema, type LevelOwner, type LimitPart, type Refusal } from "@/spaces/refusal"
 import { actorName, affectedText, allowWords, blockWords, HOLDS_FOR_OPEN, listText, machineNotes, NOTHING_USED, partWords, placeInSpace, quietText, SHELL_GETS_AROUND, spaceLabel, spaceSummary, spendText } from "@/spaces/text"
 import { STATUS_RETRY_FIRST_MS, WORKING_GRACE_MS, type AppState, type TokenStorage } from "@/store"
@@ -402,7 +402,9 @@ test("each limit offers the names it is written with", async () => {
   const model = (id: string, provider: string, providerName?: string) => ({ id, provider, providerName })
   const endpoints = [{ name: "openai", model: "gpt-6-mini" }, { name: "custom", model: "{env:MODEL}" }]
   const github = { id: "c1", integration: "github", host: "github.com", account: { login: "octo" } }
+  const tools = [{ group: "", names: ["shell"] }, { group: "browser", names: ["browser", "browser:open"] }]
   const state = {
+    spacesClient: { choices: async () => ({ tools }) },
     mcpClient: { read: async () => ({ servers: [{ name: "github" }], projects: [{ servers: [{ name: "github" }, { name: "linear" }] }] }) },
     libraryClient: { read: async () => ({ skills: { own: [{ name: "mine" }], hub: [], builtin: ["emil"] }, profiles: { own: [], hub: [{ name: "review" }], builtin: [] } }) },
     modelCatalog: { models: [model("openai/gpt-6", "openai", "OpenAI"), model("local/qwen", "local"), model("openai/gpt-6-mini", "openai", "OpenAI")] },
@@ -416,16 +418,38 @@ test("each limit offers the names it is written with", async () => {
     integrationsClient: { repositories: async (connection: string) => (connection === "c1" ? { items: [{ path: "caudra/caudra" }] } : Promise.reject(new Error("down"))) },
   } as unknown as AppState
   const choices = (part: Part) => choicesFor(part, () => state)
+  expect(await choices("tools")).toEqual([{ group: "", names: ["shell"] }, { group: "browser", names: ["browser:open"], whole: "browser" }])
+  expect(await choices("blocked")).toEqual(tools)
   expect(await choices("mcp_servers")).toEqual([{ group: "", names: ["github", "linear"] }])
   expect(await choices("skills")).toEqual([{ group: "", names: ["mine", "emil"] }])
   expect(await choices("profiles")).toEqual([{ group: "", names: ["builtin", "review"] }])
-  expect(await choices("models.chat")).toEqual([{ group: "OpenAI", names: ["openai/gpt-6", "openai/gpt-6-mini"] }, { group: "local", names: ["local/qwen"] }])
+  expect(await choices("models.chat")).toEqual([{ group: "OpenAI", names: ["openai/gpt-6", "openai/gpt-6-mini"], whole: "openai/*" }, { group: "local", names: ["local/qwen"], whole: "local/*" }])
   expect(await choices("models.decisions")).toEqual([{ group: "", names: ["openai/gpt-6-mini"] }])
   expect(await choices("models.embeddings")).toEqual([{ group: "", names: [] }])
-  expect(await choices("provider_accounts")).toEqual([{ group: "Anthropic", names: ["anthropic:work"] }])
+  expect(await choices("provider_accounts")).toEqual([{ group: "Anthropic", names: ["anthropic:work"], whole: "anthropic:*" }])
   expect(await choices("connections")).toEqual([{ group: "", names: ["github:octo on github.com", "github:octo on ghe.example.com", "jira:acme.atlassian.net"] }])
   expect(await choices("repositories")).toEqual([{ group: "octo on github.com", names: ["caudra/caudra"] }])
   expect(await choices("websites")).toEqual([])
+})
+
+test.each<[SetPart, string, string[], string[]]>([
+  ["tools", "browser", ["browser", "browser:open", "browser.open"], ["browsers", "a browser"]],
+  ["tools", "browser:*", ["browser:open"], ["browser", "browser.open"]],
+  ["models.chat", "openai/*", ["openai/gpt-6", "OpenAI/GPT-6"], ["openai", "local/openai/gpt-6"]],
+  ["provider_accounts", "anthropic:*", ["anthropic:work"], ["Anthropic:work", "anthropic"]],
+  ["websites", "github.com", ["github.com", "docs.github.com"], ["my-github.com", "github.com.test"]],
+  ["skills", "a.b", ["a.b"], ["a-b", "a.b.c"]],
+])("an entry of %s called %s holds for %j and not for %j", (part, name, held, others) => {
+  expect([...held, ...others].filter(covering(part, name))).toEqual(held)
+})
+
+test("one name stands for a whole group until something in it is taken out", () => {
+  const known = ["browser:click", "browser:open", "browser:type", "shell"]
+  const whole = withNames("tools", ["browser:open", "shell"], ["browser"])
+  expect(whole).toEqual(["browser", "shell"])
+  expect(withNames("tools", whole, ["browser:open"])).toEqual(whole)
+  expect(withoutNames("tools", whole, ["browser:open"], known)).toEqual(["browser:click", "browser:type", "shell"])
+  expect(withoutNames("tools", whole, ["browser"], known)).toEqual(["shell"])
 })
 
 test.each([
