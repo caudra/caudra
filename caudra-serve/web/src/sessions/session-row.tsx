@@ -336,7 +336,7 @@ export const SessionRow = memo(function SessionRow({ session, compact = false, v
   const acting = menu || renaming
   useEffect(() => (acting && holdInPlace !== null ? holdInPlace(session.id) : undefined), [acting, holdInPlace, session.id])
   const archive = useArchive(session)
-  const [card, setCard] = useHoverCard(session.id)
+  const [card, setCard] = useHoverCard()
   const { hold, openChange, dismiss: dismissCard } = useHeldCard(button, card, setCard)
   const showMenu = (shown: boolean) => {
     if (shown) {

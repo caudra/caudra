@@ -186,6 +186,6 @@ test("the project switcher and the search box stay where they are while what sho
   expect(await tops()).toEqual(before)
   await search.fill(SEARCH_WORD)
   await search.press("Enter")
-  await expect(sidebar.getByTestId("clear-search")).toBeVisible()
+  await expect(sidebar.getByTestId("matches").or(sidebar.getByTestId("no-matches"))).toBeVisible()
   expect(await tops()).toEqual(before)
 })

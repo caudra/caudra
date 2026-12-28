@@ -52,7 +52,7 @@ function Marker({ session, pill }: { session: ListedSession; pill: Attention | n
   const mode = useApp((state) => sessionMode(state, session.id))
   const space = usePlaceText(session)
   const label = markerLabel(useSessionLabel(session), pill, subagents, shells, mode, space)
-  const [card, setCard] = useHoverCard(session.id)
+  const [card, setCard] = useHoverCard()
   const marker = useRef<HTMLButtonElement>(null)
   const { hold, openChange, dismiss } = useHeldCard(marker, card, setCard)
   useRevealedWhileActive(marker, active)

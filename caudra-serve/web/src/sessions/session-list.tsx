@@ -54,8 +54,8 @@ const LISTING = "Listing sessions…"
 
 export const noSessionsIn = (space: string) => `No sessions in ${space} yet.`
 
-/** Names what the list holds: what a search found, or the sessions of the picked scope. */
-const shownList = ({ search, group, space }: AppState): string => search ? `search ${search.words}` : group?.sessions ?? space ?? "all"
+/** Tells the sessions of one scope, or what a search found there, from any others. */
+const shownList = ({ space, group, search }: AppState): string => [space, group?.sessions, search?.words].join(" ")
 
 export function noMatches(words: string): string {
   return `No sessions match “${words}”.`

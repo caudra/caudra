@@ -20,10 +20,11 @@ import { activeTab, HOME_TAB, tabId, type TabId } from "@/center/model"
 import { worktreeRefOf } from "#web/workbench/use-worktree"
 import { appRouter, type AppRouter } from "#web/router"
 import { NO_SESSIONS } from "#web/sessions/session-list"
-import { RECENT_SHELF, SHELF_KEY, SHELF_OPEN } from "#web/sessions/shelves"
+import { RECENT_SHELF, SHELF_CLOSED, SHELF_KEY, SHELF_OPEN } from "#web/sessions/shelves"
 import { OVERVIEW } from "#web/spaces/space-pages"
 import { summary } from "@/apps/fixture"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
+import { CLIENT } from "@/test/spaces"
 import { type } from "#web/test/spaces"
 import { drag } from "#web/test/touch"
 import { AttentionContext } from "#web/attention/context"
@@ -402,7 +403,7 @@ test("the switcher and the search box stay where they are while what shows below
   expect(list.scrollTop).toBe(300)
 
   const box = container.querySelector<HTMLInputElement>(SESSION_SEARCH)!
-  for (const words of ["build", "test", ""]) {
+  for (const words of ["build", "", "test"]) {
     await type(box, words)
     scrollTo(list, 300)
     await act(async () => box.form!.requestSubmit())
@@ -415,6 +416,10 @@ test("the switcher and the search box stay where they are while what shows below
   scrollTo(list, 160)
   click(container, `${SCOPE_PROJECTS} [data-testid="project"]`)
   expect(list.scrollTop).toBe(160)
+
+  scrollTo(list, 300)
+  act(() => store.setState({ space: CLIENT }))
+  expect(list.scrollTop).toBe(GROUPS_PX)
 })
 
 test("the sidebar opens from its rail where it was, or where a session opened meanwhile shows", async () => {
@@ -609,6 +614,31 @@ test("a row's card stays while the pointer moves over the row or the card, and c
     expect(card()).not.toBeNull()
     act(() => row.blur())
     expect(card()).toBeNull()
+  } finally {
+    jest.useRealTimers()
+  }
+})
+
+test.each([
+  ["a rail marker", false, `${SESSION_RAIL} ${RAIL_SESSION}`],
+  ["the open session under a folded Recent", true, `details[data-section="${RECENT_SHELF}"] + * ${SESSION_ROW}`],
+])("%s opens one card, which stays while the pointer moves over it, although the list holds a hidden row of that session", async (_, open, selector) => {
+  localStorage.setItem(`${SHELF_KEY}${RECENT_SHELF}`, SHELF_CLOSED)
+  const store = onlineStore()
+  store.setState({ listSessions: paged([LISTED]), activeSessionId: LISTED.id })
+  const container = mountSidebar(store, open)
+  await settle()
+  const shown = container.querySelector<HTMLElement>(selector)!
+  const cards = () => document.querySelectorAll(RAIL_CARD).length
+  jest.useFakeTimers()
+  try {
+    act(() => {
+      shown.dispatchEvent(new PointerEvent("pointerover", { bubbles: true, pointerType: "mouse" }))
+      jest.advanceTimersByTime(Math.max(CARD_DELAY_MS, ROW_CARD_DELAY_MS))
+    })
+    const opened = cards()
+    act(() => void shown.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, pointerType: "mouse" })))
+    expect([opened, cards()]).toEqual([1, 1])
   } finally {
     jest.useRealTimers()
   }
