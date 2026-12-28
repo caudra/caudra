@@ -81,8 +81,8 @@ Check the preview for:
 Once you have a second [space](/docs/messaging/#messaging-and-spaces), these rules apply:
 
 - A broadcast from this page reaches only sessions in `General`.
-- `New agent`, `New topic` and `Work` > `New group` use the open space. Under `All spaces`, choose `Space` in the form. An agent keeps that choice even if Caudra cannot check its folder.
-- If you type a new topic name in `Compose`, the topic belongs to the open space. A topic shared with that space keeps its original space.
+- `New agent`, `New topic`, `Work` > `New group`, and a new topic name in `Compose` use the open space. Under `All spaces`, choose `Space` in the form. An agent keeps that choice even if Caudra cannot check its folder.
+- In `Compose`, the name of a topic shared with the open space refers to the shared topic.
 - The page lists a new session in a terminal only after you have typed something in it.
 
 Delivery still depends on inbound policy, [screening](/docs/permissions/#screening-received-messages), budgets, and wake limits. Normal queues, rate limits, and [chain rules](/docs/messaging/#chains-and-budgets) apply. A timeout never resends your message as a new one.

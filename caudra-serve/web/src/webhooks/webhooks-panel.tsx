@@ -443,7 +443,7 @@ export function WebhooksPanel({ open, onOpenChange, onCloseAutoFocus }: PanelShe
     <Sheet open={open} onOpenChange={onOpenChange}>
       <SheetContent className="sm:max-w-lg" onCloseAutoFocus={onCloseAutoFocus}>
         <PanelHeader title="Webhooks" topic="webhooks" description={WEBHOOKS_DETAIL} />
-        <WebhookList />
+        <WebhookList key={usePageSpace()?.id} />
         {on && (
           <SheetFooter>
             <CreateWebhook />

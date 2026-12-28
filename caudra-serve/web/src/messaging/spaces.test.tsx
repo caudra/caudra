@@ -7,15 +7,15 @@ import { ownedBy } from "#web/messaging/participants"
 import { MESSAGING_PATH, SPACE_VIEWS } from "#web/messaging/search"
 import { BROADCAST_SPACE, GROUP_SPACE } from "#web/messaging/space-field"
 import { pageAddress, pageNamed } from "#web/spaces/space-pages"
-import { choose, click, cutAfter, flush, htmlWith, menuOf, mount, offeredBy, shows, testId, testIds, type, unmount } from "#web/test/spaces"
+import { choose, click, cutAfter, flush, htmlWith, menuOf, mount, offeredBy, saidOfNewHome, shows, testId, testIds, type, unmount } from "#web/test/spaces"
 import type { SessionStatus } from "@/events/stream"
 import { COMMISSIONS_PATH, type CommissionView } from "@/inbox/api"
 import { GENERAL, type SpaceId, type SpaceItem, type SpacesView } from "@/spaces/api"
 import { scopedName } from "@/spaces/names"
-import { fromSpace, inAndSharedWith, SHARE_ITEM, sharedWith, STOP_SHARING, stopSharingWith } from "@/spaces/text"
+import { fromSpace, inAndSharedWith, SHARE_ITEM, sharedWith, SPACE_GONE, STOP_SHARING, stopSharingWith } from "@/spaces/text"
 import type { AppStore } from "@/store"
 import type { Activity, AgentView, Participant, Snapshot, Topic, WorkGroup } from "@/store/messaging"
-import { CAUDRA, CLIENT, NEW_SPACE, ONLY_GENERAL, RELEASE, spacesHub, TEST_SPACES, testItem, testStatus, TWO_RELEASES, type SentEdit } from "@/test/spaces"
+import { CAUDRA, CLIENT, NEW_SPACE, ONLY_GENERAL, RELEASE, spacesHub, TEST_SPACES, testItem, testStatus, TWO_RELEASES, WITHOUT_CLIENT, type SentEdit } from "@/test/spaces"
 
 const TOPIC = "ci.failures"
 /** A topic that only the session of the other space takes. */
@@ -112,7 +112,7 @@ async function openPage(page: SpaceId | null, search: Record<string, string>, { 
     await store.getState().refreshMessaging()
   })
   await flush()
-  return { sent, store, router, read: hub.read, openWebhooks }
+  return { hub, sent, store, router, read: hub.read, openWebhooks }
 }
 
 /** Opens the page of every space, of a hub with a topic and a group in General and in each of `spaces`, and with a session and an agent in General and in the first of them. */
@@ -153,14 +153,19 @@ const dialogTitle = () => document.querySelector('[role="dialog"] h2')?.textCont
 const composeTopic = () => document.querySelector<HTMLInputElement>('input[list="compose-topics"]')
 const submit = () => act(async () => document.querySelector<HTMLFormElement>('[role="dialog"] form')!.requestSubmit())
 
+/** Picks the option `value` in the form of a message. */
+async function pickOption(value: string) {
+  const select = document.querySelector(`[role="dialog"] option[value="${value}"]`)!.closest("select")!
+  await act(async () => {
+    select.value = value
+    select.dispatchEvent(new Event("change", { bubbles: true }))
+  })
+}
+
 /** Opens the form of a message to a topic. */
 async function composeToTopic() {
   await click(testId("messaging-compose"))
-  const audience = document.querySelector<HTMLSelectElement>('[role="dialog"] select')!
-  await act(async () => {
-    audience.value = "topic"
-    audience.dispatchEvent(new Event("change", { bubbles: true }))
-  })
+  await pickOption("topic")
 }
 
 async function previewMessage() {
@@ -350,10 +355,36 @@ test.each<[string, string, string]>([
   const { sent } = await openCaudra({ view: "topics" })
   await composeToTopic()
   await type(composeTopic(), typed)
-  expect(composeTopic()!.value).toBe(typed)
+  expect([composeTopic()!.value, shows("new-thing-space")]).toEqual([typed, false])
   await previewMessage()
 
   expect(sent).toEqual([{ path: PREVIEW_PATH, body: expect.objectContaining({ kind: "topic", target }) }])
+})
+
+test("only a message to a topic that does not exist asks for its space, and another space makes it another message", async () => {
+  const { hub, store } = await open({ view: "topics" }, CLIENT)
+  await composeToTopic()
+  const asks = async (typed: string) => {
+    await type(composeTopic(), typed)
+    return shows("new-thing-space")
+  }
+  expect([await asks(""), await asks(TOPIC), await asks(`Client · ${TOPIC}`), await asks(BUILDS)]).toEqual([false, false, false, true])
+
+  hub.write = () => Promise.reject(new Error("The hub is away."))
+  const failed = () => document.querySelector('[role="dialog"] [role="alert"]') !== null
+  await previewMessage()
+  expect(failed()).toBe(true)
+  await choose(testId("new-thing-space"), "Client")
+  expect(failed()).toBe(false)
+  await click(button("Preview delivery"))
+  const [first, second] = hub.sent.map(({ body }) => body as { target: string; key: string })
+  expect([first!.target, second!.target, first!.key === second!.key]).toEqual([BUILDS, scopedName(CLIENT, BUILDS), false])
+
+  await htmlWith(store, WITHOUT_CLIENT)
+  expect(saidOfNewHome(button("Preview delivery"))).toEqual([SPACE_GONE, true])
+  await pickOption("direct")
+  await pickOption("agt_docs")
+  expect([shows("new-thing-space"), button("Preview delivery").disabled]).toEqual([false, false])
 })
 
 test("recent traffic sends a broadcast to everyone only while there are no other spaces", async () => {
@@ -510,11 +541,13 @@ test("a space has its own groups, and the commissions its agents ask for or work
   expect(["com_asked", "com_taken", "com_apart"].filter((id) => text().includes(id))).toEqual(["com_asked", "com_taken"])
 })
 
-test.each<[string, SpaceId | null, string]>([
-  ["a space asks for the messages of that space", CAUDRA, `space=${CAUDRA}`],
-  ["every space asks for them all", null, ""],
-])("the activity of %s", async (_, page, asked) => {
-  const { read } = await openPage(page, { view: "activity" }, { topics: [TOPIC] })
+test.each<[string, SpaceId | null, Record<string, string>, string]>([
+  ["a space asks for the messages of that space", CAUDRA, {}, `space=${CAUDRA}`],
+  ["every space asks for them all", null, {}, ""],
+  ["a topic asks for all of its messages, on the page of a space too", CAUDRA, { topic: TOPIC }, `topic=${TOPIC}`],
+  ["a session asks for all of its messages, on the page of a space too", CAUDRA, { session: "s-writer" }, "session=s-writer"],
+])("the activity of %s", async (_, page, search, asked) => {
+  const { read } = await openPage(page, { view: "activity", ...search }, { topics: [TOPIC] })
 
   expect([...new Set(read.filter((path) => path.startsWith(ACTIVITY_PATH)))]).toEqual([`${ACTIVITY_PATH}?${asked}`])
 })
