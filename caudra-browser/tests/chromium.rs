@@ -20,8 +20,8 @@ use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use caudra_browser::agent::{
-    self, AgentRequest, Caller, DownloadedFile, NO_DOWNLOAD, NO_MATCH, ONE_CONDITION, PageHtml,
-    SCHEME_REFUSED, SHELL_PASSES_LIMITS, Until, Waited,
+    self, AgentRequest, Caller, DownloadedFile, NO_DOWNLOAD, NO_FRAME, NO_MATCH, ONE_CONDITION,
+    PageHtml, SCHEME_REFUSED, SHELL_PASSES_LIMITS, Until, Waited,
 };
 use caudra_browser::approval::{APPROVAL_ENDED, APPROVAL_OPEN, APPROVED_NOT_RUN};
 use caudra_browser::busy::{BUSY_AFTER, Busy, PAUSE_DEADLINE, PROBE_DEADLINE};
@@ -39,13 +39,15 @@ use caudra_browser::dom::{self, ResourceError};
 use caudra_browser::emulation::{Cache, Emulation, NetworkSetting, PROCESS_WIDE, Preset};
 use caudra_browser::extensions::HEADLESS_SHELL;
 use caudra_browser::filters::{FilterEngine, FilterLists};
+use caudra_browser::frames::FRAME_GONE;
 use caudra_browser::hold::{HANDOFF_NEEDS_SESSION, HandBack, HandBackState, Held, NOT_WAITER};
 use caudra_browser::marks::PNG;
 use caudra_browser::names::TAB_ID_SHAPE;
 use caudra_browser::network::{Filter, NO_REQUEST, StatusClass, StatusFilter};
-use caudra_browser::observe::{Element, Observation, Op, STALE_ELEMENT};
+use caudra_browser::observe::{Challenge, Element, Observation, Op, STALE_ELEMENT, Viewport};
 use caudra_browser::perform::{
-    AMBIGUOUS_LABEL, ChangeKind, NO_SUCH_LABEL, NOT_EDITABLE, OCCLUDED, Outcome, Settle,
+    AMBIGUOUS_LABEL, CAPTCHA_POINT, ChangeKind, NO_SUCH_LABEL, NOT_EDITABLE, OCCLUDED,
+    OUTSIDE_VIEW, Outcome, Settle, VIEW_CHANGED,
 };
 use caudra_browser::performance::{
     ALREADY_TRACING, CaptureOptions, FREEZES, NO_HEAP_QUERY, NOT_A_SNAPSHOT,
@@ -244,6 +246,7 @@ const CROWDED_PAGE: &str = r#"<!doctype html><title>Crowded</title><style>button
 <button>Send</button><script>for (let i = 0; i < 300; i++) document.body.append(Object.assign(document.createElement('button'), { textContent: `Item ${i}` }));
 document.body.append(Object.assign(document.createElement('button'), { textContent: 'Send' }))</script>"#;
 const SEND: &str = "Send";
+const CROWDED_BUTTONS: usize = 302;
 const STACKED: &str = "/stacked";
 /// More buttons than an observation lists, stacked bottom up from the last, so the ones a scroll
 /// brings into view are not the next in the document.
@@ -865,6 +868,71 @@ const BURN_MESSAGE: &str = "burn";
 const IFRAME_TARGET: &str = "iframe";
 const TARGET_FIELD: &str = "target";
 const MS_FIELD: &str = "ms";
+/// Shows the page its `src` names in a frame of its own, styled by `style`, beside a button.
+const FRAMING: &str = "/framing";
+const FRAMING_PAGE: &str = r#"<!doctype html><title>Framing</title><style>body { margin: 0; height: 3000px }</style>
+<button style="position: absolute; left: 10px; top: 10px" onclick="document.title = 'saved'">Save</button>
+<script>
+const asked = new URLSearchParams(location.search);
+const inner = document.createElement('iframe');
+inner.style.cssText = 'position: absolute; ' + asked.get('style');
+inner.src = asked.get('src');
+document.body.append(inner);
+</script>"#;
+const FRAME_STYLE: &str =
+    "left: 100px; top: 50px; width: 400px; height: 300px; border: 5px solid; padding: 7px";
+/// Where [`FRAME_STYLE`] puts the frame's own viewport.
+const FRAME_AT: [i64; 2] = [112, 62];
+const NESTED_STYLE: &str = "left: 20px; top: 40px; width: 300px; height: 200px; border: 3px solid";
+const NESTED_AT: [i64; 2] = [23, 43];
+const BELOW_STYLE: &str = "left: 100px; top: 1500px; width: 400px; height: 300px; border: 0";
+const SCALED_STYLE: &str = "left: 100px; top: 50px; width: 400px; height: 300px; border: 0; transform: scale(1.5); transform-origin: 0 0";
+/// A page of controls a frame shows, which writes what it heard into its text.
+const FRAMED: &str = "/framed";
+const CONTROLS_PAGE: &str = r#"<!doctype html><title>Framed</title>
+<style>body { margin: 0; height: 2000px } p { position: absolute; left: 10px; margin: 0 } button, input, select { width: 120px; height: 20px; box-sizing: border-box; vertical-align: top }</style>
+<p style="position: fixed; left: 150px; top: 0"><output id="said">Words in the frame</output></p>
+<p style="top: 10px"><button onclick="say('bought')">Buy</button></p>
+<p style="top: 40px"><input aria-label="Name" oninput="say('name ' + this.value)" onkeydown="if (event.key === 'Enter') say('entered ' + this.value)"></p>
+<p style="top: 70px"><select aria-label="Size" onchange="say('size ' + this.value)"><option>S</option><option>L</option></select></p>
+<p style="top: 100px"><input aria-label="Secret" type="password" value="hunter2"></p>
+<p style="top: 130px"><input aria-label="Code" autocomplete="one-time-code" value="123456"></p>
+<p style="top: 160px"><span role="listbox" style="display: block; width: 120px; height: 40px; overflow: auto" aria-label="Log"><span style="display: block; height: 400px">Lines</span></span></p>
+<p style="top: 240px"><button onclick="picked.click()">Attach</button><input id="picked" type="file" hidden onchange="say('picked ' + this.files[0].name)"></p>
+<p style="top: 1500px"><button onclick="say('reached')">Deep</button></p>
+<script>const say = (words) => (said.textContent = words); onmessage = ({ data }) => eval(data);</script>"#;
+/// The same page under a URL a captcha's frame has.
+const CAPTCHA_PATH: &str = "/recaptcha/anchor";
+/// A canvas under a button, which writes what the pointer did there into its text.
+const CANVAS: &str = "/canvas";
+const CANVAS_PAGE: &str = r#"<!doctype html><title>Canvas</title><style>body { margin: 0; height: 2000px }</style>
+<button style="display: block; width: 120px; height: 20px" onclick="said.textContent = 'pressed'">Undo</button>
+<canvas width="300" height="200" aria-label="Room" style="display: block"></canvas>
+<output id="said">Nothing yet</output>
+<script>
+const canvas = document.querySelector('canvas');
+const at = (event) => event.offsetX + ',' + event.offsetY;
+let from = null;
+let moves = 0;
+canvas.onmousedown = (event) => { from = at(event); moves = 0; };
+canvas.onmousemove = (event) => { moves += event.buttons === 1 ? 1 : 0; };
+canvas.onmouseup = (event) => { said.textContent = from === at(event) ? 'clicked ' + from : 'dragged ' + from + ' to ' + at(event) + (moves > 1 ? ' smoothly' : ' at once'); };
+canvas.addEventListener('wheel', (event) => { event.preventDefault(); said.textContent = 'zoomed ' + event.deltaY + ' at ' + at(event); }, { passive: false });
+</script>"#;
+/// Where a point of its canvas lies in the page.
+const CANVAS_TOP: f64 = 20.0;
+/// A box to drag onto another, which tells what it got.
+const DRAGGABLE: &str = "/draggable";
+const DRAGGABLE_PAGE: &str = r#"<!doctype html><title>Draggable</title><style>body { margin: 0 } div { position: absolute; top: 10px; width: 80px; height: 80px }</style>
+<div draggable="true" style="left: 10px" ondragstart="event.dataTransfer.setData('text/plain', 'a wall')">Wall</div>
+<div style="left: 200px" ondragover="event.preventDefault()" ondrop="event.preventDefault(); this.textContent = 'got ' + event.dataTransfer.getData('text/plain')">Room</div>"#;
+/// Long enough for a drag to begin, and shorter than one on a canvas that takes a second a move.
+const CUT_SHORT: Duration = Duration::from_secs(3);
+const FRAMED_TITLE: &str = "Framed";
+const FRAMED_TEXT: &str = "Words in the frame";
+/// Where [`CONTROLS_PAGE`] has its first button.
+const BUY_BOX: [i64; 4] = [10, 10, 120, 20];
+const LOCALHOST: &str = "localhost";
 const PLAYWRIGHT_SHELLS: &str = ".cache/ms-playwright";
 const SHELL_PREFIX: &str = "chromium_headless_shell-";
 const SHELL_LAYOUT: &str = "chrome-headless-shell-linux64/chrome-headless-shell";
@@ -1080,6 +1148,10 @@ fn page(request: &str) -> (&'static str, &'static str) {
         CURSORS => (HTML, CURSORS_PAGE),
         ORIGIN => (HTML, ORIGIN_PAGE.as_str()),
         FORM => (HTML, FORM_PAGE),
+        framing if framing.starts_with(FRAMING) => (HTML, FRAMING_PAGE),
+        FRAMED | CAPTCHA_PATH => (HTML, CONTROLS_PAGE),
+        CANVAS => (HTML, CANVAS_PAGE),
+        DRAGGABLE => (HTML, DRAGGABLE_PAGE),
         UPLOAD => (HTML, UPLOAD_PAGE),
         COMBO => (HTML, COMBO_PAGE),
         MODAL => (HTML, MODAL_PAGE),
@@ -1155,6 +1227,7 @@ async fn evaluate(lab: &Lab, tab: &str, expression: &str) -> Value {
         AgentRequest::Evaluate {
             tab: Some(tab.to_owned()),
             expression: expression.to_owned(),
+            frame: None,
         },
     )
     .await
@@ -1206,6 +1279,7 @@ async fn observe(lab: &Lab, marks: bool, crops: &[&Element]) -> Observation {
             marks,
             crops: crops.iter().map(|element| element.id.clone()).collect(),
             run: None,
+            origins: None,
         },
     )
     .await
@@ -1221,6 +1295,53 @@ fn element(observation: &Observation, label: &str) -> Element {
         .find(|element| element.label == label)
         .unwrap_or_else(|| panic!("no {label} in {:#?}", observation.elements))
         .clone()
+}
+
+/// `url` as a frame styled by `style` in a page of its own on `site`.
+fn framing(site: &str, url: &str, style: &str) -> String {
+    let mut framing = Url::parse(site).unwrap().join(FRAMING).unwrap();
+    framing
+        .query_pairs_mut()
+        .append_pair("src", url)
+        .append_pair("style", style);
+    framing.into()
+}
+
+/// The lab's site under a host name of another site.
+fn other_site(lab: &Lab) -> String {
+    lab.site.replace(LOOPBACK, LOCALHOST)
+}
+
+/// Opens [`FRAMED`] of `site` in a frame styled by `style`, once an observation reads it.
+async fn open_framed(lab: &Lab, site: &str, style: &str) -> (String, Observation) {
+    let page = framing(&lab.site, &format!("{site}{FRAMED}"), style);
+    let tab = open(lab, page.strip_prefix(&lab.site).unwrap()).await;
+    (tab, framed_observation(lab, 1).await)
+}
+
+/// The first observation that reads `frames` frames.
+async fn framed_observation(lab: &Lab, frames: usize) -> Observation {
+    observed_until(lab, |observed| observed.frames.len() == frames).await
+}
+
+/// The first observation that `shows` what it should.
+async fn observed_until(lab: &Lab, shows: impl Fn(&Observation) -> bool) -> Observation {
+    eventually(|| async {
+        let observed = observe(lab, false, &[]).await;
+        shows(&observed).then_some(observed)
+    })
+    .await
+}
+
+/// Waits until an observation reads `words`.
+async fn said(lab: &Lab, words: &str) {
+    observed_until(lab, |observed| observed.text.contains(words)).await;
+}
+
+/// Runs `script` in the framed page, which hears it from the page around it.
+async fn in_frame(lab: &Lab, tab: &str, script: &str) {
+    let message = format!("frames[0].postMessage({}, '*')", json!(script));
+    evaluate(lab, tab, &message).await;
 }
 
 /// Runs `op` on `element`, or on the page when `None`.
@@ -1241,10 +1362,45 @@ async fn act(
             label: None,
             role: None,
             approve: None,
+            at: None,
+            to: None,
         },
     )
     .await?;
     Ok(serde_json::from_value(done).unwrap())
+}
+
+/// Runs `op` at point `at`, ending at `to`, which `guard` is the view guard of.
+async fn act_at(
+    lab: &Lab,
+    op: Op,
+    at: [f64; 2],
+    to: Option<[f64; 2]>,
+    guard: &str,
+) -> Result<Outcome, BrowserError> {
+    let done = run(lab, pointing(op, at, to, guard, None)).await?;
+    Ok(serde_json::from_value(done).unwrap())
+}
+
+fn pointing(
+    op: Op,
+    at: [f64; 2],
+    to: Option<[f64; 2]>,
+    guard: &str,
+    approve: Option<&str>,
+) -> AgentRequest {
+    AgentRequest::Perform {
+        tab: None,
+        op,
+        element: None,
+        guard: Some(guard.to_owned()),
+        value: None,
+        label: None,
+        role: None,
+        at: Some(at),
+        to,
+        approve: approve.map(str::to_owned),
+    }
 }
 
 /// Runs `op` on the element labelled `label`, of role `role` when given.
@@ -1266,6 +1422,8 @@ async fn act_on(
             label: Some(label.to_owned()),
             role: role.map(str::to_owned),
             approve: None,
+            at: None,
+            to: None,
         },
     )
     .await?;
@@ -1347,6 +1505,7 @@ async fn the_agent_reads_and_drives_a_page() {
         AgentRequest::Evaluate {
             tab: None,
             expression: format!("alert('{DIALOG_TEXT}')"),
+            frame: None,
         },
     )
     .await
@@ -1459,6 +1618,539 @@ async fn an_observation_lists_a_forms_controls_through_shadow_roots_and_frames()
             .collect::<Vec<_>>(),
         "ids and guards hold while nothing changes"
     );
+}
+
+fn at([x, y]: [i64; 2], [left, top, width, height]: [i64; 4]) -> [i64; 4] {
+    [x + left, y + top, width, height]
+}
+
+/// A frame of another site runs in a renderer of its own; one on another port of the same host
+/// shares the page's.
+#[test_case(true ; "of_another_site")]
+#[test_case(false ; "of_another_origin_on_the_same_site")]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_observation_reads_a_frame_of_another_origin(cross_site: bool) {
+    let Some(lab) = lab() else { return };
+    let site = match cross_site {
+        true => other_site(&lab),
+        false => serve_site(),
+    };
+
+    let (tab, observed) = open_framed(&lab, &site, FRAME_STYLE).await;
+
+    let [frame] = observed.frames.as_slice() else {
+        panic!("one frame expected: {:?}", observed.frames);
+    };
+    assert_eq!((frame.id.as_str(), &frame.origin), ("f1", &site));
+    assert_eq!(frame.url, format!("{site}{FRAMED}"));
+    let buy = element(&observed, "Buy");
+    assert_eq!(buy.bbox, at(FRAME_AT, BUY_BOX));
+    assert!(buy.id.starts_with("f1e") && buy.in_viewport, "{buy:?}");
+    assert!(!element(&observed, "Save").id.starts_with('f'));
+    assert!(!element(&observed, "Deep").in_viewport);
+    assert_eq!(element(&observed, FRAMED_TITLE).role, "document");
+    assert!(
+        observed
+            .text
+            .contains(&format!("[frame f1 {site}]\n{FRAMED_TEXT}")),
+        "{}",
+        observed.text
+    );
+    for secret in ["Secret", "Code"] {
+        let field = element(&observed, secret);
+        assert_eq!((field.sensitive, field.value), (true, None));
+    }
+    assert_eq!(observed.left_out.frames, [""; 0]);
+
+    evaluate(&lab, &tab, "scrollTo(0, 30)").await;
+    let scrolled = observe(&lab, false, &[]).await;
+    let [x, y, ..] = buy.bbox;
+    assert_eq!(element(&scrolled, "Buy").bbox[..2], [x, y - 30]);
+    assert_eq!(element(&scrolled, "Buy").guard, buy.guard);
+    assert_ne!(scrolled.view_guard, observed.view_guard);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_nested_frame_and_a_scaled_one_lie_where_the_viewport_shows_them() {
+    let Some(lab) = lab() else { return };
+    let framed = format!("{}{FRAMED}", lab.site);
+    let nested = framing(&other_site(&lab), &framed, NESTED_STYLE);
+    let page = framing(&lab.site, &nested, FRAME_STYLE);
+    open(&lab, page.strip_prefix(&lab.site).unwrap()).await;
+    let observed = framed_observation(&lab, 2).await;
+    let [x, y] = NESTED_AT;
+    let buy = element(&observed, "Buy");
+    assert_eq!(buy.bbox, at(FRAME_AT, at([x, y], BUY_BOX)));
+
+    act(&lab, Op::Click, Some(&buy), None).await.unwrap();
+    said(&lab, "bought").await;
+
+    let (_, observed) = open_framed(&lab, &other_site(&lab), SCALED_STYLE).await;
+    let buy = element(&observed, "Buy");
+    assert_eq!(buy.bbox, [115, 65, 180, 30]);
+    act(&lab, Op::Click, Some(&buy), None).await.unwrap();
+    said(&lab, "bought").await;
+}
+
+#[test_case(true ; "of_another_site")]
+#[test_case(false ; "of_another_origin_on_the_same_site")]
+#[tokio::test(flavor = "multi_thread")]
+async fn every_op_works_in_a_frame_by_id_and_by_label(cross_site: bool) {
+    let Some(lab) = lab() else { return };
+    let site = match cross_site {
+        true => other_site(&lab),
+        false => serve_site(),
+    };
+    let (_, observed) = open_framed(&lab, &site, FRAME_STYLE).await;
+
+    let clicked = act(&lab, Op::Click, Some(&element(&observed, "Buy")), None)
+        .await
+        .unwrap();
+    said(&lab, "bought").await;
+    assert_eq!(clicked.at, Some([182.0, 82.0]));
+    let typed = act(
+        &lab,
+        Op::Type,
+        Some(&element(&observed, "Name")),
+        Some("Ada"),
+    )
+    .await
+    .unwrap();
+    said(&lab, "name Ada").await;
+    let changed: Vec<_> = typed
+        .changes
+        .iter()
+        .map(|change| {
+            (
+                change.change,
+                change.label.as_str(),
+                change.value.as_deref(),
+            )
+        })
+        .collect();
+    assert_eq!(changed, [(ChangeKind::Changed, "Name", Some("Ada"))]);
+    act_on(&lab, Op::Press, "Name", None, None).await.unwrap();
+    said(&lab, "entered Ada").await;
+    act_on(&lab, Op::Select, "Size", None, Some("L"))
+        .await
+        .unwrap();
+    said(&lab, "size L").await;
+    let log = act_on(&lab, Op::ScrollDown, "Log", None, None)
+        .await
+        .unwrap();
+    assert!(log.scrolled.is_some_and(|by| by.after > by.before));
+    act_on(&lab, Op::Click, "Deep", None, None).await.unwrap();
+    let document = act_on(&lab, Op::ScrollUp, FRAMED_TITLE, None, None)
+        .await
+        .unwrap();
+    assert!(document.scrolled.is_some_and(|by| by.after < by.before));
+    said(&lab, "reached").await;
+}
+
+/// What `click` on `element` is refused with, once an observation shows that `changed`.
+async fn refused_once(
+    lab: &Lab,
+    element: &Element,
+    changed: impl Fn(&Observation) -> bool,
+) -> String {
+    observed_until(lab, changed).await;
+    act(lab, Op::Click, Some(element), None)
+        .await
+        .unwrap_err()
+        .to_string()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_op_in_a_frame_is_refused_once_its_element_is_not_what_it_was() {
+    let Some(lab) = lab() else { return };
+    let (tab, observed) = open_framed(&lab, &other_site(&lab), FRAME_STYLE).await;
+    let buy = element(&observed, "Buy");
+    let lists = |label: &'static str| {
+        move |now: &Observation| now.elements.iter().any(|element| element.label == label)
+    };
+
+    let over = "document.body.insertAdjacentHTML('beforeend', '<div role=button style=\"position: fixed; inset: 0\">Veil</div>')";
+    in_frame(&lab, &tab, over).await;
+    let covered = refused_once(&lab, &buy, lists("Veil")).await;
+    assert!(
+        covered.contains(OCCLUDED) && covered.contains("Veil"),
+        "{covered}"
+    );
+    assert!(covered.contains("(f1e"), "{covered}");
+
+    evaluate(&lab, &tab, over).await;
+    in_frame(&lab, &tab, "document.body.lastElementChild.remove()").await;
+    let veiled =
+        |now: &Observation| lists("Veil")(now) && !element(now, "Veil").id.starts_with('f');
+    let covered = refused_once(&lab, &buy, veiled).await;
+    assert!(
+        covered.contains(OCCLUDED) && !covered.contains("(f1e"),
+        "{covered}"
+    );
+
+    evaluate(&lab, &tab, "document.body.lastElementChild.remove()").await;
+    in_frame(
+        &lab,
+        &tab,
+        "document.querySelector('button').textContent = 'Sell'",
+    )
+    .await;
+    let stale = refused_once(&lab, &buy, lists("Sell")).await;
+    assert!(stale.contains(STALE_ELEMENT), "{stale}");
+
+    in_frame(&lab, &tab, "location.reload()").await;
+    let reloaded = |now: &Observation| now.frames.first().is_some_and(|frame| frame.id == "f2");
+    let gone = refused_once(&lab, &buy, reloaded).await;
+    assert!(
+        gone.contains(FRAME_GONE) && gone.contains(&buy.id),
+        "{gone}"
+    );
+    said(&lab, FRAMED_TEXT).await;
+}
+
+/// Neither the captcha a frame names nor one it moved to is read.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_captchas_frame_is_reported_and_not_read() {
+    let Some(lab) = lab() else { return };
+    let site = other_site(&lab);
+    let captcha = format!("{site}{CAPTCHA_PATH}");
+    let unread = |now: Observation| {
+        assert_eq!(now.challenge, Some(Challenge::Captcha));
+        assert_eq!(now.left_out.frames, [site.as_str()]);
+        assert!(!now.text.contains(FRAMED_TEXT), "{}", now.text);
+        assert!(now.elements.iter().all(|element| element.label != "Buy"));
+    };
+
+    let page = framing(&lab.site, &captcha, FRAME_STYLE);
+    open(&lab, page.strip_prefix(&lab.site).unwrap()).await;
+    unread(observe(&lab, false, &[]).await);
+
+    let (tab, _) = open_framed(&lab, &site, FRAME_STYLE).await;
+    evaluate(&lab, &tab, &format!("frames[0].location = '{captcha}'")).await;
+    unread(observed_until(&lab, |now| now.challenge.is_some()).await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_crowded_frame_leaves_the_pages_elements_listed() {
+    let Some(lab) = lab() else { return };
+    let crowded = format!("{}{CROWDED}", other_site(&lab));
+    let page = framing(&lab.site, &crowded, FRAME_STYLE);
+    open(&lab, page.strip_prefix(&lab.site).unwrap()).await;
+
+    let observed = framed_observation(&lab, 1).await;
+
+    assert!(!element(&observed, "Save").id.starts_with('f'));
+    assert!(observed.elements.len() < CROWDED_BUTTONS);
+    let listed = observed.elements.len() + observed.left_out.elements;
+    assert!(listed > CROWDED_BUTTONS, "{listed}");
+    let refused = act_on(&lab, Op::Click, SEND, None, None).await.unwrap_err();
+    assert!(refused.to_string().contains(AMBIGUOUS_LABEL), "{refused}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_chooser_a_frame_opens_takes_the_upload() {
+    let Some(lab) = lab() else { return };
+    open_framed(&lab, &other_site(&lab), FRAME_STYLE).await;
+
+    act_on(&lab, Op::Click, "Attach", None, None).await.unwrap();
+    let uploaded = eventually(|| async {
+        upload(&lab, None, None, &[("plan.txt", b"walls")])
+            .await
+            .ok()
+    })
+    .await;
+
+    assert_eq!(uploaded.files[0].name, "plan.txt");
+    said(&lab, "picked plan.txt").await;
+}
+
+#[test_case(false ; "in_the_page")]
+#[test_case(true ; "in_a_frame")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_canvas_takes_ops_at_points(framed: bool) {
+    let Some(lab) = lab() else { return };
+    let [left, top] = match framed {
+        true => {
+            let canvas = format!("{}{CANVAS}", other_site(&lab));
+            let page = framing(&lab.site, &canvas, FRAME_STYLE);
+            open(&lab, page.strip_prefix(&lab.site).unwrap()).await;
+            framed_observation(&lab, 1).await;
+            FRAME_AT.map(|side| side as f64)
+        }
+        false => {
+            open(&lab, CANVAS).await;
+            [0.0, 0.0]
+        }
+    };
+    let on_canvas = |[x, y]: [f64; 2]| [left + x, top + CANVAS_TOP + y];
+    let guard = observe(&lab, false, &[]).await.view_guard;
+
+    let clicked = act_at(&lab, Op::Click, on_canvas([60.0, 50.0]), None, &guard)
+        .await
+        .unwrap();
+    assert_eq!(clicked.at, Some(on_canvas([60.0, 50.0])));
+    said(&lab, "clicked 60,50").await;
+    let (from, to) = (on_canvas([50.0, 40.0]), on_canvas([150.0, 100.0]));
+    act_at(&lab, Op::Drag, from, Some(to), &guard)
+        .await
+        .unwrap();
+    said(&lab, "dragged 50,40 to 150,100 smoothly").await;
+    act_at(&lab, Op::ScrollDown, from, None, &guard)
+        .await
+        .unwrap();
+    said(&lab, "zoomed 100 at 50,40").await;
+    act_at(&lab, Op::ScrollUp, from, None, &guard)
+        .await
+        .unwrap();
+    said(&lab, "zoomed -100 at 50,40").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_point_of_a_page_that_moved_since_is_refused() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, CANVAS).await;
+    let shot = run(&lab, AgentRequest::Screenshot { tab: None })
+        .await
+        .unwrap();
+    let observed = observe(&lab, false, &[]).await;
+    let guard = observed.view_guard.as_str();
+    assert_eq!(shot["view_guard"], guard);
+    let Viewport { width, height, .. } = observed.viewport;
+    assert_eq!(
+        shot["viewport"],
+        json!({ "width": width, "height": height })
+    );
+    let refused = async |at: [f64; 2], to: Option<[f64; 2]>| {
+        let op = if to.is_some() { Op::Drag } else { Op::Click };
+        act_at(&lab, op, at, to, guard)
+            .await
+            .unwrap_err()
+            .to_string()
+    };
+
+    let past = [width as f64, 40.0];
+    let outside = refused([40.0, 40.0], Some(past)).await;
+    assert!(outside.contains(OUTSIDE_VIEW), "{outside}");
+    // Below the canvas the wheel scrolls the page itself.
+    act_at(&lab, Op::ScrollDown, [40.0, 400.0], None, guard)
+        .await
+        .unwrap();
+    eventually(|| async { (evaluate(&lab, &tab, "scrollY").await == 100).then_some(()) }).await;
+    let scrolled = refused([40.0, 40.0], None).await;
+    assert!(scrolled.contains(VIEW_CHANGED), "{scrolled}");
+    evaluate(&lab, &tab, "scrollTo(0, 0)").await;
+    run(
+        &lab,
+        AgentRequest::Navigate {
+            tab: None,
+            url: format!("{}{CANVAS}", lab.site),
+            wait_for: None,
+        },
+    )
+    .await
+    .unwrap();
+    let reloaded = refused([40.0, 40.0], None).await;
+    assert!(reloaded.contains(VIEW_CHANGED), "{reloaded}");
+    assert!(!observe(&lab, false, &[]).await.text.contains("clicked"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_point_on_a_captcha_is_refused() {
+    let Some(lab) = lab() else { return };
+    let captcha = format!("{}{CAPTCHA_PATH}", other_site(&lab));
+    let page = framing(&lab.site, &captcha, FRAME_STYLE);
+    open(&lab, page.strip_prefix(&lab.site).unwrap()).await;
+    let guard = observe(&lab, false, &[]).await.view_guard;
+
+    let refused = act_at(&lab, Op::Click, [180.0, 82.0], None, &guard)
+        .await
+        .unwrap_err();
+
+    assert!(refused.to_string().contains(CAPTCHA_POINT), "{refused}");
+}
+
+/// The page would else take every later move of the pointer for the drag's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_drag_cut_short_lets_the_button_go() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, CANVAS).await;
+    let slow = "canvas.addEventListener('mousemove', (event) => { for (const until = Date.now() + 1000; event.buttons && Date.now() < until; ); }); canvas.addEventListener('mouseup', () => (document.title = 'released'))";
+    evaluate(&lab, &tab, slow).await;
+    let guard = observe(&lab, false, &[]).await.view_guard;
+
+    let dragging = act_at(&lab, Op::Drag, [50.0, 60.0], Some([150.0, 120.0]), &guard);
+    assert!(time::timeout(CUT_SHORT, dragging).await.is_err());
+
+    observed_until(&lab, |now| now.title == "released").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_drag_drops_what_a_page_lets_drag() {
+    let Some(lab) = lab() else { return };
+    open(&lab, DRAGGABLE).await;
+    let guard = observe(&lab, false, &[]).await.view_guard;
+
+    act_at(&lab, Op::Drag, [50.0, 50.0], Some([240.0, 50.0]), &guard)
+        .await
+        .unwrap();
+
+    said(&lab, "got a wall").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_approval_outlines_where_a_drag_goes_and_runs_it() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, CANVAS).await;
+    let guard = observe(&lab, false, &[]).await.view_guard;
+    let request = pointing(
+        Op::Drag,
+        [50.0, 60.0],
+        Some([150.0, 120.0]),
+        &guard,
+        Some(APPROVAL_REASON),
+    );
+
+    let (call, approval) = asking_for(&lab, &tab, request).await;
+
+    assert_eq!(approval.op, ApprovalOp::Page(Op::Drag));
+    assert_eq!(approval.label.as_deref(), Some("Room"));
+    assert_eq!(approval.rect, Some([38, 48, 124, 84]));
+    let browser = lab.supervisor.current().unwrap();
+    browser.approve(&tab, &approval.id).unwrap();
+    assert_eq!(call.await.unwrap().unwrap()["approved"], true);
+    said(&lab, "dragged 50,40 to 150,100 smoothly").await;
+}
+
+#[test_case(true ; "of_another_site")]
+#[test_case(false ; "of_another_origin_on_the_same_site")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_script_runs_in_the_frame_it_names(cross_site: bool) {
+    let Some(lab) = lab() else { return };
+    let site = match cross_site {
+        true => other_site(&lab),
+        false => serve_site(),
+    };
+    let (tab, observed) = open_framed(&lab, &site, FRAME_STYLE).await;
+    let evaluate_in = async |frame: &str| {
+        let request = AgentRequest::Evaluate {
+            tab: Some(tab.clone()),
+            expression: "say('evaluated'), location.origin".to_owned(),
+            frame: Some(frame.to_owned()),
+        };
+        run(&lab, request).await
+    };
+
+    let answer = evaluate_in(&observed.frames[0].id).await.unwrap();
+    assert_eq!(answer["value"], site);
+    said(&lab, "evaluated").await;
+
+    let unknown = evaluate_in("e1").await.unwrap_err();
+    assert!(unknown.to_string().contains(NO_FRAME), "{unknown}");
+    in_frame(&lab, &tab, "location.reload()").await;
+    observed_until(&lab, |now| {
+        now.frames.first().is_some_and(|frame| frame.id == "f2")
+    })
+    .await;
+    let gone = evaluate_in(&observed.frames[0].id).await.unwrap_err();
+    assert!(gone.to_string().contains(FRAME_GONE), "{gone}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_observation_leaves_out_frames_of_origins_it_may_not_read() {
+    let Some(lab) = lab() else { return };
+    let site = other_site(&lab);
+    open_framed(&lab, &site, FRAME_STYLE).await;
+    let through = async |origins: &[&String]| -> Observation {
+        let request = AgentRequest::Observe {
+            tab: None,
+            marks: false,
+            crops: Vec::new(),
+            run: None,
+            origins: Some(origins.iter().map(|origin| (*origin).clone()).collect()),
+        };
+        serde_json::from_value(run(&lab, request).await.unwrap()).unwrap()
+    };
+
+    let page_only = through(&[&lab.site]).await;
+    assert_eq!(page_only.left_out.frames, [site.as_str()]);
+    assert!(page_only.frames.is_empty() && !page_only.text.contains(FRAMED_TEXT));
+    assert!(
+        page_only
+            .elements
+            .iter()
+            .all(|element| element.label != "Buy")
+    );
+
+    let both = through(&[&lab.site, &site]).await;
+    assert_eq!(both.frames.len(), 1);
+}
+
+/// The frame loaded before the policy, which then holds no request of it back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_frame_the_policy_blocks_is_neither_read_nor_acted_in() {
+    let Some(lab) = lab() else { return };
+    let site = other_site(&lab);
+    let (tab, before) = open_framed(&lab, &site, FRAME_STYLE).await;
+    let buy = element(&before, "Buy");
+    let refused = BrowserError::Refused(AGENT_POLICY.to_owned());
+    lab.block(FRAMED);
+
+    let held = observe(&lab, false, &[]).await;
+    assert_eq!(held.left_out.frames, [site.as_str()]);
+    assert!(held.frames.is_empty() && !held.text.contains(FRAMED_TEXT));
+    assert!(held.elements.iter().all(|element| element.label != "Buy"));
+
+    let clicked = act(&lab, Op::Click, Some(&buy), None).await.unwrap_err();
+    assert_eq!(
+        clicked,
+        BrowserError::Refused(format!("{}: {AGENT_POLICY}", buy.id))
+    );
+    let [x, y, width, height] = buy.bbox.map(|side| side as f64);
+    let middle = [x + width / 2.0, y + height / 2.0];
+    let pointed = act_at(&lab, Op::Click, middle, None, &before.view_guard).await;
+    assert_eq!(pointed.unwrap_err(), refused);
+    let evaluated = AgentRequest::Evaluate {
+        tab: Some(tab),
+        expression: "document.title".to_owned(),
+        frame: Some(before.frames[0].id.clone()),
+    };
+    assert_eq!(run(&lab, evaluated).await.unwrap_err(), refused);
+
+    lab.hold_to(None);
+    assert!(!framed_observation(&lab, 1).await.text.contains("bought"));
+}
+
+/// Chromium holds a move of the pointer back until the next frame where a page listens for it,
+/// which a window nobody watches draws none of.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_click_never_waits_for_a_window_nobody_watches() {
+    let Some(lab) = lab() else { return };
+    let tab = open(&lab, CANVAS).await;
+    assert_eq!(evaluate(&lab, &tab, VISIBILITY).await, HIDDEN);
+    let started = Instant::now();
+
+    act_on(&lab, Op::Click, "Undo", None, None).await.unwrap();
+
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
+    );
+    said(&lab, "pressed").await;
+}
+
+/// The page around the frame has to scroll before the click reaches the element.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_click_brings_a_frame_below_the_fold_into_view() {
+    let Some(lab) = lab() else { return };
+    let (tab, observed) = open_framed(&lab, &other_site(&lab), BELOW_STYLE).await;
+    let buy = element(&observed, "Buy");
+    assert!(!buy.in_viewport);
+
+    act(&lab, Op::Click, Some(&buy), None).await.unwrap();
+
+    assert!(evaluate(&lab, &tab, "scrollY").await.as_f64() > Some(0.0));
+    said(&lab, "bought").await;
 }
 
 /// Attaches `files` to the file input `label` or `selector` names, or with neither to the one
@@ -2023,6 +2715,7 @@ async fn a_dialog_ends_a_wait_with_the_dialog() {
     let alerted = AgentRequest::Evaluate {
         tab: Some(tab),
         expression: format!("alert('{DIALOG_TEXT}')"),
+        frame: None,
     };
     run(&lab, alerted).await.unwrap();
 
@@ -2097,6 +2790,7 @@ async fn a_viewer_streams_frames_and_its_input_takes_the_tab() {
         AgentRequest::Evaluate {
             tab: Some(tab.clone()),
             expression: "1".to_owned(),
+            frame: None,
         },
     )
     .await;
@@ -2211,6 +2905,7 @@ fn evaluating(tab: &str) -> AgentRequest {
     AgentRequest::Evaluate {
         tab: Some(tab.to_owned()),
         expression: "1".to_owned(),
+        frame: None,
     }
 }
 
@@ -2670,14 +3365,24 @@ fn approving(tab: &str, label: &str) -> AgentRequest {
         label: Some(label.to_owned()),
         role: None,
         approve: Some(APPROVAL_REASON.to_owned()),
+        at: None,
+        to: None,
     }
 }
 
 /// [`SESSION`]'s call asking the user to approve a click on Go in `tab`, on a task of its own
 /// as it waits for the answer, and the approval once the tab shows it.
 async fn asking(lab: &Lab, tab: &str) -> (JoinHandle<Result<Value, BrowserError>>, TabApproval) {
+    asking_for(lab, tab, approving(tab, GO)).await
+}
+
+/// [`SESSION`]'s call of `request`, which asks the user about `tab`, as [`asking`] answers.
+async fn asking_for(
+    lab: &Lab,
+    tab: &str,
+    request: AgentRequest,
+) -> (JoinHandle<Result<Value, BrowserError>>, TabApproval) {
     let supervisor = Arc::clone(&lab.supervisor);
-    let request = approving(tab, GO);
     let call =
         tokio::spawn(async move { agent::run(&supervisor, PROJECT, Some(SESSION), request).await });
     let browser = lab.supervisor.current().unwrap();
@@ -2910,6 +3615,8 @@ async fn an_approval_to_type_into_a_wrapped_password_field_hides_the_text() {
         label: Some(PASSCODE.to_owned()),
         role: None,
         approve: Some(APPROVAL_REASON.to_owned()),
+        at: None,
+        to: None,
     };
     let call =
         tokio::spawn(async move { agent::run(&supervisor, PROJECT, Some(SESSION), request).await });
@@ -2993,6 +3700,7 @@ async fn input_during_the_agents_action_reaches_the_page_only_after_it() {
             let request = AgentRequest::Evaluate {
                 tab: Some(tab),
                 expression: AWAIT_FINISH.to_owned(),
+                frame: None,
             };
             agent::run(&supervisor, PROJECT, Some(SESSION), request).await
         }
@@ -3785,6 +4493,7 @@ async fn two_profiles_keep_their_cookies_apart() {
         AgentRequest::Evaluate {
             tab: opened["tab"].as_str().map(str::to_owned),
             expression: COOKIES.to_owned(),
+            frame: None,
         },
     )
     .await
@@ -5189,6 +5898,7 @@ async fn a_page_the_policy_blocks_is_refused_until_the_agent_leaves_it() {
         marks: false,
         crops: Vec::new(),
         run: None,
+        origins: None,
     };
     let refused = Err(BrowserError::Refused(AGENT_POLICY.to_owned()));
     lab.block(SECOND);
@@ -6101,6 +6811,7 @@ async fn evaluated(supervisor: &Arc<Supervisor>, tab: &str, expression: &str) ->
         AgentRequest::Evaluate {
             tab: Some(tab.to_owned()),
             expression: expression.to_owned(),
+            frame: None,
         },
     )
     .await
@@ -7005,6 +7716,7 @@ async fn a_call_on_a_page_stuck_in_script_names_the_function_it_runs() {
         AgentRequest::Evaluate {
             tab: Some(tab.clone()),
             expression: LOADED.to_owned(),
+            frame: None,
         },
     )
     .await;

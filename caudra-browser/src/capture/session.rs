@@ -30,7 +30,11 @@ pub struct CaptureSession {
 impl CaptureSession {
     /// Attaches a session of its own to tab `tab` of `browser`.
     pub async fn attach(browser: &Browser, tab: &str) -> Result<Self, BrowserError> {
-        let target = browser.target_of(tab)?;
+        Self::attach_to(browser, &browser.target_of(tab)?).await
+    }
+
+    /// Attaches a session of its own to `target`, a page of `browser` or a frame of another site.
+    pub(crate) async fn attach_to(browser: &Browser, target: &str) -> Result<Self, BrowserError> {
         let cdp = Arc::clone(&browser.cdp);
         let attached = cdp
             .call(
