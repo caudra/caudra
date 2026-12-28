@@ -36,7 +36,6 @@ export const LIMIT_EVERYTHING = "Set limits for everything"
 export const HOLDS_EVERYWHERE = "These limits hold in every space."
 export const CHANGE_ON_HUB = "Change spaces on the hub that manages this machine."
 export const managedBy = (hub: string) => `Managed by ${hub}`
-export const TAB_NAMES = { limits: "Limits", contents: "Contents", activity: "Activity" }
 export const CHOOSE_SPACE = "Choose a space"
 /** Stands for the name of the picked space while the page does not hold it. */
 export const PICKED_SPACE = "Picked space"
@@ -150,7 +149,6 @@ export const KIND_NAMES: Record<ItemKind, string> = {
   app: "Apps",
   secret: "Saved secrets",
 }
-export const belongsTo = (space: string) => `Belongs to ${space}`
 export const sharedWith = (spaces: string[]) => `Shared with ${listText(spaces)}`
 export const COMPUTERS_AWAY = "The computers in this space are listed here once their machine is connected."
 export const READING_CONTENTS = "Reading the contents…"
