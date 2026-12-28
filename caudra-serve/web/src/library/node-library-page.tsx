@@ -77,7 +77,7 @@ interface Editing {
 function Group({ title, empty, testId, children }: { title: string; empty: string | null; testId: string; children: ReactNode }) {
   return (
     <div className="flex flex-col" data-testid={testId}>
-      <Sticky className="-mx-4 mt-1 -mb-1 px-4 pt-1 pb-0.75 max-sm:static max-sm:data-stuck:border-transparent">
+      <Sticky className="-mx-4 mt-1 -mb-1 px-4 pt-1 pb-0.75 max-sm:static">
         <h3 className="text-sm font-medium text-muted-foreground">{title}</h3>
       </Sticky>
       {empty === null ? children : <p className="py-1 text-sm text-muted-foreground">{empty}</p>}

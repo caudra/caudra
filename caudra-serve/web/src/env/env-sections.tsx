@@ -500,7 +500,7 @@ function ForwardedSection({ env, report }: { env: NodeEnv; report: Pick<EnvReply
       >
         {groups.map(([group, rows]) => rows.length > 0 && (
           <div key={group} className="flex flex-col" data-testid="env-host-group" data-group={group}>
-            <Sticky className="-mx-4 mt-1 -mb-1.25 px-4 py-1 max-sm:static max-sm:data-stuck:border-transparent">
+            <Sticky className="-mx-4 mt-1 -mb-1.25 px-4 py-1 max-sm:static">
               <h3 className="text-xs font-medium text-muted-foreground">{HOST_GROUPS[group]}</h3>
             </Sticky>
             <ul className="flex flex-col divide-y">{rows.map((row) => <HostVariable key={row.name} env={env} row={row} />)}</ul>

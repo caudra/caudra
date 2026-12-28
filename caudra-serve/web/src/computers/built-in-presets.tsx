@@ -10,7 +10,7 @@ export function BuiltInPresets({ presets, duplicate }: { presets: FirewallPreset
   const id = useId()
   return (
     <section className="flex flex-col gap-2" aria-labelledby={id} data-testid="built-in-presets">
-      <Sticky className="-mx-4 -mt-1 -mb-1.25 px-4 py-1 max-sm:static max-sm:data-stuck:border-transparent">
+      <Sticky className="-mx-4 -mt-1 -mb-1.25 px-4 py-1 max-sm:static">
         <h3 id={id} className="text-sm font-medium">{BUILT_IN_PRESETS}</h3>
         <p className="text-xs text-muted-foreground">{PRESETS_DETAIL}</p>
       </Sticky>

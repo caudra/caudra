@@ -126,7 +126,7 @@ function Subscribers({ topic, data, search, go, edit }: MessagingProps & { topic
   const selectedPatterns = rows.filter(r => checked.includes(r.target.id)).flatMap(r => r.patterns)
   const value = adding || selectedPatterns.some(p => !p.includes("*")) ? topic.name : selectedPatterns[0]
   return <section className="space-y-2 border-t pt-3">
-    <StickyStack className="z-20 -mx-4 -mt-1 mb-1 flex flex-col gap-2 px-4 py-1" header={<>
+    <StickyStack className="-mx-4 -mt-1 mb-1 flex flex-col gap-2 px-4 py-1" header={<>
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h3 className="font-medium">Subscriptions · {matches.length}{search.node && " in scope"}</h3>
         <Button size="sm" variant="outline" onClick={() => { setAdding(!adding); setChecked([]) }}>{adding ? "Show subscribers" : "Attach participants"}</Button>

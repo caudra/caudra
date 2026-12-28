@@ -55,7 +55,7 @@ export function FocusPane({ graph, target, view, scope, outline, focus, expanded
         const groups = byAnchor.get(anchor) ?? []
         const node = names.get(anchor)!
         return <section key={anchor} aria-labelledby={`focus-${anchor}`} className="mb-3">
-          <StickyStack className="z-20 -mx-2 flex items-center gap-1 px-2" header={<>
+          <StickyStack className="-mx-2 flex items-center gap-1 px-2" header={<>
             <h3 id={`focus-${anchor}`} className="min-w-0 flex-1 truncate px-2 font-medium">
               <button type="button" className={ITEM} aria-pressed={chosen.has(anchor)} onClick={event => select(anchor, event.shiftKey)}>{nodeName(node)}</button>
             </h3>

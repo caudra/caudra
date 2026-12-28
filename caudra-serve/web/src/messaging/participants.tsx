@@ -230,7 +230,7 @@ export function Participants(props: MessagingProps) {
   return <>
     <Directory selected={search.participant} back={() => go({ participant: undefined })} detail={selected ?
       <ParticipantDetail {...props} target={selected} edit={edit} command={setCommand} /> : <p role="status">This agent or session is not here any more.</p>}>
-      <StickyStack className="z-20 -mx-4 -mt-1 mb-2 flex flex-col gap-3 px-4 py-1" header={<>
+      <StickyStack className="-mx-4 -mt-1 mb-2 flex flex-col gap-3 px-4 py-1" header={<>
         <div className="flex flex-wrap gap-2">
           <Input type="search" className="min-w-36 flex-1" value={query} onChange={event => setQuery(event.target.value)} aria-label="Search agents and sessions" placeholder="Name or status" />
           <select className={SELECT} value={search.status ?? ""} aria-label="Status" onChange={e => go({ status: e.target.value || undefined })}>

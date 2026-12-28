@@ -399,7 +399,7 @@ export function HubProfiles({ editing, edit }: { editing: string | undefined; ed
   return (
     <section className="flex min-w-0 flex-col gap-4" aria-labelledby="hub-profiles" data-testid="hub-profiles">
       <div className="flex flex-col gap-2">
-        <Sticky className="-mx-4 -mt-1 -mb-1.25 flex flex-wrap items-center gap-2 px-4 py-1 max-sm:static max-sm:data-stuck:border-transparent">
+        <Sticky className="-mx-4 -mt-1 -mb-1.25 flex flex-wrap items-center gap-2 px-4 py-1 max-sm:static">
           <div className="flex min-w-0 flex-1 basis-64 flex-col">
             <h2 id="hub-profiles" className="text-sm font-medium">{HUB_PROFILES}</h2>
             <p className="text-xs text-muted-foreground">{HUB_PROFILES_DETAIL}</p>

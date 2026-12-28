@@ -69,7 +69,7 @@ function BranchMenu({ refs, value, choose }: { refs: GitRefs | null; value: stri
         input.current?.focus()
       }}>
       <StickyScope>
-        <StickyStack className="z-20 -mx-1 p-1" header={<>
+        <StickyStack className="-mx-1 p-1" header={<>
           <FocusOnMount input={input} />
           <input ref={input} value={query} onChange={event => setQuery(event.target.value)} onKeyDown={onFilterKey} placeholder={BRANCH_FILTER} aria-label={BRANCH_FILTER}
             className="h-7 w-full rounded-md border bg-transparent px-2 text-sm outline-none placeholder:text-muted-foreground focus-visible:ring-1 focus-visible:ring-ring" />
