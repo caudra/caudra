@@ -23,6 +23,7 @@ use serde_json::Value;
 use thiserror::Error;
 
 use crate::background::forked_record;
+use crate::prompt::{HOOKS_MARKER, STANDING_KINDS};
 use crate::session::anchor::{AnchorError, HistoryAnchor};
 use crate::session::changes::{RevertTarget, resolve_anchor_target};
 use crate::session::control::{ForkDraft, ForkPlace};
@@ -33,6 +34,7 @@ use crate::{
     spaces,
 };
 
+const REMINDER_OPEN: &str = "<system-reminder>";
 const TASK_METADATA_OPEN: &str = "<task_metadata>";
 const TASK_METADATA_CLOSE: &str = "</task_metadata>";
 const TASK_ID_PREFIX: &str = "task_id: ";
@@ -275,6 +277,45 @@ pub fn last_prompt(items: &[HistoryItem]) -> Option<MessageId> {
         } => Some(item.group_id),
         _ => None,
     })
+}
+
+/// The prompt that started the run going on `items`, the session's live conversation, past the
+/// standing reminders the run announced after it. What a task, hook, autopilot or peer sent is
+/// never such a reminder, whatever it says.
+pub fn running_prompt(items: &[HistoryItem]) -> Option<BeforePrompt> {
+    let started = items.iter().rev().find(|item| match &item.kind {
+        HistoryItemKind::User {
+            origin: UserOrigin::Observation,
+            task_event: None,
+            hook_event: None,
+            autopilot_event: None,
+            peer_event: None,
+            standing_reminder: typed,
+            text,
+            ..
+        } => typed.is_none() && !standing_reminder(text),
+        HistoryItemKind::User {
+            origin: UserOrigin::Turn | UserOrigin::Observation,
+            ..
+        } => true,
+        _ => false,
+    })?;
+    before_prompt(items, started.group_id)
+}
+
+/// Whether `text` is a standing reminder a run announces, such as its environment. Each names
+/// its kind in a heading right below the opening tag.
+fn standing_reminder(text: &str) -> bool {
+    let mut lines = text.lines();
+    lines.next() == Some(REMINDER_OPEN)
+        && lines.next().is_some_and(|heading| {
+            STANDING_KINDS
+                .iter()
+                .copied()
+                .flatten()
+                .chain(&[HOOKS_MARKER])
+                .any(|marker| marker.trim_end() == heading)
+        })
 }
 
 /// Copies the active branch of `source`, the subagent histories it reaches,
@@ -988,7 +1029,10 @@ fn collect_task_metadata(content: &str, ids: &mut HashSet<String>) {
 
 #[cfg(test)]
 mod tests {
-    use caudra_providers::{ContentBlock, ImageMediaType, Message, Role, TaskEventOrigin};
+    use caudra_providers::{
+        AutopilotMessageKind, AutopilotOrigin, ContentBlock, HookEventOrigin, ImageMediaType,
+        Message, PeerMessageOrigin, Role, StandingReminderKind, TaskEventOrigin,
+    };
     use caudra_storage::background::{
         BackgroundLookup, JobOwner, StoredTranscript, TaskRecord, TranscriptWrite,
     };
@@ -1005,6 +1049,7 @@ mod tests {
 
     use super::*;
     use crate::permissions::{PermissionLifetime, PermissionRequest};
+    use crate::prompt::{self, HostContract, TODO_LIST_PROMPT};
     use crate::spaces::tests::space;
     use crate::stored_session::open_stored_session_selective_with_cursor;
     use crate::tools::{BATCH_TOOL_NAME, TASK_TOOL_NAME};
@@ -1016,6 +1061,18 @@ mod tests {
     const FORK_HISTORY: &str = "history retained without source authority";
     const FORK_REPLY: &str = "the reply the fork keeps";
     const LATER_PROMPT: &str = "the prompt the fork leaves out";
+    const STANDING_REMINDER: &str = "<system-reminder>\n# Environment\n</system-reminder>";
+    const HOOKS_REMINDER: &str =
+        "<system-reminder>\n# Hooks\n\nNo hooks are armed.\n</system-reminder>";
+    const SPACE_REMINDER: &str =
+        "<system-reminder>\n# Your space\n\nYou work in the space Caudra.\n</system-reminder>\n";
+    const TASK_OBSERVATION: &str = "Task done: success.";
+    const TASK_REPORT: &str =
+        "Task done: success.\n\n# Environment\n\nLinux.\n\n## Hooks\n\nNone fired.";
+    const FIRED_HOOK: &str = "nightly";
+    const HOOK_FIRE: &str = "fire";
+    const PEER_NAME: &str = "reviewer";
+    const PEER_MESSAGE: &str = "peer-message";
     const DRAFT_IMAGE: &str = "aGVsbG8=";
     const TURN_TOKENS: u64 = 12;
     const TURN_COST_USD: f64 = 0.75;
@@ -1068,6 +1125,97 @@ mod tests {
         expected: &str,
     ) {
         assert_eq!(fork_title(title, siblings.iter().copied()), expected);
+    }
+
+    fn task_origin() -> TaskEventOrigin {
+        TaskEventOrigin {
+            task_id: PHRASE_TASK.into(),
+            invocation_id: TASK_INVOCATION.into(),
+            event_id: TASK_EVENT.into(),
+        }
+    }
+
+    fn hook_origin() -> HookEventOrigin {
+        HookEventOrigin {
+            hook: FIRED_HOOK.into(),
+            fire_id: HOOK_FIRE.into(),
+            seq: 0,
+        }
+    }
+
+    fn autopilot_origin() -> AutopilotOrigin {
+        AutopilotOrigin {
+            seq: 0,
+            kind: AutopilotMessageKind::Reply,
+        }
+    }
+
+    fn peer_origin() -> PeerMessageOrigin {
+        serde_json::from_value(serde_json::json!({
+            "message_id": PEER_MESSAGE,
+            "sender_name": PEER_NAME,
+            "reply_target": CHOSEN_HANDLE,
+            "reply_to": null,
+        }))
+        .unwrap()
+    }
+
+    /// A fork asked during a run drafts the prompt the run started on and cuts before it,
+    /// past the standing reminders the run announced after it, and still takes an
+    /// observation that started the run, whatever that says.
+    #[test_case(Message::observation(STANDING_REMINDER.into()) => (LATER_PROMPT.to_owned(), Some(0)) ; "past_a_reminder")]
+    #[test_case(Message::observation(STANDING_REMINDER.replace('\n', "\r\n")) => (LATER_PROMPT.to_owned(), Some(0)) ; "past_a_reminder_from_a_windows_checkout")]
+    #[test_case(Message::observation(HOOKS_REMINDER.into()) => (LATER_PROMPT.to_owned(), Some(0)) ; "past_the_hooks")]
+    #[test_case(Message::observation(SPACE_REMINDER.into()) => (LATER_PROMPT.to_owned(), Some(0)) ; "past_the_space")]
+    #[test_case(Message::standing_reminder(TODO_LIST_PROMPT.into(), StandingReminderKind::OpenTodos) => (LATER_PROMPT.to_owned(), Some(0)) ; "past_the_todo_list_a_compaction_left")]
+    #[test_case(Message::observation(TASK_OBSERVATION.into()) => (TASK_OBSERVATION.to_owned(), Some(1)) ; "woken_by_a_task")]
+    #[test_case(Message::observation(TASK_REPORT.into()) => (TASK_REPORT.to_owned(), Some(1)) ; "woken_by_a_report_under_a_reminders_headings")]
+    #[test_case(Message::task_observation(STANDING_REMINDER.into(), task_origin()) => (STANDING_REMINDER.to_owned(), Some(1)) ; "woken_by_a_task_that_sent_a_reminder")]
+    #[test_case(Message::hook_observation(STANDING_REMINDER.into(), hook_origin()) => (STANDING_REMINDER.to_owned(), Some(1)) ; "woken_by_a_hook_that_sent_a_reminder")]
+    #[test_case(Message::autopilot_observation(STANDING_REMINDER.into(), autopilot_origin()) => (STANDING_REMINDER.to_owned(), Some(1)) ; "woken_by_autopilot_that_sent_a_reminder")]
+    #[test_case(Message::peer_observation(STANDING_REMINDER.into(), peer_origin()) => (STANDING_REMINDER.to_owned(), Some(1)) ; "woken_by_a_peer_that_sent_a_reminder")]
+    fn the_running_prompt_is_the_one_the_run_started_on(
+        observed: Message,
+    ) -> (String, Option<usize>) {
+        let items = History::new(vec![Message::user(LATER_PROMPT.into()), observed]).into_items();
+
+        let running = running_prompt(&items).unwrap();
+        let cut = items
+            .iter()
+            .position(|item| item.group_id == running.message);
+        (running.text, cut)
+    }
+
+    /// The space and the hooks build theirs in code.
+    #[test]
+    fn every_reminder_text_is_told_from_a_prompt() {
+        for reminder in [
+            prompt::ENVIRONMENT_PROMPT,
+            prompt::INSTRUCTIONS_CHANGED_PROMPT,
+            prompt::INSTRUCTIONS_APPEARED_PROMPT,
+            prompt::INSTRUCTIONS_RESTORED_PROMPT,
+            prompt::INSTRUCTIONS_CUSTOM_PROMPT,
+            prompt::MEMORY_UPDATED_PROMPT,
+            prompt::MEMORY_REFRESHED_PROMPT,
+            prompt::MEMORY_UNAVAILABLE_PROMPT,
+            prompt::CONFIGURATION_CHANGED_PROMPT,
+            prompt::CONFIGURATION_RESTORED_PROMPT,
+            prompt::AUTOPILOT_ENGAGED_PROMPT,
+            prompt::AUTOPILOT_ENDED_PROMPT,
+            prompt::MODEL_FAVORITES_PROMPT,
+            prompt::MODEL_FAVORITES_WITHDRAWN_PROMPT,
+            prompt::MCP_SERVERS_PROMPT,
+            prompt::MCP_SERVERS_WITHDRAWN_PROMPT,
+            prompt::BUILD_PROMPT,
+            prompt::PLAN_PROMPT,
+            HostContract::Plan.text(),
+            HostContract::Build.text(),
+            HostContract::Background.text(),
+            HostContract::Aside.text(),
+            HostContract::Incognito.text(),
+        ] {
+            assert!(standing_reminder(reminder), "{reminder}");
+        }
     }
 
     fn history_messages(items: Vec<HistoryItem>) -> Vec<Message> {
@@ -1684,11 +1832,7 @@ mod tests {
         let target_id = SessionRef::generate();
         let complete = "x".repeat(LARGE_TASK_RESULT_BYTES);
         let reference = store.put(source.id, &complete).unwrap();
-        let origin = TaskEventOrigin {
-            task_id: PHRASE_TASK.into(),
-            invocation_id: TASK_INVOCATION.into(),
-            event_id: TASK_EVENT.into(),
-        };
+        let origin = task_origin();
         let mut notice = Message::task_observation(
             format!("Task {PHRASE_TASK}: success.\n\n[truncated]"),
             origin.clone(),

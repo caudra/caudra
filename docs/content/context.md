@@ -181,6 +181,7 @@ With ChatGPT sign-in on GPT-6.2 and GPT-6.3, Caudra sends its own mode changes a
 | Continuation | After a nudge or compaction, to say where to resume |
 | [Background work](#background-work-awareness) | Task state changes, the configured interval, or successful compaction with background work |
 | [Open todos](#open-todo-items) | Before the main agent hands control back with unfinished items |
+| [Todo list](#what-compaction-keeps) | After compaction, unless the preserved turns already show the current list |
 | [Starting a list](#starting-a-todo-list) | After a tool round when work reaches a threshold without a list |
 | [Stalled work](#stalled-work-after-compaction) | After repeated compactions without starting work |
 | [Long-running shell](#long-running-background-shells) | At the configured interval, to the waiting agent |
@@ -393,9 +394,16 @@ In the status bar, `300.1k/372k (81%/90%)` means 81% used and compaction at 90%.
 
 ### What compaction keeps
 
-Compaction preserves recent turns starting at one of your messages, up to a quarter of the usable window and at most 15,000 tokens. Tool calls stay with their results. Later summaries incorporate earlier summaries without summarizing them again.
+Compaction preserves recent turns starting at one of your messages, up to a quarter of the usable window and at most 15,000 tokens. The usable window is the chat model's context window without the [reserve](#when-the-window-fills). Tool calls stay with their results.
 
-The main session summary ends with `# User requirements`, the list of what you asked for. The Extract model uses all your messages, answers to questions, and the replies you responded to across the whole transcript. If extraction fails, the previous list carries over. Run [`/extract`](/docs/commands/#requirements) to see the list on demand.
+A summary replaces the older turns and any earlier summary. Its maximum size is a sixteenth of the usable window, at least 2,000 and at most 10,000 tokens, so it does not grow with each compaction. The maximum is lower if the model that writes the summary cannot output that many tokens. Caudra tells the model this maximum, and keeps the whole summary if the model exceeds it.
+
+- When space is short, the summary leaves out finished work first, then details that a file, a commit, or a note already holds. It names that file, commit, or note instead.
+- The model must keep the goal, your instructions, open work, and next steps.
+- To keep other details through many compactions, have the agent write them to a file or a [memory note](/docs/memory/).
+- The todo list is not part of the summary. If the list has open items, Caudra adds it after the summary as a reminder, unless the preserved turns already show it.
+
+The main session summary ends with `# User requirements`, the list of what you asked for. This list does not count toward the maximum. The Extract model uses all your messages, answers to questions, and the replies you responded to across the whole transcript. If extraction fails, the previous list carries over. Run [`/extract`](/docs/commands/#requirements) to see the list on demand.
 
 When the chat model also handles compaction and supports prompt caching, compaction sends the conversation as the last chat request did, so it is billed at the cache-read rate. Otherwise the summary uses a shorter request without tools, with image placeholders and shorter older results. The shorter request also applies if the full conversation does not fit or produces no summary.
 

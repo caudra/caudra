@@ -690,6 +690,7 @@ mod tests {
     const OPUS: &str = "anthropic/claude-opus-5-6";
     const UNKNOWN_MODEL: &str = "no such model";
     const REFUSAL: &str = "seeds are refused";
+    const NEW_CALL_REFUSAL: &str = "the account for a new call refuses temperature";
     const SIGN_IN: &str = "sign in again";
     const ANSWER: &str = r#"{"label":"good"}"#;
     const ROWS: usize = 200;
@@ -760,6 +761,13 @@ mod tests {
 
         fn refuses(&self, _: &Model, opts: &RequestOptions) -> Option<String> {
             opts.seed().map(|_| REFUSAL.to_owned())
+        }
+
+        fn refuses_new_call(&self, model: &Model, opts: &RequestOptions) -> Option<String> {
+            if opts.temperature().is_some() {
+                return Some(NEW_CALL_REFUSAL.to_owned());
+            }
+            self.refuses(model, opts)
         }
     }
 
@@ -865,6 +873,7 @@ mod tests {
     #[test_case(json!({ "id": "a", "messages": [{ "role": "user", "content": "a" }], "model": OPUS, "effort": "none" }), "does not take effort none" ; "effort_the_model_lacks")]
     #[test_case(json!({ "id": "a", "messages": [{ "role": "user", "content": "a" }], "json_schema": { "type": "array" } }), "root must have type object" ; "schema_without_an_object")]
     #[test_case(json!({ "id": "a", "messages": [{ "role": "user", "content": "a" }], "seed": 1 }), REFUSAL ; "control_the_provider_lacks")]
+    #[test_case(json!({ "id": "a", "messages": [{ "role": "user", "content": "a" }], "temperature": 0 }), NEW_CALL_REFUSAL ; "control_only_another_account_takes")]
     #[test_case(json!({ "id": "0", "messages": [{ "role": "user", "content": "a" }] }), "already on line 1" ; "id_used_before")]
     fn a_bad_row_names_its_line(bad: Value, reason: &str) {
         let provider = FakeProvider::new(|_| Ok(ANSWER));

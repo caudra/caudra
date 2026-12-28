@@ -31,9 +31,6 @@ Output exactly the Markdown structure inside <template>, with the section order 
 
 ## Relevant Files
 - `path`: [why it matters; what changed or still needs to change]
-
-## Todo List
-- [if a todo list was in use, repeat every item verbatim with its current status, otherwise "(none)"]
 </template>
 
 Rules:
@@ -46,4 +43,5 @@ Rules:
 - Preserve unfinished delegated work. Record completion only when supported by a final result, not silence or an acknowledgment.
 - Keep important results already delivered, without copying child transcripts. Preserve full-output handles only when omitted content is still needed.
 - Delegation status is last observed. The latest host status observation supplies current execution state, but does not replace assignment constraints or actual result reports. Do not invent a live task ledger.
+- Do not repeat the todo list. The host attaches the current one after your summary.
 - Do not mention this summary or that context was dropped.

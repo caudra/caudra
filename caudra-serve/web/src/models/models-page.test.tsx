@@ -763,6 +763,26 @@ test("an image model saves as it is picked, and Default hands the choice back", 
   expect(asks(sent)).toHaveLength(1)
 })
 
+test("the second image pick waits for the first to save and stays on the page", async () => {
+  const first = Promise.withResolvers<void>()
+  const picks: unknown[] = []
+  await mount((request) => {
+    if (request.method === "PUT") {
+      picks.push(request.body)
+      if (picks.length === 1) return first.promise.then(() => serveImages(request)!)
+    }
+    return serveImages(request)
+  }, IMAGE_OPERATIONS)
+  for (const choice of [SUNBURST, FOUND]) {
+    await click(testId("image-model-field"))
+    await click(option(choice.label))
+  }
+  expect(picks).toEqual([{ model: SUNBURST.model }])
+  await act(async () => first.resolve())
+  expect(picks).toEqual([{ model: SUNBURST.model }, { model: FOUND.model }])
+  expect(valueOf("image-model-field")).toBe(FOUND.label)
+})
+
 test("an image pick the node refuses says why and leaves the model as it was", async () => {
   const refusal = "This node has no image backend by that name"
   await mount((request) => (request.method === "PUT" ? Response.json({ error: refusal, kind: "unknown_image_backend" }, { status: 422 }) : serveImages(request)), IMAGE_OPERATIONS)

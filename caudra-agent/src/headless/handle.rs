@@ -41,7 +41,7 @@ use super::{
     Submitting, TASK_NOT_RUNNING, TaskConversations, TaskSwitch, TitleError, TransitionRequest,
     WorkStop, WorkTest, announce_goal, announce_host, cancel_session_run, drop_held_turn,
     fork_session, goal_kickoff_input, hold_siblings, kept, lock_selected, picking_mode,
-    read_in_everything, restored, running_prompt, stored_plan, user_title,
+    read_in_everything, restored, stored_plan, user_title,
 };
 #[cfg(debug_assertions)]
 use super::{Broadcast, HeldRewinds, SessionSwaps, TEST_SUPPORT_MODEL, Unbound, detached_queue};
@@ -101,7 +101,7 @@ use crate::session::{
 use crate::session::{
     LiveSettings, PlanEntry, SaveResponder, SessionReadResources, SessionSnapshot,
 };
-use crate::session_fork::{BeforePrompt, last_prompt};
+use crate::session_fork::{BeforePrompt, last_prompt, running_prompt};
 use crate::task_guidance::TaskGuidance;
 #[cfg(debug_assertions)]
 use crate::tools::PathLocks;

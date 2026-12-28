@@ -162,7 +162,7 @@ impl Request {
             check_effort(asked, &target.model)?;
         }
         let options = self.options(LedgerPurpose::Structured, space);
-        match target.provider.refuses(&target.model, &options) {
+        match target.provider.refuses_new_call(&target.model, &options) {
             Some(refusal) => Err(refusal),
             None => Ok(()),
         }

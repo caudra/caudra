@@ -127,7 +127,10 @@ function Actions({ item, sessionId, nested, dialog, handOff }: { item: RowItem; 
       <DropdownMenuItem onSelect={() => cite(addContext, sessionId, quoted)}>
         <TextQuoteIcon />{ACTION_LABELS.cite}<DropdownMenuShortcut>{CITE_KEYS}</DropdownMenuShortcut>
       </DropdownMenuItem>
-      <DropdownMenuItem onSelect={() => quoteElsewhere(sessionId, quoted)}><MessageSquareQuoteIcon />{QUOTE_ELSEWHERE}</DropdownMenuItem>
+      <DropdownMenuItem onSelect={() => {
+        handOff()
+        quoteElsewhere(sessionId, quoted)
+      }}><MessageSquareQuoteIcon />{QUOTE_ELSEWHERE}</DropdownMenuItem>
     </>}
     {!nested && item.type === "tool" && <ToolLinks item={item} />}
     {actions.some((action) => action !== "cite") && <DropdownMenuSeparator />}

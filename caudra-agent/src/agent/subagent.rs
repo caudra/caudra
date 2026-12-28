@@ -1347,7 +1347,7 @@ pub async fn open_task(ctx: &ToolContext, opts: TaskOptions) -> Result<Subagent,
         }
         result => result?,
     };
-    if let Some(refusal) = spent_refusal(ctx, &model).await {
+    if let Some(refusal) = spent_refusal(ctx, &model, &task_id).await {
         return Err(refusal);
     }
     announce_model(ctx, &model);
@@ -2044,10 +2044,11 @@ async fn resolve_provider(
 
 /// Why no task may start on `model` now, instead of waiting for quota that
 /// comes back much later.
-async fn spent_refusal(ctx: &ToolContext, model: &Model) -> Option<String> {
+async fn spent_refusal(ctx: &ToolContext, model: &Model, task_id: &str) -> Option<String> {
     let (model, policy) = (model.clone(), Arc::clone(&ctx.model_policy));
     let space = ctx.space.clone();
-    smol::unblock(move || provider_stall::refusal(&model, &policy, &space)).await
+    let key = CacheKey::task(ctx.session_id.as_ref(), task_id);
+    smol::unblock(move || provider_stall::refusal(&model, &key, &policy, &space)).await
 }
 
 /// The UI names a task's model from `SubagentInfo`; a dispatching caller with

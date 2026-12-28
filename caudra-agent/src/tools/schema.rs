@@ -690,7 +690,7 @@ fn coerce_primitive(v: &Value, expected: ParamKind) -> Option<Value> {
     }
 }
 
-fn coerce_str_to(s: &str, expected: ParamKind) -> Option<Value> {
+pub(crate) fn coerce_str_to(s: &str, expected: ParamKind) -> Option<Value> {
     let trimmed = s.trim();
     if !matches!(trimmed.as_bytes().first(), Some(b'[' | b'{')) {
         return None;
