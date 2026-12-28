@@ -68,8 +68,8 @@ export function Note({ text, testId }: { text: string; testId?: string }) {
 export function SearchBox() {
   const searchSessions = useApp((state) => state.searchSessions)
   const clearSearch = useApp((state) => state.clearSearch)
-  const searching = useApp((state) => state.search !== null)
-  const [words, setWords] = useState("")
+  const searched = useApp((state) => state.search?.words)
+  const [words, setWords] = useState(searched ?? "")
   const submit = (event: FormEvent) => {
     event.preventDefault()
     void searchSessions(words)
@@ -92,7 +92,7 @@ export function SearchBox() {
         className="h-8 pr-8 pl-8 text-sm"
         data-testid="session-search"
       />
-      {searching && (
+      {searched !== undefined && (
         <button
           type="button"
           onClick={clear}

@@ -152,7 +152,7 @@ export function AppSidebar(props: ComponentProps<typeof Sidebar>) {
                 <PageGroup rail={false} />
                 <div className="sticky top-0 z-2 border-t bg-sidebar" ref={measureTop}>
                   {scope}
-                  {!browsing && <div className="px-2 pb-1"><SearchBox /></div>}
+                  <div hidden={browsing} className="px-2 pb-1"><SearchBox /></div>
                   <SelectionBar />
                 </div>
                 <ScopePickedContext.Provider value={showSessions}>

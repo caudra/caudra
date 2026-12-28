@@ -9,7 +9,7 @@ import { DrawerToggle, ShellContext, type Shell } from "#web/components/shell"
 import { SidebarProvider } from "#web/components/ui/sidebar"
 import { TooltipProvider } from "#web/components/ui/tooltip"
 import { EVENTS_PATH, type SessionStatus } from "@/events/stream"
-import { type ListedSession, type SessionPage } from "@/sessions/api"
+import { searchPath, type ListedSession, type SessionPage } from "@/sessions/api"
 import { badgeCount, CARD_DELAY_MS, MAX_BADGE, markerLabel } from "#web/sessions/session-rail"
 import { ROW_CARD_DELAY_MS } from "#web/sessions/session-row"
 import { ALL_PROJECTS, OPEN_BOARD } from "#web/projects/project-tree"
@@ -24,6 +24,7 @@ import { RECENT_SHELF, SHELF_KEY, SHELF_OPEN } from "#web/sessions/shelves"
 import { OVERVIEW } from "#web/spaces/space-pages"
 import { summary } from "@/apps/fixture"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
+import { type } from "#web/test/spaces"
 import { drag } from "#web/test/touch"
 import { AttentionContext } from "#web/attention/context"
 import { attentionIndex } from "#web/attention/model"
@@ -341,6 +342,26 @@ const statusOf = (session: string, state: SessionStatus["state"]): SessionStatus
 })
 
 const subagent = (index: number) => ({ id: `task-${index}`, name: `subagent ${index}`, started_at_ms: 0 })
+
+test("the search box keeps its words while the projects show, and those of a search while the sidebar is a rail", async () => {
+  const store = onlineStore("open", async (path) => Response.json(path.startsWith(searchPath()) ? { matches: [], indexing: false } : []))
+  const container = document.createElement("div")
+  document.body.append(container)
+  const root = createRoot(container)
+  mounted.push(root)
+  const show = (open: boolean) => act(() => root.render(sidebar(store, open)))
+  const box = () => container.querySelector<HTMLInputElement>(SESSION_SEARCH)!
+  show(true)
+  await type(box(), "build")
+  click(container, SWITCHER)
+  click(container, SWITCHER)
+  expect(box().value).toBe("build")
+
+  await act(async () => box().form!.requestSubmit())
+  show(false)
+  show(true)
+  expect(box().value).toBe("build")
+})
 
 test("the rail marks what needs you, what works, the pins and what finished unseen, and opens a session", async () => {
   const pinned = { ...listedIn("pinned", 0), pinned: true, pinOrder: 1 }
