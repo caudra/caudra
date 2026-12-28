@@ -81,9 +81,10 @@ pub(crate) struct Expansion {
 
 /// The expansion of `pattern` run from `workdir` with bash's default options:
 /// no dotglob, so only a component that starts with `.` matches a name that
-/// does, and no component crosses `/`. Each directory's matches come in sorted
-/// order. A name beyond ASCII counts as a match of `?` and of a class, because
-/// there globset compares bytes, and bash characters in most languages.
+/// does, and no component crosses `/`. One at the end leaves only folders. Each
+/// directory's matches come in sorted order. A name beyond ASCII counts as a
+/// match of `?` and of a class, because there globset compares bytes, and bash
+/// characters in most languages.
 ///
 /// `None` when the expansion reads more than `MAX_SCANNED_ENTRIES` entries or
 /// yields more than `MAX_MATCHES` words, when globset cannot read a component,
@@ -97,26 +98,24 @@ pub(crate) fn expand_glob(pattern: &str, workdir: &Path) -> Option<Expansion> {
     };
     let mut budget = MAX_SCANNED_ENTRIES;
     let mut listed = Vec::new();
-    let mut matches = pattern
-        .split(SEPARATOR)
-        .filter(|component| !component.is_empty())
-        .try_fold(vec![PathBuf::from(start)], |words, component| {
-            let globs = component.contains(GLOB_CHARACTERS);
-            let name = if globs { ANY_PROCESS } else { component };
-            let processes = words
-                .iter()
-                .any(|word| entered_process(&workdir.join(word).join(name)).is_some());
-            if processes {
-                return None;
-            }
-            let expanded = if globs {
-                listed.extend(words.iter().map(|word| workdir.join(word)));
-                matching_entries(component, &words, workdir, &mut budget)?
-            } else {
-                named_entries(component, &words, workdir)?
-            };
-            (expanded.len() <= MAX_MATCHES).then_some(expanded)
-        })?;
+    let mut components = pattern.split(SEPARATOR);
+    let mut matches = components.try_fold(vec![PathBuf::from(start)], |words, component| {
+        let globs = component.contains(GLOB_CHARACTERS);
+        let name = if globs { ANY_PROCESS } else { component };
+        let processes = words
+            .iter()
+            .any(|word| entered_process(&workdir.join(word).join(name)).is_some());
+        if processes {
+            return None;
+        }
+        let expanded = if globs {
+            listed.extend(words.iter().map(|word| workdir.join(word)));
+            matching_entries(component, &words, workdir, &mut budget)?
+        } else {
+            named_entries(component, &words, workdir)?
+        };
+        (expanded.len() <= MAX_MATCHES).then_some(expanded)
+    })?;
     // Bash compares bytes too in some languages. It may then match none of
     // these names, and pass the pattern itself.
     let beyond_ascii = |word: &PathBuf| !word.as_os_str().as_encoded_bytes().is_ascii();
@@ -126,7 +125,8 @@ pub(crate) fn expand_glob(pattern: &str, workdir: &Path) -> Option<Expansion> {
     Some(Expansion { listed, matches })
 }
 
-/// The entries of `directories` in `workdir` one literal component names.
+/// The entries of `directories` in `workdir` one literal component names. An
+/// empty one, as behind a final `/`, names those that are folders.
 fn named_entries(component: &str, directories: &[PathBuf], workdir: &Path) -> Option<Vec<PathBuf>> {
     let mut entries = Vec::new();
     for directory in directories {
@@ -236,6 +236,8 @@ mod tests {
     #[test_case("dir/?.rs", Some(vec!["dir/a.rs", "dir/b.rs"]); "a_question_mark_is_one_character")]
     #[test_case("dir/*/c.rs", Some(vec!["dir/sub/c.rs"]); "a_glob_descends_into_what_it_matched")]
     #[test_case("dir/*.md", Some(vec![]); "no_match_expands_to_nothing")]
+    #[test_case("dir/*/", Some(vec!["dir/sub"]); "a_separator_at_the_end_leaves_folders")]
+    #[test_case("dir/a*//", Some(vec![]); "two_separators_at_the_end_leave_no_file")]
     #[test_case("dir/.*", None; "a_component_matching_the_parent_is_refused")]
     fn a_glob_expands_like_bash(pattern: &str, expected: Option<Vec<&str>>) {
         let root = tempfile::tempdir().expect("root");

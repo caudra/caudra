@@ -2959,6 +2959,7 @@ mod tests {
     #[test_case("cat notes.md src/lib.rs | head -3"; "a_pipe")]
     #[test_case("cat < notes.md"; "an_input_redirect")]
     #[test_case("cat src/*"; "a_glob")]
+    #[test_case("ls s*/ && grep -rn needle s*//"; "a_glob_for_folders")]
     #[test_case("diff notes.md /dev/null"; "a_comparison_with_nothing")]
     #[test_case("rg needle src && rg needle && grep -rn needle"; "searches")]
     #[test_case("find . -name lib.rs"; "find")]
@@ -3290,6 +3291,21 @@ mod tests {
         symlink(closed.join(NOTES), folder.join(NOTES)).expect("link");
         symlink(closed, folder.join("theirs")).expect("link");
         assert_leaves_open(&neighbors, command, LEAVING_REFUSAL);
+    }
+
+    /// The file `a` is no match for these, so Bash passes the glob itself.
+    #[cfg(target_os = "linux")]
+    #[test_case("grep -rh needle ./[ab]/"; "one_separator")]
+    #[test_case("grep -rh needle ./[ab]//"; "two_separators")]
+    fn a_glob_for_folders_may_not_name_a_closed_one(command: &str) {
+        let neighbors = Neighbors::new();
+        let [open, theirs] = [OPEN, CLOSED].map(|folder| neighbors.base.join(folder));
+        fs::write(open.join("a"), "").expect("file");
+        symlink(&theirs, open.join("[ab]")).expect("link");
+
+        assert!(output_of(command, &open).contains(CLOSED_NOTE));
+        assert_eq!(unasked(command, &open, &ReadRoots::project(&open)), [false]);
+        assert_eq!(neighbors.check(command), closed(&theirs, CLOSED_REFUSAL));
     }
 
     /// A session may read where Caudra runs, but the command runs elsewhere.
