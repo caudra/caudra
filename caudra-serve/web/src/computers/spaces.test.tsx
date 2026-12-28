@@ -7,7 +7,7 @@ import { NEW_COMPUTER } from "#web/computers/create-dialog"
 import { TemplatePage } from "#web/computers/template-page"
 import { pageAddress, pageNamed } from "#web/spaces/space-pages"
 import { changeElsewhere, choose, click, flush, menuOf, mount, offeredBy, pause, pickFromMenu, saidOfNewHome, shows, testId, testIds, type, unmount } from "#web/test/spaces"
-import { computersPath, LAUNCH_PROTOCOL, type Computer, type Lifecycle, type RuntimeStatus } from "@/computers/api"
+import { computersPath, LAUNCH_PROTOCOL, type Computer, type FailedCreate, type Lifecycle, type RuntimeStatus } from "@/computers/api"
 import { selectedLabel } from "@/computers/bulk"
 import { CLONE, START_DISPOSABLE } from "@/computers/launches"
 import { TEMPLATE } from "@/computers/templates"
@@ -48,10 +48,10 @@ const VERSION = { id: 1, template: TEMPLATE_DRAFT.id, version: 1, state: "publis
 const FROM_DRAFT = { id: TEMPLATE_DRAFT.id, name: DRAFT, current: 1, revision: 9, created_ms: 1, source: "local", mirrors: [], systems: [VERSION] }
 const BUILDS = { version: "1.0.0", protocol: 1, archives: [[7, 8]], url: "https://example.test/caudra.tar.gz", download: { state: "idle" } }
 
-/** What a machine with a template answers while it has `computers`. */
-const machine = (node: NodeId, computers: Computer[]) => ({
+/** What a machine with a template answers while it has `computers`, and creations of others `failed`. */
+const machine = (node: NodeId, computers: Computer[], failed: FailedCreate[] = []) => ({
   [computersPath(node)]: computers,
-  [`${computersPath(node)}/runtime`]: RUNTIME,
+  [`${computersPath(node)}/runtime`]: { ...RUNTIME, failed },
   [`${computersPath(node)}/images`]: [],
   [`${computersPath(node)}/_templates`]: { protocol: 1, supported: true, launches: LAUNCH_PROTOCOL, templates: [FROM_DRAFT] },
 })
@@ -59,6 +59,10 @@ const THIS_MACHINE = machine(SELF_NODE, [TEMPLATE_DRAFT, WEB])
 /** The hub knows a computer of another machine by its ID alone, and none that no space got yet, as `runner` and `builder`. */
 const LINKED = { ...machine(SELF_NODE, [WEB]), ...machine(GPU.id, [RUNNER, TRAINER]), ...machine(APART.id, [BUILDER]) }
 const ITEMS = [testItem("computer", WEB.id, WEB.name, { home: CAUDRA }), testItem("computer", TRAINER.id, "", { home: RELEASE })]
+/** The creation of a computer that was to belong to `space`, which a machine leaves out for General. */
+const failure = (name: string, space?: SpaceId): FailedCreate => ({ id: name, name, image: IMAGE, space, error: "The disk is full.", downloaded: false })
+/** A creation failed on each of those machines. */
+const FAILED = { ...LINKED, ...machine(SELF_NODE, [WEB], [failure("api", CAUDRA)]), ...machine(GPU.id, [RUNNER, TRAINER], [failure("docs")]), ...machine(APART.id, [BUILDER], [failure("tests")]) }
 
 /** Every launch makes {@link MADE}, or {@link TASK} for a command, which is done at once. */
 function accept({ path, body }: SentEdit): Response {
@@ -104,6 +108,16 @@ test.each<[string, SpaceId | null, ReturnType<typeof sections>, string | undefin
   ["Release", RELEASE, [[SELF_NODE], [GPU.id, ["trainer", undefined]]], moreElsewhere(3)],
 ])("%s lists a linked machine's computers by the space they got, else in General, unless that machine has spaces of its own", async (_, space, machines, foot) => {
   await openLinked(space)
+
+  expect([sections(), testId("page-foot")?.textContent]).toEqual([machines, foot])
+})
+
+test.each<[string, SpaceId | null, ReturnType<typeof sections>, string | undefined]>([
+  ["every space", null, [[SELF_NODE, ["web", "Caudra"], ["api", undefined]], [GPU.id, ["runner", "General"], ["trainer", "Release"], ["docs", undefined]], [APART.id, ["builder", undefined], ["tests", undefined]]], undefined],
+  ["General", GENERAL, [[SELF_NODE], [GPU.id, ["runner", undefined], ["docs", undefined]]], moreElsewhere(5)],
+  ["Caudra", CAUDRA, [[SELF_NODE, ["web", undefined], ["api", undefined]], [GPU.id]], `${alsoInside("Caudra")} ${countIn(1, "Release")}${moreElsewhere(4)}`],
+])("a creation that failed shows on the page of %s when the computer was to belong there", async (_, space, machines, foot) => {
+  await openLinked(space, { answers: FAILED })
 
   expect([sections(), testId("page-foot")?.textContent]).toEqual([machines, foot])
 })
