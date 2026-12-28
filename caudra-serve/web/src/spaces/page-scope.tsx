@@ -50,11 +50,11 @@ export function ScopedPage({ id, children }: { id: SpacePageId; children: ReactN
   )
 }
 
-/** Looks the entries of a list up by key. Every row of a page looks one up, so each list is indexed once. */
+/** Looks up the first entry of a list with a key. Every row of a page looks one up, so each list is indexed once. */
 function indexed<T>(keyOf: (entry: T) => string): (list: readonly T[]) => ReadonlyMap<string, T> {
   const indexes = new WeakMap<readonly T[], ReadonlyMap<string, T>>()
   return (list) => {
-    const index = indexes.get(list) ?? new Map<string, T>(list.map((entry) => [keyOf(entry), entry]))
+    const index = indexes.get(list) ?? new Map<string, T>(list.toReversed().map((entry) => [keyOf(entry), entry]))
     indexes.set(list, index)
     return index
   }
