@@ -264,7 +264,8 @@ const GREP: &str = "grep";
 /// read-only agent may run. `--file` and `--exclude-from` read a path nobody
 /// reviewed, and `-R` follows every symlink it meets rather than only the ones
 /// named on the command line, which no textual check can see. All three are
-/// absent below rather than denied. A digit is a switch: `-5` is `-C 5`.
+/// absent below rather than denied. A digit is a switch: `-5` is `-C 5`. So is
+/// `--context`, because the BSD one takes a value only after `=`.
 const GREP_OPTIONS: Options = Options::switches(
     "EFGHIPTUZabchilnoqrsvwxyz0123456789",
     &[
@@ -273,6 +274,7 @@ const GREP_OPTIONS: Options = Options::switches(
         "--byte-offset",
         "--color",
         "--colour",
+        "--context",
         "--count",
         "--extended-regexp",
         "--files-with-matches",
@@ -306,7 +308,6 @@ const GREP_OPTIONS: Options = Options::switches(
         "--after-context",
         "--before-context",
         "--binary-files",
-        "--context",
         "--exclude",
         "--exclude-dir",
         "--group-separator",
@@ -728,8 +729,6 @@ const READERS: &[(&str, Options)] = &[
     ("sha1sum", CHECKSUM_OPTIONS),
     ("sha256sum", CHECKSUM_OPTIONS),
 ];
-/// `uniq` writes its second operand.
-const UNIQ_MAX_OPERANDS: usize = 1;
 
 /// A getopt command line's grammar: one-letter switches, one-letter flags that
 /// take the rest of their cluster or the next word as a value, and long flags
@@ -803,15 +802,23 @@ impl Options {
 
     /// Whether every flag is one this grammar names. A word a flag takes as
     /// its value is judged as a word of its own, so one that looks like a flag
-    /// has to be a known one.
+    /// has to be a known one. A `--` it takes does not end the flags.
     ///
     /// Abbreviations are deliberately not resolved: `--cont` costs a prompt
     /// rather than an allowance, which is the safe direction for an allow-list.
     fn admits(&self, arguments: &[&str]) -> bool {
-        arguments
-            .iter()
-            .take_while(|argument| **argument != END_OF_FLAGS)
-            .all(|argument| !matches!(self.word(argument), Word::Unknown))
+        let mut taken = false;
+        for argument in arguments {
+            if *argument == END_OF_FLAGS && !taken {
+                return true;
+            }
+            match self.word(argument) {
+                Word::Operand => taken = false,
+                Word::Flag { takes_next } => taken = takes_next,
+                Word::Unknown => return false,
+            }
+        }
+        true
     }
 
     /// The operands and taken values, or `None` at a flag this grammar does not
@@ -847,6 +854,16 @@ fn reader_options(executable: &str) -> Option<&'static Options> {
         .iter()
         .find(|(reader, _)| *reader == executable)
         .map(|(_, options)| options)
+}
+
+/// The grammar that finds the operands among the words of a command.
+fn operand_options(executable: &str) -> Option<&'static Options> {
+    match executable {
+        GREP => Some(&GREP_OPTIONS),
+        LS => Some(&LS_OPTIONS),
+        RG => Some(&RG_OPTIONS),
+        executable => reader_options(executable),
+    }
 }
 
 /// Reports whether every command in an analyzed line only observes.
@@ -925,10 +942,13 @@ fn only_reads(executable: &str, arguments: &[&str]) -> Result<(), NotReadOnly> {
         GREP => GREP_OPTIONS.admits(arguments),
         executable if let Some(options) = reader_options(executable) => {
             options.admits(arguments)
+                // `uniq` writes its second operand, and the BSD one takes every
+                // word behind the first for an operand.
                 && (executable != UNIQ
-                    || options
-                        .parse(arguments)
-                        .is_some_and(|parsed| parsed.operands.len() <= UNIQ_MAX_OPERANDS))
+                    || options.parse(arguments).is_some_and(|parsed| {
+                        let first = parsed.operands.first();
+                        first.is_none_or(|first| first + 1 == arguments.len())
+                    }))
         }
         FIND => !runs_flagged_command(FIND, arguments) && !denies(arguments, FIND_DENIED_FLAGS),
         SED => sed_only_prints(arguments),
@@ -1091,19 +1111,13 @@ fn opens_whole_folders(executable: &str, arguments: &[&str]) -> bool {
 /// Whether a command surely names the folder it starts in. Without a name it
 /// starts in the one it runs in.
 fn names_its_start(executable: &str, arguments: &[&str]) -> bool {
-    let options = match executable {
-        FIND => {
-            return arguments
-                .first()
-                .is_some_and(|word| !word.starts_with(FIND_WITHOUT_START));
-        }
-        GREP => Some(&GREP_OPTIONS),
-        LS => Some(&LS_OPTIONS),
-        RG => Some(&RG_OPTIONS),
-        executable => reader_options(executable),
-    };
+    if executable == FIND {
+        return arguments
+            .first()
+            .is_some_and(|word| !word.starts_with(FIND_WITHOUT_START));
+    }
     let text = text_arguments(executable, arguments);
-    options
+    operand_options(executable)
         .and_then(|options| options.parse(arguments))
         .is_some_and(|parsed| {
             parsed
@@ -1287,24 +1301,28 @@ fn git_is_read_only(arguments: &[&str]) -> bool {
         },
         "grep" => !denies(arguments, GIT_GREP_DENIED_FLAGS),
         "cat-file" => match arguments {
-            [mode, _object] => GIT_CAT_FILE_FLAGS.contains(mode) || !mode.starts_with('-'),
+            [mode, object] => {
+                (GIT_CAT_FILE_FLAGS.contains(mode) || !mode.starts_with('-'))
+                    && !object.starts_with('-')
+            }
             _ => false,
         },
         subcommand => GIT_READ_SUBCOMMANDS.contains(&subcommand) && git_read_arguments(arguments),
     }
 }
 
+/// Judges the words behind `--` too, because git reads flags there: `git stash
+/// list` hands them to a `git log` without the `--`, and `git blame -- FILE
+/// REVISION` moves the revision ahead of it.
 fn git_read_arguments(arguments: &[&str]) -> bool {
     let mut arguments = arguments.iter().copied();
     while let Some(argument) = arguments.next() {
-        if argument == "--" {
-            return true;
-        }
         if matches!(argument, "-n" | "--max-count") {
             if !arguments.next().is_some_and(decimal) {
                 return false;
             }
         } else if argument.starts_with('-')
+            && argument != END_OF_FLAGS
             && !GIT_READ_FLAGS.contains(&argument)
             && !git_read_value_flag(argument)
             && !GIT_GLUED_FLAGS.iter().any(|flag| {
@@ -1479,29 +1497,27 @@ fn argument_paths(
 /// because no grammar here lists a flag taking one. A `sed` script needs no
 /// place here: the only ones admitted are line numbers.
 fn text_arguments(executable: &str, arguments: &[&str]) -> Vec<usize> {
-    match executable {
-        ECHO | PRINTF | TR | UNSET | SET => (0..arguments.len()).collect(),
-        GREP => search_text(arguments, &GREP_OPTIONS),
-        RG => search_text(arguments, &RG_OPTIONS),
-        executable => reader_options(executable)
-            .and_then(|options| options.parse(arguments))
-            .map(|parsed| parsed.values)
-            .unwrap_or_default(),
+    if matches!(executable, ECHO | PRINTF | TR | UNSET | SET) {
+        return (0..arguments.len()).collect();
     }
-}
-
-/// The values a search's flags take, and its first operand when nothing else
-/// gives it a pattern, because then that operand is the pattern.
-fn search_text(arguments: &[&str], options: &Options) -> Vec<usize> {
-    let Some(mut parsed) = options.parse(arguments) else {
+    let parsed = operand_options(executable).and_then(|options| options.parse(arguments));
+    let Some(Parsed {
+        operands,
+        values: mut text,
+    }) = parsed
+    else {
         return Vec::new();
     };
-    if !denies(arguments, PATTERN_SOURCES)
-        && let Some(&pattern) = parsed.operands.first()
-    {
-        parsed.values.push(pattern);
+    let first = operands.first();
+    // Programs that follow POSIX read no flags behind the first operand, so
+    // each word there names a file.
+    if executable != RG {
+        text.retain(|value| first.is_none_or(|first| value < first));
     }
-    parsed.values
+    if matches!(executable, GREP | RG) && !denies(arguments, PATTERN_SOURCES) {
+        text.extend(first);
+    }
+    text
 }
 
 /// Bash passes what a glob matches, or the pattern itself when nothing does.
@@ -1687,6 +1703,15 @@ mod tests {
     #[test_case("git log --show-signature", Err(NotReadOnly::UnsupportedInvocation); "git_show_signature_runs_gpg")]
     #[test_case("git log --format '%h'", Err(NotReadOnly::UnsupportedInvocation); "git_detached_format_value")]
     #[test_case("git diff --ext-diff", Err(NotReadOnly::UnsupportedInvocation); "git_external_diff")]
+    #[test_case("git stash list -- --output=.git/config", Err(NotReadOnly::UnsupportedInvocation); "git_stash_writing_from_behind_two_dashes")]
+    #[test_case("git stash list -- -O../patterns -p", Err(NotReadOnly::UnsupportedInvocation); "git_stash_reading_from_behind_two_dashes")]
+    #[test_case("git blame -- notes.md --output=.git/config", Err(NotReadOnly::UnsupportedInvocation); "git_blame_writing_from_behind_two_dashes")]
+    #[test_case("git log -- ./-x", Ok(()); "a_path_that_starts_with_a_dash")]
+    #[test_case("git cat-file HEAD:notes.md --textconv", Err(NotReadOnly::UnsupportedInvocation); "git_textconv_behind_the_object")]
+    #[test_case("grep -n -- --flag src", Ok(()); "a_pattern_behind_two_dashes")]
+    #[test_case("grep --label -- -R needle src", Err(NotReadOnly::UnsupportedInvocation); "grep_following_links_behind_a_label")]
+    #[test_case("du --exclude -- -L src", Err(NotReadOnly::UnsupportedInvocation); "du_following_links_behind_a_pattern")]
+    #[test_case("uniq notes.md -c", Err(NotReadOnly::UnsupportedInvocation); "uniq_that_may_write_what_follows_its_file")]
     #[test_case("cat notes.md > out.txt", Ok(()); "redirect_is_not_a_scope_fact")]
     #[test_case("cat .env", Ok(()); "protected_path_is_not_a_scope_fact")]
     #[test_case("cat /etc/shadow", Ok(()); "confinement_is_not_a_scope_fact")]
@@ -1711,6 +1736,7 @@ mod tests {
     #[test_case("cat $(ls)", Some(DYNAMIC_REFUSAL); "a_command_substitution")]
     #[test_case("ls | xargs cat", Some(WRAPPER_REFUSAL); "xargs")]
     #[test_case("cat notes.md && git log", None; "a_read")]
+    #[test_case("git stash list -- --output=.git/config", Some(FILE_TOOLS); "git_writing_from_behind_two_dashes")]
     #[test_case("test -f notes.md", None; "test")]
     #[test_case("[ -f notes.md ]", None; "a_bracket_test")]
     #[test_case("printf '%s' notes", None; "printf")]
@@ -2155,6 +2181,9 @@ mod tests {
     #[test_case("tr -d /" => true ; "tr_translates_its_words")]
     #[test_case("sort -t / -k2 notes.md" => true ; "a_separator_is_not_a_path")]
     #[test_case("cut -d / -f2 /etc/passwd" => false ; "a_value_does_not_cover_the_operand")]
+    #[test_case("cut -f2 notes.md -d /etc/passwd" => false ; "a_value_that_may_be_an_operand")]
+    #[test_case("rg needle src -g /api/**" => true ; "a_ripgrep_value_behind_an_operand")]
+    #[test_case("grep --context needle /etc/passwd" => false ; "a_flag_that_may_take_no_value")]
     #[test_case("git log --grep=https://example.com/issue/1" => true ; "a_url_is_not_a_root")]
     #[test_case("cat ftp://example.com/../../../etc/passwd" => false ; "a_url_cannot_climb_out")]
     fn operands_are_confined_to_the_project(command: &str) -> bool {
