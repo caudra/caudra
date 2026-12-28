@@ -3,7 +3,7 @@ import { afterEach, expect, test } from "bun:test"
 
 import { ActivityPage } from "#web/spaces/activity-page"
 import { LimitsPage } from "#web/spaces/limits-page"
-import { buttonNamed, changeElsewhere, click, flush, mount, pause, saveButton, shows, testId, testIds, toastsSaid, type, unmount } from "#web/test/spaces"
+import { buttonNamed, changeElsewhere, click, enter, mount, pause, saveButton, shows, testId, testIds, toastsSaid, type, unmount } from "#web/test/spaces"
 import { SPACE_ITEMS_PATH, SPACES_PATH, type SpaceActivity, type SpaceChoices, type SpacesView } from "@/spaces/api"
 import { CANCEL, INSIDE_COMPUTERS, LIMITS_ONLY_TOOLS, limitsSaved, SHELL_GETS_AROUND, SPACE_CHANGED, suggestedTools } from "@/spaces/text"
 import { activityPath, CLIENT, NOTHING_DONE, RELEASE, saves, spacesHub, TEST_SPACES, testItem, withSpace, type SpacesHub } from "@/test/spaces"
@@ -34,15 +34,6 @@ async function review(hub: SpacesHub) {
   const page = await activity(hub)
   await click(testId("space-offer-review"))
   return page
-}
-
-/** Presses Enter where the focus is. As in a browser, that presses a button, and in a field the one that saves the form,
- * unless the page takes the key. */
-async function enter() {
-  const focused = document.activeElement as HTMLElement
-  const pressed = focused instanceof HTMLInputElement ? saveButton() : focused
-  await act(async () => { if (focused.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }))) pressed.click() })
-  await flush()
 }
 
 test.each([

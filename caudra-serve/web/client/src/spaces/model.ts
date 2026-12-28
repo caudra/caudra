@@ -7,6 +7,8 @@ import type { AppState } from "@/store"
 
 /** The tool that runs commands on this machine. */
 export const SHELL = "shell"
+/** The pattern that holds for every name. */
+const EVERYTHING = "*"
 /** The mode of a chat that asks before it uses a tool. */
 const ASKS: Mode = "ask"
 const MODEL_PARTS = { "models.chat": "chat", "models.decisions": "decisions", "models.embeddings": "embeddings", "models.images": "images" } as const
@@ -16,17 +18,23 @@ const ANY_CASE: ReadonlySet<string> = new Set([...Object.keys(MODEL_PARTS), "rep
 /** What a pattern takes for more than itself, but for `*`. */
 const SIGNS = /[\\^$.|?+()[\]{}]/g
 
-export interface PartValues extends Record<SetPart, ItemSet> {
+/** Which commands agents may run on this machine, and the calls that are blocked besides. */
+export interface Commands {
+  runs: "all" | "read_only" | "none"
   blocked: BlockedCall[]
+}
+
+export interface PartValues extends Record<SetPart, ItemSet> {
+  commands: Commands
   effort: string
   budget: Budget
 }
-/** One part of the limits of a space, by its path in the document. */
+/** One part of the limits of a space, by its path in the document. Only `commands` stands for several of them. */
 export type Part = keyof PartValues
 
 /** Every part, in the groups and the order the page shows them. */
 export const PART_GROUPS: { title: string; parts: Part[] }[] = [
-  { title: "Tools and commands", parts: ["tools", "blocked", "mcp_servers", "skills", "profiles"] },
+  { title: "Tools and commands", parts: ["tools", "commands", "mcp_servers", "skills", "profiles"] },
   { title: "Websites and services", parts: ["websites", "connections", "repositories"] },
   { title: "Models", parts: ["models.chat", "models.decisions", "models.embeddings", "models.images", "provider_accounts", "effort"] },
   { title: "Budget", parts: ["budget"] },
@@ -35,14 +43,44 @@ export const PARTS: Part[] = PART_GROUPS.flatMap(({ parts }) => parts)
 
 const isModelPart = (part: Part): part is ModelPart => Object.hasOwn(MODEL_PARTS, part)
 
+const blocksShell = (tools: ItemSet): boolean => namesIn(tools).some((name) => covering("tools", name)(SHELL)) !== "only" in tools
+
+/** The three limits that decide about commands, as one part: the tool that runs them, whether they may only read, and the
+ * calls that are blocked one by one. */
+function commandsOf({ tools, read_only_commands, blocked = [] }: Limits): Commands | undefined {
+  const runs = tools && blocksShell(tools) ? "none" : read_only_commands ? "read_only" : "all"
+  return runs === "all" && blocked.length === 0 ? undefined : { runs, blocked }
+}
+
+/** `tools` with the shell allowed or blocked, and the other tools as they are. */
+function withShell(tools: ItemSet | undefined, allowed: boolean): ItemSet | undefined {
+  if (allowed !== (tools !== undefined && blocksShell(tools))) return tools
+  const listed = tools === undefined ? [] : namesIn(tools)
+  // An empty list of the other kind says the same as one with `*`, and takes the shell as its one exception.
+  const all = listed.includes(EVERYTHING)
+  const names = all ? [] : listed
+  const only = tools !== undefined && "only" in tools !== all
+  const next = only === allowed ? withNames("tools", names, [SHELL]) : withoutNames("tools", names, [SHELL], [])
+  if (only) return { only: next }
+  return next.length === 0 ? undefined : { except: next }
+}
+
+const withCommands = (limits: Limits, { runs, blocked }: Commands): Limits => ({
+  ...limits,
+  tools: withShell(limits.tools, runs !== "none"),
+  read_only_commands: runs === "read_only" || undefined,
+  blocked: blocked.length === 0 ? undefined : blocked,
+})
+
 /** What `limits` say of `part` themselves, or undefined when they leave it to the spaces around. */
 export function partOf<P extends Part>(limits: Limits, part: P): PartValues[P] | undefined {
-  const value = isModelPart(part) ? limits.models?.[MODEL_PARTS[part]] : limits[part as Exclude<Part, ModelPart>]
+  const value = part === "commands" ? commandsOf(limits) : isModelPart(part) ? limits.models?.[MODEL_PARTS[part]] : limits[part as Exclude<Part, ModelPart | "commands">]
   return value as PartValues[P] | undefined
 }
 
 /** `limits` with `value` as their `part`, or without that part when `value` is undefined. */
 export function withPart<P extends Part>(limits: Limits, part: P, value: PartValues[P] | undefined): Limits {
+  if (part === "commands") return withCommands(limits, (value as Commands | undefined) ?? { runs: "all", blocked: [] })
   return isModelPart(part) ? { ...limits, models: { ...limits.models, [MODEL_PARTS[part]]: value } } : { ...limits, [part]: value }
 }
 
@@ -99,6 +137,13 @@ export function inherited<P extends Part>(view: SpacesView, id: SpaceId, part: P
     const value = partOf(space.limits, part)
     return value === undefined ? [] : [{ space, value }]
   })
+}
+
+/** Which commands may run in the space `id`, by its own limits and those of the spaces around it. */
+export function commandsIn(view: SpacesView, id: SpaceId): Commands["runs"] {
+  const own = spaceOf(view, id)
+  if (!own?.shell) return "none"
+  return [own, ...ancestors(view, id)].some(({ limits }) => limits.read_only_commands) ? "read_only" : "all"
 }
 
 /** The space whose pause holds `id`: itself, or the innermost one around it. */

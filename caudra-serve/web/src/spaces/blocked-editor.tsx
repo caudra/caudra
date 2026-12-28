@@ -38,18 +38,18 @@ function sayCall(tool: string, text: string, names: string[]): { said: Said; nam
 
 /** The commands a space blocks. A command from the list only fills the field, and what the field holds is added first and
  * saved after that. */
-export function BlockedEditor({ space, tools, value = [], onChange, above, problem }: {
+export function BlockedEditor({ space, tools, value, onChange, above, problem }: {
   space: SpaceId
   tools: string[]
-  value: BlockedCall[] | undefined
+  value: BlockedCall[]
   /** `unfinished` while the field holds a text that is not added, so no save drops it. */
-  onChange: (value: BlockedCall[] | undefined, unfinished: boolean) => void
+  onChange: (value: BlockedCall[], unfinished: boolean) => void
   /** What the spaces around this one block. */
   above: { space: string; calls: BlockedCall[] }[]
   problem: string | null
 }) {
   const id = useId()
-  const { lists, status } = useLists("blocked", useActivity(space))
+  const { lists, status } = useLists("commands", useActivity(space))
   const [calls, setCalls] = useState(value)
   const [tool, setTool] = useState(SHELL)
   const [text, setText] = useState("")
@@ -66,7 +66,7 @@ export function BlockedEditor({ space, tools, value = [], onChange, above, probl
     setText(now.text)
     if (next.from !== undefined) setFrom(next.from)
     const left = now.text.trim()
-    onChange(now.calls.length > 0 ? now.calls : undefined, left !== "" && !now.calls.some((call) => call.tool === tool && call.scope === left))
+    onChange(now.calls, left !== "" && !now.calls.some((call) => call.tool === tool && call.scope === left))
   }
   return (
     <div className="flex flex-col gap-4">
@@ -101,7 +101,6 @@ export function BlockedEditor({ space, tools, value = [], onChange, above, probl
             <SelectContent>{tools.map((known) => <SelectItem key={known} value={known} className={TARGET}>{known}</SelectItem>)}</SelectContent>
           </Select>
         )}
-        focus
         testId="blocked-command"
       >
         {shell && (

@@ -26,14 +26,14 @@ export function useActivity(space: SpaceId): Activity {
 }
 
 /** A limit can name anything used here. An agent's list only offers choices its machine has. */
-function listsOf(part: SetPart | "blocked", groups: ChoiceGroup[], activity: Activity, forAgent: boolean): EntryList[] {
+function listsOf(part: SetPart | "commands", groups: ChoiceGroup[], activity: Activity, forAgent: boolean): EntryList[] {
   const catalog = new Map(groups.flatMap(({ group, names, labels }) => names.map((id) => [id, { group, label: labels?.[id] }] as const)))
   const entry = (id: string, note?: string): Entry => {
     const { group, label } = catalog.get(id) ?? {}
     if (part === "profiles" || part === "skills") return { id, detail: label, note }
     return { id, name: part === "provider_accounts" ? id.slice(id.indexOf(":") + 1) : label, note, group }
   }
-  const used = part === "blocked" ? (activity?.commands ?? []).map((id) => entry(id))
+  const used = part === "commands" ? (activity?.commands ?? []).map((id) => entry(id))
     : (activity?.used ?? []).filter((thing) => thing.part === part && (!forAgent || catalog.has(thing.item))).map(({ item, sessions }) => entry(item, sessionsText(sessions)))
   const seen = new Set(used.map(({ id }) => id))
   const lists: EntryList[] = [{ title: USED_HERE, entries: used }]
@@ -46,16 +46,16 @@ function listsOf(part: SetPart | "blocked", groups: ChoiceGroup[], activity: Act
 }
 
 /** Neither a slow catalog nor a slow activity read holds up the other list. */
-export function useLists(part: SetPart | "blocked", activity: Activity, node?: NodeId | null) {
+export function useLists(part: SetPart | "commands", activity: Activity, node?: NodeId | null) {
   const store = useContext(StoreContext)!
   const [read, setRead] = useState<{ part: SetPart; node?: NodeId; groups: ChoiceGroup[] | null }>()
   useEffect(() => {
-    if (part === "blocked" || node === null) return
+    if (part === "commands" || node === null) return
     let current = true
     void choicesFor(part, store.getState, node ?? SELF_NODE).catch(() => null).then((groups) => { if (current) setRead({ part, node, groups }) })
     return () => { current = false }
   }, [store, part, node])
-  const groups = part === "blocked" ? NO_CHOICES : node === null ? null : read?.part === part && read.node === node ? read.groups : undefined
+  const groups = part === "commands" ? NO_CHOICES : node === null ? null : read?.part === part && read.node === node ? read.groups : undefined
   const lists = useMemo(() => listsOf(part, groups ?? [], activity, node !== undefined), [part, groups, activity, node])
   const status = groups === null || activity === null ? "failed" : groups === undefined || activity === undefined ? "reading" : undefined
   return { lists, status } as const

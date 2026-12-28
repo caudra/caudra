@@ -41,6 +41,8 @@ const MODEL_SETS = {
 }
 const LIMITS = {
   tools: itemSetSchema.optional(),
+  /** Whether commands on this machine may only read. */
+  read_only_commands: z.boolean().optional(),
   blocked: z.array(blockedCallSchema).optional(),
   mcp_servers: itemSetSchema.optional(),
   skills: itemSetSchema.optional(),
@@ -78,6 +80,8 @@ const spaceSchema = z.object({
   revision: z.number(),
   /** Whether all levels together allow the tool `shell` here. */
   shell: z.boolean(),
+  /** Whether all levels together allow a tool that changes files on this machine. */
+  writes: z.boolean(),
   /** What the space and every space in it spent in the period of its budget, or this month without one. */
   spent: amountSchema.extend({ per: periodSchema }),
   /** The same for today, this week and this month. */

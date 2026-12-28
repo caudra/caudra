@@ -133,7 +133,7 @@ test("paste takes the host alone, not several lines, and the server identifies t
 
 test("a command and its reach only fill the field until Add, then Save also keeps a non-shell block", async () => {
   const command = "git push origin main"
-  const hub = await open("blocked", { activity: { ...NOTHING_DONE, commands: [command] } })
+  const hub = await open("commands", { activity: { ...NOTHING_DONE, commands: [command] } })
   await click(testId("blocked-command-option"))
   expect([field("blocked-command").value, saveButton().disabled]).toEqual([command, true])
   await click(testIds("blocked-reach-choice")[1]!)
@@ -159,7 +159,7 @@ test("a command and its reach only fill the field until Add, then Save also keep
 })
 
 test("without a tool list, the keyboard can still pick and then add a command from activity", async () => {
-  const hub = await open("blocked", { down: [SPACE_CHOICES_PATH], activity: { ...NOTHING_DONE, commands: ["bun test"] } })
+  const hub = await open("commands", { down: [SPACE_CHOICES_PATH], activity: { ...NOTHING_DONE, commands: ["bun test"] } })
   expect(testId("blocked-command-option")?.textContent).toBe("bun test")
   await press(field("blocked-command"), "ArrowDown")
   await press(field("blocked-command"), "Enter")
@@ -168,12 +168,12 @@ test("without a tool list, the keyboard can still pick and then add a command fr
   expect([testId("blocked-pattern")?.textContent, actual(hub)]).toEqual(["bun test", []])
 })
 
-test.each(["budget", "websites"])("with only General the %s dialog names no space, nor does it for a session that loses something", async (part) => {
+test.each([["budget", null], ["websites", "set-form-only"], ["commands", "commands-read_only"]])("with only General the %s dialog names no space, nor does it for a session that loses something", async (part, choice) => {
   const said = toastsSaid()
   const affected = [{ session: "s1", name: "Ship it", space: GENERAL, stops: false, loses: ["the tool shell"] }]
   await mount(spacesHub({ view: ONLY_GENERAL, write: (sent) => (sent.preview ? written({ affected }) : saves(ALL_SPACES)(sent)) }), <LimitsPage />, { at: `/spaces/${ALL_SPACES}/limits?edit=${part}` })
-  if (part === "budget") await type(field("budget-usd"), "20")
-  else await click(testId("set-form-only"))
+  if (choice === null) await type(field("budget-usd"), "20")
+  else await click(testId(choice))
   await pause()
   expect(testId("space-review-affected")?.textContent).toBe("Ship it loses the tool shell.")
   expect(testId("space-limit")!.textContent).not.toMatch(/space/i)

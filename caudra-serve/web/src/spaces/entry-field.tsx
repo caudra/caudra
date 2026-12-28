@@ -6,7 +6,7 @@ import { Sticky, StickyScope } from "#web/components/surfaces/sticky"
 import { Button } from "#web/components/ui/button"
 import { Input } from "#web/components/ui/input"
 import { composing } from "#web/composer/paste-field"
-import { moveKeyboardTo, useAutoFocus } from "#web/lib/soft-keyboard"
+import { moveKeyboardTo } from "#web/lib/soft-keyboard"
 import { LIST_FAILED, READING_LIST, TYPE_INSTEAD } from "@/spaces/text"
 
 const ADD = "Add"
@@ -111,7 +111,7 @@ function Row({ active, press, className, ...props }: ComponentProps<"div"> & { a
  * correction when there is just one. With `pickAll` the field searches: its text stays while entries are ticked, and each
  * title has a box for all the search shows under it.
  */
-export function EntryField({ label, value, onChange, lists, status, ticked, pick, pickAll, said, own, link, placeholder, over = false, none, before, children, focus = false, testId }: {
+export function EntryField({ label, value, onChange, lists, status, ticked, pick, pickAll, said, own, link, placeholder, over = false, none, before, children, testId }: {
   label: string
   value: string
   onChange: (text: string) => void
@@ -136,13 +136,10 @@ export function EntryField({ label, value, onChange, lists, status, ticked, pick
   before?: ReactNode
   /** Stands between the field and its list. */
   children?: ReactNode
-  /** Whether its dialog opens on it. */
-  focus?: boolean
   testId: string
 }) {
   const id = useId()
   const input = useRef<HTMLInputElement>(null)
-  const inputRef = useAutoFocus(input, focus)
   const list = useRef<HTMLDivElement>(null)
   const [typing, setTyping] = useState(false)
   const [opened, setOpened] = useState(false)
@@ -300,7 +297,7 @@ export function EntryField({ label, value, onChange, lists, status, ticked, pick
           <div className="relative min-w-40 flex-1">
             {search && <SearchIcon aria-hidden className={cn(ICON, "left-2.5")} />}
             <Input
-              ref={inputRef}
+              ref={input}
               id={id}
               type={search ? "search" : undefined}
               role="combobox"

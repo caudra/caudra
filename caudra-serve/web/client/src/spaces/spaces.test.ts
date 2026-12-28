@@ -6,7 +6,7 @@ import type { LinkedNode } from "@/nodes/api"
 import { ALL_SPACES, GENERAL, SPACES_PATH, spacesClient, type Allowance, type Limits, type Mode, type SpaceEdit, type SpaceItem, type SetPart, type SpaceItems, type SpacesView } from "@/spaces/api"
 import { choicesFor } from "@/spaces/choices"
 import refusals from "@/spaces/fixtures/refusals.json"
-import { allowanceOf, ancestors, askingSpace, countsBySpace, covering, divided, inherited, isBySpace, limitToOpen, mayHoldComputer, modeCap, PARTS, partOf, pausedBy, spaceOf, spentShare, startSpace, within, withNames, withoutNames, withPart, type Part } from "@/spaces/model"
+import { allowanceOf, ancestors, askingSpace, commandsIn, countsBySpace, covering, divided, inherited, isBySpace, limitToOpen, mayHoldComputer, modeCap, PARTS, partOf, pausedBy, spaceOf, spentShare, startSpace, within, withNames, withoutNames, withPart, type Commands, type Part } from "@/spaces/model"
 import { limitPartSchema, refusalSchema, type LevelOwner, type LimitPart, type Refusal } from "@/spaces/refusal"
 import { actorName, affectedText, allowWords, blockWords, HOLDS_FOR_OPEN, listText, machineNotes, NOTHING_USED, partWords, placeInSpace, quietText, SHELL_GETS_AROUND, spaceLabel, spaceSummary, spendText } from "@/spaces/text"
 import { STATUS_RETRY_FIRST_MS, WORKING_GRACE_MS, type AppState, type TokenStorage } from "@/store"
@@ -141,7 +141,7 @@ test.each<[Refusal, ReturnType<typeof opened>]>([
 })
 
 test("every part that holds names has a limit of its own to change", () => {
-  const nameless: Part[] = ["blocked", "effort", "budget"]
+  const nameless: Part[] = ["commands", "effort", "budget"]
   const [plain, models] = limitPartSchema.options
   const parts: LimitPart[] = [...plain.options, ...models.shape.model.options.map((model) => ({ model }))]
   const limits = parts.map((part) => opened({ refusal: "unnamed", part, by: IN_RELEASE })?.edit)
@@ -182,6 +182,47 @@ test("a part goes into the document and out of it without touching the others", 
   for (const part of PARTS) expect(partOf(withPart({}, part, partOf(limits, part)), part)).toEqual(partOf(limits, part))
   expect(withPart(limits, "models.chat", undefined)).toEqual({ tools: { only: ["file_read"] }, models: { images: { only: [] } } })
   expect(withPart(limits, "effort", "low")).toEqual({ ...limits, effort: "low" })
+})
+
+test.each<[Limits, Commands | undefined]>([
+  [{}, undefined],
+  [{ tools: { except: ["browser"] }, read_only_commands: false }, undefined],
+  [{ tools: { only: ["file_read", "shell"] } }, undefined],
+  [{ blocked: [PUSH] }, { runs: "all", blocked: [PUSH] }],
+  [{ read_only_commands: true }, { runs: "read_only", blocked: [] }],
+  [{ tools: { except: ["s*"] } }, { runs: "none", blocked: [] }],
+  [{ tools: { only: ["file_read"] }, read_only_commands: true, blocked: [PUSH] }, { runs: "none", blocked: [PUSH] }],
+])("the limits %j say of commands %j", (limits, commands) => {
+  expect(partOf(limits, "commands")).toEqual(commands)
+})
+
+test.each<[Limits["tools"], Limits["tools"], Limits["tools"]]>([
+  [undefined, undefined, { except: ["shell"] }],
+  [{ except: ["browser"] }, { except: ["browser"] }, { except: ["browser", "shell"] }],
+  [{ only: ["file_read", "shell"] }, { only: ["file_read", "shell"] }, { only: ["file_read"] }],
+  [{ only: ["shell"] }, { only: ["shell"] }, { only: [] }],
+  [{ only: ["*"] }, { only: ["*"] }, { except: ["shell"] }],
+  [{ except: ["*"] }, { only: ["shell"] }, { except: ["*"] }],
+])("the tools %j become %j once commands run, and %j once none does", (tools, running, stopped) => {
+  const others: Limits = { effort: "low", tools }
+  const changed = (runs: Commands["runs"]) => withPart(others, "commands", { runs, blocked: [PUSH] })
+  expect(changed("all")).toEqual({ effort: "low", blocked: [PUSH], tools: running })
+  expect(changed("read_only")).toEqual({ effort: "low", blocked: [PUSH], tools: running, read_only_commands: true })
+  expect(changed("none")).toEqual({ effort: "low", blocked: [PUSH], tools: stopped })
+})
+
+test("a choice of commands that is taken back leaves the limits as they were", () => {
+  const starts: Limits[] = [{}, { tools: { except: ["browser"] } }, { tools: { only: ["file_read", "shell"] }, blocked: [PUSH] }, { tools: { only: ["file_read"] } }, { read_only_commands: true }]
+  for (const limits of starts) {
+    const own = partOf(limits, "commands")
+    for (const runs of ["all", "read_only", "none"] as const) expect(withPart(withPart(limits, "commands", { runs, blocked: [PUSH] }), "commands", own)).toEqual(limits)
+  }
+})
+
+test("a space gets no more commands than the ones around it, and none where the server says that its limits block the shell", () => {
+  const view = withSpace(withSpace(TEST_SPACES, CAUDRA, { limits: { read_only_commands: true } }), RELEASE, { limits: { blocked: [PUSH] }, shell: true })
+  expect([CAUDRA, RELEASE, CANARY, CLIENT].map((id) => commandsIn(view, id))).toEqual(["read_only", "read_only", "none", "all"])
+  expect(inherited(view, CANARY, "commands").map(({ space, value }) => [space.name, value])).toEqual([["Caudra", { runs: "read_only", blocked: [] }], ["Release", { runs: "all", blocked: [PUSH] }]])
 })
 
 test("a limit this page does not know stays in the document a change sends back", async () => {
@@ -359,7 +400,10 @@ test.each<[Parameters<typeof partWords>[0], string]>([
   [{ only: ["a", "b", "c"] }, "Only a, b and c"],
   [{ only: [] }, "Nothing"],
   [{ except: [] }, "Everything"],
-  [[{ tool: "shell", scope: "git push *" }], "shell git push *"],
+  [{ runs: "all", blocked: [PUSH] }, "All except git push *"],
+  [{ runs: "read_only", blocked: [] }, "Read-only commands"],
+  [{ runs: "read_only", blocked: [PUSH, { tool: "file_write", scope: "src/**" }] }, "Read-only commands, except git push * and file_write src/**"],
+  [{ runs: "none", blocked: [PUSH] }, "No commands"],
   ["medium", "medium"],
   [{ usd: 20, per: "day" }, "$20 a day"],
   [{ usd: 7.5, tokens: 5_000_000, per: "week" }, "$7.50 or 5,000,000 tokens a week"],
@@ -419,7 +463,7 @@ test("each limit offers the names it is written with", async () => {
   } as unknown as AppState
   const choices = (part: Part) => choicesFor(part, () => state)
   expect(await choices("tools")).toEqual([{ group: "", names: ["shell"] }, { group: "browser", names: ["browser:open"], whole: "browser" }])
-  expect(await choices("blocked")).toEqual(tools)
+  expect(await choices("commands")).toEqual(tools)
   expect(await choices("mcp_servers")).toEqual([{ group: "", names: ["github", "linear"] }])
   expect(await choices("skills")).toEqual([{ group: "", names: ["mine", "emil"] }])
   expect(await choices("profiles")).toEqual([{ group: "", names: ["builtin", "review"] }])

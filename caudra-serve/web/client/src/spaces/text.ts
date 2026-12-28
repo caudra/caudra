@@ -3,7 +3,7 @@ import type { LinkedNode } from "@/nodes/api"
 import { PLACE_SEPARATOR } from "@/projects/api"
 import { UNTITLED } from "@/sessions/send-to"
 import { GENERAL, type Access, type AffectedSession, type Allowance, type ItemKind, type ItemSet, type LimitEdit, type Mode, type SpaceId, type SpacesView, type SpaceView } from "@/spaces/api"
-import { partOf, PARTS, pausedBy, SHELL, spaceOf, type Part, type PartValues } from "@/spaces/model"
+import { partOf, PARTS, pausedBy, SHELL, spaceOf, type Commands, type Part, type PartValues } from "@/spaces/model"
 import type { BlockedCall, Budget, LimitPart, Period } from "@/spaces/refusal"
 
 const LOCALE = "en"
@@ -67,6 +67,18 @@ export const SAME_AS_ABOVE = "Same as above"
 export const NO_LIMIT = "No limit"
 export const CHANGE = "Change"
 export const SHELL_GETS_AROUND = "An agent with shell on this machine runs as you and can get around its limits."
+export const ALL_COMMANDS = "All commands"
+export const ALL_COMMANDS_DETAIL = "Agents here can run any command except those you block below."
+export const READ_ONLY_COMMANDS = "Read-only commands"
+/** `several` is false while General is the only space, where every folder is open. */
+export const readOnlyDetail = (several: boolean) => `Commands that only look, such as ls, cat, rg, git log and git diff${several ? ", in the folders this space may open" : ""}. Everything else is refused, also builds and tests.`
+export const NO_COMMANDS = "No commands"
+export const NO_COMMANDS_DETAIL = "Agents here cannot use shell on this machine. They can still run commands in computers."
+export const READ_ONLY_GETS_AROUND = "Caudra checks each command before it runs, but does not sandbox it. Agents here can also change files on this machine, so they can still get around this limit."
+/** `outer` is a space around that allows no commands, which holds whatever is chosen here. */
+export const stillNoCommands = (outer: string) => `${outer} allows no commands, so none run here either.`
+/** `calls` are the ones a space blocks one by one, which hold whatever else its commands may do. */
+export const alsoBlocked = (calls: BlockedCall[]) => `Also blocked: ${listText(calls.map(commandText))}.`
 export const limitsSaved = (space: string) => `Saved the limits of ${space}.`
 
 export const ALLOW = "Allow"
@@ -231,7 +243,7 @@ export const UNDID = "Undid the change."
 
 const PART_TITLES: Record<Part, string> = {
   tools: "Tools",
-  blocked: "Blocked commands",
+  commands: "Commands",
   mcp_servers: "MCP servers",
   skills: "Skills",
   profiles: "Prompt profiles",
@@ -286,13 +298,22 @@ function setText(set: ItemSet, most?: number): string {
 }
 
 const callText = ({ tool, scope }: BlockedCall) => `${tool} ${scope}`
+/** A call under the title of the commands, which needs no word for the shell. */
+const commandText = (call: BlockedCall) => (call.tool === SHELL ? call.scope : callText(call))
 /** One thing a space blocks, as its limits write it: "shell", or "shell git push *". */
 const thingText = (thing: Allowance) => ("call" in thing ? callText(thing.call) : thing.item)
+
+function commandsText({ runs, blocked }: Commands, most?: number): string {
+  if (runs === "none") return NO_COMMANDS
+  const but = blocked.length > 0 && listText(blocked.map(commandText), most)
+  if (runs === "all") return `All except ${but}`
+  return but ? `${READ_ONLY_COMMANDS}, except ${but}` : READ_ONLY_COMMANDS
+}
 
 /** What one part of the limits says, in words. It names at most `most` entries. */
 export function partWords(value: PartValues[Part], most?: number): string {
   if (typeof value === "string") return value
-  if (Array.isArray(value)) return listText(value.map(callText), most)
+  if ("runs" in value) return commandsText(value, most)
   return "per" in value ? budgetText(value) : setText(value, most)
 }
 

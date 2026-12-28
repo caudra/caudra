@@ -3,8 +3,8 @@ import { useContext, useEffect, useId, useState } from "react"
 import { Notice } from "#web/components/surfaces/notice"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "#web/components/ui/select"
 import { Field } from "#web/env/env-sections"
-import { BlockedEditor } from "#web/spaces/blocked-editor"
 import { BudgetFields } from "#web/spaces/budget-fields"
+import { CommandsEditor } from "#web/spaces/commands-editor"
 import { Option } from "#web/spaces/parts"
 import { problemAt, ReviewedDialog, useReviewedEdit } from "#web/spaces/reviewed-edit"
 import { useSaidSaved } from "#web/spaces/saved"
@@ -12,7 +12,6 @@ import { SetEditor } from "#web/spaces/set-editor"
 import type { ItemSet, SetPart, SpacesView, SpaceView } from "@/spaces/api"
 import { choicesFor } from "@/spaces/choices"
 import { divided, inherited, mayHoldComputer, partOf, SHELL, withPart, type Part, type PartValues } from "@/spaces/model"
-import type { BlockedCall } from "@/spaces/refusal"
 import {
   INSIDE_COMPUTERS,
   LIMITS_ONLY_TOOLS,
@@ -83,7 +82,7 @@ export function LimitDialog({ view, space, part, offer, close }: { view: SpacesV
   const several = divided(view)
   const computers = useApp((state) => mayHoldComputer(view, space.id, state))
   const linked = useApp((state) => remoteMachines(state).length > 0)
-  const tools = useNames(part === "blocked" ? part : null)
+  const tools = useNames(part === "commands" ? part : null)
   const own = partOf(space.limits, part)
   const [{ value, unfinished }, setDraft] = useState<{ value: PartValues[Part] | undefined; unfinished?: boolean }>({ value: offer ? { only: offer } : own })
   const [stopAsking, setStopAsking] = useState(false)
@@ -97,7 +96,8 @@ export function LimitDialog({ view, space, part, offer, close }: { view: SpacesV
     close,
     own,
   )
-  const field = `limits.${part}`
+  // Of the limits that decide about commands, the server can refuse only the calls that are blocked one by one.
+  const field = `limits.${part === "commands" ? "blocked" : part}`
   const problem = problemAt(review, field)
   const around = inherited(view, space.id, part)
   const unset = space.parent === null ? { label: NO_LIMIT } : { label: SAME_AS_ABOVE, detail: around.map((outer) => setBy(outer.space, outer.value)).join(" · ") || undefined }
@@ -113,15 +113,17 @@ export function LimitDialog({ view, space, part, offer, close }: { view: SpacesV
         </>
       )
     }
-    if (part === "blocked") {
-      const calls = value as BlockedCall[] | undefined
+    if (part === "commands") {
+      const commands = partOf(space.limits, part)
       return (
-        <BlockedEditor
-          space={space.id}
-          tools={[...new Set([SHELL, ...(calls ?? []).map(({ tool }) => tool), ...(tools ?? [])])]}
-          value={calls}
+        <CommandsEditor
+          space={space}
+          several={several}
+          tools={[...new Set([SHELL, ...(commands?.blocked ?? []).map(({ tool }) => tool), ...(tools ?? [])])]}
+          value={commands}
           onChange={change}
-          above={around.map((outer) => ({ space: outer.space.name, calls: outer.value as BlockedCall[] }))}
+          unset={unset}
+          around={inherited(view, space.id, part)}
           problem={problem}
         />
       )
