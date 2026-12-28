@@ -249,7 +249,7 @@ function AgentForm({ data, search, refresh, close, go, agent }: MessagingProps &
     try {
       const saved = agent
         ? await request<AgentView>(`/api/agents/${encodeURIComponent(agent.agent.id)}`, { revision: agent.revision?.revision, definition: next }, "PATCH")
-        : await request<AgentView>("/api/agents", { alias: draft.name.trim().replace(/^@/, "") || null, node: machine, ...(view && projects && { space: into }), definition: next })
+        : await request<AgentView>("/api/agents", { alias: draft.name.trim().replace(/^@/, "") || null, node: machine, ...(view && { space: into }), definition: next })
       refresh()
       close()
       const destination = saved.space ?? into

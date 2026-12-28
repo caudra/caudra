@@ -7,7 +7,7 @@ import { choose, click, flush, htmlWith, mount, press, shows, testId, testIds, t
 import { NO_NODE_CHAT } from "@/chat/machine/model"
 import { SELF_NODE } from "@/lib/node"
 import { libraryPath } from "@/library/api"
-import { GENERAL, SPACE_ACCESS_PATH } from "@/spaces/api"
+import { GENERAL, SPACE_ACCESS_PATH, type SpaceId } from "@/spaces/api"
 import { scopedMemberships } from "@/spaces/names"
 import { blockedBy, MODE_NAMES, SPACE_GONE } from "@/spaces/text"
 import { useApp } from "@/store"
@@ -54,7 +54,7 @@ function Editor({ command, search }: { command: AgentAction; search: MessagingSe
 async function open({ command = { action: "create" }, search = {}, at = `/spaces/${RELEASE}/agents`, access, data = DATA }: {
   command?: AgentAction; search?: MessagingSearch; at?: string; access?: (body: { part: unknown; items: string[] }) => Promise<Response>; data?: Snapshot
 } = {}) {
-  const hub = spacesHub({ answers: { [libraryPath(SELF_NODE)]: library("terse"), [libraryPath(REMOTE.id)]: library("review") }, write: () => Response.json(AGENT) })
+  const hub = spacesHub({ answers: { [libraryPath(SELF_NODE)]: library("terse"), [libraryPath(REMOTE.id)]: library("review") }, write: ({ body }) => Response.json({ ...AGENT, space: (body as { space?: SpaceId }).space ?? AGENT.space }) })
   const fetch = hub.fetch
   if (access) hub.fetch = (path, options) => path === SPACE_ACCESS_PATH ? access(JSON.parse(String(options?.body))) : fetch(path, options)
   const { store, router } = await mount(hub, <Editor command={command} search={search} />, { at, nodes: [REMOTE] })
@@ -104,7 +104,7 @@ test("the server prefix on a name neither hides a duplicate nor becomes part of 
 })
 
 test("a project in another space offers both corrections, and moving changes the destination without saving", async () => {
-  const { sent } = await open()
+  const { sent, router } = await open()
   await type(input("folder"), OTHER.root)
   expect([testId("agent-folder-said")?.textContent, save().disabled]).toEqual(["This project belongs to Caudra.", true])
   await click(testId("agent-folder-fix"))
@@ -114,11 +114,12 @@ test("a project in another space offers both corrections, and moving changes the
   expect(sent).toHaveLength(0)
   await click(save())
   expect(sent[0]?.body).toMatchObject({ space: CAUDRA, definition: { cwd: OTHER.root } })
+  expect(router.history.location.pathname).toBe(`/spaces/${CAUDRA}/agents`)
 })
 
-test.each(["offline", "not following", "unread"])("the hub picks the space of a linked project when its list is unavailable: %s", async (reason) => {
+test.each(["offline", "not following", "unread"])("an agent starts in the chosen space also while the projects of its machine are unavailable: %s", async (reason) => {
   const machines = DATA.machines.map((machine) => machine.node === REMOTE.id ? { ...machine, online: reason !== "offline" } : machine)
-  const { store, sent, router } = await open({ search: { node: REMOTE.id }, data: { ...DATA, machines } })
+  const { store, sent } = await open({ search: { node: REMOTE.id }, data: { ...DATA, machines } })
   await act(async () => store.setState({
     nodeProjects: reason === "unread" ? {} : { [REMOTE.id]: [{ ...OTHER, node: REMOTE.id, spaces: [CLIENT] }] },
     nodeListing: { kind: "listed", nodes: [reason === "not following" ? testMachine([]) : REMOTE] },
@@ -126,9 +127,7 @@ test.each(["offline", "not following", "unread"])("the hub picks the space of a 
   await type(input("folder"), OTHER.root)
   expect(testId("agent-folder-said")?.textContent).toContain("which space this folder belongs to")
   await click(save())
-  expect(sent[0]?.body).toMatchObject({ node: REMOTE.id, definition: { cwd: OTHER.root } })
-  expect(sent[0]?.body).not.toHaveProperty("space")
-  expect(router.history.location.pathname).toBe(`/spaces/${CLIENT}/agents`)
+  expect(sent[0]?.body).toMatchObject({ node: REMOTE.id, space: RELEASE, definition: { cwd: OTHER.root } })
 })
 
 test.each([true, false])("a new agent uses the selected machine's lists and defaults, selected on the page: %s", async (onPage) => {
