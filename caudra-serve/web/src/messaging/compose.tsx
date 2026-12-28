@@ -25,6 +25,7 @@ const REFUSALS = new Map([
 ])
 type Preview = {
   confirmation: string
+  topic: string | null
   recipients: { name: string; node: string; target: string; patterns: string[]; may_wake: boolean }[]
   groups: string[]
   skipped: number
@@ -49,8 +50,7 @@ export function Compose({ data, search, close, refresh, kind: initialKind, targe
   const messageField = useId()
   const machine = (id: string) => data.machines.find(node => node.node === id)?.machine ?? id
   const place = (space = GENERAL, node: string) => read(scopedName(space, machine(node)))
-  const topicWith = (matches: (name: string) => boolean) => data.topics.find(known => namesOf(known).some(matches))
-  const topic = topicWith(name => read(name) === target)
+  const topic = data.topics.find(known => namesOf(known).some(name => read(name) === target))
   // A name that the page shows for no topic is one of the open space, or of the one picked for it.
   const isNew = kind === "topic" && !!target && !topic
   const options = [
@@ -63,8 +63,7 @@ export function Compose({ data, search, close, refresh, kind: initialKind, targe
   async function submit() {
     setBusy(true)
     setError(undefined)
-    const named = scopedName(home.into, target)
-    const post = { kind, target: kind === "topic" ? (topic ?? topicWith(name => name === named))?.name ?? named : target, text, key }
+    const post = { kind, target: kind === "topic" ? topic?.name ?? scopedName(home.into, target) : target, text, key }
     try {
       if (!preview) {
         setPreview(await request<Preview>(`${MESSAGING}/preview`, post))
@@ -105,9 +104,10 @@ export function Compose({ data, search, close, refresh, kind: initialKind, targe
           ) : preview ? (
             <>
               <p className="whitespace-pre-wrap break-words rounded-lg bg-muted p-3">{text}</p>
+              {divided && preview.topic && <p>Topic: {read(preview.topic)}</p>}
               <p>{preview.recipients.length} recipients · {preview.groups.length} work groups · {preview.skipped} skipped</p>
               {preview.recipients.map(row => <div key={row.target} className="border-b pb-2">
-                <strong>{row.name}</strong> · {machine(row.node)} {search.node && search.node !== row.node && <span className="font-medium text-destructive">Outside scope</span>}
+                <strong>{read(row.name)}</strong> · {machine(row.node)} {search.node && search.node !== row.node && <span className="font-medium text-destructive">Outside scope</span>}
                 <p className="text-muted-foreground">{[...row.patterns, ...(row.may_wake ? ["May wake this agent"] : [])].join(" · ")}</p>
               </div>)}
               {preview.groups.map(group => <p key={group}>{read(group)} · One work item</p>)}

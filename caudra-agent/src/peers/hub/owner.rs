@@ -30,7 +30,7 @@ use super::{
 const OWNER_NAME: &str = "Hub owner";
 const PREVIEW_MS: u64 = 5 * 60 * 1_000;
 const INVALID_AUDIENCE: &str = "invalid_audience";
-const STALE_PREVIEW: &str = "preview_changed";
+pub(super) const STALE_PREVIEW: &str = "preview_changed";
 const UNKNOWN_RECIPIENT: &str = "unknown_recipient";
 
 #[derive(Clone, Debug, Deserialize)]
@@ -46,6 +46,7 @@ pub struct OwnerPost {
 #[derive(Debug, Serialize)]
 pub struct OwnerPreview {
     pub confirmation: String,
+    pub topic: Option<String>,
     pub recipients: Vec<OwnerRecipient>,
     pub groups: Vec<String>,
     pub skipped: usize,
@@ -130,7 +131,6 @@ impl<S: MailStore> RouterState<S> {
         target: &str,
         room: usize,
     ) -> Result<(Vec<Destination>, Vec<OwnerRecipient>, usize), String> {
-        let tree = self.tree()?;
         let (peers, subscribers) = self
             .reachable(None, GENERAL, audience_kind)
             .map_err(|error| error.reason)?;
@@ -216,7 +216,7 @@ impl<S: MailStore> RouterState<S> {
                 .collect();
             let space = destination.space.unwrap_or(GENERAL);
             recipients.push(OwnerRecipient {
-                name: tree.name(&scoped(space, &destination.title)),
+                name: scoped(space, &destination.title),
                 node,
                 target,
                 patterns,
@@ -228,6 +228,17 @@ impl<S: MailStore> RouterState<S> {
 }
 
 impl<S: MailStore> MailRouter<S> {
+    /// Whom `post` is for. In a space that a topic is shared with, the name of
+    /// the topic means the shared one.
+    fn owner_audience(&self, post: &OwnerPost) -> Result<PeerAudience, String> {
+        let mut audience = post.audience()?;
+        if let PeerAudience::Topic { topic } = &mut audience {
+            let (space, name) = split_scoped(topic);
+            *topic = lock(&self.0.state).tree()?.topic(space, name);
+        }
+        Ok(audience)
+    }
+
     async fn resolve_owner(
         &self,
         post: &OwnerPost,
@@ -256,6 +267,7 @@ impl<S: MailStore> MailRouter<S> {
             state.owner_targets(audience, &post.target, room)?;
         let mut preview = OwnerPreview {
             confirmation: String::new(),
+            topic: audience.topic().map(str::to_owned),
             recipients,
             groups,
             skipped,
@@ -282,17 +294,12 @@ impl<S: MailStore> MailRouter<S> {
     }
 
     pub async fn preview_owner(&self, post: &OwnerPost) -> Result<OwnerPreview, String> {
-        let audience = post.audience()?;
+        let audience = self.owner_audience(post)?;
         self.refresh_detached();
-        let mut preview = self
+        let resolved = self
             .resolve_owner(post, &audience, (self.0.options.clock)())
-            .await?
-            .preview;
-        let tree = lock(&self.0.state).tree()?;
-        for group in &mut preview.groups {
-            *group = tree.name(group);
-        }
-        Ok(preview)
+            .await?;
+        Ok(resolved.preview)
     }
 
     /// Once the ledger freezes the plan, finish settling it even if the
@@ -310,7 +317,7 @@ impl<S: MailStore> MailRouter<S> {
     async fn post_owner(&self, post: OwnerPost) -> Result<PublishReceipt, String> {
         let ledger = self.history()?;
         let now = (self.0.options.clock)();
-        let mut delivery = post.delivery(post.audience()?, now)?;
+        let mut delivery = post.delivery(self.owner_audience(&post)?, now)?;
         delivery.sender.node = Some(self.hub().clone());
         let request = KeyedRequest::new(
             OWNER_SESSION.into(),

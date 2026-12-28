@@ -3429,6 +3429,7 @@ mod tests {
     };
     use super::command::{NO_HUB_HISTORY, NOT_BOUND_HOLDER, SESSION_UNREACHABLE};
     use super::directory::directory_frame;
+    use super::owner::STALE_PREVIEW;
     use super::requests::{SENDER_REQUESTS_FULL, SESSION_PRINCIPAL, Settled};
     use super::{
         ALIAS_HELD, ALIAS_KEPT_FOR_HOLDER, ALIAS_NUMBERED, Admission, AgentPin, CHAIN_STOPPED,
@@ -5971,19 +5972,56 @@ mod tests {
         assert_eq!(topics("General/ci.*"), [TOPIC]);
     }
 
+    fn owner_post(kind: &str, target: String) -> OwnerPost {
+        OwnerPost {
+            kind: kind.into(),
+            target,
+            text: TEXT.into(),
+            key: RETRY_KEY.into(),
+            confirmation: None,
+        }
+    }
+
+    #[test]
+    fn the_name_of_a_shared_topic_means_that_topic_in_a_post_of_the_owner() {
+        let mut fixture = Divided::new();
+        fixture.share(ItemKind::Topic, Some(Access::Read));
+        fixture.create_group();
+        let router = fixture.caller.connection.router.clone();
+        let mut post = owner_post("topic", TOPIC.into());
+
+        let preview = smol::block_on(router.preview_owner(&post)).unwrap();
+        post.confirmation = Some(preview.confirmation);
+        smol::block_on(router.send_owner(post)).unwrap();
+
+        assert_eq!(preview.topic, Some(scoped(fixture.private, TOPIC)));
+        assert_eq!(preview.groups, [scoped(fixture.private, GROUP)]);
+        let sent = &fixture.owner_log(LogChannel::All)[0].message.message;
+        assert_eq!(sent.audience.topic(), Some(FULL_TOPIC));
+    }
+
+    #[test]
+    fn a_post_of_the_owner_needs_another_preview_once_its_name_means_another_topic() {
+        let fixture = Divided::new();
+        fixture.share(ItemKind::Topic, Some(Access::Read));
+        let router = fixture.caller.connection.router.clone();
+        let mut post = owner_post("topic", TOPIC.into());
+
+        let preview = smol::block_on(router.preview_owner(&post)).unwrap();
+        fixture.share(ItemKind::Topic, None);
+        post.confirmation = Some(preview.confirmation);
+
+        let refused = smol::block_on(router.send_owner(post)).unwrap_err();
+        assert_eq!(refused, STALE_PREVIEW);
+    }
+
     #[test]
     fn an_agent_of_any_space_takes_and_answers_a_post_of_the_owner() {
         let mut fixture = Divided::new();
         let router = fixture.caller.connection.router.clone();
-        let mut post = OwnerPost {
-            kind: "direct".into(),
-            target: fixture.agent.to_string(),
-            text: TEXT.into(),
-            key: RETRY_KEY.into(),
-            confirmation: None,
-        };
+        let mut post = owner_post("direct", fixture.agent.to_string());
         let preview = smol::block_on(router.preview_owner(&post)).unwrap();
-        assert_eq!(preview.recipients[0].name, FULL_ALIAS);
+        assert_eq!(preview.recipients[0].name, scoped(fixture.private, ALIAS));
         post.confirmation = Some(preview.confirmation);
         let sent = smol::spawn(async move { router.send_owner(post).await });
         let received = fixture.owner.take();

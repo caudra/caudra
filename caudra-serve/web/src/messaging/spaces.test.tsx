@@ -62,7 +62,7 @@ const SAVED: Record<string, unknown> = {
   [TOPICS_PATH]: {},
   [GROUPS_PATH]: group(JOBS),
   [MEMBERSHIP_PATH]: { revision: "2", changed: true, saved: "saved" },
-  [PREVIEW_PATH]: { confirmation: "c1", recipients: [], groups: [], skipped: 0, paused: false },
+  [PREVIEW_PATH]: { confirmation: "c1", topic: null, recipients: [], groups: [], skipped: 0, paused: false },
 }
 
 /** `name` in each of `spaces`, as the hub lists them. */
@@ -387,15 +387,16 @@ test("only a message to a topic that does not exist asks for its space, and anot
   expect([shows("new-thing-space"), button("Preview delivery").disabled]).toEqual([false, false])
 })
 
-test("a message to a bare name goes to the topic that another space shares with the picked one", async () => {
-  const name = scopedName(CLIENT, RELEASES)
-  const { sent } = await openPage(null, { view: "topics" }, { topics: [name], items: [testItem("topic", name, RELEASES, { home: CLIENT, shared: [{ space: CAUDRA, access: "read" }] })] })
+test("the preview of a message to a topic says whose it is, as of its recipients and work groups, while there are other spaces", async () => {
+  const { hub, store } = await open({ view: "topics" }, CLIENT)
+  const recipient = { name: scopedName(CLIENT, "qa"), node: LAPTOP, target: "agt_qa", patterns: ["ci.*"], may_wake: true }
+  hub.write = () => Response.json({ ...SAVED[PREVIEW_PATH] as object, topic: scopedName(CLIENT, TOPIC), recipients: [recipient], groups: [scopedName(CLIENT, JOBS)] })
   await composeToTopic()
-  await type(composeTopic(), RELEASES)
-  await choose(testId("new-thing-space"), "Caudra")
+  await type(composeTopic(), TOPIC)
   await previewMessage()
 
-  expect(sent).toEqual([{ path: PREVIEW_PATH, body: expect.objectContaining({ kind: "topic", target: name }) }])
+  for (const said of [`Topic: Client · ${TOPIC}`, "Client · qa · Laptop", `Client · ${JOBS} · One work item`]) expect(text()).toContain(said)
+  expect(await htmlWith(store, ONLY_GENERAL)).not.toContain("Topic:")
 })
 
 test("recent traffic sends a broadcast to everyone only while there are no other spaces", async () => {
