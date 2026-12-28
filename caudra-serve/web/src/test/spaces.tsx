@@ -126,7 +126,7 @@ export async function mount(hub: SpacesHub, children: ReactNode, { at = "/", nod
 }
 
 /** The page of a space that the address names, in its layout and beside what the sidebar keeps current for it. */
-function SpacePage() {
+export function SpacePage() {
   useKeptSpaces(true)
   const shown = useRouterState({ select: (state) => state.matches.some(({ routeId }) => routeId === LAYOUT_ROUTE) })
   return shown && <SidebarProvider><Match routeId={LAYOUT_ROUTE} /></SidebarProvider>

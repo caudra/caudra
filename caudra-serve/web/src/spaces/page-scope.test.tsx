@@ -1,15 +1,10 @@
 import { afterEach, expect, mock, spyOn, test } from "bun:test"
-import { act, type ComponentType } from "react"
+import { act } from "react"
 
-import { AppsPage } from "#web/apps/manage/apps-page"
 import { ShellContext, type Shell } from "#web/components/shell"
-import { ComputersPage } from "#web/computers/computers-page"
-import { HubMemoryPage } from "#web/memory/collections-page"
-import { MessagingPage } from "#web/messaging/page"
 import type { MessagingSearch } from "#web/messaging/model"
-import { SecretsPage } from "#web/spaces/secrets-page"
 import { pageAddress, pageNamed, type SpacePageId } from "#web/spaces/space-pages"
-import { buttonNamed, click, flush, menuOf, mount, pause, pickFromMenu, saveButton, shows, testId, testIds, type, unmount } from "#web/test/spaces"
+import { buttonNamed, click, flush, menuOf, mount, pause, pickFromMenu, saveButton, shows, SpacePage, testId, testIds, type, unmount } from "#web/test/spaces"
 import { APPS_PATH } from "@/apps/api"
 import { summary } from "@/apps/fixture"
 import type { BrowserProfile } from "@/browser/schema"
@@ -63,7 +58,6 @@ const PAGES: [SpaceId | null, string[][], string | undefined][] = [
 interface Listed {
   kind: ItemKind
   page: SpacePageId
-  Page: ComponentType
   /** Opens the list where the page has several. */
   search?: MessagingSearch & { tab?: "local" }
   /** The test ID of its rows. */
@@ -113,34 +107,32 @@ const secrets = (things: Thing[]) => {
 }
 const profile = ({ name }: Thing): BrowserProfile => ({ name, createdMs: 0, running: false, projects: [], filterLists: [], extensions: [] })
 
-const Messaging = () => <ShellContext.Provider value={{} as Shell}><MessagingPage /></ShellContext.Provider>
-
 const AGENTS: Listed = {
-  kind: "agent", page: "agents", Page: Messaging, search: { view: "participants" }, row: "agent-row", idOf: ({ name }) => `agt_${name}`,
+  kind: "agent", page: "agents", search: { view: "participants" }, row: "agent-row", idOf: ({ name }) => `agt_${name}`,
   answers: (things) => agentsAndTopics(things.map((thing) => agent(AGENTS.idOf(thing), thing)), []),
 }
 const TOPICS: Listed = {
-  kind: "topic", page: "agents", Page: Messaging, search: { view: "topics" }, row: "topic-row", idOf: idIn,
+  kind: "topic", page: "agents", search: { view: "topics" }, row: "topic-row", idOf: idIn,
   answers: (things) => agentsAndTopics([], things.map(idIn)),
 }
 const COLLECTIONS: Listed = {
-  kind: "memory", page: "memory", Page: HubMemoryPage, row: "memory-collection", idOf: ({ name }) => name,
+  kind: "memory", page: "memory", row: "memory-collection", idOf: ({ name }) => name,
   answers: (things) => memory(things.map(({ name }) => ({ id: name }))),
 }
 const PROJECT_NOTES: Listed = {
-  kind: "project", page: "memory", Page: HubMemoryPage, search: { tab: "local" }, row: "memory-collection", idOf: projectId,
+  kind: "project", page: "memory", search: { tab: "local" }, row: "memory-collection", idOf: projectId,
   answers: (things) => memory(things.map((thing) => ({ id: `local:${thing.name}`, kind: "local", project: stateDirectory(thing) })), things.map((thing) => ({
     id: projectId(thing), name: thing.name, description: "", kind: "git", issued_by: "self", revision: 1, created_ms: 0, aliases: [], evidence: { remotes: [], roots: 0, names: [], packages: [] },
     folders: [{ node: null, managed: false, local_id: stateDirectory(thing), path: `/work/${thing.name}`, state: "bound", candidates: [] }],
   }))),
 }
 const COMPUTERS: Listed = {
-  kind: "computer", page: "computers", Page: ComputersPage, row: "computer-row", idOf: ({ name }) => `cmp_${name}`,
+  kind: "computer", page: "computers", row: "computer-row", idOf: ({ name }) => `cmp_${name}`,
   answers: (things) => ({ [computersPath()]: things.map((thing) => computer(COMPUTERS.idOf(thing), thing)), [`${computersPath()}/runtime`]: RUNTIME, [`${computersPath()}/images`]: [] }),
 }
-const APPS: Listed = { kind: "app", page: "apps", Page: AppsPage, row: "app-row", idOf: ({ name }) => name, answers: (things) => ({ [APPS_PATH]: { apps: things.map(({ name }) => summary({ name })) } }) }
-const SECRETS: Listed = { kind: "secret", page: "secrets", Page: SecretsPage, row: "env-secret", idOf: idIn, answers: secrets }
-const PROFILES: Listed = { kind: "browser_profile", page: "secrets", Page: SecretsPage, row: "browser-profile", idOf: ({ name }) => name, answers: () => secrets([]) }
+const APPS: Listed = { kind: "app", page: "apps", row: "app-row", idOf: ({ name }) => name, answers: (things) => ({ [APPS_PATH]: { apps: things.map(({ name }) => summary({ name })) } }) }
+const SECRETS: Listed = { kind: "secret", page: "secrets", row: "env-secret", idOf: idIn, answers: secrets }
+const PROFILES: Listed = { kind: "browser_profile", page: "secrets", row: "browser-profile", idOf: ({ name }) => name, answers: () => secrets([]) }
 
 const WITH_MENU = [AGENTS, TOPICS, COLLECTIONS, COMPUTERS, APPS, SECRETS, PROFILES].map((listed) => [KIND_NAMES[listed.kind], listed] as const)
 const EVERY_KIND = [...WITH_MENU, [LOCAL_SECTION, PROJECT_NOTES] as const]
@@ -161,7 +153,7 @@ async function open(listed: Listed, space: SpaceId | null, { things = THINGS, se
   spyOn(globalThis, "fetch").mockImplementation((async (path: string) => (path === PROFILES_PATH ? Response.json(profiles) : new Promise<Response>(() => undefined))) as unknown as typeof globalThis.fetch)
   const hub = spacesHub({ answers: listed.answers(things), items: { revision: TEST_SPACES.revision, items: itemsOf(listed, things) }, write: answerWrite, ...start })
   const query = new URLSearchParams({ ...listed.search, ...search } as Record<string, string>)
-  const { store, router } = await mount(hub, <listed.Page />, { at: `${pageAddress(pageNamed(listed.page), space)}?${query}` })
+  const { store, router } = await mount(hub, <ShellContext.Provider value={{} as Shell}><SpacePage /></ShellContext.Provider>, { at: `${pageAddress(pageNamed(listed.page), space)}?${query}` })
   await act(async () => {
     void store.getState().refreshMessaging()
     await store.getState().refreshSpaceItems()
@@ -293,8 +285,12 @@ test("the page of every space waits for nothing, and names the spaces once they 
 })
 
 test("a thing that the hub does not place yet counts as one of General, and is asked for once more", async () => {
-  const { hub } = await open(COLLECTIONS, GENERAL, { things: [BRAVO], items: { revision: TEST_SPACES.revision, items: [] } })
+  const timesAsked = async (items: SpaceItem[]) => {
+    const { hub } = await open(COLLECTIONS, GENERAL, { things: [BRAVO], items: { revision: TEST_SPACES.revision, items } })
+    return hub.read.filter((path) => path === SPACE_ITEMS_PATH).length
+  }
+  const placed = await timesAsked(itemsOf(COLLECTIONS, [BRAVO]))
+  unmount()
 
-  expect(rows(COLLECTIONS)).toEqual([["bravo", ""]])
-  expect(hub.read.filter((path) => path === SPACE_ITEMS_PATH)).toHaveLength(2)
+  expect([await timesAsked([]), rows(COLLECTIONS)]).toEqual([placed + 1, [["bravo", ""]]])
 })

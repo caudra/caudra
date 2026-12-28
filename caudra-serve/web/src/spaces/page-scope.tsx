@@ -24,8 +24,7 @@ import { followsSpaces, remoteMachines, useApp } from "@/store"
 
 export const LINK = "text-foreground underline decoration-muted-foreground/50 underline-offset-2 hover:decoration-current focus-visible:outline-2 focus-visible:outline-ring pointer-coarse:inline-flex pointer-coarse:min-h-11 pointer-coarse:items-center"
 
-/** The page `id`, once it is known what its space holds. A page of every space leaves nothing out, so it does not wait.
- * What the user typed or ticked on the page of one space does not come along to that of the next. */
+/** The page `id`, once it is known what its space holds. A page of every space leaves nothing out, so it does not wait. */
 export function ScopedPage({ id, children }: { id: SpacePageId; children: ReactNode }) {
   const space = usePageSpace()
   const several = useApp(({ spaces }) => spaces !== null && divided(spaces))
@@ -36,7 +35,7 @@ export function ScopedPage({ id, children }: { id: SpacePageId; children: ReactN
   return (
     <>
       {several && failed && <LoadFailed retry={() => void reread()} data-testid="space-contents-failed">{CONTENTS_FAILED}</LoadFailed>}
-      {shown ? <Fragment key={space?.id}>{children}</Fragment> : <PageHeader title={pageNamed(id).label} />}
+      {shown ? children : <PageHeader title={pageNamed(id).label} />}
       {!shown && !failed && <p role="status" className="text-sm text-muted-foreground">{READING_CONTENTS}</p>}
     </>
   )

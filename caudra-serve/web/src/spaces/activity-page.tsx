@@ -15,7 +15,7 @@ export function ActivityPage() {
       <PageHeader title={TITLE} topic="spaces" />
       <ManagedNotice />
       <SpentHere space={space} />
-      <ActivityTab key={space.id} view={view} space={space} go={go} />
+      <ActivityTab view={view} space={space} go={go} />
     </div>
   )
 }

@@ -13,6 +13,7 @@ import {
   HOLDS_FOR_OPEN,
   limitsSaved,
   managedBy,
+  MODE_NAMES,
   modeCapped,
   modeSaved,
   MOVE_SPACE,
@@ -144,6 +145,20 @@ test("a mode chosen while another is being saved is saved after it", async () =>
   await act(async () => first.resolve(written({ revision: 13, change: 40 })))
   await flush()
   expect(hub.sent.map(({ revision, body }) => [revision, body])).toEqual([['"12"', { default_mode: "ask" }], ['"13"', { default_mode: "auto" }]])
+})
+
+test("a mode chosen on the page of another space goes to that space, also while one is being saved", async () => {
+  const first = Promise.withResolvers<Written>()
+  const hub = spacesHub({ write: () => first.promise })
+  const { router } = await openPage(hub, addressOf("limits", RELEASE))
+  await choose(testId("space-mode"), "Ask")
+  await act(() => router.navigate({ to: addressOf("limits", CLIENT) }))
+  await flush()
+  expect(testId("space-mode")?.textContent).toBe(MODE_NAMES.yolo)
+  await choose(testId("space-mode"), "Auto")
+  await act(async () => first.resolve(written()))
+  await flush()
+  expect(hub.sent.map(({ path, body }) => [path, body])).toEqual([[`${SPACES_PATH}/${RELEASE}`, { default_mode: "ask" }], [`${SPACES_PATH}/${CLIENT}`, { default_mode: "auto" }]])
 })
 
 test.each<[string, Written | Response, [string, boolean]]>([

@@ -5,7 +5,7 @@ import { pageAddress, pageNamed, SPACE_PAGES } from "#web/spaces/space-pages"
 import { buttonNamed, changeElsewhere, click, flush, openPage, pause, pickFromMenu, saveButton, shows, testId, toastsSaid, unmount } from "#web/test/spaces"
 import { projectGroup, type Project } from "@/projects/api"
 import { GENERAL, SPACES_PATH, type SpaceId } from "@/spaces/api"
-import { BACK_TO_SPACES, DELETE, deletedSpace, READING_SPACES, SPACE_GONE, SPACES_FAILED, TRY_AGAIN } from "@/spaces/text"
+import { BACK_TO_SPACES, DELETE, deletedSpace, NEW_SPACE_INSIDE, READING_SPACES, SPACE_GONE, SPACES_FAILED, TRY_AGAIN } from "@/spaces/text"
 import { CANARY, CAUDRA, CLIENT, NEW_SPACE, ONLY_GENERAL, RELEASE, saves, spacesHub, TEST_SPACES, unknownSpace, WITHOUT_CLIENT, type SpacesHub } from "@/test/spaces"
 
 const LIMITS = pageNamed("limits")
@@ -99,6 +99,23 @@ test("a page that lists things picks the space of its address, and so do Back an
   expect(picked).toEqual([RELEASE, CAUDRA, null, CLIENT, CLIENT, CLIENT])
   expect(await go(() => router.history.go(-4))).toBe(CAUDRA)
   expect(await go(() => router.history.forward())).toBeNull()
+})
+
+test.each([
+  [NEW_SPACE_INSIDE, "space-new"],
+  [DELETE, "space-delete"],
+])("Back to the page of another space leaves the dialog of %s behind", async (action, dialog) => {
+  const { router } = await openPage(spacesHub(), limitsOf(CLIENT))
+  await act(() => router.navigate({ to: limitsOf(RELEASE) }))
+  await flush()
+  await pickFromMenu(testId("space-more"), action)
+  expect(shows(dialog)).toBe(true)
+  await act(async () => {
+    router.history.back()
+    await router.load()
+  })
+  await flush()
+  expect([testId("limits-page")?.dataset.space, shows(dialog)]).toEqual([CLIENT, false])
 })
 
 test.each<[string, SpaceId, string, SpaceId | null]>([
