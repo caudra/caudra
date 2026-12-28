@@ -1,6 +1,7 @@
 import { ChevronDownIcon, ChevronRightIcon, Undo2Icon } from "lucide-react"
 import { useId, useMemo, useState } from "react"
 
+import { Sticky } from "#web/components/surfaces/sticky"
 import { formatTime } from "@/devices/text"
 import { cellAt, rangeAt, sheetAddress, type CellRect } from "@/media/sheet"
 import { foldChanges, type ChangedCell, type TurnWrites } from "@/sheet/changes"
@@ -35,12 +36,14 @@ export function SheetChanges({
   const Chevron = open ? ChevronDownIcon : ChevronRightIcon
   return (
     <section aria-labelledby={`${ids}-heading`} className="flex shrink-0 flex-col pb-1 text-xs" data-testid="sheet-changes">
-      <h3 id={`${ids}-heading`} className="px-1 pt-1">
-        <button type="button" className="media-action w-full justify-start font-medium" aria-expanded={open} aria-controls={`${ids}-body`} onClick={() => setOpen(!open)}>
-          <Chevron className="size-4" />
-          {`${CHANGES} (${count})`}
-        </button>
-      </h3>
+      <Sticky className="px-1 pt-1">
+        <h3 id={`${ids}-heading`}>
+          <button type="button" className="media-action w-full justify-start font-medium" aria-expanded={open} aria-controls={`${ids}-body`} onClick={() => setOpen(!open)}>
+            <Chevron className="size-4" />
+            {`${CHANGES} (${count})`}
+          </button>
+        </h3>
+      </Sticky>
       <p className="truncate px-3 text-muted-foreground">{writes.at === null ? title : `${title} · ${formatTime(writes.at)}`}</p>
       {open && (
         <div id={`${ids}-body`} className="flex flex-col">

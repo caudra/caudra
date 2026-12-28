@@ -1,6 +1,7 @@
 import type { ReactNode } from "react"
 import { ExternalLinkIcon } from "lucide-react"
 
+import { Sticky } from "#web/components/surfaces/sticky"
 import type { GraphClient } from "@/graph/client"
 import { claimValue, confidenceOf, field, fields, plainText, quoteOf, validInterval, webAddress, type ClaimEvidence, type EvidenceItem } from "@/graph/evidence"
 import { nodeName, propName, typeName } from "@/graph/focus"
@@ -80,7 +81,7 @@ export function EvidencePane({ graph, target, view, scope, outline, id, show }: 
 
 function Part({ title, children }: { title: string; children: ReactNode }) {
   return <section className="space-y-1.5">
-    <h3 className="text-xs font-medium text-muted-foreground uppercase">{title}</h3>
+    <Sticky className="-mx-3 -my-1 px-3 py-1"><h3 className="text-xs font-medium text-muted-foreground uppercase">{title}</h3></Sticky>
     {children}
   </section>
 }
