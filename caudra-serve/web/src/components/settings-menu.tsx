@@ -6,6 +6,7 @@ import { toast } from "sonner"
 import { EFFECTS, setEffects, useEffects } from "#web/components/effects"
 import { useShell, type Shell } from "#web/components/shell"
 import { ConfirmAction } from "#web/components/surfaces/confirm-action"
+import { Sticky } from "#web/components/surfaces/sticky"
 import { setTheme, THEMES, useTheme } from "#web/components/theme"
 import { Button } from "#web/components/ui/button"
 import { Dialog, DialogBody, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "#web/components/ui/dialog"
@@ -178,7 +179,9 @@ function Manage({ close }: { close: () => void }) {
             if (!matches.length) return null
             return (
               <section key={group}>
-                <h3 className="px-2 text-xs font-medium text-muted-foreground">{group} <AttentionMark path={`group:${group}`} /></h3>
+                <Sticky className="-mx-4 -mt-0.5 -mb-px px-4 pt-0.5">
+                  <h3 className="px-2 text-xs font-medium text-muted-foreground">{group} <AttentionMark path={`group:${group}`} /></h3>
+                </Sticky>
                 <div className="mt-1 grid grid-cols-1 sm:grid-cols-2">
                   {matches.map(({ id, label, icon: Icon, run }) => (
                     <Button key={id} variant="ghost" disabled={!online && id !== "preferences"} className="justify-start font-normal pointer-coarse:min-h-11" data-testid={id === "restart-server" ? id : `open-${id}`} onClick={() => {

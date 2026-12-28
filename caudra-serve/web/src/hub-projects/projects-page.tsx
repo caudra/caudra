@@ -22,6 +22,7 @@ import { ConfirmAction } from "#web/components/surfaces/confirm-action"
 import { EmptyState } from "#web/components/surfaces/empty-state"
 import { Notice } from "#web/components/surfaces/notice"
 import { StatusPill, type PillTone } from "#web/components/surfaces/status-pill"
+import { Sticky } from "#web/components/surfaces/sticky"
 import { Button } from "#web/components/ui/button"
 import {
   DropdownMenu,
@@ -199,23 +200,27 @@ function FolderMenu({ folder, reply, project, run }: { folder: ProjectFolder; re
   )
 }
 
+/** Folders by machine. Each machine's name stays in sight where the folders stand on the page rather than in a project's card. */
 function MachineFolders({ folders, reply, project, run }: { folders: ProjectFolder[]; reply: HubProjectsReply; project: string | null; run: Run }) {
   return (
     <div className="flex flex-col gap-3">
-      {foldersByMachine(folders).map((machine) => (
-        <div key={machine.node ?? ""} className="flex min-w-0 flex-col" data-testid="hub-project-machine" data-node={machine.node ?? ""}>
-          <h4 className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground"><MachineMark node={machine.node ?? SELF_NODE} className="size-3" />{machine.name}</h4>
-          {machine.folders.every((folder) => !folder.managed) && <p className="text-xs text-muted-foreground" data-testid="hub-project-folder-unmanaged">{NOT_MANAGED}</p>}
-          <ul className="flex flex-col divide-y">
-            {machine.folders.map((folder) => (
-              <li key={folderKey(folder)} className="flex min-w-0 items-start gap-2 py-1" data-testid="hub-project-folder" data-folder={folderKey(folder)}>
-                <FolderLine folder={folder} />
-                {folder.managed && <FolderMenu folder={folder} reply={reply} project={project} run={run} />}
-              </li>
-            ))}
-          </ul>
-        </div>
-      ))}
+      {foldersByMachine(folders).map((machine) => {
+        const name = <h4 className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground"><MachineMark node={machine.node ?? SELF_NODE} className="size-3" />{machine.name}</h4>
+        return (
+          <div key={machine.node ?? ""} className="flex min-w-0 flex-col" data-testid="hub-project-machine" data-node={machine.node ?? ""}>
+            {project === null ? <Sticky className="-mx-4 -mt-1 -mb-px px-4 pt-1">{name}</Sticky> : name}
+            {machine.folders.every((folder) => !folder.managed) && <p className="text-xs text-muted-foreground" data-testid="hub-project-folder-unmanaged">{NOT_MANAGED}</p>}
+            <ul className="flex flex-col divide-y">
+              {machine.folders.map((folder) => (
+                <li key={folderKey(folder)} className="flex min-w-0 items-start gap-2 py-1" data-testid="hub-project-folder" data-folder={folderKey(folder)}>
+                  <FolderLine folder={folder} />
+                  {folder.managed && <FolderMenu folder={folder} reply={reply} project={project} run={run} />}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )
+      })}
     </div>
   )
 }

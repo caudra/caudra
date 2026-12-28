@@ -6,13 +6,19 @@ const SCROLLS = /auto|scroll/
 const EDGE = "0px"
 /** Sticks to the top of the nearest scroll area, over what scrolls under it, and draws its hairline only while stuck. */
 const STICKY =
-  "sticky z-10 border-b border-transparent bg-[var(--sticky-surface,var(--background))] transition-[border-color] duration-150 data-stuck:border-border motion-reduce:transition-none"
+  "sticky border-b border-transparent bg-[var(--sticky-surface,var(--background))] transition-[border-color] duration-150 data-stuck:border-border motion-reduce:transition-none"
+/** The layer of a header that is in no stack. */
+const TOP_LAYER = 10
 /** On a phone, how much of a tucking stack's header scrolls away: its first row and the space below it. */
 const TUCKS = "contents max-sm:[--sticky-tuck:var(--sticky-tuck-size)]"
 const TUCKED = "var(--sticky-tuck, 0px)"
 
 /** How far below its scroll area's top edge a sticky header sticks, past every header stuck above it, as a CSS length. */
 const StickyTop = createContext(EDGE)
+
+/** How many stacks a sticky header is in. Each puts it one layer lower, so it passes under the header above it as its
+ * parent ends. */
+const StickyLevel = createContext(0)
 
 /** Where each sticky header of each scroll area ends, below the area's top edge, in pixels. */
 const headerEnds = new WeakMap<HTMLElement, Map<HTMLElement, number>>()
@@ -79,9 +85,10 @@ function useStuck(element: RefObject<HTMLElement | null>, placement: string) {
 /** A header that sticks under the headers of the stack it is in. */
 export function Sticky({ className, style, ...props }: ComponentProps<"div">) {
   const top = useStickyTop()
+  const level = useContext(StickyLevel)
   const header = useRef<HTMLDivElement>(null)
   useStuck(header, top)
-  return <div ref={header} data-slot="sticky" className={cn(STICKY, className)} style={{ top: stuckAt(top), ...style }} {...props} />
+  return <div ref={header} data-slot="sticky" className={cn(STICKY, className)} style={{ top: stuckAt(top), zIndex: TOP_LAYER - level, ...style }} {...props} />
 }
 
 interface StickyStackProps extends Omit<ComponentProps<"div">, "children"> {
@@ -95,6 +102,7 @@ interface StickyStackProps extends Omit<ComponentProps<"div">, "children"> {
  * headers stick under it. The header and `children` share a parent, which the header sticks within. */
 export function StickyStack({ header, children, tuck = false, className, ...props }: StickyStackProps) {
   const top = useStickyTop()
+  const level = useContext(StickyLevel)
   const element = useRef<HTMLDivElement>(null)
   const [height, setHeight] = useState(0)
   const [tucked, setTucked] = useState(0)
@@ -118,10 +126,12 @@ export function StickyStack({ header, children, tuck = false, className, ...prop
   const below = `calc(${shownTop} + ${height}px)`
   const stack = (
     <>
-      <div ref={element} data-slot="sticky" className={cn(STICKY, className)} style={{ top: stuckAt(shownTop) }} {...props}>
+      <div ref={element} data-slot="sticky" className={cn(STICKY, className)} style={{ top: stuckAt(shownTop), zIndex: TOP_LAYER - level }} {...props}>
         {header}
       </div>
-      <StickyTop.Provider value={below}>{children}</StickyTop.Provider>
+      <StickyTop.Provider value={below}>
+        <StickyLevel.Provider value={level + 1}>{children}</StickyLevel.Provider>
+      </StickyTop.Provider>
     </>
   )
   if (!tuck) return stack

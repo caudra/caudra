@@ -13,6 +13,7 @@ import { everyMachine, isComputerRefusal, nodeOffline, useApp } from "@/store"
 import { ServerText } from "#web/components/server-text"
 import { Notice } from "#web/components/surfaces/notice"
 import { StatusPill } from "#web/components/surfaces/status-pill"
+import { Sticky } from "#web/components/surfaces/sticky"
 import { Button } from "#web/components/ui/button"
 import { Input } from "#web/components/ui/input"
 import { Sheet, SheetBody, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from "#web/components/ui/sheet"
@@ -120,7 +121,7 @@ export function TransferSheet({ request, started, close }: { request: TransferRe
           <SheetTitle>{dialogTitle(mode, machine)}</SheetTitle>
           <SheetDescription>{target === null ? DETAIL[mode] : mode === "move" && reviewed && reviewed.plan.items.length > 0 ? MOVES_REMOVE : DETAIL[mode]}</SheetDescription>
         </SheetHeader>
-        <SheetBody className="flex flex-col gap-4 py-4">
+        <SheetBody className="flex flex-col gap-4 py-4 [--sticky-inset:-1rem]">
           {target === null ? (
             <MachinePicker targets={targets} probes={probes} name={name} pick={setTarget} />
           ) : shown === undefined || shown.state === "loading" ? (
@@ -221,7 +222,7 @@ function Group({ title, count, children, testId }: { title: string; count: numbe
   if (count === 0) return null
   return (
     <section aria-labelledby={id} className="flex flex-col gap-1" data-testid={testId}>
-      <h3 id={id} className="text-sm font-medium">{title} <span className="font-normal text-muted-foreground tabular-nums">({count})</span></h3>
+      <Sticky className="-mx-4 -mt-1 -mb-1.25 px-4 py-1"><h3 id={id} className="text-sm font-medium">{title} <span className="font-normal text-muted-foreground tabular-nums">({count})</span></h3></Sticky>
       <ul className="flex flex-col divide-y">{children}</ul>
     </section>
   )

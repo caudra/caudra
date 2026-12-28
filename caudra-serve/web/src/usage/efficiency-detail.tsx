@@ -1,5 +1,6 @@
 import type { ReactNode } from "react"
 
+import { Sticky } from "#web/components/surfaces/sticky"
 import { Badge } from "#web/components/ui/badge"
 import { Sheet, SheetBody, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "#web/components/ui/sheet"
 import { costText, intervalText, metricText, numberText, RateCell, SessionLink } from "#web/usage/efficiency-parts"
@@ -25,7 +26,7 @@ const outcomeOf = (task: FleetTask) => task.outcome === "abandoned" ? OUTCOME_LA
 
 function Section({ title, children }: { title: string; children: ReactNode }) {
   return <section aria-label={title} className="space-y-2">
-    <h3 className="text-sm font-semibold">{title}</h3>
+    <Sticky className="-mx-4 -mt-1 mb-0.75 px-4 py-1"><h3 className="text-sm font-semibold">{title}</h3></Sticky>
     <div role="region" aria-label={`${title} data`} tabIndex={0} className="max-w-full overflow-x-auto">{children}</div>
   </section>
 }

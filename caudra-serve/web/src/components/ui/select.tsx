@@ -4,6 +4,8 @@ import { cn } from "cn"
 import { Select as SelectPrimitive } from "radix-ui"
 import { ChevronDownIcon, CheckIcon, ChevronUpIcon } from "lucide-react"
 
+import { Sticky, StickyScope } from "#web/components/surfaces/sticky"
+
 function Select({
   ...props
 }: React.ComponentProps<typeof SelectPrimitive.Root>) {
@@ -77,11 +79,11 @@ function SelectContent({
           nonce={getNonce()}
           data-position={position}
           className={cn(
-            "data-[position=popper]:h-(--radix-select-trigger-height) data-[position=popper]:w-full data-[position=popper]:min-w-(--radix-select-trigger-width)",
+            "[--sticky-surface:var(--popover)] data-[position=popper]:h-(--radix-select-trigger-height) data-[position=popper]:w-full data-[position=popper]:min-w-(--radix-select-trigger-width)",
             position === "popper" && ""
           )}
         >
-          {children}
+          <StickyScope>{children}</StickyScope>
         </SelectPrimitive.Viewport>
         <SelectScrollDownButton />
       </SelectPrimitive.Content>
@@ -94,11 +96,13 @@ function SelectLabel({
   ...props
 }: React.ComponentProps<typeof SelectPrimitive.Label>) {
   return (
-    <SelectPrimitive.Label
-      data-slot="select-label"
-      className={cn("px-1.5 py-1 text-xs text-muted-foreground", className)}
-      {...props}
-    />
+    <Sticky className="-mx-1 px-1 first:-mt-0.5 first:pt-0.5">
+      <SelectPrimitive.Label
+        data-slot="select-label"
+        className={cn("px-1.5 pt-1 pb-0.75 text-xs text-muted-foreground", className)}
+        {...props}
+      />
+    </Sticky>
   )
 }
 

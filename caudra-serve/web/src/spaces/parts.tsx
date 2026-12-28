@@ -1,7 +1,8 @@
-import { useId, type ComponentProps } from "react"
+import { useId, type ComponentProps, type ReactNode } from "react"
 import { cn } from "cn"
 
 import { Notice } from "#web/components/surfaces/notice"
+import { StickyStack } from "#web/components/surfaces/sticky"
 import { Button } from "#web/components/ui/button"
 import { Checkbox } from "#web/components/ui/checkbox"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "#web/components/ui/select"
@@ -12,12 +13,21 @@ import type { SpaceId, SpaceItem, SpacesView, SpaceView } from "@/spaces/api"
 import { itemKey, spaceOf, tickOf } from "@/spaces/model"
 import { CHOOSE_SPACE, TRY_AGAIN } from "@/spaces/text"
 
-export function Group({ title, children, ...props }: { title: string } & ComponentProps<"section">) {
+/** A part of a page or a dialog, whose heading stays in sight while it scrolls. `box` ticks all of it. */
+export function Group({ title, box, children, ...props }: { title: string; box?: ReactNode } & ComponentProps<"section">) {
   const id = useId()
   return (
     <section aria-labelledby={id} className="flex flex-col" {...props}>
-      <h3 id={id} className="text-xs font-medium text-muted-foreground">{title}</h3>
-      {children}
+      <StickyStack
+        className={cn("-mx-4 px-4", !box && "-mt-1 -mb-1.25 py-1")}
+        header={
+          <h3 id={id} className="text-xs font-medium text-muted-foreground">
+            {box ? <label className="flex cursor-pointer items-center gap-2 py-1 pointer-coarse:min-h-11 has-disabled:cursor-not-allowed">{box}{title}</label> : title}
+          </h3>
+        }
+      >
+        {children}
+      </StickyStack>
     </section>
   )
 }

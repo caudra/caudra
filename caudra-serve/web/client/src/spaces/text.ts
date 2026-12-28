@@ -165,6 +165,8 @@ export const ADD_ITEMS = "Add items"
 export const addTitle = (space: string) => `Add to ${space}`
 export const MOVE_OR_SHARE = "Move or share"
 export const ADD_WAYS = { move: "Move here", share: "Share here" }
+export const SEARCH_ITEMS = "Search items"
+export const NO_ITEM = "No item matches."
 export const NOTHING_TO_ADD = { move: "There is nothing to move here.", share: "There is nothing to share here." }
 export const MOVE_ITEM = "Move to another space…"
 export const moveItemTitle = (item: string) => `${MOVE} ${item} to`

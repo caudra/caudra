@@ -3,7 +3,7 @@ import { useEffect, useId, useRef, useState, type ReactNode, type RefObject } fr
 import { Notice } from "#web/components/surfaces/notice"
 import { PagedList } from "#web/components/surfaces/pager"
 import { StatusPill, type PillTone } from "#web/components/surfaces/status-pill"
-import { StickyStack } from "#web/components/surfaces/sticky"
+import { Sticky, StickyStack } from "#web/components/surfaces/sticky"
 import { Badge } from "#web/components/ui/badge"
 import { Button } from "#web/components/ui/button"
 import { Checkbox } from "#web/components/ui/checkbox"
@@ -383,7 +383,7 @@ function Review({ flow }: { flow: BulkFlow }) {
       <Group title={WILL_CHANGE} items={changes} testId="bulk-apply-changes" render={planned} />
       {owning > 0 && (
         <section aria-labelledby={`${id}-own`} className="flex flex-col gap-1" data-testid="bulk-apply-different">
-          <h4 id={`${id}-own`} className="font-medium">{OWN_VALUE} ({owning})</h4>
+          <GroupTitle id={`${id}-own`} title={OWN_VALUE} count={owning} />
           <div className="flex items-center gap-2">
             <Checkbox id={`${id}-replace`} checked={flow.replace} onCheckedChange={(checked) => flow.setReplace(checked === true)} data-testid="bulk-apply-replace" />
             <Label htmlFor={`${id}-replace`}>{REPLACE_DIFFERENT}</Label>
@@ -409,13 +409,22 @@ function Review({ flow }: { flow: BulkFlow }) {
   )
 }
 
+/** A group's title, which stays in sight while the group scrolls. */
+function GroupTitle({ id, title, count }: { id: string; title: string; count: number }) {
+  return (
+    <Sticky className={`${BLEED} -mt-0.5 -mb-1 pt-0.5 pb-0.75`}>
+      <h4 id={id} className="font-medium">{title} ({count})</h4>
+    </Sticky>
+  )
+}
+
 /** A titled group of the review, a page at a time, absent while empty. */
 function Group<T>({ title, items, testId, render }: { title: string; items: readonly T[]; testId: string; render: (item: T) => ReactNode }) {
   const id = useId()
   if (items.length === 0) return null
   return (
     <section aria-labelledby={id} className="flex flex-col gap-1" data-testid={testId}>
-      <h4 id={id} className="font-medium">{title} ({items.length})</h4>
+      <GroupTitle id={id} title={title} count={items.length} />
       <PagedList items={items} label={groupPages(title)} render={render} className="flex flex-col divide-y" />
     </section>
   )
