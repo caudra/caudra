@@ -7,7 +7,7 @@ import { DISMISS, DISMISS_HINT, SKIP, SUBMIT, TIP_DISMISS, TIP_SKIP } from "@/ch
 import { choiceKey } from "#web/chat/attention"
 import { brief } from "@/chat/budget"
 import { byField, draftsOf, fieldLabel, fieldsOf, optionLabel, submission, withDraft, type Draft, type Drafts, type Field } from "@/chat/form"
-import { QuestionCard } from "#web/chat/question-card"
+import { MAX_STICKY_TITLE, QUESTION_HEADING, QuestionCard } from "#web/chat/question-card"
 import { LimitsHint } from "#web/chat/limits-hint"
 import { BoundedText } from "#web/chat/show-more"
 import { Diff, ToolContent } from "#web/chat/tool-content"
@@ -17,6 +17,7 @@ import { toolEntry } from "@/chat/tools/registry"
 import { caudraMeta } from "@/acp/meta"
 import { useLaidOut } from "#web/chat/command-block"
 import type { Ask } from "@/chat/types"
+import { Sticky } from "#web/components/surfaces/sticky"
 import { Button } from "#web/components/ui/button"
 import { Card, CardContent, CardFooter, CardHeader, CardTitle } from "#web/components/ui/card"
 import { Input } from "#web/components/ui/input"
@@ -190,7 +191,9 @@ function Control({ field, draft, onChange }: { field: Field; draft: Draft; onCha
 
 function FieldRow({ field, error, children }: { field: Field; error: string | undefined; children: ReactNode }) {
   const inline = field.control.kind === "boolean"
-  const Wrapper = field.control.kind === "choice" || field.control.kind === "choices" ? "fieldset" : "label"
+  const options = field.control.kind === "choice" || field.control.kind === "choices" ? field.control.options : null
+  const Wrapper = options ? "fieldset" : "label"
+  const stick = options && options.length > 1 && field.title.length <= MAX_STICKY_TITLE
   const title = (
     <span className="font-medium">
       {fieldLabel(field)}
@@ -199,7 +202,8 @@ function FieldRow({ field, error, children }: { field: Field; error: string | un
   )
   return (
     <Wrapper className={inline ? "flex items-center gap-2 text-sm" : "flex flex-col gap-1 text-sm"} data-field={field.name}>
-      {Wrapper === "fieldset" ? <legend className="mb-1">{title}</legend> : !inline && title}
+      {options ? <legend className={stick ? "sr-only" : "mb-1"}>{title}</legend> : !inline && title}
+      {stick && <Sticky aria-hidden className={QUESTION_HEADING}>{title}</Sticky>}
       {children}
       {inline && title}
       {field.description && <BoundedText text={field.description} className="font-sans text-xs whitespace-pre-wrap text-muted-foreground" />}

@@ -5,6 +5,7 @@ import { ChangeDiff } from "#web/chat/change-diff"
 import { FileLink } from "#web/chat/file-link"
 import { useStickToEnd } from "#web/chat/following-window"
 import { More } from "#web/chat/show-more"
+import { STICKY_HEADER, STICKY_SCOPE } from "#web/chat/sticky"
 import { Entries, LiveOutput, NotApplied, Text, type BodyProps } from "#web/chat/tools/bodies/kit"
 import { filesOf, LINE_KINDS, MAX_DIFF_CHARS, NOT_APPLIED, NOTHING_WRITTEN, PROPOSED, sameFile, useEditView, type Edit, type FileEdit } from "@/chat/tools/edit"
 import { ServicesContext } from "@/chat/transcript"
@@ -49,8 +50,8 @@ function FileChange({ edit, multiple }: { edit: FileEdit; multiple: boolean }) {
   const landed = !live && !notApplied
   const view = useEditView(editDiff, oversized || !landed ? null : patch === undefined ? { path, before, after } : { patch })
   return (
-    <div className="tool-change" data-state={landed ? "applied" : "proposed"} {...(multiple && { role: "group", "aria-label": named })}>
-      <p className="tool-change-roster">
+    <div className={`tool-change ${STICKY_SCOPE}`} data-state={landed ? "applied" : "proposed"} {...(multiple && { role: "group", "aria-label": named })}>
+      <p className={`tool-change-roster ${STICKY_HEADER} max-sm:in-[.tool[data-nested]]:static!`}>
         <FileLink path={named} />
         {edit.additions !== undefined && <span className="text-emerald-700 dark:text-emerald-300">+{edit.additions}</span>}
         {edit.deletions !== undefined && <span className="text-red-700 dark:text-red-300">−{edit.deletions}</span>}
