@@ -71,7 +71,7 @@ import androidx.compose.ui.window.PopupPositionProvider
 import androidx.compose.ui.window.PopupProperties
 import kotlin.math.roundToInt
 
-internal const val QUOTE = "Quote in composer"
+internal const val CITE = "Cite in composer"
 private val SWIPE_DISTANCE = 64.dp
 private val HINT_SIZE = 40.dp
 private val PANEL_MARGIN = 12.dp
@@ -110,7 +110,7 @@ internal fun ActionRow(
     val reachable = if (label == null) Modifier else Modifier.semantics {
         customActions = buildList {
             add(CustomAccessibilityAction("$label actions", ::show))
-            quote?.let { add(CustomAccessibilityAction(QUOTE) { it(); true }) }
+            quote?.let { add(CustomAccessibilityAction(CITE) { it(); true }) }
             details?.let { (name, run) -> add(CustomAccessibilityAction(name) { run(); true }) }
         }
     }.onKeyEvent {

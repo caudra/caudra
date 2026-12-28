@@ -162,7 +162,7 @@ private fun RowActions(
         }, leadingIcon = { Icon(Icons.Rounded.Code, null) })
     }
     if (copyOnly) return
-    if (entry is Message) DropdownMenuItem({ Text(QUOTE) }, { close(); quote?.invoke() }, leadingIcon = { Icon(Icons.Rounded.FormatQuote, null) }, enabled = quote != null)
+    if (entry is Message) DropdownMenuItem({ Text(CITE) }, { close(); quote?.invoke() }, leadingIcon = { Icon(Icons.Rounded.FormatQuote, null) }, enabled = quote != null)
     if (sources.isNotEmpty()) DropdownMenuItem({ Text("Review passages") }, {
         close()
         if (sources.any { it.text.length > MAX_ACTION_CHARS }) Toast.makeText(context, ACTION_TOO_LARGE, Toast.LENGTH_LONG).show()

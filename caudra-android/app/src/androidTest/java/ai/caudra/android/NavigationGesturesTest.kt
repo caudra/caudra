@@ -1,8 +1,8 @@
 package ai.caudra.android
 
+import ai.caudra.android.chat.CITE
 import ai.caudra.android.chat.EntryRow
 import ai.caudra.android.chat.Message
-import ai.caudra.android.chat.QUOTE
 import ai.caudra.android.chat.Role
 import ai.caudra.android.chat.ToolCall
 import ai.caudra.android.chat.ToolStatus
@@ -253,6 +253,6 @@ class NavigationGesturesTest {
             val start = Offset(center.x, 70.dp.toPx())
             swipe(start, start - Offset(90.dp.toPx(), 0f), SWIPE_MILLIS)
         }
-        ui.onNodeWithText(QUOTE).assertIsDisplayed()
+        ui.onNodeWithText(CITE).assertIsDisplayed()
     }
 }
