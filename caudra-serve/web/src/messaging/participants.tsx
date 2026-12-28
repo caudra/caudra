@@ -8,6 +8,7 @@ import { countText, spaceBefore, spaceLabel } from "@/spaces/text"
 import { useApp } from "@/store"
 import type { ActivityPage, Snapshot } from "@/store/messaging"
 import { RowMenu, type RowAction } from "#web/components/surfaces/list-card"
+import { Sticky, StickyScope, StickyStack } from "#web/components/surfaces/sticky"
 import { Button } from "#web/components/ui/button"
 import { Input } from "#web/components/ui/input"
 import { useOpenSession } from "#web/router"
@@ -44,9 +45,9 @@ export function Directory({ children, selected, back, detail }: {
   }, [selected])
   return <div className={selected ? "grid items-start gap-4 text-sm lg:grid-cols-[minmax(0,4fr)_minmax(0,5fr)]" : "text-sm"}>
     <div ref={list} className={selected ? "min-w-0 space-y-3 max-lg:hidden" : "space-y-3"}>{children}</div>
-    {selected && <aside key={selected} tabIndex={-1} ref={panel} className="min-w-0 space-y-4 rounded-xl border p-4 wrap-anywhere outline-none lg:sticky lg:top-3 lg:max-h-[calc(100dvh-5rem)] lg:overflow-auto">
+    {selected && <aside key={selected} tabIndex={-1} ref={panel} className="min-w-0 space-y-4 rounded-xl border p-4 wrap-anywhere outline-none lg:sticky lg:top-3 lg:max-h-[calc(100dvh-5rem)] lg:overflow-auto lg:[--sticky-inset:-1rem]">
       <Button size="sm" variant="ghost" onClick={back}><ArrowLeftIcon /> Back</Button>
-      {detail}
+      <StickyScope>{detail}</StickyScope>
     </aside>}
   </div>
 }
@@ -229,43 +230,46 @@ export function Participants(props: MessagingProps) {
   return <>
     <Directory selected={search.participant} back={() => go({ participant: undefined })} detail={selected ?
       <ParticipantDetail {...props} target={selected} edit={edit} command={setCommand} /> : <p role="status">This agent or session is not here any more.</p>}>
-      <div className="flex flex-wrap gap-2">
-        <Input type="search" className="min-w-36 flex-1" value={query} onChange={event => setQuery(event.target.value)} aria-label="Search agents and sessions" placeholder="Name or status" />
-        <select className={SELECT} value={search.status ?? ""} aria-label="Status" onChange={e => go({ status: e.target.value || undefined })}>
-          <option value="">All states</option>
-          {["Live", "Sleeping", "Paused", "Disabled", "Unreachable"].map(state => <option key={state} value={state.toLowerCase()}>{state}</option>)}
-        </select>
-        <Button variant="outline" className="pointer-coarse:min-h-11" onClick={() => setCommand({ action: "create" })} data-testid="agent-new"><PlusIcon /> New agent</Button>
-      </div>
-      {search.session && <Button size="sm" variant="secondary" onClick={() => go({ session: undefined })}>Clear session filter <XIcon /></Button>}
-      <section aria-label={LIST} tabIndex={-1} onFocus={inSpaces.keepFocus} className="divide-y rounded-xl border outline-none">
-        <div className="flex min-h-11 flex-wrap items-center gap-2 px-3 py-1 text-xs text-muted-foreground">
-          <input type="checkbox" aria-label="Select all you can change" disabled={!editable.length} checked={!!targets.length && targets.length === editable.length} onChange={e => setChecked(e.target.checked ? editable.map(t => t.id) : [])} />
-          {things(rows.filter(t => t.agent).length, "agent")}, {things(rows.filter(t => !t.agent).length, "session")}
-          {!!targets.length && <Button className="ml-auto" size="sm" onClick={() => edit({ targets })}>Change memberships ({targets.length})</Button>}
+      <StickyStack className="z-20 -mx-4 -my-1 flex flex-col gap-3 px-4 py-1" header={<>
+        <div className="flex flex-wrap gap-2">
+          <Input type="search" className="min-w-36 flex-1" value={query} onChange={event => setQuery(event.target.value)} aria-label="Search agents and sessions" placeholder="Name or status" />
+          <select className={SELECT} value={search.status ?? ""} aria-label="Status" onChange={e => go({ status: e.target.value || undefined })}>
+            <option value="">All states</option>
+            {["Live", "Sleeping", "Paused", "Disabled", "Unreachable"].map(state => <option key={state} value={state.toLowerCase()}>{state}</option>)}
+          </select>
+          <Button variant="outline" className="pointer-coarse:min-h-11" onClick={() => setCommand({ action: "create" })} data-testid="agent-new"><PlusIcon /> New agent</Button>
         </div>
-        {rows.map(t => {
-          const Icon = t.agent ? BotIcon : MessagesSquareIcon
-          const state = stateOf(t, data)
-          const handle = t.agent?.alias?.alias ?? t.live?.handle
-          return <div key={t.id} className="flex items-center gap-1 pr-2 pl-3" data-testid="agent-row" data-agent={t.agent?.agent.id}>
-            <input type="checkbox" aria-label={`Select ${t.name} on ${read(placeOf(t))}`} disabled={readOnly(t) !== null} checked={checked.includes(t.id)} onChange={e => setChecked(e.target.checked ? [...checked, t.id] : checked.filter(id => id !== t.id))} />
-            <button className={ROW} aria-current={t === selected} onClick={() => go({ participant: t.id })}>
-              <Icon className="size-4 shrink-0 text-muted-foreground" />
-              <span className={ROW_TEXT}>
-                <span className="grid min-w-0 flex-1 basis-48"><span className="truncate font-medium">{t.name}</span>
-                  <SpaceLine space={t.agent ? null : spaceBefore(spaces, t.space, held.view ? held.space?.id ?? ALL_SPACES : undefined)} rest={`${t.machine} · ${t.agent ? "Agent" : "Session"}${handle && t.name !== `@${handle}` ? ` · @${handle}` : t.live ? ` · ${t.live.session}` : ""}`} className="text-xs text-muted-foreground" />
+        {search.session && <Button size="sm" variant="secondary" className="self-start" onClick={() => go({ session: undefined })}>Clear session filter <XIcon /></Button>}
+      </>}>
+        <section aria-label={LIST} tabIndex={-1} onFocus={inSpaces.keepFocus} className="divide-y rounded-xl border outline-none">
+          <Sticky className="flex min-h-11 flex-wrap items-center gap-2 rounded-t-xl border-border px-3 py-1 text-xs text-muted-foreground data-stuck:rounded-none">
+            <input type="checkbox" aria-label="Select all you can change" disabled={!editable.length} checked={!!targets.length && targets.length === editable.length} onChange={e => setChecked(e.target.checked ? editable.map(t => t.id) : [])} />
+            {things(rows.filter(t => t.agent).length, "agent")}, {things(rows.filter(t => !t.agent).length, "session")}
+            {!!targets.length && <Button className="ml-auto" size="sm" onClick={() => edit({ targets })}>Change memberships ({targets.length})</Button>}
+          </Sticky>
+          {rows.map(t => {
+            const Icon = t.agent ? BotIcon : MessagesSquareIcon
+            const state = stateOf(t, data)
+            const handle = t.agent?.alias?.alias ?? t.live?.handle
+            return <div key={t.id} className="flex items-center gap-1 pr-2 pl-3" data-testid="agent-row" data-agent={t.agent?.agent.id}>
+              <input type="checkbox" aria-label={`Select ${t.name} on ${read(placeOf(t))}`} disabled={readOnly(t) !== null} checked={checked.includes(t.id)} onChange={e => setChecked(e.target.checked ? [...checked, t.id] : checked.filter(id => id !== t.id))} />
+              <button className={ROW} aria-current={t === selected} onClick={() => go({ participant: t.id })}>
+                <Icon className="size-4 shrink-0 text-muted-foreground" />
+                <span className={ROW_TEXT}>
+                  <span className="grid min-w-0 flex-1 basis-48"><span className="truncate font-medium">{t.name}</span>
+                    <SpaceLine space={t.agent ? null : spaceBefore(spaces, t.space, held.view ? held.space?.id ?? ALL_SPACES : undefined)} rest={`${t.machine} · ${t.agent ? "Agent" : "Session"}${handle && t.name !== `@${handle}` ? ` · @${handle}` : t.live ? ` · ${t.live.session}` : ""}`} className="text-xs text-muted-foreground" />
+                  </span>
+                  {t.agent && <ItemPlace kind="agent" id={t.id} />}
                 </span>
-                {t.agent && <ItemPlace kind="agent" id={t.id} />}
-              </span>
-              <span className="text-xs">{state}</span>
-            </button>
-            {t.agent && <RowMenu label={`Actions for ${t.name}`} actions={actionsOf(t.agent)} testId="agent-menu" />}
-            {!t.agent && <span aria-hidden className="size-7 shrink-0 pointer-coarse:size-11" />}
-          </div>
-        })}
-        {!rows.length && <p className="p-5 text-center text-pretty text-muted-foreground">{all.length > 0 ? NO_MATCH : NO_AGENTS}</p>}
-      </section>
+                <span className="text-xs">{state}</span>
+              </button>
+              {t.agent && <RowMenu label={`Actions for ${t.name}`} actions={actionsOf(t.agent)} testId="agent-menu" />}
+              {!t.agent && <span aria-hidden className="size-7 shrink-0 pointer-coarse:size-11" />}
+            </div>
+          })}
+          {!rows.length && <p className="p-5 text-center text-pretty text-muted-foreground">{all.length > 0 ? NO_MATCH : NO_AGENTS}</p>}
+        </section>
+      </StickyStack>
     </Directory>
     {inSpaces.dialogs}
     {selection && <MembershipEditor {...props} selection={selection} close={() => edit(undefined)} />}

@@ -5,6 +5,7 @@ import { GENERAL } from "@/spaces/api"
 import { scopedName, splitName } from "@/spaces/names"
 import type { Snapshot, Topic } from "@/store/messaging"
 import { RowMenu, type RowAction } from "#web/components/surfaces/list-card"
+import { Sticky, StickyStack } from "#web/components/surfaces/sticky"
 import { Button } from "#web/components/ui/button"
 import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "#web/components/ui/dialog"
 import { Input } from "#web/components/ui/input"
@@ -125,30 +126,33 @@ function Subscribers({ topic, data, search, go, edit }: MessagingProps & { topic
   const selectedPatterns = rows.filter(r => checked.includes(r.target.id)).flatMap(r => r.patterns)
   const value = adding || selectedPatterns.some(p => !p.includes("*")) ? topic.name : selectedPatterns[0]
   return <section className="space-y-2 border-t pt-3">
-    <div className="flex flex-wrap items-center justify-between gap-2">
-      <h3 className="font-medium">Subscriptions · {matches.length}{search.node && " in scope"}</h3>
-      <Button size="sm" variant="outline" onClick={() => { setAdding(!adding); setChecked([]) }}>{adding ? "Show subscribers" : "Attach participants"}</Button>
-    </div>
-    {adding && <Input type="search" value={query} onChange={e => setQuery(e.target.value)} placeholder="Name or machine" aria-label="Find participants" />}
-    {rows.length ? <div className="divide-y rounded-lg border">
-      <div className="flex min-h-10 items-center gap-2 px-2 text-xs text-muted-foreground">
-        <label className="flex items-center gap-2"><input type="checkbox" disabled={!editable.length} checked={!!targets.length && targets.length === editable.length} onChange={e => setChecked(e.target.checked ? editable.map(t => t.id) : [])} /> Select all editable</label>
-        <Button size="sm" className="ml-auto" disabled={!targets.length} onClick={() => edit({ targets, topic: topic.name, action: adding ? "subscribe" : "unsubscribe", value })}>
-          {adding ? "Attach" : "Detach"} ({targets.length})
-        </Button>
+    <StickyStack className="z-20 -mx-4 -my-1 flex flex-col gap-2 px-4 py-1" header={<>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h3 className="font-medium">Subscriptions · {matches.length}{search.node && " in scope"}</h3>
+        <Button size="sm" variant="outline" onClick={() => { setAdding(!adding); setChecked([]) }}>{adding ? "Show subscribers" : "Attach participants"}</Button>
       </div>
-      {rows.map(({ target, active, saved, patterns }) => {
-        const why = readOnly(target)
-        return <div key={target.id} className="flex items-center gap-2 p-2">
-          <input type="checkbox" disabled={why !== null} aria-label={`Select ${target.name} on ${target.machine}`} checked={checked.includes(target.id)} onChange={e => setChecked(e.target.checked ? [...checked, target.id] : checked.filter(id => id !== target.id))} />
-          <div className="min-w-0 text-xs text-muted-foreground">
-            <button className="text-left text-sm font-medium text-foreground hover:underline" onClick={() => go({ view: "participants", participant: target.id })}>{target.name}</button> · {read(placeOf(target))} · {stateOf(target, data)}
-            {patterns.map(pattern => <p key={pattern}>{pattern.includes("*") ? `Wildcard ${splitName(pattern).name}` : "Exact"} · {[active.includes(pattern) && "active now", saved.includes(pattern) && "saved"].filter(Boolean).join(" and ")}</p>)}
-            {why && <p>{why}</p>}
+      {adding && <Input type="search" value={query} onChange={e => setQuery(e.target.value)} placeholder="Name or machine" aria-label="Find participants" />}
+    </>}>
+      {rows.length ? <div className="divide-y rounded-lg border">
+        <Sticky className="flex min-h-10 items-center gap-2 rounded-t-lg border-border px-2 text-xs text-muted-foreground data-stuck:rounded-none">
+          <label className="flex items-center gap-2"><input type="checkbox" disabled={!editable.length} checked={!!targets.length && targets.length === editable.length} onChange={e => setChecked(e.target.checked ? editable.map(t => t.id) : [])} /> Select all editable</label>
+          <Button size="sm" className="ml-auto" disabled={!targets.length} onClick={() => edit({ targets, topic: topic.name, action: adding ? "subscribe" : "unsubscribe", value })}>
+            {adding ? "Attach" : "Detach"} ({targets.length})
+          </Button>
+        </Sticky>
+        {rows.map(({ target, active, saved, patterns }) => {
+          const why = readOnly(target)
+          return <div key={target.id} className="flex items-center gap-2 p-2">
+            <input type="checkbox" disabled={why !== null} aria-label={`Select ${target.name} on ${target.machine}`} checked={checked.includes(target.id)} onChange={e => setChecked(e.target.checked ? [...checked, target.id] : checked.filter(id => id !== target.id))} />
+            <div className="min-w-0 text-xs text-muted-foreground">
+              <button className="text-left text-sm font-medium text-foreground hover:underline" onClick={() => go({ view: "participants", participant: target.id })}>{target.name}</button> · {read(placeOf(target))} · {stateOf(target, data)}
+              {patterns.map(pattern => <p key={pattern}>{pattern.includes("*") ? `Wildcard ${splitName(pattern).name}` : "Exact"} · {[active.includes(pattern) && "active now", saved.includes(pattern) && "saved"].filter(Boolean).join(" and ")}</p>)}
+              {why && <p>{why}</p>}
+            </div>
           </div>
-        </div>
-      })}
-    </div> : <p className="text-muted-foreground">{adding ? "No participants match." : "No known subscriptions in this scope."}</p>}
+        })}
+      </div> : <p className="text-muted-foreground">{adding ? "No participants match." : "No known subscriptions in this scope."}</p>}
+    </StickyStack>
   </section>
 }
 
@@ -172,7 +176,7 @@ function TopicDetail({ topic, edit, membership, ...props }: MessagingProps & { t
     </div>
     <Subscribers {...props} topic={topic} edit={membership} />
     {!!groups.length && <section className="space-y-2 border-t pt-3">
-      <h3 className="font-medium">Consumer groups · {groups.length}</h3>
+      <Sticky className="-mx-4 -my-1 px-4 py-1"><h3 className="font-medium">Consumer groups · {groups.length}</h3></Sticky>
       <p className="text-xs text-muted-foreground">Each group queues one job per new post, separate from notifications. Replies don’t queue work.</p>
       {groups.map(group => <button key={group.name} className="block text-left hover:underline" onClick={() => go({ view: "work", group: group.name })}>
         {read(group.name)}{group.paused && " (paused)"} · {matchingPatterns(group, topic.name).join(", ")}
@@ -203,13 +207,13 @@ export function Topics(props: MessagingProps) {
   return <>
     <Directory selected={search.topic} back={() => go({ topic: undefined })} detail={selected ?
       <TopicDetail key={selected.name} {...props} topic={selected} edit={setEdit} membership={setSelection} /> : <p role="status">This topic is no longer in the catalog or retained history.</p>}>
-      <div className="flex flex-wrap gap-2">
+      <Sticky className="-mx-4 -my-1 flex flex-wrap gap-2 px-4 py-1">
         <Input type="search" className="min-w-32 flex-1" value={query} onChange={event => setQuery(event.target.value)} aria-label="Search topics" placeholder="Name or description" />
         <select className={SELECT} value={search.status ?? ""} aria-label="Topic status" onChange={event => go({ status: event.target.value || undefined })}>
           <option value="">All topics</option>
           {["Managed", "Observed", "Archived"].map(status => <option key={status} value={status.toLowerCase()}>{status}</option>)}
         </select>
-      </div>
+      </Sticky>
       {search.node && <p className="text-xs text-muted-foreground">Topics belong to the hub. The machine filter applies to subscribers.</p>}
       <section aria-label="Topics" tabIndex={-1} onFocus={inSpaces.keepFocus} className="divide-y rounded-xl border outline-none">
         {shown.map(topic => {

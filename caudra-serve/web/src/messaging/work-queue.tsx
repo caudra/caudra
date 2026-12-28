@@ -2,6 +2,7 @@ import { useEffect, useState } from "react"
 
 import { useApp } from "@/store"
 import { MESSAGING, type WorkGroup } from "@/store/messaging"
+import { Sticky } from "#web/components/surfaces/sticky"
 import { Button } from "#web/components/ui/button"
 import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "#web/components/ui/dialog"
 import { SELECT } from "./memberships"
@@ -141,13 +142,13 @@ export function Queue({ group, status, go, refresh }: Navigation & { group: Work
   const { value: page, error } = useWorkRead<Page>(`${WORK}?${params}`)
   const next = page?.next
   return <section className="space-y-2">
-    <div className="flex flex-wrap items-center justify-between gap-2">
+    <Sticky className="-mx-4 -my-1 flex flex-wrap items-center justify-between gap-2 px-4 py-1">
       <h4 className="font-medium">Work items</h4>
       <select aria-label="Work status" value={params.get("status") ?? ""} className={SELECT} onChange={event => go({ status: event.target.value || undefined })}>
         <option value="">All states</option>
         {STATES.map(state => <option key={state}>{state}</option>)}
       </select>
-    </div>
+    </Sticky>
     {error && <p role="alert">{error}</p>}
     {!page && !error && <p role="status">Loading work…</p>}
     {page?.items.length === 0 && <p>No work items match.</p>}
