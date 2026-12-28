@@ -51,6 +51,9 @@ const RELEVANCE_ORDER: &str = "score DESC, s.updated_at DESC, s.id DESC, d.doc";
 const NEWEST_ORDER: &str = "d.at_ms DESC, s.updated_at DESC, s.id DESC, d.doc";
 const ARCHIVED: &str = "s.archived_at IS NOT NULL";
 const UNARCHIVED: &str = "s.archived_at IS NULL";
+const INDEXED_STREAM: &str = "(NOT EXISTS (SELECT 1 FROM history_search_cursors WHERE last_bytes IS NULL) \
+     OR EXISTS (SELECT 1 FROM history_search_cursors c WHERE c.session_id = d.session_id \
+         AND c.stream = d.stream AND c.last_bytes IS NOT NULL))";
 const PAYLOAD_FIELD: &str = "history payload";
 const KIND_FIELD: &str = "history_search_docs.kind";
 const AT_FIELD: &str = "history_search_docs.at_ms";
@@ -363,7 +366,7 @@ fn terms(text: &str) -> Vec<String> {
 /// The filters on `d` (documents) and `s` (sessions) every search applies.
 fn filters(query: &HistoryQuery) -> Result<(String, Vec<SqlValue>), SessionError> {
     let (scope, mut values) = query.scope.filter();
-    let mut clauses = vec![scope];
+    let mut clauses = vec![scope, INDEXED_STREAM.to_owned()];
     if let Some(archived) = query.archived {
         clauses.push(if archived { ARCHIVED } else { UNARCHIVED }.to_owned());
     }
