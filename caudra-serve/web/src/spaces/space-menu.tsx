@@ -9,7 +9,7 @@ import { BusyIcon } from "#web/memory/busy-icon"
 import { SpaceSelect } from "#web/spaces/parts"
 import { problemAt, ReviewedDialog, useReviewedEdit } from "#web/spaces/reviewed-edit"
 import { useSaidSaved, useSaveNow } from "#web/spaces/saved"
-import { ALL_SPACES, type SpaceId, type SpacesView, type SpaceView } from "@/spaces/api"
+import { ALL_SPACES, GENERAL, type SpaceId, type SpacesView, type SpaceView } from "@/spaces/api"
 import { ancestors, divided, isFixed, pausedBy, within } from "@/spaces/model"
 import {
   DELETE,
@@ -87,7 +87,8 @@ export function MoveDialog({ view, space, close }: DialogProps) {
 }
 
 /** The button that pauses `space` or resumes the one that holds it, and the menu of what else to do with it once there are
- * several. `remove` asks before it deletes. */
+ * several. General has no menu, as nobody renames, moves or deletes it and a new space belongs next to it. `remove` asks
+ * before it deletes. */
 export function SpaceMenu({ view, space, create, remove }: { view: SpacesView; space: SpaceView; create: (parent: SpaceId) => void; remove: () => void }) {
   const { saving, saveNow } = useSaveNow()
   const [open, setOpen] = useState<"pause" | "rename" | "move" | null>(null)
@@ -110,7 +111,7 @@ export function SpaceMenu({ view, space, create, remove }: { view: SpacesView; s
           {PAUSE}
         </Button>
       )}
-      {divided(view) && (
+      {divided(view) && space.id !== GENERAL && (
         <RowMenu
           label={moreFor(space.name)}
           testId="space-more"

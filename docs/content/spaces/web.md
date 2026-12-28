@@ -125,7 +125,7 @@ Once you have several spaces, open the item's row menu on its page. For a projec
 
 Choose `Pause…` in the overview row menu to [stop work](/docs/spaces/#pause-a-space) in a space and its inner spaces. `Resume` lifts the pause. `Resume Acme` lifts it in the space around this one.
 
-`New space inside` creates an inner space. Except on `General`, the menu also offers `Rename…`, `Move into another space…` and `Delete…`. When you [delete a space](/docs/spaces/#move-or-delete-a-space), choose which space gets its contents. Its limits and budget are gone.
+`New space inside` creates an inner space. The menu of a space you created also offers `Rename…`, `Move into another space…` and `Delete…`. `General` offers none of these. To create a space in it, choose `New space` and pick `General` under `Inside`. When you [delete a space](/docs/spaces/#move-or-delete-a-space), choose which space gets its contents. Its limits and budget are gone.
 
 ## See what a space used and blocked
 

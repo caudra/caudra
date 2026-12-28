@@ -40,7 +40,7 @@ test("General is listed while it is the only space, and leads to the limits of a
   expect(testId("spaces")?.textContent).toContain(WHAT_SPACES_DO)
   expect(testIds("space-row").map(({ dataset }) => dataset.space)).toEqual([GENERAL])
   expect(testId("space-summary")?.textContent).toBe("Everything is in General until you create another spacelimits websites in every space, including new ones")
-  expect(await menuOf(more(GENERAL))).toEqual([NEW_SPACE_INSIDE, asking(PAUSE)])
+  expect(await menuOf(more(GENERAL))).toEqual([asking(PAUSE)])
   expect(row(GENERAL).querySelector("a")!.getAttribute("href")).toBe(addressOf("limits", ALL_SPACES))
   for (const pressed of [() => row(GENERAL), () => testId("baseline-limits")]) {
     await act(() => router.navigate({ to: OVERVIEW }))
@@ -62,7 +62,7 @@ test("General alone shows that it is paused and which linked machine has yet to 
   const offline = testMachine(["yolo"], { online: false, spaces: { confirmed: null, blocked: null } })
   await openPage(spacesHub({ view: withSpace(ONLY_GENERAL, GENERAL, { paused: true }) }), OVERVIEW, [offline])
   expect([testId("space-paused", row(GENERAL))?.textContent, testId("space-machines")?.textContent]).toEqual([PAUSED, "gpu is offline. It pauses this space when it connects."])
-  expect(await menuOf(more(GENERAL))).toEqual([NEW_SPACE_INSIDE, RESUME])
+  expect(await menuOf(more(GENERAL))).toEqual([RESUME])
 })
 
 test("a machine that a hub manages lists General alone too, and neither offers nor suggests a change", async () => {
@@ -105,13 +105,13 @@ test("the name of a space and the rest of its row lead to its limits, and the fi
   expect(router.state.location.pathname).toBe(addressOf("limits", ALL_SPACES))
 })
 
-test("each space offers what can be done with it, and General neither a new name nor another place", async () => {
+test("each space offers what can be done with it, and General no space inside it, no new name and no other place", async () => {
   await openPage(spacesHub({ view: withSpace(TEST_SPACES, RELEASE, { paused: true }) }), OVERVIEW)
-  const always = [NEW_SPACE_INSIDE, asking(ADD_ITEMS)]
-  const own = [asking(RENAME), MOVE_SPACE, DELETE]
+  const first = [NEW_SPACE_INSIDE, asking(ADD_ITEMS)]
+  const last = [asking(RENAME), MOVE_SPACE, DELETE]
   const offered = []
   for (const space of [GENERAL, CLIENT, RELEASE, CANARY]) offered.push(await menuOf(more(space)))
-  expect(offered).toEqual([[...always, asking(PAUSE)], [...always, asking(PAUSE), ...own], [...always, RESUME, ...own], [...always, resumeNamed("Release"), ...own]])
+  expect(offered).toEqual([[asking(ADD_ITEMS), asking(PAUSE)], [...first, asking(PAUSE), ...last], [...first, RESUME, ...last], [...first, resumeNamed("Release"), ...last]])
   expect([shows("space-more", row(ALL_SPACES)), shows("baseline-limits", row(ALL_SPACES))]).toEqual([false, true])
 })
 
