@@ -988,18 +988,19 @@ test("a worktree a session added sits under the linked worktree the session work
   ])
 })
 
-test.each([[32, 400, 3], [44, 400, 3], [44, 240, 2]])("revealing a nested worktree reserves its ancestors at row height %i and viewport %i", async (height, viewport, pinned) => {
+test.each([[32, 400, 0, 3], [44, 400, 0, 3], [44, 240, 0, 2], [44, 240, 60, 1]])("revealing a nested worktree reserves its ancestors at row height %i and viewport %i with %i covered at the top", async (height, viewport, covered, pinned) => {
   const { store, container } = await unfolded([NESTING])
   const nav = container.querySelector<HTMLElement>(".project-nav")!
   const header = nav.querySelector<HTMLElement>(".project-pin")!
   const target = rowOf(container, NESTED).querySelector<HTMLElement>(`button[title="${NESTED}"]`)!
   Object.defineProperty(nav, "clientHeight", { value: viewport })
+  nav.style.setProperty("--list-top", `${covered}px`)
   nav.getBoundingClientRect = () => new DOMRect(0, 100, 300, viewport)
   header.getBoundingClientRect = () => new DOMRect(0, 100, 300, height)
   target.getBoundingClientRect = () => new DOMRect(0, 110, 300, height)
   nav.scrollTop = 500
   act(() => store.getState().pickProject(worktreeGroup(NESTING.worktrees![2]!)))
-  expect(nav.scrollTop).toBe(510 - pinned * height)
+  expect(nav.scrollTop).toBe(510 - covered - pinned * height)
   expect(nav.querySelectorAll(".project-pin")).toHaveLength(3)
   expect(header.contains(nav.querySelector('[data-testid="add-project"]'))).toBe(true)
   expect(rowOf(container, FROM_MAIN).querySelector(".project-pin")).toBeNull()

@@ -149,7 +149,7 @@ test("composer shares its server queue, favourites, file context and rewind acro
   }
   await page.getByRole("group", { name: SESSION_OPTIONS, exact: true }).getByRole("button", { name: "Model", exact: true }).click()
   await page.getByRole("textbox", { name: "Search models" }).fill("scripted")
-  const star = page.getByRole("button", { name: /^Star / })
+  const star = page.getByRole("button", { name: "Star scripted", exact: true })
   if (await star.count()) await star.click()
   await expect(page.getByRole("list", { name: "Favorites", exact: true })).toContainText("scripted")
   await page.screenshot({

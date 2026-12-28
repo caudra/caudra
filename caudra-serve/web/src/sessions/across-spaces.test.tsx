@@ -21,6 +21,7 @@ const ASKS: SessionStatus["state"] = { blocked: "question" }
 const STUCK: SessionStatus["state"] = { blocked: "provider" }
 const SUBAGENT = { id: "tsk_review", name: "Review auth" }
 const MIDDLE = 1
+const PLAN = { items: [{ text: "read", status: "completed" as const }, { text: "write", status: "in_progress" as const }], first: 0, done: 1, cancelled: 0, total: 2 }
 const NOTHING_HELD = { held: 0, commission: 0, commission_failed: 0, work_review: 0, budget: 0, approvals: [] }
 
 type Doing = [id: string, state: SessionStatus["state"], space?: SpaceId | null, stall?: SessionStall]
@@ -121,6 +122,13 @@ test.each<[string, SessionStatus["state"]]>([["needs-you", ASKS], ["working", "w
 
   await click(testId(`${section}-toggle`))
   expect(rowsIn(section)).toEqual(["s4"])
+})
+
+test("a session that works through a plan draws its steps below its name", async () => {
+  await list([["plans", "working", CLIENT], ["works", "working", CLIENT]], { statuses: { plans: { ...testStatus("plans", "working", CLIENT), todos: PLAN }, works: testStatus("works", "working", CLIENT) } })
+  const steps = (id: string) => testIds("plan-dot", sessionRow(id)).length
+
+  expect([steps("plans"), steps("works"), endsIn("working")]).toEqual([PLAN.total, 0, ["Client", "Client"]])
 })
 
 const DOING: Doing[] = [

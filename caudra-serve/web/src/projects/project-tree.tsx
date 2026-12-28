@@ -689,18 +689,19 @@ function useProjectPins() {
     const header = root.querySelector<HTMLElement>(".project-pin")!
     let pins = 0
     let height = 0
+    const listTop = () => parseFloat(nav.style.getPropertyValue("--list-top")) || 0
     const reveal = (target: Element) => {
       const level = Number(target.closest<HTMLElement>("[data-project-level]")?.dataset.projectLevel ?? 0)
-      const top = nav.getBoundingClientRect().top + Math.min(level, pins) * height
+      const top = nav.getBoundingClientRect().top + listTop() + Math.min(level, pins) * height
       const delta = target.getBoundingClientRect().top - top
       if (delta < 0) nav.scrollTop += delta
     }
     const measure = () => {
       const showing = height === 0
       height = header.getBoundingClientRect().height
-      const count = height ? maxStickyRows(nav.clientHeight, height) : 0
+      const count = height ? maxStickyRows(nav.clientHeight - listTop(), height) : 0
       for (let i = count; i < pins; i++) root.style.removeProperty(`--project-pin-${i}`)
-      for (let i = 0; i < count; i++) root.style.setProperty(`--project-pin-${i}`, `${i * height}px`)
+      for (let i = 0; i < count; i++) root.style.setProperty(`--project-pin-${i}`, `calc(var(--list-top, 0px) + ${i * height}px)`)
       pins = count
       if (showing && height) {
         const current = root.querySelector('[aria-current="true"], [aria-current="location"]')

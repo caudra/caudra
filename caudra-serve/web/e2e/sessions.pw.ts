@@ -21,6 +21,10 @@ const exec = promisify(execFile)
 const SEARCH_WORD = "woven-saffron"
 const MAIN_BRANCH = "session-main"
 const ONE_DELETE = /^Delete “.+”\?$/
+/** Less than the sidebar holds, so that it scrolls. */
+const SHORT_LIST_PX = 220
+/** How far behind the search box the pinned sessions start once the sidebar scrolled. */
+const BEHIND_SEARCH_PX = 20
 /** The sidebar's empty list, as `NO_SESSIONS` in src/sessions/session-list.tsx, which Node cannot load. */
 const NO_SESSIONS = "No sessions yet."
 
@@ -209,19 +213,23 @@ test("manage conversations, search messages, fork and finish a background turn",
   await expect(row(first)).toBeVisible()
   await action(first, "Unarchive")
   await expect(pins.filter({ hasText: title })).toBeVisible()
-  const list = page.locator('[data-sidebar="content"]').filter({ visible: true })
-  const heading = page.locator('[data-section="pinned"] summary')
+  const list = page.getByTestId("sidebar-scroller").filter({ visible: true })
+  const pinned = page.locator('[data-section="pinned"]')
+  const heading = pinned.locator("summary")
   const box = async (locator: Locator) => (await locator.boundingBox())!
-  await list.evaluate((element) => {
+  const bottomOf = (area: { y: number; height: number }) => area.y + area.height
+  await list.evaluate((element, height) => {
     element.style.flex = "none"
-    element.style.height = "140px"
-    element.scrollTop = 20
-  })
-  expect((await box(heading)).y).toBeCloseTo((await box(list)).y, 0)
+    element.style.height = `${height}px`
+  }, SHORT_LIST_PX)
+  const search = list.getByTestId("session-search")
+  const above = (await box(pinned)).y - bottomOf(await box(search))
+  await list.evaluate((element, by) => element.scrollBy(0, by), above + BEHIND_SEARCH_PX)
+  await expect.poll(async () => (await box(pinned)).y).toBeLessThan(bottomOf(await box(search)))
+  expect((await box(heading)).y).toBeGreaterThanOrEqual(bottomOf(await box(search)))
   await list.evaluate((element) => (element.scrollTop = element.scrollHeight))
   await pins.first().focus()
-  const stuck = await box(heading)
-  expect((await box(pins.first())).y).toBeGreaterThanOrEqual(stuck.y + stuck.height - 0.5)
+  expect((await box(pins.first())).y).toBeGreaterThanOrEqual(bottomOf(await box(heading)) - 0.5)
   await list.evaluate((element) => {
     element.style.flex = ""
     element.style.height = ""

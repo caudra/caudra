@@ -118,6 +118,8 @@ export const TONES: Record<Attention, string> = {
  * once a pointer or the keyboard shows it. */
 const UNDER_ACTIONS =
   "min-w-8 text-right group-hover/menu-item:invisible group-has-[:focus-visible]/menu-item:invisible group-has-[[aria-expanded=true]]/menu-item:invisible"
+/** Leaves room for the rows at the top of the list and the heading of a section, which stay above the row. */
+const BELOW_HEADING = "scroll-mt-[calc(var(--list-top,0px)+2rem)] pointer-coarse:scroll-mt-[calc(var(--list-top,0px)+2.75rem)]"
 /** Over the end of the row's title line, opaque so the title never shows through. */
 const OVER_ROW =
   "absolute top-0 right-1 size-7 bg-sidebar-accent text-sidebar-accent-foreground opacity-0 hover:bg-[color-mix(in_oklch,var(--sidebar-accent),var(--sidebar-foreground)_8%)] aria-expanded:bg-[color-mix(in_oklch,var(--sidebar-accent),var(--sidebar-foreground)_8%)] dark:hover:bg-[color-mix(in_oklch,var(--sidebar-accent),var(--sidebar-foreground)_8%)] group-hover/menu-item:opacity-100 group-has-[:focus-visible]/menu-item:opacity-100 aria-expanded:opacity-100"
@@ -230,14 +232,16 @@ function RowCount({
   )
 }
 
-/** Scrolls the list holding `element` as little as it takes to show it, once it shows the open
- * session. Only that list scrolls: `scrollIntoView` would also scroll a sliding sheet or the page. */
+/** Scrolls the list holding `row` as little as it takes to show it, once it shows the open session.
+ * Its scroll margin is the room for what stays at the top of the list and would cover it. Only that
+ * list scrolls: `scrollIntoView` would also scroll a sliding sheet or the page. */
 export function revealRow(row: Element) {
   const list = scrollerOf(row)
   if (!list) return
   const shown = list.getBoundingClientRect()
   const box = row.getBoundingClientRect()
-  if (box.top < shown.top) list.scrollTop -= shown.top - box.top
+  const top = shown.top + (parseFloat(getComputedStyle(row).scrollMarginTop) || 0)
+  if (box.top < top) list.scrollTop -= top - box.top
   else if (box.bottom > shown.bottom) list.scrollTop += box.bottom - shown.bottom
 }
 
@@ -298,8 +302,8 @@ function RowPlace({ session }: { session: ListedSession }) {
   return (space !== null || place !== scope) && <SpaceLine space={space} rest={place} data-testid="session-place" />
 }
 
-/** `compact` takes one line and ends with the space of the session, for the lists over every space. A click runs `visit`
- * where the session waits for something in particular. */
+/** `compact` takes one line, and one more for a plan, and ends with the space of the session, for the
+ * lists over every space. A click runs `visit` where the session waits for something in particular. */
 export const SessionRow = memo(function SessionRow({ session, compact = false, visit }: { session: ListedSession; compact?: boolean; visit?: () => void }) {
   const home = usePlaceText(session)
   const updated = useClock((now) => session.updatedAt && age(session.updatedAt, now))
@@ -389,7 +393,7 @@ export const SessionRow = memo(function SessionRow({ session, compact = false, v
       data-held={held}
       data-attention={pill ?? undefined}
       data-selected={selection?.selected.has(session.id) || undefined}
-      className={cn("relative min-w-0 flex-1 data-selected:bg-sidebar-accent data-selected:ring-1 data-selected:ring-sidebar-ring", compact ? "h-7 text-sm pointer-coarse:h-11" : "h-auto scroll-mt-30 py-1.5 pointer-coarse:scroll-mt-14")}
+      className={cn("relative min-w-0 flex-1 data-selected:bg-sidebar-accent data-selected:ring-1 data-selected:ring-sidebar-ring", compact ? "h-auto min-h-7 py-1 text-sm pointer-coarse:min-h-11" : `h-auto py-1.5 ${BELOW_HEADING}`)}
     >
       <span className="flex min-w-0 flex-1 flex-col gap-0.5">
         <span className="flex min-w-0 items-center gap-2">
@@ -422,7 +426,7 @@ export const SessionRow = memo(function SessionRow({ session, compact = false, v
           <RowCount icon={BotIcon} count={subagents} words={subagentsLabel} testId="subagent-count" />
           <RowCount icon={SquareTerminalIcon} count={shells ?? 0} words={shellsLabel} testId="shell-count" />
         </span>}
-        {plan && !compact && (
+        {plan && (
           <span className="flex min-w-0 pl-6 text-xs font-normal text-muted-foreground">
             <PlanDots line={plan} hover={!touch} onEnter={dismissCard} />
           </span>

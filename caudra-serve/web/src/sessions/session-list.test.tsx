@@ -94,6 +94,8 @@ const KNOWN_TITLE = "Rename foo to bar"
 const OPEN_TITLE = "Port the parser"
 const LIST_BOX = { width: 240, height: 400 }
 const ROW_BELOW_PX = 30
+/** How much of a list the rows cover that stay at its top. */
+const COVERED_PX = 100
 const ROW_HEIGHT_PX = 48
 
 const listedIn = (id: string, cwd: string): ListedSession => ({
@@ -540,10 +542,8 @@ test("a working session's spinner takes the colour of the mode its agent works i
   expect(spinner("plans").getAttribute("class")).toContain(MODE_TONES.plan)
 })
 
-test("switching to a session in the folded Working shows its row alone, and the sidebar scrolls as little as it takes to show it", async () => {
-  const { store } = sessionsStore(heldAnswer, async () => onePage([listedIn("busy", APP), listedIn("other", APP), listedIn("idle", DOCS)]))
-  await store.getState().refreshSessions()
-  store.setState({ statuses: { busy: statusOf("busy", "working"), other: statusOf("other", "working") } })
+/** The lists in a scroller where every row lies `rowTop` below the top, and how far they scrolled from there. */
+function scrollingLists(store: AppStore, rowTop: number) {
   const container = mount(store, <div data-testid="scroller" style={{ overflowY: "auto" }}>{LISTS}</div>)
   const list = container.querySelector<HTMLElement>('[data-testid="scroller"]')!
   let scrollTop = 0
@@ -551,15 +551,37 @@ test("switching to a session in the folded Working shows its row alone, and the 
   Object.defineProperty(list, "clientHeight", { value: LIST_BOX.height })
   Object.defineProperty(list, "scrollHeight", { value: LIST_BOX.height + ROW_BELOW_PX + ROW_HEIGHT_PX })
   list.getBoundingClientRect = () => new DOMRect(0, 0, LIST_BOX.width, LIST_BOX.height)
-  const rowBox = spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(new DOMRect(0, LIST_BOX.height + ROW_BELOW_PX, LIST_BOX.width, ROW_HEIGHT_PX))
+  const rowBox = spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(new DOMRect(0, rowTop, LIST_BOX.width, ROW_HEIGHT_PX))
+  return { container, scrolled: () => scrollTop, restore: () => rowBox.mockRestore() }
+}
+
+test("switching to a session in the folded Working shows its row alone, and the sidebar scrolls as little as it takes to show it", async () => {
+  const { store } = sessionsStore(heldAnswer, async () => onePage([listedIn("busy", APP), listedIn("other", APP), listedIn("idle", DOCS)]))
+  await store.getState().refreshSessions()
+  store.setState({ statuses: { busy: statusOf("busy", "working"), other: statusOf("other", "working") } })
+  const { container, scrolled, restore } = scrollingLists(store, LIST_BOX.height + ROW_BELOW_PX)
   click(container.querySelector('[data-testid="working-toggle"]'))
 
   try {
     act(() => store.setState({ activeSessionId: "busy" }))
     expect(sectionsOf(container)[0]).toEqual(["working", ["busy"]])
-    expect(scrollTop).toBe(ROW_BELOW_PX + ROW_HEIGHT_PX)
+    expect(scrolled()).toBe(ROW_BELOW_PX + ROW_HEIGHT_PX)
   } finally {
-    rowBox.mockRestore()
+    restore()
+  }
+})
+
+test("a session that opens behind what stays at the top of the sidebar scrolls out below it", async () => {
+  const { store } = sessionsStore(heldAnswer, async () => onePage([listedIn("behind", APP), listedIn("other", DOCS)]))
+  await store.getState().refreshSessions()
+  const { container, scrolled, restore } = scrollingLists(store, COVERED_PX - ROW_HEIGHT_PX)
+  container.querySelector<HTMLElement>(`${SESSION_ROW}[data-session-id="behind"]`)!.style.scrollMarginTop = `${COVERED_PX}px`
+
+  try {
+    act(() => store.setState({ activeSessionId: "behind" }))
+    expect(scrolled()).toBe(-ROW_HEIGHT_PX)
+  } finally {
+    restore()
   }
 })
 
