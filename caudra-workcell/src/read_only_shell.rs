@@ -432,6 +432,7 @@ const PRIVILEGE_REFUSAL: &str = "It runs with elevated privileges.";
 const UNPARSED_REFUSAL: &str = "Caudra couldn't read it. Run each command on its own.";
 const URL_SCHEME_END: &str = "://";
 const URL_SCHEME_PUNCTUATION: &str = "+.-";
+const HOME_PREFIX: char = '~';
 const CD: &str = "cd";
 const UNSET: &str = "unset";
 const SET: &str = "set";
@@ -859,11 +860,15 @@ pub(crate) fn shell_read_only_verdict(
 /// Why a line is not a read, as a read-only agent is told when its call is
 /// refused, or `None` when it is one.
 pub(crate) fn refusal(facts: &ShellFacts) -> Option<String> {
-    let reason = match facts.read_opacity {
-        Some(cause) => opacity_refusal(cause),
-        None => facts.commands.iter().find_map(command_refusal)?,
-    };
-    Some(format!("{REFUSAL_LEAD} {reason}"))
+    unproven_read(facts).map(|reason| format!("{REFUSAL_LEAD} {reason}"))
+}
+
+/// Why Caudra can't tell that a line only reads, or `None` when it can.
+fn unproven_read(facts: &ShellFacts) -> Option<String> {
+    match facts.read_opacity {
+        Some(cause) => Some(opacity_refusal(cause)),
+        None => facts.commands.iter().find_map(command_refusal),
+    }
 }
 
 fn opacity_refusal(cause: ShellOpacity) -> String {
@@ -1075,9 +1080,9 @@ fn no_attached_pattern_file(arguments: &[&str]) -> bool {
 }
 
 /// Whether a command only reads, and only where reading needs no approval:
-/// every directory it may run in, every operand, and every file `reads`
-/// redirects into it resolves inside one of `roots`. Git runs only in the
-/// repository's own checkouts, whose config is the project's.
+/// every directory it may run in and every path it opens there resolves
+/// inside one of `roots`. Git runs only in the repository's own checkouts,
+/// whose config is the project's.
 pub(crate) fn confined_read(
     scope: &ShellCommandScope,
     globs: &[Option<&str>],
@@ -1092,113 +1097,111 @@ pub(crate) fn confined_read(
         && scope_is_read_only(scope, globs)
         && directories.iter().all(|directory| {
             roots.admits(directory)
-                && reads
-                    .iter()
-                    .all(|path| path_stays_in_roots(path, directory, roots))
-                && match scope.executable.as_str() {
-                    CD => cd_target(scope, directory, roots).is_some(),
-                    UNSET | SET => true,
-                    GIT => git_stays_in_checkouts(scope, globs, directory, roots),
-                    _ => scope_stays_in_roots(scope, globs, directory, roots),
-                }
+                && command_paths(scope, globs, reads, directory).is_ok_and(|opened| {
+                    opened.paths.iter().all(|path| roots.admits(path))
+                        && opened
+                            .git_folder
+                            .is_none_or(|folder| roots.admits_git(&folder))
+                })
         })
 }
 
-/// Where a `cd` leaves the shell, or `None` when the command does not say, or
-/// says somewhere reading would need approval.
-fn cd_target(scope: &ShellCommandScope, current: &Path, roots: &ReadRoots) -> Option<PathBuf> {
-    if !scope_is_read_only(scope, &[]) {
-        return None;
-    }
-    // No operand is `$HOME`, and two is the substitution form `cd old new`.
-    let arguments = literal_arguments(scope)?;
-    let target = match arguments.as_slice() {
-        [target] | ["--", target] => *target,
-        _ => return None,
-    };
-    if target.starts_with(['-', '~']) {
-        return None;
-    }
-    let moved = logical_path(current, target);
-    roots.admits(&moved).then_some(moved)
+/// What a command opens when it runs.
+#[derive(Debug, PartialEq, Eq)]
+struct CommandPaths {
+    paths: Vec<PathBuf>,
+    /// Where git looks for the repository it reads.
+    git_folder: Option<PathBuf>,
 }
 
-/// Git reads where its `-C` options move it, each taken like a `cd`, and only
-/// in the repository's own checkouts, whose config is the project's.
-fn git_stays_in_checkouts(
+/// What a command that only reads opens when it runs in `workdir`, or why
+/// that cannot be told.
+///
+/// Most words are not paths at all, and they need no special case: a flag or
+/// a revision joins the workdir and names a file there that does not exist.
+fn command_paths(
     scope: &ShellCommandScope,
     globs: &[Option<&str>],
+    reads: &[&str],
     workdir: &Path,
-    roots: &ReadRoots,
-) -> bool {
-    let Some(arguments) = reviewed_arguments(scope, globs) else {
-        return false;
-    };
-    let Some((directories, rest)) = read_git_globals(&arguments) else {
-        return false;
-    };
-    let mut directory = workdir.to_path_buf();
-    for moved in directories {
-        if moved.starts_with('~') {
-            return false;
+) -> Result<CommandPaths, String> {
+    let untold_command = || untold(&scope.source);
+    let arguments = reviewed_arguments(scope, globs).ok_or_else(untold_command)?;
+    let mut paths = reads
+        .iter()
+        .map(|path| named_path(path, workdir))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut git_folder = None;
+    match scope.executable.as_str() {
+        CD => paths.push(cd_target(&arguments, workdir).ok_or_else(untold_command)?),
+        GIT => {
+            let (moves, rest) = read_git_globals(&arguments).ok_or_else(untold_command)?;
+            let folder = moves
+                .into_iter()
+                .try_fold(workdir.to_path_buf(), |folder, moved| {
+                    (!moved.starts_with(HOME_PREFIX))
+                        .then(|| logical_path(&folder, moved))
+                        .ok_or_else(|| untold(moved))
+                })?;
+            let globals: Vec<_> = (0..arguments.len() - rest.len()).collect();
+            paths.extend(argument_paths(&arguments, globs, &globals, &folder)?);
+            git_folder = Some(folder);
         }
-        directory = logical_path(&directory, moved);
+        executable => {
+            let text = text_arguments(executable, &arguments);
+            paths.extend(argument_paths(&arguments, globs, &text, workdir)?);
+        }
     }
-    roots.admits_git(&directory)
-        && arguments_stay_in_roots(
-            &arguments,
-            globs,
-            arguments.len() - rest.len(),
-            &[],
-            &directory,
-            roots,
-        )
+    Ok(CommandPaths { paths, git_folder })
 }
 
-fn scope_stays_in_roots(
-    scope: &ShellCommandScope,
-    globs: &[Option<&str>],
-    workdir: &Path,
-    roots: &ReadRoots,
-) -> bool {
-    reviewed_arguments(scope, globs).is_some_and(|arguments| {
-        let text = text_arguments(&scope.executable, &arguments);
-        arguments_stay_in_roots(&arguments, globs, 0, &text, workdir, roots)
-    })
+fn untold(word: &str) -> String {
+    format!(
+        "Caudra can't tell which files `{word}` opens. Spell out each path as a word of its own."
+    )
 }
 
-/// Whether every argument from `first` on, but the `text` ones, stays inside
-/// the roots.
-fn arguments_stay_in_roots(
+/// Where a `cd` leaves the shell, or `None` when the command does not say.
+fn cd_target(arguments: &[&str], current: &Path) -> Option<PathBuf> {
+    // No operand is `$HOME`, and two is the substitution form `cd old new`.
+    let ([target] | ["--", target]) = arguments else {
+        return None;
+    };
+    (!target.starts_with(['-', HOME_PREFIX])).then(|| logical_path(current, target))
+}
+
+/// The paths every argument but the `text` ones can name.
+fn argument_paths(
     arguments: &[&str],
     globs: &[Option<&str>],
-    first: usize,
     text: &[usize],
     workdir: &Path,
-    roots: &ReadRoots,
-) -> bool {
-    arguments
-        .iter()
-        .enumerate()
-        .skip(first)
-        .filter(|(index, _)| !text.contains(index))
-        .all(|(index, argument)| {
-            if glob_at(globs, index).is_some() {
-                glob_stays_in_roots(argument, workdir, roots)
-            } else {
-                argument_stays_in_roots(argument, workdir, roots)
+) -> Result<Vec<PathBuf>, String> {
+    let mut paths = Vec::new();
+    for (index, argument) in arguments.iter().enumerate() {
+        if text.contains(&index) {
+            continue;
+        }
+        if glob_at(globs, index).is_some() {
+            paths.extend(glob_paths(argument, workdir)?);
+        } else {
+            for part in argument_parts(argument) {
+                paths.push(named_path(part, workdir)?);
             }
-        })
+        }
+    }
+    Ok(paths)
 }
 
 /// The arguments a command takes as text rather than as paths: what `echo`,
-/// `printf`, and `tr` print or translate, the pattern grep or ripgrep looks
-/// for, and a value a flag takes from the next word. A value that names a file
-/// is never among them, because no grammar here lists a flag taking one. A `sed`
-/// script needs no place here: the only ones admitted are line numbers.
+/// `printf`, and `tr` print or translate, the variables and options `unset`
+/// and `set` name, the pattern grep or ripgrep looks for, and a value a flag
+/// takes from the next word. A value that names a file is never among them,
+/// because no grammar here lists a flag taking one. A `sed` script needs no
+/// place here: the only ones admitted are line numbers.
 fn text_arguments(executable: &str, arguments: &[&str]) -> Vec<usize> {
     match executable {
-        ECHO | PRINTF | TR => (0..arguments.len()).collect(),
+        ECHO | PRINTF | TR | UNSET | SET => (0..arguments.len()).collect(),
         GREP => search_text(arguments, &GREP_OPTIONS),
         RG => search_text(arguments, &RG_OPTIONS),
         executable => reader_options(executable)
@@ -1222,45 +1225,26 @@ fn search_text(arguments: &[&str], options: &Options) -> Vec<usize> {
     parsed.values
 }
 
-/// Bash passes what a glob matches, or the pattern itself when nothing does,
-/// so each of those has to stay inside. An expansion past its bounds is not
-/// confined.
-fn glob_stays_in_roots(pattern: &str, workdir: &Path, roots: &ReadRoots) -> bool {
-    expand_glob(pattern, workdir).is_some_and(|matches| {
-        if matches.is_empty() {
-            roots.admits(&workdir.join(pattern))
-        } else {
-            matches.iter().all(|path| roots.admits(&workdir.join(path)))
-        }
-    })
+/// Bash passes what a glob matches, or the pattern itself when nothing does.
+fn glob_paths(pattern: &str, workdir: &Path) -> Result<Vec<PathBuf>, String> {
+    let matches = expand_glob(pattern, workdir).ok_or_else(|| untold(pattern))?;
+    if matches.is_empty() {
+        Ok(vec![workdir.join(pattern)])
+    } else {
+        Ok(matches)
+    }
 }
 
-/// Text cannot see through a symlink, and a root can contain one pointing
-/// anywhere, so an operand is resolved and bounded by the same symlink-aware
-/// check the file tools use.
-///
-/// Most words are not paths at all, and they need no special case: the rules
-/// above have already excluded every form that escapes, so a flag or a pattern
-/// joins the workdir and canonicalizes to its own lexical form, which is inside.
-/// Only a link can leave, and only resolving finds it.
-fn argument_stays_in_roots(argument: &str, workdir: &Path, roots: &ReadRoots) -> bool {
-    // A flag carrying an attached value hides a second operand, and
-    // `--file=/etc/passwd` reads it just as surely as a bare path would. A
-    // revision can carry a path after `:`, but a URL's `//` is not a root: as
-    // a path, `https://host/x` lies under a directory named `https:`.
-    argument.split('=').all(|value| {
-        if url_shaped(value) {
-            path_stays_in_roots(value, workdir, roots)
-        } else {
-            value
-                .split(':')
-                .all(|part| path_stays_in_roots(part, workdir, roots))
-        }
+/// The parts of an argument that can each name a path. A flag carrying an
+/// attached value hides a second operand, and `--file=/etc/passwd` reads it
+/// just as surely as a bare path would. A revision can carry a path after `:`,
+/// but a URL's `//` is not a root: as a path, `https://host/x` lies under a
+/// directory named `https:`.
+fn argument_parts(argument: &str) -> impl Iterator<Item = &str> {
+    argument.split('=').flat_map(|value| {
+        let whole = url_shaped(value);
+        value.split(move |letter| letter == ':' && !whole)
     })
-}
-
-fn path_stays_in_roots(path: &str, workdir: &Path, roots: &ReadRoots) -> bool {
-    stays_inside(path, workdir) && roots.admits(&workdir.join(path))
 }
 
 /// Whether a word starts with a URL scheme and `://`.
@@ -1303,7 +1287,8 @@ fn glob_at<'a>(globs: &[Option<&'a str>], index: usize) -> Option<&'a str> {
     globs.get(index).copied().flatten()
 }
 
-/// The two forms resolution cannot be trusted to judge.
+/// Where a word points from `workdir`, but for the two forms resolution cannot
+/// be trusted to judge.
 ///
 /// `join` treats `~` as an ordinary component, so `~/.ssh/id_rsa` would resolve
 /// to a file inside the project that happens not to exist and pass. A `..`
@@ -1312,18 +1297,23 @@ fn glob_at<'a>(globs: &[Option<&'a str>], index: usize) -> Option<&'a str> {
 ///
 /// An absolute path has neither problem and is left to resolution: `join`
 /// replaces the base with it, and a path inside the project is inside the
-/// project however it was spelled.
-fn stays_inside(operand: &str, workdir: &Path) -> bool {
-    let components: Vec<Component> = Path::new(operand).components().collect();
-    !operand.starts_with('~')
-        && components
-            .iter()
-            .rposition(|component| *component == Component::ParentDir)
-            .is_none_or(|last| {
-                workdir
-                    .join(components[..=last].iter().collect::<PathBuf>())
-                    .exists()
-            })
+/// project however it was spelled. Text cannot see through a symlink either,
+/// so whoever judges the path has to resolve it.
+fn named_path(word: &str, workdir: &Path) -> Result<PathBuf, String> {
+    let components: Vec<Component> = Path::new(word).components().collect();
+    let climbs_out_of_nothing = components
+        .iter()
+        .rposition(|component| *component == Component::ParentDir)
+        .is_some_and(|last| {
+            !workdir
+                .join(components[..=last].iter().collect::<PathBuf>())
+                .exists()
+        });
+    if word.starts_with(HOME_PREFIX) || climbs_out_of_nothing {
+        Err(untold(word))
+    } else {
+        Ok(workdir.join(word))
+    }
 }
 
 #[cfg(test)]
@@ -1331,9 +1321,10 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::{
-        CODE_TOOL, DYNAMIC_REFUSAL, FILE_TOOLS, FIND, GIT, NotReadOnly, REDIRECT_REFUSAL,
-        REFUSAL_LEAD, RG, ReadRoots, SED, UNPARSED_REFUSAL, WEB_TOOL, WRAPPER_REFUSAL,
-        confined_read, is_read_only, refusal, scope_is_read_only, shell_read_only_verdict,
+        CODE_TOOL, CommandPaths, DYNAMIC_REFUSAL, FILE_TOOLS, FIND, GIT, NotReadOnly,
+        REDIRECT_REFUSAL, REFUSAL_LEAD, RG, ReadRoots, SED, UNPARSED_REFUSAL, WEB_TOOL,
+        WRAPPER_REFUSAL, command_paths, confined_read, is_read_only, refusal, scope_is_read_only,
+        shell_read_only_verdict, untold,
     };
     use crate::pattern_analysis::shell_facts;
     use test_case::test_case;
@@ -1853,6 +1844,64 @@ mod tests {
         line_is_confined(
             &analysis(&[command]),
             Path::new(PROJECT),
+            Path::new(PROJECT),
+        )
+    }
+
+    #[test_case("cat notes.md /etc/hosts" => vec!["/home/dev/project/notes.md", "/etc/hosts"] ; "every_operand")]
+    #[test_case("cat < notes.md" => vec!["/home/dev/project/notes.md"] ; "what_a_redirect_reads")]
+    #[test_case("cat src/*" => vec!["/home/dev/project/src/*"] ; "a_glob_nothing_matches")]
+    #[test_case("cd ../other" => vec!["/home/dev/other"] ; "where_a_move_leads")]
+    #[test_case("cut --fields=/etc/hosts" => vec!["/home/dev/project/--fields", "/etc/hosts"] ; "a_value_attached_to_a_flag")]
+    #[test_case("grep /api/ src" => vec!["/home/dev/project/src"] ; "no_search_pattern")]
+    #[test_case("echo /etc/hosts" => Vec::<&str>::new() ; "nothing_printed")]
+    #[test_case("set -e" => Vec::<&str>::new() ; "no_shell_option")]
+    fn a_command_opens_the_paths_it_names(command: &str) -> Vec<String> {
+        opened(command)
+            .expect("paths")
+            .paths
+            .into_iter()
+            .map(|path| path.to_str().expect("utf-8").to_owned())
+            .collect()
+    }
+
+    #[test_case("git log", PROJECT, &["log"]; "where_it_runs")]
+    #[test_case("git -C ../other -C src show HEAD:lib.rs", "/home/dev/other/src", &["show", "HEAD", "lib.rs"]; "where_its_moves_lead")]
+    fn git_resolves_its_words_in_the_folder_it_moves_to(
+        command: &str,
+        folder: &str,
+        words: &[&str],
+    ) {
+        let folder = Path::new(folder);
+        assert_eq!(
+            opened(command),
+            Ok(CommandPaths {
+                paths: words.iter().map(|word| folder.join(word)).collect(),
+                git_folder: Some(folder.into()),
+            })
+        );
+    }
+
+    #[test_case("cat '~/notes.md'", "~/notes.md"; "a_quoted_home")]
+    #[test_case("cat < missing/../notes.md", "missing/../notes.md"; "a_climb_out_of_a_missing_folder")]
+    #[test_case("git -C '~/project' log", "~/project"; "git_moved_to_a_quoted_home")]
+    #[test_case("cd -", "cd -"; "the_previous_directory")]
+    #[test_case("cd", "cd"; "the_home_directory")]
+    fn a_path_that_cannot_be_told_is_named(command: &str, word: &str) {
+        assert_eq!(opened(command), Err(untold(word)));
+    }
+
+    fn opened(command: &str) -> Result<CommandPaths, String> {
+        let program = parse_bash(command).expect("program");
+        let contexts = assumed_contexts(&program, Path::new(PROJECT));
+        let facts = shell_facts(&program, &contexts);
+        let [command] = facts.commands.as_slice() else {
+            panic!("expected one command, got {}", facts.commands.len());
+        };
+        command_paths(
+            &command.scope,
+            &command.globs,
+            &command.reads,
             Path::new(PROJECT),
         )
     }
