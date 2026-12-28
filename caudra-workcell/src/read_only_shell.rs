@@ -1439,7 +1439,13 @@ fn cd_target(arguments: &[&str], current: &Path) -> Option<PathBuf> {
     let ([target] | ["--", target]) = arguments else {
         return None;
     };
-    (!target.starts_with(['-', HOME_PREFIX])).then(|| logical_path(current, target))
+    let folder = logical_path(current, target);
+    // Bash takes `..` out of the text. Where that names no folder it can enter,
+    // it follows the links on the way, so `link/../x` leads beside what `link`
+    // points to.
+    let enters = |path: &Path| path.join(Component::CurDir).is_dir();
+    let told = enters(&folder) || !enters(&current.join(target));
+    (told && !target.starts_with(['-', HOME_PREFIX])).then_some(folder)
 }
 
 /// The paths every argument but the `text` ones can name.
@@ -2371,6 +2377,9 @@ mod tests {
                 std::fs::write(directory.join(NOTES), "notes").expect("notes");
                 directory.canonicalize().expect("canonical root")
             });
+        std::fs::create_dir(project.join("src")).expect("folder");
+        #[cfg(unix)]
+        symlink(&checkout, project.join("link")).expect("link");
         Roots {
             roots: ReadRoots::project(&project)
                 .with_checkouts(vec![checkout.clone()])
@@ -2397,6 +2406,9 @@ mod tests {
     #[test_case(|_: &Roots| "git -C ../checkout log -- notes.md".to_owned() => vec![true] ; "git_moved_to_a_sibling_checkout")]
     #[test_case(|_: &Roots| "git -C ../outside log".to_owned() => vec![false] ; "git_moved_outside_every_root")]
     #[test_case(|_: &Roots| "cd ../checkout && git status".to_owned() => vec![true, true] ; "a_move_to_a_sibling_checkout")]
+    #[cfg_attr(unix, test_case(|_: &Roots| "cd link/../outside".to_owned() => vec![false] ; "a_move_beside_what_a_link_points_to"))]
+    #[cfg_attr(unix, test_case(|_: &Roots| "cd link && cd ../outside".to_owned() => vec![true, false] ; "such_a_move_in_two_steps"))]
+    #[cfg_attr(unix, test_case(|_: &Roots| "cd link/../src".to_owned() => vec![true] ; "a_move_that_the_text_tells"))]
     #[test_case(|_: &Roots| format!("cat ../checkout/{NOTES}") => vec![true] ; "a_file_in_a_sibling_checkout")]
     #[test_case(|_: &Roots| format!("cat ../outside/{NOTES}") => vec![false] ; "a_file_outside_every_root")]
     #[test_case(|_: &Roots| format!("cat missing/../../outside/{NOTES}") => vec![false] ; "a_climb_out_of_a_missing_directory")]
@@ -2443,8 +2455,11 @@ mod tests {
                 format!("gitdir: {}", git_dir.display()),
             )
             .expect("git file");
+            fs::create_dir(base.join("beside")).expect("folder");
             #[cfg(unix)]
-            symlink(base.join(CLOSED).join(NOTES), open.join("link.md")).expect("link");
+            for (link, target) in [("link.md", "closed/notes.md"), ("link", "beside")] {
+                symlink(base.join(target), open.join(link)).expect("link");
+            }
 
             let state = StateDir::from_path(kept.path().to_path_buf());
             client_space(&state, &base.join(CLOSED));
@@ -2588,6 +2603,8 @@ mod tests {
     #[test_case("diff src broken", LEAVING_REFUSAL; "a_comparison_of_folders")]
     #[test_case("git grep --recurse-submodules needle", LEAVING_REFUSAL; "git_in_submodules")]
     #[test_case("git -C broken log", REPOSITORY_REFUSAL; "a_repository_git_passes_over")]
+    #[cfg_attr(unix, test_case("cd link/../closed && ls", SPELL_OUT; "a_move_beside_what_a_link_points_to"))]
+    #[cfg_attr(unix, test_case("cd link && cd ../closed && ls", SPELL_OUT; "such_a_move_in_two_steps"))]
     #[cfg_attr(unix, test_case("head -c 1 /dev/zero", DEVICE_REFUSAL; "a_device"))]
     fn a_line_that_may_do_more_than_read_is_refused(command: &str, reason: &str) {
         let checked = Neighbors::new().check(command);
