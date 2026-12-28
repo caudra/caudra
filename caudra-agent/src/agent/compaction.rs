@@ -2154,6 +2154,61 @@ mod tests {
         });
     }
 
+    /// The transcript of a fork begins at the summary, so only the section in it tells what was
+    /// asked before.
+    #[test]
+    fn a_fork_keeps_the_requirements_from_before_it() {
+        smol::block_on(async {
+            const EXTRACTED_IN_FORK: &str = "## Requirements\n- add the north wing";
+
+            let provider = MockProvider::new(
+                (0..3)
+                    .map(|_| Ok(text_response(StopReason::EndTurn)))
+                    .collect(),
+            );
+            let extracting = Arc::new(MockProvider::new(
+                [EXTRACTED, EXTRACTED_IN_FORK, EXTRACTED_IN_FORK]
+                    .map(|section| Ok(text_of(section)))
+                    .into(),
+            ));
+            let extractor = SideModel {
+                provider: extracting.clone(),
+                model: default_model(),
+            };
+            let extractor = Some(&extractor);
+            let model = default_model();
+            let config = AgentConfig::default();
+            let (raw_tx, _rx) = flume::unbounded();
+            let events = EventSender::new(raw_tx, 0);
+            let mut history = History::new(vec![Message::user("work".into())]);
+            compact(&provider, &model, &mut history, &events, &config, extractor)
+                .await
+                .unwrap();
+
+            let mut fork = forked(&history);
+            for prompt in ["add the north wing", "add the south wing"] {
+                fork.push(Message::user(prompt.into()));
+                compact(&provider, &model, &mut fork, &events, &config, extractor)
+                    .await
+                    .unwrap();
+            }
+
+            let requests = extracting.requests.lock().unwrap();
+            let sections_read: Vec<_> = requests
+                .iter()
+                .map(|request| {
+                    let read = request[0].user_text().unwrap();
+                    [EXTRACTED, EXTRACTED_IN_FORK].map(|section| read.contains(section))
+                })
+                .collect();
+            assert_eq!(
+                sections_read,
+                [[false, false], [true, false], [false, true]],
+                "each compaction in the fork reads the section of the summary before it"
+            );
+        });
+    }
+
     /// Compaction starts a fresh chain, which leaves the turns it summarized in
     /// the store with nothing pointing at them. The seam is the only way a
     /// reader gets back to them, and it has to name the last turn the summary

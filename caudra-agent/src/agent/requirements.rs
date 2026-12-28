@@ -69,9 +69,12 @@ pub struct RequirementsInput {
     /// The reply after the last user turn, where a decision the user handed
     /// to the agent lands.
     closing: Option<String>,
-    /// The section the last compaction summary carried, for when the
-    /// transcript has to be cut and the oldest turns fall out.
+    /// The section the last compaction summary carried, for when the oldest
+    /// turns are missing or fall out as the transcript is cut.
     prior: Option<String>,
+    /// Whether a section came before every entry, as in a fork of a compacted
+    /// session, which holds no turn from before its summary.
+    missing_start: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -107,6 +110,7 @@ impl RequirementsInput {
         let mut entries = Vec::new();
         let mut closing = None;
         let mut prior = None;
+        let mut missing_start = false;
         let mut pending: HashMap<&str, Vec<AskedQuestion>> = HashMap::new();
         let mut deferred: HashMap<&str, Vec<AskedQuestion>> = HashMap::new();
         let mut last_agent: Option<&str> = None;
@@ -151,6 +155,7 @@ impl RequirementsInput {
                     ..
                 } => {
                     prior = requirements_section(text).map(str::to_owned);
+                    missing_start |= entries.is_empty() && prior.is_some();
                 }
                 HistoryItemKind::AssistantText { text, .. } => {
                     if !text.trim().is_empty() {
@@ -193,6 +198,7 @@ impl RequirementsInput {
             entries,
             closing,
             prior,
+            missing_start,
         }
     }
 
@@ -229,8 +235,8 @@ impl RequirementsInput {
     /// The rendered transcript, cut to fit the model's window. Agent blocks go
     /// first, oldest ahead, then the closing reply, and only then whole
     /// entries: what the user said outranks what they were answering. Once an
-    /// entry is gone the prior section leads, so what fell out of the
-    /// transcript is still on the list.
+    /// entry is gone, or where the oldest were missing from the start, the prior
+    /// section leads, so what the transcript lacks is still on the list.
     fn transcript(&self, model: &Model) -> String {
         let budget = model
             .context_window
@@ -246,10 +252,15 @@ impl RequirementsInput {
             .closing
             .as_deref()
             .map(|reply| format!("{AGENT_LABEL}\n{reply}"));
+        let prior = self
+            .prior
+            .as_deref()
+            .map(|section| format!("{PRIOR_LABEL}\n{section}"));
         let mut total = rendered
             .iter()
             .map(|part| tokens(&part.body) + part.agent.as_deref().map_or(0, tokens))
             .chain(closing.as_deref().map(tokens))
+            .chain(prior.as_deref().filter(|_| self.missing_start).map(tokens))
             .fold(0u32, u32::saturating_add);
 
         for part in &mut rendered {
@@ -266,12 +277,9 @@ impl RequirementsInput {
             total -= tokens(&reply);
         }
 
-        let prior = self
-            .prior
-            .as_deref()
-            .map(|section| format!("{PRIOR_LABEL}\n{section}"));
         let mut start = 0;
         if total > budget
+            && !self.missing_start
             && let Some(prior) = &prior
         {
             total = total.saturating_add(tokens(prior));
@@ -282,8 +290,10 @@ impl RequirementsInput {
         }
 
         let mut blocks = Vec::with_capacity(rendered.len() * 2 + 3);
-        if start > 0 {
+        if start > 0 || self.missing_start {
             blocks.extend(prior);
+        }
+        if start > 0 {
             blocks.push(format!("[{start} earlier entries omitted]"));
         }
         for part in rendered.drain(start..) {
@@ -536,6 +546,7 @@ mod tests {
     const REPLY: &str = "I propose the Fast model for it. Shall I proceed?";
     const LATER_REPLY: &str = "Done: the command is wired to the Fast model.";
     const PRIOR_SECTION: &str = "# User requirements\n## Requirements\n- the earlier one";
+    const NEWER_SECTION: &str = "# User requirements\n## Requirements\n- the newer one";
     const HEADER: &str = "Model";
     const QUESTION: &str = "Which model?";
     const ANSWER: &str = "Model: fast";
@@ -1056,7 +1067,7 @@ mod tests {
 
     #[test]
     fn a_cut_transcript_leads_with_the_prior_section() {
-        let mut items = vec![assistant(PRIOR_SECTION, true)];
+        let mut items = vec![turn(FIRST), assistant(PRIOR_SECTION, true)];
         items
             .extend((0..40).map(|index| turn(&format!("requirement {index} {}", "x".repeat(400)))));
         let input = RequirementsInput::from_items(&items);
@@ -1069,9 +1080,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_transcript_within_budget_keeps_everything_and_no_seed() {
-        let items = [assistant(PRIOR_SECTION, true), turn(FIRST), turn(SECOND)];
+    #[test_case(vec![turn(FIRST), assistant(PRIOR_SECTION, true), turn(SECOND)] ; "from_the_first_turn")]
+    #[test_case(vec![assistant(REPLY, true), turn(FIRST), assistant(PRIOR_SECTION, true), turn(SECOND)] ; "from_a_summary_that_had_no_section")]
+    fn a_transcript_within_budget_keeps_everything_and_no_seed(items: Vec<HistoryItem>) {
         let input = RequirementsInput::from_items(&items);
 
         let transcript = input.transcript(&model_with_window(WIDE));
@@ -1079,6 +1090,34 @@ mod tests {
         assert_eq!(
             transcript,
             format!("[user 1]\n{FIRST}\n\n[user 2]\n{SECOND}")
+        );
+    }
+
+    /// As in a fork of a compacted session, where nothing else tells what was asked before.
+    #[test_case(vec![assistant(PRIOR_SECTION, true), turn(FIRST)] => format!("{PRIOR_LABEL}\n{PRIOR_SECTION}\n\n[user 1]\n{FIRST}") ; "after_one_compaction")]
+    #[test_case(vec![assistant(PRIOR_SECTION, true), turn(FIRST), assistant(NEWER_SECTION, true), turn(SECOND)] => format!("{PRIOR_LABEL}\n{NEWER_SECTION}\n\n[user 1]\n{FIRST}\n\n[user 2]\n{SECOND}") ; "after_two_compactions")]
+    fn a_transcript_that_begins_at_a_summary_leads_with_the_newest_section(
+        items: Vec<HistoryItem>,
+    ) -> String {
+        RequirementsInput::from_items(&items).transcript(&model_with_window(WIDE))
+    }
+
+    #[test]
+    fn a_section_that_leads_from_the_start_counts_toward_the_budget() {
+        let section = format!("{PRIOR_SECTION}{}", " word".repeat(2_500));
+        let items = [
+            assistant(&section, true),
+            assistant(&long_reply(0), false),
+            turn(FIRST),
+        ];
+        let input = RequirementsInput::from_items(&items);
+
+        // Room for the section or the cut reply, not for both.
+        let transcript = input.transcript(&model_with_window(6_000));
+
+        assert_eq!(
+            transcript,
+            format!("{PRIOR_LABEL}\n{section}\n\n[user 1]\n{FIRST}")
         );
     }
 
