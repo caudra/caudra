@@ -311,8 +311,8 @@ pub fn replace(
     }
 }
 
-/// Gives the remembered secret `key` a new value in its file, from outside any session.
-pub fn replace_remembered(
+/// Gives the remembered secret `key` a new value in its file.
+fn replace_remembered(
     state_dir: &StateDir,
     config: &Path,
     key: &str,

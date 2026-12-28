@@ -6,7 +6,7 @@ import { openList, OVERVIEW, pageAddress, pageNamed, spaceAddress } from "#web/s
 import { ALL_SPACES, type SpaceId, type SpacesView, type SpaceView } from "@/spaces/api"
 import { ancestors, divided } from "@/spaces/model"
 import { spaceLabel } from "@/spaces/text"
-import { useApp } from "@/store"
+import { useApp, type AppState } from "@/store"
 
 export const EVERY_SPACE = "All spaces"
 const STEP = " / "
@@ -15,8 +15,12 @@ const STEP = " / "
 export const pathText = (view: SpacesView, space: SpaceView): string =>
   [...ancestors(view, space.id).filter(({ id }) => id !== ALL_SPACES), space].map(({ name }) => name).join(STEP)
 
-/** What a row calls the space `id`, or null while there is only General. */
-export const placeText = (view: SpacesView | null, id: SpaceId): string | null => (view !== null && divided(view) ? (spaceLabel(view, id) ?? null) : null)
+/** What a row calls the space `id`, or null for no space and while there is only General. */
+export const placeText = (view: SpacesView | null, id: SpaceId | null): string | null => (view !== null && id !== null && divided(view) ? (spaceLabel(view, id) ?? null) : null)
+
+/** What a row calls the home of the app `name`, as {@link placeText} has it, or null while nobody knows its home. */
+export const appPlace = ({ spaces, spaceItems }: Pick<AppState, "spaces" | "spaceItems">, name: string): string | null =>
+  placeText(spaces, spaceItems?.items.find(({ kind, item }) => kind === "app" && item === name)?.home ?? null)
 
 /** Every space but All spaces, each before the ones in it. */
 export function treeOrder(view: SpacesView, parent: SpaceId = ALL_SPACES): SpaceView[] {

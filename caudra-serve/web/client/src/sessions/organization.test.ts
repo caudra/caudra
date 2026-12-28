@@ -403,7 +403,7 @@ test("many sessions mark what the most pressing of them want and count what the 
   expect(activity({ statuses, sessions: {}, unseenSessions: {} }, [])).toEqual({ pill: null, count: 0, subagents: 0, shells: 0 })
 })
 
-test("rows show what needs the user, the pins in their order, what works, what finished unseen and then the rest", () => {
+test("rows show what needs the user, what works, the pins in their order, what finished unseen and then the rest", () => {
   const row = (id: string, fields: Partial<ListedSession> = {}): ListedSession => ({ ...ROW, id, ...fields })
   const pills: Record<string, Attention> = { busy: "working", asks: "input", done: "unseen", "done-pin": "unseen" }
   const rows = [
@@ -419,17 +419,17 @@ test("rows show what needs the user, the pins in their order, what works, what f
 
   const shown = shownOrder(organize(rows, (id) => pills[id] ?? null))
 
-  expect(shown.map((shownRow) => shownRow.id)).toEqual(["asks", "early-pin", "late-pin", "done-pin", "busy", "done", "idle"])
+  expect(shown.map((shownRow) => shownRow.id)).toEqual(["asks", "busy", "early-pin", "late-pin", "done-pin", "done", "idle"])
 })
 
 test.each<[string, Record<string, Attention>, [Section, string[]][]]>([
   [
-    "marks what needs the user, the pins in their order, what works and what finished unseen",
+    "marks what needs the user, what works, the pins in their order and what finished unseen",
     { asks: "input", done: "unseen", busy: "working", gone: "unseen" },
     [
       ["needs", ["asks"]],
-      ["pinned", ["early-pin", "late-pin"]],
       ["working", ["busy"]],
+      ["pinned", ["early-pin", "late-pin"]],
       ["done", ["done"]],
     ],
   ],

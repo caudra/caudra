@@ -13,7 +13,7 @@ import { type ListedSession, type SessionPage } from "@/sessions/api"
 import { badgeCount, CARD_DELAY_MS, MAX_BADGE, markerLabel } from "#web/sessions/session-rail"
 import { ROW_CARD_DELAY_MS } from "#web/sessions/session-row"
 import { ALL_PROJECTS } from "#web/projects/project-tree"
-import { ELSEWHERE, NO_WORKTREES, SCOPE as SCOPE_WORDS } from "#web/projects/scope"
+import { NO_WORKTREES, SCOPE as SCOPE_WORDS } from "#web/projects/scope"
 import { linkedNode, listing } from "@/chat/machine/fixtures"
 import { PLACE_SEPARATOR, projectGroup, worktreeGroup, type Project } from "@/projects/api"
 import { activeTab, HOME_TAB, tabId } from "@/center/model"
@@ -39,7 +39,6 @@ const SCOPE_PROJECTS = '[data-testid="scope-projects"]'
 const SWITCHER = '[data-testid="scope-switcher"]'
 const GRAPH = '[data-testid="scope-graph"]'
 const CHOICE = '[data-testid="graph-worktree"]'
-const SCOPE_ELSEWHERE = '[data-testid="scope-elsewhere"]'
 const ACTIVITY = '[data-testid="activity"]'
 const DRAWER_TOGGLE = '[data-testid="drawer-toggle"]'
 const TOGGLE_SIDEBAR = "Toggle Sidebar"
@@ -63,7 +62,7 @@ const RAIL_SESSION = '[data-testid="rail-session"]'
 const RAIL_SUBAGENTS = '[data-testid="rail-subagents"]'
 const RAIL_SHELLS = '[data-testid="rail-shells"]'
 const RAIL_CARD = '[data-testid="rail-card"]'
-const SIDEBAR_CONTENT = '[data-sidebar="content"]'
+const SIDEBAR_CONTENT = '[data-testid="sidebar-scroller"]'
 const LISTED_SUBAGENTS = 2
 const BUSY_SUBAGENTS = MAX_BADGE + 3
 const BUSY_SHELLS = 2
@@ -182,7 +181,7 @@ test("global attention stays above both lists and keeps its live count while fol
   }
   show(2)
   const section = container.querySelector('[data-testid="needs-you"]')!
-  expect(section.nextElementSibling?.matches(SCOPE_PROJECTS)).toBe(true)
+  expect(section.previousElementSibling === null).toBe(true)
   click(container, '[data-testid="needs-you-group-held"]')
   expect(visit).toHaveBeenCalledTimes(1)
   const toggle = '[data-testid="needs-you-toggle"]'
@@ -281,7 +280,7 @@ test("the phone sidebar keeps its brand and close button outside the list, and t
     const sheet = document.querySelector<HTMLElement>(MOBILE_SIDEBAR)!
     const close = sheet.querySelector<HTMLElement>(CLOSE_SIDEBAR)!
     const header = sheet.querySelector('[data-sidebar="header"]')!
-    const content = sheet.querySelector('[data-sidebar="content"]')!
+    const content = sheet.querySelector(SIDEBAR_CONTENT)!
     expect(header.querySelector("h1")?.textContent).toBe("Caudra")
     expect(header.contains(close)).toBe(true)
     expect(content.contains(header)).toBe(false)
@@ -320,7 +319,7 @@ test.each([
   expect(buttonNames(container, SIDEBAR_BUTTONS)).toEqual(["Toggle Sidebar", "Search everything", "New session"])
   expect(container.querySelector(SETTINGS_BUTTON)).not.toBeNull()
   expect(container.querySelector(SETTINGS_BUTTON)!.textContent === "").toBe(railed)
-  expect(container.querySelector(SESSION_SEARCH)!.closest(".hidden") !== null).toBe(railed)
+  expect(container.querySelector(SESSION_SEARCH) === null).toBe(railed)
   expect(container.querySelector(SESSION_ROW)!.closest(".invisible") !== null).toBe(railed)
   expect(container.querySelector(SESSION_RAIL) !== null).toBe(railed)
 
@@ -338,7 +337,7 @@ const statusOf = (session: string, state: SessionStatus["state"]): SessionStatus
 
 const subagent = (index: number) => ({ id: `task-${index}`, name: `subagent ${index}`, started_at_ms: 0 })
 
-test("the rail marks what needs you, the pins, what works and what finished unseen, and opens a session", async () => {
+test("the rail marks what needs you, what works, the pins and what finished unseen, and opens a session", async () => {
   const pinned = { ...listedIn("pinned", 0), pinned: true, pinOrder: 1 }
   const asks = listedIn("asks", 0)
   const done = listedIn("done", 0)
@@ -366,14 +365,14 @@ test("the rail marks what needs you, the pins, what works and what finished unse
   const markers = [...container.querySelectorAll<HTMLElement>(`${SESSION_RAIL} ${RAIL_SESSION}`)]
   expect(markers.map((marker) => [marker.dataset.sessionId, marker.dataset.attention, marker.dataset.active])).toEqual([
     [asks.id, "approval", "false"],
-    [pinned.id, undefined, "true"],
     [busy.id, "working", "false"],
+    [pinned.id, undefined, "true"],
     [done.id, "unseen", "false"],
   ])
   expect(markers[0]!.getAttribute("aria-label")).toBe(markerLabel(asks.name, "approval"))
-  expect(markers[2]!.getAttribute("aria-label")).toBe(markerLabel(busy.name, "working", BUSY_SUBAGENTS, BUSY_SHELLS))
-  expect(markers.map((marker) => marker.querySelector(RAIL_SUBAGENTS)?.textContent)).toEqual([undefined, undefined, `${MAX_BADGE}+`, undefined])
-  expect(markers.map((marker) => marker.querySelector(RAIL_SHELLS) !== null)).toEqual([false, false, true, false])
+  expect(markers[1]!.getAttribute("aria-label")).toBe(markerLabel(busy.name, "working", BUSY_SUBAGENTS, BUSY_SHELLS))
+  expect(markers.map((marker) => marker.querySelector(RAIL_SUBAGENTS)?.textContent)).toEqual([undefined, `${MAX_BADGE}+`, undefined, undefined])
+  expect(markers.map((marker) => marker.querySelector(RAIL_SHELLS) !== null)).toEqual([false, true, false, false])
 
   act(() => markers[3]!.click())
   expect(open).toHaveBeenCalledWith(done)
@@ -515,13 +514,15 @@ test.each([
 })
 
 test.each([
-  ["nothing", null, 0, null, "build", "fix"],
-  ["a status", "working", 0, null, "build", "fix · Working"],
-  ["a session that plans", "working", 0, null, "plan", "fix · Planning"],
-  ["what it runs", "working", 1, 1, "build", "fix · Working, 1 subagent, 1 shell running"],
-  ["no shells", null, 3, 0, "build", "fix · 3 subagents"],
-] as const)("a marker's label tells %s", (_, pill, subagents, shells, mode, label) => {
-  expect(markerLabel("fix", pill, subagents, shells, mode)).toBe(label)
+  ["nothing", null, 0, null, "build", null, "fix"],
+  ["a status", "working", 0, null, "build", null, "fix · Working"],
+  ["a session that plans", "working", 0, null, "plan", null, "fix · Planning"],
+  ["what it runs", "working", 1, 1, "build", null, "fix · Working, 1 subagent, 1 shell running"],
+  ["no shells", null, 3, 0, "build", null, "fix · 3 subagents"],
+  ["its space alone", null, 0, null, "build", "Work", "fix · Work"],
+  ["its space before what it does", "working", 1, null, "build", "Work", "fix · Work · Working, 1 subagent"],
+] as const)("a marker's label tells %s", (_, pill, subagents, shells, mode, space, label) => {
+  expect(markerLabel("fix", pill, subagents, shells, mode, space)).toBe(label)
 })
 
 test("folding a busy project keeps the open graph and pages only the selected worktree", async () => {
@@ -666,7 +667,7 @@ test("the inline navigator keeps one scoped list, and Graph and Overview reuse t
 test.each([
   ["open", true],
   ["collapsed to its rail", false],
-])("the sidebar %s offers the projects, and marks what works outside the picked one", async (_, open) => {
+])("the sidebar %s says which project is picked, and still shows what works outside it", async (_, open) => {
   const busy = { ...listedIn("busy", 0), cwd: DOCS }
   const store = onlineStore()
   store.setState({
@@ -684,8 +685,8 @@ test.each([
   act(() => store.getState().pickProject(projectGroup(PROJECT)))
   await settle()
 
-  expect(scope().getAttribute("aria-label")).toContain(`${SCOPE_WORDS} ${PROJECT.name}${PLACE_SEPARATOR}${MAIN}. ${ELSEWHERE}Working`)
-  expect(scope().querySelector(open ? ACTIVITY : SCOPE_ELSEWHERE)?.getAttribute("data-attention")).toBe("working")
+  expect(scope().getAttribute("aria-label")).toEndWith(`${SCOPE_WORDS} ${PROJECT.name}${PLACE_SEPARATOR}${MAIN}`)
+  expect(container.querySelector(`${open ? SESSION_ROW : RAIL_SESSION}[data-session-id="${busy.id}"]`)?.getAttribute("data-attention")).toBe("working")
 })
 
 test("the drawer's toggle marks what the sessions in the drawer do, but the open one, and keeps its name", async () => {

@@ -41,6 +41,7 @@ use caudra_agent::memory::store::{
 use caudra_providers::tokens::estimate_tokens_cached;
 use caudra_storage::anchored::AnchoredDir;
 use caudra_storage::fault::{self, Fault};
+use caudra_storage::id::SpaceId;
 use caudra_storage::local_documents::MemoryFileStat;
 use caudra_storage::memory_collections::{
     Collection, CollectionDraft, CollectionError, CollectionKind, CollectionMeta, CollectionPatch,
@@ -69,6 +70,7 @@ use tokio::task;
 use crate::manage::{ManageGuard, ManageRefusal};
 use crate::node::SELF_NODE;
 use crate::precondition::{STALE_KIND, Unmet, if_match, if_match_counter, with_etag};
+use crate::spaces::{UNKNOWN_SPACE_KIND, unknown_space};
 
 pub(crate) const LOCAL_PREFIX: &str = "local:";
 const ESTIMATE_CAPACITY: NonZeroUsize = NonZeroUsize::new(32 * 1024).unwrap();
@@ -314,6 +316,8 @@ pub(crate) struct NewCollection {
     everywhere: bool,
     #[serde(default)]
     targets: Vec<Value>,
+    /// The space it belongs to, General when unset.
+    space: Option<SpaceId>,
 }
 
 /// What `PATCH` changes of a collection: each field given.
@@ -404,6 +408,8 @@ pub(crate) enum AdminError {
     NameTaken,
     #[error("{CAP_REACHED}")]
     CapReached,
+    #[error("{0}")]
+    UnknownSpace(String),
     #[error("{message}")]
     Invalid {
         field: &'static str,
@@ -475,6 +481,10 @@ impl From<CollectionStoreError> for AdminError {
             CollectionStoreError::NotFound(_) => Self::NoCollection,
             CollectionStoreError::NameTaken(_) => Self::NameTaken,
             CollectionStoreError::CapReached => Self::CapReached,
+            CollectionStoreError::Space(error) => match unknown_space(&error) {
+                Some(refusal) => Self::UnknownSpace(refusal),
+                None => Self::Storage(error.to_string()),
+            },
             CollectionStoreError::LocalKind => Self::Refused(
                 LOCAL_NOT_DELETED,
                 LOCAL_COLLECTION_KIND,
@@ -506,6 +516,7 @@ impl IntoResponse for AdminError {
             Self::NoNote => (StatusCode::NOT_FOUND, NO_NOTE_KIND, None),
             Self::NameTaken => (StatusCode::CONFLICT, NAME_TAKEN_KIND, None),
             Self::CapReached => (StatusCode::CONFLICT, CAP_REACHED_KIND, None),
+            Self::UnknownSpace(_) => (StatusCode::NOT_FOUND, UNKNOWN_SPACE_KIND, None),
             Self::Invalid { field, .. } => (
                 StatusCode::UNPROCESSABLE_ENTITY,
                 INVALID_KIND,
@@ -700,11 +711,11 @@ impl MemoryAdmin {
             everywhere: asked.everywhere,
             targets: self.known(targets(asked.targets)?, asked.everywhere, &[])?,
         };
+        let space = asked.space.unwrap_or(GENERAL);
         let journal = self.journal()?;
-        let meta =
-            journal
-                .collections()
-                .create(&collection, &draft, CreatedBy::Operator, GENERAL)?;
+        let meta = journal
+            .collections()
+            .create(&collection, &draft, CreatedBy::Operator, space)?;
         self.counted(&journal, &Address::Shared(collection), meta, nodes)
     }
 

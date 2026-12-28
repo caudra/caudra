@@ -131,6 +131,7 @@ async fn policies(computers: &Computers, image: &str, tag: &str, _: &StateDir) -
             firewall: None,
             size,
             home_gib: HOME_GIB,
+            space: None,
         })
         .await?;
     let row = listed(computers, FIRST).await?;

@@ -64,7 +64,6 @@ import { recordVisit } from "@/sessions/visits"
 import { shownOrder, stepped } from "@/sessions/organization"
 import { RENAME_KEY } from "#web/sessions/rename-form"
 import { ARCHIVE_KEY } from "#web/sessions/session-row"
-import { inScope } from "#web/home/model"
 import { organizedIn, useOrganized } from "@/sessions/use-organized"
 import type { PickerKind } from "#web/workbench/picker"
 import { useIntegrations } from "#web/integrations/use-integrations"
@@ -315,7 +314,7 @@ export function Shortcuts({ children }: { children: ReactNode }) {
     const row = stepped(rows, active, direction)
     if (row !== null) open(row)
   }
-  const next = (direction: -1 | 1) => step(shownOrder(organizedIn(store.getState(), inScope)), direction)
+  const next = (direction: -1 | 1) => step(shownOrder(organizedIn(store.getState())), direction)
   useEffect(() => {
     if (active) recordVisit(localStorage, active)
   }, [active])

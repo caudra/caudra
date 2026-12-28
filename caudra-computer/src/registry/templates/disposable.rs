@@ -42,6 +42,24 @@ pub struct DisposableRequest {
     pub minutes: u32,
     #[serde(default = "Policy::offline")]
     pub firewall: Policy,
+    /// The space it belongs to, General when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space: Option<SpaceId>,
+}
+
+/// A computer of its own from a template's version.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IndependentRequest {
+    pub name: String,
+    pub template: ComputerId,
+    pub version: u32,
+    pub size: Size,
+    pub home_gib: u32,
+    #[serde(default = "Policy::offline")]
+    pub firewall: Policy,
+    /// The space it belongs to, General when unset.
+    pub space: Option<SpaceId>,
 }
 
 /// The hub that may run sessions in a new computer, and the build of Caudra its first boot
@@ -69,22 +87,27 @@ impl Computers {
 
     pub async fn independent_from_template(
         &self,
-        name: String,
-        template: ComputerId,
-        version: u32,
-        size: Size,
-        home_gib: u32,
-        firewall: Policy,
+        request: IndependentRequest,
     ) -> Result<Computer, RegistryError> {
+        let IndependentRequest {
+            name,
+            template,
+            version,
+            size,
+            home_gib,
+            firewall,
+            space,
+        } = request;
         name::validate(&name)?;
         self.check_disks(&size, home_gib)?;
         let system = self.published_system(template, version).await?;
         let record = self
             .child_record(&name, template, system, size, home_gib)
             .await?;
+        let origin = Origin::Independent { from: Some(system) };
         self.reserve_private(
             record,
-            Some((Origin::Independent { from: Some(system) }, GENERAL)),
+            Some((origin, space.unwrap_or(GENERAL))),
             home_gib,
             Some(version),
             firewall.normalize()?.policy,
@@ -97,10 +120,8 @@ impl Computers {
         &self,
         request: DisposableRequest,
         owner: &str,
-        space: SpaceId,
     ) -> Result<Computer, RegistryError> {
-        self.launch_disposable(request, owner, space, None, None)
-            .await
+        self.launch_disposable(request, owner, None, None).await
     }
 
     /// Starts a disposable computer that is enrolled with `node`'s hub from its first boot.
@@ -109,7 +130,7 @@ impl Computers {
         request: DisposableRequest,
         node: NewNode,
     ) -> Result<Computer, RegistryError> {
-        self.launch_disposable(request, USER_CREATOR, GENERAL, None, Some(node))
+        self.launch_disposable(request, USER_CREATOR, None, Some(node))
             .await
     }
 
@@ -117,7 +138,6 @@ impl Computers {
         &self,
         request: DisposableRequest,
         owner: &str,
-        space: SpaceId,
         job: Option<String>,
         node: Option<NewNode>,
     ) -> Result<Computer, RegistryError> {
@@ -127,6 +147,7 @@ impl Computers {
             home_gib,
             minutes,
             firewall,
+            space,
         } = request;
         let firewall = firewall.normalize()?.policy;
         if owner != USER_CREATOR && firewall.mode != Mode::Offline {
@@ -184,7 +205,7 @@ impl Computers {
         };
         self.reserve_private(
             record,
-            Some((origin, space)),
+            Some((origin, space.unwrap_or(GENERAL))),
             home_gib,
             None,
             firewall,
