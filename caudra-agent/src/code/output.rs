@@ -1,6 +1,7 @@
 //! What one `code` run did, as a card draws it live and restored. The model reads its own text,
 //! rendered from the same run.
 
+use caudra_config::limits::Refusal;
 use caudra_providers::ImageSource;
 use caudra_storage::tool_ledger::ToolOutcome as LedgerOutcome;
 use serde::{Deserialize, Serialize};
@@ -14,8 +15,10 @@ use crate::mcp::output::{McpHelper, McpInteraction, McpOutput};
 use crate::tools::{ToolEffect, ToolFailure};
 use crate::types::{BatchToolStatus, ToolInput, ToolOutput, counted};
 
-/// The ledger source of a call a snippet made.
+/// The ledger source of a call a snippet made, before the module it went through.
 pub const CALL_SOURCE: &str = "code";
+/// Parts a ledger source from what it adds, such as the plugin a tool came from.
+pub const SOURCE_SEPARATOR: char = ':';
 
 /// Calls a failed run lists for the model before summarising the rest.
 const MAX_LISTED_CALLS: usize = 20;
@@ -214,6 +217,9 @@ pub struct CodeCall {
     /// How the tool ledger counts a call that did not succeed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<ToolFailure>,
+    /// What refused the call, when that is a space, a task or a persistent agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal: Option<Box<Refusal>>,
     /// From the permission check to the answer.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub duration_ms: u64,
@@ -227,6 +233,12 @@ pub struct CodeCall {
     /// would show it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hosted: Option<Box<HostedResult>>,
+    /// The saved connection the call went through, by its name in the limits.
+    #[serde(skip)]
+    pub connection: Option<String>,
+    /// The module the call went through, `mcp` for a server's tool and `apps` for an app's.
+    #[serde(skip)]
+    pub module: Option<String>,
 }
 
 /// A hosted tool's own card on a `code` call's row: what it shows from the moment the tool starts,
@@ -451,9 +463,7 @@ impl CodeOutput {
         }
         if let Some(failure) = self.outcome.describe() {
             parts.push(failure);
-            if !self.calls.is_empty() {
-                parts.push(self.calls_made());
-            }
+            parts.extend(self.calls_made());
         }
         if !self.unobserved.is_empty() {
             parts.push(self.unobserved.model_text());
@@ -524,18 +534,16 @@ impl CodeOutput {
         (!self.calls.is_empty()).then(|| counted(self.calls.len(), CALL_NOUN))
     }
 
-    fn calls_made(&self) -> String {
+    fn calls_made(&self) -> Option<String> {
+        let mut listed = self.calls.iter().filter(|call| call.is_listed()).peekable();
+        listed.peek()?;
         let mut lines = vec![CALLS_LABEL.to_owned()];
-        lines.extend(self.calls.iter().take(MAX_LISTED_CALLS).map(CodeCall::line));
-        if let Some(rest) = self
-            .calls
-            .len()
-            .checked_sub(MAX_LISTED_CALLS)
-            .filter(|rest| *rest > 0)
-        {
+        lines.extend(listed.by_ref().take(MAX_LISTED_CALLS).map(CodeCall::line));
+        let rest = listed.count();
+        if rest > 0 {
             lines.push(format!("- and {rest} more"));
         }
-        lines.join("\n")
+        Some(lines.join("\n"))
     }
 }
 
@@ -561,15 +569,16 @@ impl CodeCall {
     /// The tool and source the ledger counts the call under: a hosted tool's own, as when the
     /// model called it, else the module call's.
     pub fn ledger_name(&self) -> (String, String) {
+        let own_source = || match &self.module {
+            Some(module) => format!("{CALL_SOURCE}{SOURCE_SEPARATOR}{module}"),
+            None => CALL_SOURCE.to_owned(),
+        };
         match &self.hosted {
             Some(hosted) => (
                 hosted.tool.clone(),
-                hosted
-                    .source
-                    .clone()
-                    .unwrap_or_else(|| CALL_SOURCE.to_owned()),
+                hosted.source.clone().unwrap_or_else(own_source),
             ),
-            None => (self.qualified_name(), CALL_SOURCE.to_owned()),
+            None => (self.qualified_name(), own_source()),
         }
     }
 
@@ -586,6 +595,12 @@ impl CodeCall {
             (CodeCallStatus::Refused, None) => LedgerOutcome::Denied,
             (CodeCallStatus::Running | CodeCallStatus::Error, None) => LedgerOutcome::Other,
         }
+    }
+
+    /// Whether the model reads of the call in a failed run. One its module refused to plan has a
+    /// refusal and no failure: its row is for the user, and the model reads only what it threw.
+    fn is_listed(&self) -> bool {
+        self.refusal.is_none() || self.failure.is_some()
     }
 
     fn line(&self) -> String {
@@ -735,6 +750,32 @@ mod tests {
             "{UNOBSERVED_LABEL}\n- {REJECTION_NAME} ({REJECTION_CODE}): {REJECTION_MESSAGE}\n- and {MORE_REJECTIONS} more"
         );
         assert!(run.model_text().ends_with(&listed), "{}", run.model_text());
+    }
+
+    /// The row of a call its module refused to plan adds nothing to what the model reads.
+    #[test_case(None, false ; "by_its_module")]
+    #[test_case(Some(ToolFailure::Denied), true ; "by_the_gateway")]
+    fn the_model_reads_of_a_refused_call(failure: Option<ToolFailure>, listed: bool) {
+        let thrown = CodeOutput {
+            outcome: CodeOutcome::Raised {
+                kind: REJECTION_NAME.to_owned(),
+                message: Refusal::Gone.to_string(),
+                code: None,
+                suggestions: Vec::new(),
+            },
+            ..CodeOutput::default()
+        };
+        let shown = CodeOutput {
+            calls: vec![CodeCall {
+                status: CodeCallStatus::Refused,
+                failure,
+                error: Some(Refusal::Gone.to_string()),
+                refusal: Some(Box::new(Refusal::Gone)),
+                ..CodeCall::default()
+            }],
+            ..thrown.clone()
+        };
+        assert_eq!(shown.model_text() != thrown.model_text(), listed);
     }
 
     /// Outputs saved while snippets ran as Python carried repair fields, and still load.

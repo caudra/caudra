@@ -216,6 +216,14 @@ pub fn module_name(chart: &Path) -> Result<String, FromChartError> {
     }
 }
 
+/// Refuses a `module` that TLA+ could not have, such as one that leads to another folder.
+pub fn check_module(module: &str) -> Result<(), FromChartError> {
+    match MODULE.is_match(module) {
+        true => Ok(()),
+        false => Err(FromChartError::ModuleName(module.to_owned())),
+    }
+}
+
 /// Upstream's `chart-to-tla.mjs`: one variable per region, one action per transition label,
 /// and one invariant per `%% never` line. `chart_file` names the chart in the files' comments.
 pub fn chart_to_spec(
@@ -223,9 +231,7 @@ pub fn chart_to_spec(
     chart: &str,
     module: &str,
 ) -> Result<Generated, FromChartError> {
-    if !MODULE.is_match(module) {
-        return Err(FromChartError::ModuleName(module.to_owned()));
-    }
+    check_module(module)?;
     let source = Path::new(chart_file)
         .file_name()
         .map_or_else(|| chart_file.into(), |name| name.to_string_lossy());

@@ -24,10 +24,11 @@ use std::collections::BTreeMap;
 use std::io::{self, Read};
 use std::num::NonZeroUsize;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use caudra_config::ToolKey;
+use caudra_config::limits::LimitPart;
 use caudra_files::fs::confined;
 use caudra_files::fs::read::save;
 use caudra_storage::media::{MediaStore, StoredMedia};
@@ -54,7 +55,9 @@ use crate::code::typst::{TypstAction, TypstOutput};
 use crate::permissions::{
     PermissionAuthorityProfile, PermissionResource, PermissionResourceAccess,
     PermissionResourceKind, PermissionRisk, UnaskedStanding, filesystem_permission_resource,
+    physical_boundary_check,
 };
+use crate::scratch;
 use crate::tools::image_bytes::prepare_bytes;
 use crate::tools::registry::{
     BoxFuture, ExecFuture, HeaderFuture, HeaderResult, ParseError, PermissionIntent,
@@ -326,6 +329,10 @@ impl TypstCall {
         if let Some(target) = self.target.get() {
             return Ok(target);
         }
+        ctx.check_open(&self.raw_path).await?;
+        if let Some(out) = &self.options.out {
+            ctx.check_open(out).await?;
+        }
         let (raw, out, format, cwd) = (
             self.raw_path.clone(),
             self.options.out.clone(),
@@ -366,6 +373,7 @@ impl TypstCall {
         if let Some(created) = self.created.get() {
             return Ok(created);
         }
+        ctx.check_open(&self.raw_path).await?;
         let (raw, template, cwd) = (
             self.raw_path.clone(),
             self.template.clone().unwrap_or_default(),
@@ -611,16 +619,22 @@ fn output_paths(
         .collect())
 }
 
-/// Asks for each path of `kind` with its access, as the file tools ask: a write is a high risk.
+/// Asks for each path of `kind` with its access, as the file tools ask: a write is a high risk, and
+/// one below the scratch root is judged like one in the project.
 pub(crate) fn filesystem_intent(
     kind: PermissionResourceKind,
     accesses: &[(&Path, PermissionResourceAccess)],
     cwd: &Path,
 ) -> PermissionIntent {
+    let scratch = scratch::permission_root().map(PathBuf::from);
     let resources = accesses
         .iter()
         .map(|(path, access)| {
-            filesystem_permission_resource(kind.clone(), path, access.clone(), cwd)
+            let root = scratch.as_deref().filter(|scratch| {
+                *access == PermissionResourceAccess::Write
+                    && physical_boundary_check(scratch, path) == Some(true)
+            });
+            filesystem_permission_resource(kind.clone(), path, access.clone(), root.unwrap_or(cwd))
         })
         .collect();
     let risk = match accesses
@@ -700,8 +714,9 @@ fn standing(
 }
 
 /// Asks for `intent` of the tool `tool` while the call runs, as dispatch asks before it runs,
-/// refusing the call when the rules or the user do. With [`WhenUnsettled::Allow`], the user is
-/// asked only when a rule asks about `intent`.
+/// refusing the call when the space, the rules or the user do. With [`WhenUnsettled::Allow`], the
+/// user is asked only when a rule asks about `intent`. The space may change while the question is
+/// open, so it holds the call again after a yes.
 pub(crate) async fn ask(
     ctx: &ToolContext,
     tool: &str,
@@ -711,6 +726,11 @@ pub(crate) async fn ask(
     unsettled: WhenUnsettled,
 ) -> Result<(), ToolError> {
     let denied = |why: &str| ToolError::new(ToolFailure::Denied, format!("{refused}: {why}"));
+    let within_space = || {
+        let allowed = ctx.space.check(LimitPart::Tool, ctx.limited_as(tool));
+        allowed.map_err(|refusal| denied(&refusal.to_string()))
+    };
+    within_space()?;
     if let Some(refusal) = ctx.outside_read_roots(&intent) {
         return Err(denied(refusal));
     }
@@ -721,10 +741,7 @@ pub(crate) async fn ask(
     let builtin_allows = source
         .as_ref()
         .is_some_and(TrustedToolSource::builtin_allows);
-    let intent = match &ctx.hosted {
-        Some(hosted) => intent.with_action(hosted.called_as.clone()),
-        None => intent,
-    };
+    let intent = ctx.in_prompt(tool, intent);
     if unsettled == WhenUnsettled::Allow {
         match standing(ctx, tool, &intent, input) {
             UnaskedStanding::Denies(error) => return Err(denied(&error.to_string())),
@@ -746,7 +763,8 @@ pub(crate) async fn ask(
             builtin_allows,
         )
         .await
-        .map_err(|error| denied(&error.to_string()))
+        .map_err(|error| denied(&error.to_string()))?;
+    within_space()
 }
 
 fn engine_error(error: TypstError) -> ToolError {
@@ -878,6 +896,24 @@ impl ToolInvocation for TypstCall {
             }
         })
     }
+}
+
+/// Refuses `access` to `files` where the agent's space does not open them.
+async fn check_open(
+    ctx: &ToolContext,
+    files: &[PathBuf],
+    access: PermissionResourceAccess,
+) -> Result<(), ToolError> {
+    let accesses: Vec<(&Path, PermissionResourceAccess)> = files
+        .iter()
+        .map(|file| (file.as_path(), access.clone()))
+        .collect();
+    let cwd = ctx.permissions.project_cwd();
+    let intent = filesystem_intent(PermissionResourceKind::File, &accesses, &cwd);
+    let permissions = Arc::clone(&ctx.permissions);
+    smol::unblock(move || permissions.check_walls(&intent.resources))
+        .await
+        .map_err(|error| ToolError::new(ToolFailure::Denied, error.to_string()))
 }
 
 impl TypstCall {
@@ -1088,7 +1124,7 @@ impl TypstCall {
 
     /// Asks to read the files `compiled` opened that no earlier compilation of this call did, each
     /// by the path it was opened at once its links resolved, so a rule on the file holds whatever
-    /// name the document uses.
+    /// name the document uses. Whether a file closed to the agent's space is there stays untold.
     async fn ask_reads(
         &self,
         ctx: &ToolContext,
@@ -1096,6 +1132,12 @@ impl TypstCall {
         compiled: &Compiled,
         read: &mut Vec<PathBuf>,
     ) -> Result<(), ToolError> {
+        let named: Vec<PathBuf> = compiled
+            .files
+            .iter()
+            .map(|file| target.root.join(file))
+            .collect();
+        check_open(ctx, &named, PermissionResourceAccess::Read).await?;
         let unasked: Vec<PathBuf> = compiled
             .opened
             .iter()
@@ -1163,14 +1205,18 @@ impl TypstCall {
 
     /// Asks to write `outputs` and holds them from other calls while they are written, when the
     /// output path named pages, so dispatch knew no file before the call ran. A path that named
-    /// one file was asked and held before.
+    /// one file was asked and held before, and may have closed to the agent's space since.
     async fn claim_outputs(
         &self,
         ctx: &ToolContext,
         target: &Target,
         outputs: &[PathBuf],
     ) -> Result<Option<PathGuards>, ToolError> {
-        if outputs.is_empty() || target.known_out().is_some() {
+        if outputs.is_empty() {
+            return Ok(None);
+        }
+        if target.known_out().is_some() {
+            check_open(ctx, outputs, PermissionResourceAccess::Write).await?;
             return Ok(None);
         }
         if let Some(reason) = outputs
@@ -1621,10 +1667,12 @@ pub(super) fn keep(store: &MediaStore, bytes: &[u8]) -> Result<StoredMedia, Tool
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::sync::Arc;
 
+    use caudra_config::spaces::SpaceContext;
     use caudra_config::{Effect, PermissionRule, PermissionsConfig};
     use caudra_storage::StateDir;
+    use caudra_storage::project_registry::DecidedBy;
+    use caudra_storage::spaces::{Access, ItemKind};
     use caudra_storage::tool_outputs::ToolOutputStore;
     use caudra_typst::templates::{EXISTS, OUTSIDE as NOT_IN_PROJECT};
     use flume::Receiver;
@@ -1636,6 +1684,7 @@ mod tests {
     use crate::code::hosted::HostedCall;
     use crate::code::typst::skill::package_block;
     use crate::permissions::{PermissionAnswer, PermissionManager};
+    use crate::spaces::tests::Fixture;
     use crate::tools::test_support::{stub_ctx_asking, stub_ctx_in};
     use crate::types::ToolDoneEvent;
     use crate::{AgentEvent, AgentMode, Envelope, EventSender};
@@ -1738,6 +1787,12 @@ mod tests {
                 root,
                 ctx,
             }
+        }
+
+        /// Puts the agent into `space`.
+        fn enter(&mut self, space: SpaceContext) {
+            self.ctx.permissions.enter(&space);
+            self.ctx.space = space;
         }
 
         fn call(&self, input: Value) -> Result<(TypstOutput, Value), ToolError> {
@@ -1884,6 +1939,24 @@ mod tests {
     }
 
     #[test]
+    fn a_document_is_told_nothing_of_a_file_closed_to_its_space() {
+        let spaces = Fixture::new(DecidedBy::Operator);
+        let closed = spaces.others_inside().join(DATA);
+        let main = spaces.cwd.join(MAIN);
+        let named = closed.strip_prefix(&spaces.cwd).unwrap().display();
+        fs::write(&main, format!("#read(\"{named}\")")).unwrap();
+        let mut project = Project::new(ONE_PAGE);
+        project.enter(spaces.context(spaces.home));
+        let check = || {
+            let error = project.call(json!({"action": "check", "path": main}));
+            error.unwrap_err().message
+        };
+        let missing = check();
+        fs::write(&closed, CHAPTER_TEXT).unwrap();
+        assert_eq!(check(), missing);
+    }
+
+    #[test]
     fn a_main_file_outside_the_project_reads_below_its_own_folder() {
         let project = Project::new(TWO_PAGES);
         let outside = project.root.with_file_name(OUTSIDE);
@@ -1948,6 +2021,21 @@ mod tests {
     fn refused_as(error: ToolError, failure: ToolFailure, message: &str) {
         assert_eq!(error.failure, failure, "{}", error.message);
         assert!(error.message.contains(message), "{}", error.message);
+    }
+
+    #[test_case(&scratch::permission_root().unwrap(), PermissionResourceAccess::Write, false ; "written_below_the_scratch_root")]
+    #[test_case(&scratch::permission_root().unwrap(), PermissionResourceAccess::Read, true ; "read_below_the_scratch_root")]
+    #[test_case("/", PermissionResourceAccess::Write, true ; "written_elsewhere")]
+    fn a_file_outside_the_project_counts_as_inside_only_when_written_to_scratch(
+        folder: &str,
+        access: PermissionResourceAccess,
+        outside: bool,
+    ) {
+        let project = TempDir::new().unwrap();
+        let file = Path::new(folder).join(PDF);
+        let kind = PermissionResourceKind::File;
+        let intent = filesystem_intent(kind, &[(&file, access)], project.path());
+        assert_eq!(intent.resources[0].requires_prompt, outside);
     }
 
     #[test_case("compile" ; "compile")]
@@ -2247,6 +2335,32 @@ mod tests {
                 assert!(!cached(&packages[1]));
             }
         }
+    }
+
+    /// The user stops sharing a project with the agent's space while the call asks for a package.
+    #[test_case("caudra-test-closed-main", |shared| json!({"action": "check", "path": shared.join(MAIN)}) ; "the_document")]
+    #[test_case("caudra-test-closed-out", |shared| json!({"action": "compile", "path": MAIN, "out": shared.join(PDF)}) ; "the_output")]
+    fn a_file_that_closes_during_the_call_is_left_alone(prefix: &str, input: fn(&Path) -> Value) {
+        let spaces = Fixture::new(DecidedBy::Operator);
+        let item = spaces.project.to_string();
+        spaces.share(ItemKind::Project, &item, Some(Access::Use));
+        let (mut project, events) = using_outer(&fake_packages(prefix), Vec::new());
+        project.enter(spaces.context(spaces.other));
+        fs::copy(project.root.join(MAIN), spaces.cwd.join(MAIN)).unwrap();
+        let call = TypstCall::parse(&input(&spaces.cwd)).unwrap();
+        let ctx = project.ctx.clone();
+        let running = smol::spawn(async move { call.run(&ctx, fake_download).await });
+        let request = loop {
+            if let AgentEvent::PermissionRequest(request) = events.recv().unwrap().event {
+                break request;
+            }
+        };
+        spaces.share(ItemKind::Project, &item, None);
+        let permissions = &project.ctx.permissions;
+        assert!(permissions.answer(&request.id, PermissionAnswer::AllowOnce));
+        let error = smol::block_on(running).unwrap_err();
+        assert_eq!(error.failure, ToolFailure::Denied, "{}", error.message);
+        assert!(!spaces.cwd.join(PDF).exists());
     }
 
     /// A document that imports two missing packages itself asks for each, though the user

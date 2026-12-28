@@ -9,7 +9,7 @@ use http::{HeaderMap, Method, StatusCode};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 use workcell_net::{
-    FetchOptions, HttpClient, NetError, OperatorConfiguredPolicy, PrivateAllowlist,
+    FetchOptions, HopCheck, HttpClient, NetError, OperatorConfiguredPolicy, PrivateAllowlist,
     ProxyConfiguration, ProxyRoute, ReqwestTransport, RetryPolicy, TokioDnsResolver, UrlPolicy,
 };
 
@@ -38,6 +38,8 @@ pub struct WebHttpRequest {
     pub cancellation: CancellationToken,
     /// Private targets a `PublicGet` may reach. The other kinds ignore it.
     pub private: Arc<PrivateAllowlist>,
+    /// What the host asks of every hop of a `PublicGet`. The other kinds ignore it.
+    pub hop_check: Option<HopCheck>,
 }
 
 impl fmt::Debug for WebHttpRequest {
@@ -97,6 +99,9 @@ pub enum WebHttpError {
     Timeout,
     #[error("network target was rejected: {0}")]
     Rejected(String),
+    /// The host's own check refused a hop, for this reason.
+    #[error("{0}")]
+    HopRefused(String),
     /// The policy refused a private or special-use target, which a private
     /// allowlist could admit. `redirect` is the target a redirect led to, and
     /// `None` means the requested URL itself.
@@ -279,7 +284,8 @@ impl WebHttpTransport for ProductionWebHttpTransport {
                 let client = self
                     .public
                     .clone()
-                    .with_private_allowlist(Arc::clone(&request.private));
+                    .with_private_allowlist(Arc::clone(&request.private))
+                    .with_hop_check(request.hop_check.clone());
                 Self::get(&client, request).await
             }
             WebHttpRequestKind::OperatorGet => Self::get(&self.operator, request).await,
@@ -305,6 +311,7 @@ fn map_net_error(error: NetError) -> WebHttpError {
         NetError::Policy(error) | NetError::RedirectRefused { source: error, .. } => {
             WebHttpError::Rejected(error.to_string())
         }
+        NetError::HopRefused(reason) => WebHttpError::HopRefused(reason),
         NetError::Proxy(_) => WebHttpError::ProxyRejected,
         _ => WebHttpError::RequestFailed,
     }

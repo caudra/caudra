@@ -10,7 +10,7 @@ The web UI has a sidebar for projects and sessions, [center tabs](#center-tabs) 
 On a screen 1024 pixels wide or more, the sidebar, the center tabs, and the right panel show side by side.
 
 - The sidebar's first row has the sidebar toggle, `Search everything`, and `New session`.
-- The sidebar opens on your [sessions](/docs/serve/chat/#sessions-in-the-sidebar). Select the name beside `Graph` to switch [projects or worktrees](/docs/serve/projects/#the-projects-list). Select `Sessions` or press `Esc` to go back without switching.
+- The sidebar opens on your [sessions](/docs/serve/chat/#sessions-in-the-sidebar). Select the name beside `Graph` to switch [projects or worktrees](/docs/serve/projects/#the-projects-list), or [spaces](/docs/spaces/#in-the-web-ui) once you have a second one. Select `Sessions` or press `Esc` to go back without switching.
 - With the switcher focused, the left arrow opens the project list and the right arrow returns to sessions. `Graph` stays beside the switcher. `Overview` and the `Apps` launcher sit beside `Settings` at the bottom.
 - The button at the end of the tab bar, in the top right pane when the tabs are split, opens and closes the right panel.
 
@@ -27,7 +27,7 @@ On a screen 1024 pixels wide or more, the sidebar, the center tabs, and the righ
 | Item | Opens |
 |---|---|
 | `Inbox…`, `Messaging`, `Apps`, and `Computers`, under `Workspace` | The [inbox](/docs/messaging/web/#the-inbox-in-the-web-ui), and the `Messaging`, `Apps`, and `Computers` [server pages](#server-pages) |
-| `Preferences` | A dialog for this browser alone: `Theme`, `Effects`, `Open new artifacts beside the chat`, and `Notifications`, as [Accessibility and appearance](#accessibility-and-appearance) describes |
+| `Preferences` | A dialog for this browser alone: `Theme`, `Effects`, `Open finished artifacts beside the chat`, and `Notifications`, as [Accessibility and appearance](#accessibility-and-appearance) describes |
 | `Manage` | A dialog that lists the server's pages and dialogs by what they affect, as the next table shows |
 | `Keyboard shortcuts` | The [shortcut list](#keyboard-shortcuts) |
 | The server's version | Its [Release notes](/docs/release-notes/) in the Docs panel |
@@ -36,10 +36,11 @@ On a screen 1024 pixels wide or more, the sidebar, the center tabs, and the righ
 |---|---|
 | `Server node` | `Server settings` and `Models` of the server's own machine |
 | `Across nodes` | [`Nodes`](/docs/serve/nodes/), `Usage`, and the [`Provider accounts`](#provider-accounts-dialog) dialog |
-| `Hub` | `Providers`, `MCP servers`, `Env & secrets`, `Skills & prompts`, `Memory`, `Projects`, [`Devices`](/docs/serve/sign-in/#devices), [`Session hosts`](/docs/serve/#session-hosts), `Integrations`, `caudra connect`, [`Webhooks`](/docs/serve/sign-in/#webhooks) while the hub's mail is available, and `Restart server…` |
+| `Hub` | [`Spaces`](/docs/spaces/web/), `Providers`, `MCP servers`, `Env & secrets`, `Skills & prompts`, `Memory`, `Projects`, [`Devices`](/docs/serve/sign-in/#devices), [`Session hosts`](/docs/serve/#session-hosts), `Integrations`, `caudra connect`, [`Webhooks`](/docs/serve/sign-in/#webhooks) while the hub's mail is available, and `Restart server…` |
 | `This browser` | `Notifications` and `Preferences` |
 | `Workspace` | `Messaging`, `Apps`, and `Computers` |
 
+- A spent [budget](/docs/spaces/limits/#set-a-budget) also waits in the inbox. Raise the budget for good, or let the work wait until the budget starts over.
 - The search field in `Manage` matches page names and other words for them, so `machines` finds `Nodes`.
 - While the server is unreachable, `Manage` and the `Workspace` items are greyed out. `Preferences` still opens.
 
@@ -48,7 +49,7 @@ On a screen 1024 pixels wide or more, the sidebar, the center tabs, and the righ
 A collapsed sidebar keeps the toggle, `Search everything`, `New session`, and `Settings` in a narrow rail.
 
 - Under the first three come `Graph`, which works as it does in the full sidebar, and a folder button. The folder button opens the project list. Its corner shows the most pressing [status](/docs/serve/events/#session-status) of the sessions outside the picked row.
-- Between the folder button and `Settings`, the rail shows an icon for each session in `Needs you`, `Pinned`, `Working`, and `Done`, in the list's order. When none of them holds the open session, a speech bubble icon at the end marks it.
+- Between the folder button and `Settings`, the rail shows an icon for each session in `Action required`, `Pinned`, `Working`, and `Done`, in the list's order. When none of them holds the open session, a speech bubble icon at the end marks it.
 - A number at an icon's corner counts the session's running subagents, and a dot means it has shell commands running.
 - Point at an icon, or move the keyboard focus to it, to open the same card that a [row](/docs/serve/events/#session-status) shows. Select a subagent or the count of shell commands in the card to show it in the session's chat. Click the icon to open the session.
 
@@ -60,7 +61,7 @@ The right panel has five tabs.
 |---|---|
 | `Files` | The [workbench](/docs/serve/files/)'s file tree. Files opened from it become [center tabs](#center-tabs) |
 | `Changes` | The workbench's Git changes. Diffs opened from it become center tabs |
-| `Artifacts` | The [pages, images, and files](/docs/serve/previews/) that the conversation showed |
+| `Artifacts` | A [gallery of the pages, images, and files](/docs/serve/previews/#artifacts) in the session |
 | `Tasks` | The session's [background work](/docs/serve/composer/#background-work) |
 | `Docs` | The [built-in docs](#built-in-docs) |
 
@@ -68,7 +69,7 @@ Closing the right panel offers an `Undo` button. As the panel narrows, its tabs 
 
 ### Phones and tablets
 
-Below 1024 pixels wide, on phones and most tablets, the page shows one panel at a time. The bottom bar's icons switch between `Tabs`, `Files`, `Changes`, and `Tasks`.
+Below 1024 pixels wide, on phones and most tablets, the page shows one panel at a time. The bottom bar's icons switch between `Tabs`, `Files`, `Changes`, `Artifacts`, and `Tasks`.
 
 - `Tabs` shows the center tabs. Its bar shows the open tab, with the sidebar toggle before it and `Menu` at the end, which holds `Search everything` and `New session`.
 - The number beside the tab counts the open tabs of every pane. Tap it to list them, pinned ones first, then pick one, close one, or touch and hold one for its menu. `New tab` sits above the list. Touch and hold the tab in the bar for its menu.
@@ -127,7 +128,7 @@ Press `?` or select `Keyboard shortcuts` in the `Settings` menu to list the shor
 | `Mod+K` | Search sessions, messages, docs, files, and actions |
 | `Mod+/` | Search the [built-in docs](#built-in-docs) |
 | `Mod+Alt+ArrowDown` or `Mod+Alt+ArrowUp` | Open the next or previous session, in the sidebar's order |
-| `Mod+Shift+ArrowDown` | Open the next session in `Needs you` |
+| `Mod+Shift+ArrowDown` | Open the next session in `Action required` |
 | `ArrowUp`, `ArrowDown`, `Home`, or `End` | Move between sessions while a sidebar row has the focus |
 | `F2` | Rename the focused session |
 | `E` | Archive the focused session |
@@ -232,6 +233,7 @@ Each page has its own address, so Back, a reload, and a link reopen it:
 | `/nodes/<id>/mcp` | One machine's [MCP servers](/docs/serve/node-settings/#node-mcp-servers), and on a paired node, the servers its managing hub lends it |
 | `/nodes/<id>/env` | One machine's [variables and secrets](/docs/serve/node-settings/#node-env-and-secrets), and on a paired node, the entries its managing hub lends it |
 | `/nodes/<id>/memory` | One machine's [memory collections](/docs/memory/global/#the-memory-page) and notes |
+| `/hub/spaces` | The [Spaces page](/docs/spaces/web/): every space, its limits, what it holds, and what it has spent |
 | `/hub/providers` | The accounts the server keeps and [lends](/docs/serve/hub/#hub-provider-accounts) to nodes, `Sign in`, and its custom providers |
 | `/hub/mcp` | The server's own MCP servers, which ones it may [lend](/docs/serve/hub/#hub-mcp-servers), and the nodes each one is assigned to |
 | `/hub/env` | The server's own variables and secrets, and the [entries it lends](/docs/serve/hub/#hub-env-and-secrets) to nodes |
@@ -382,7 +384,7 @@ The page saves its panes and their tabs in this browser, one layout for each pro
 
 - Picking a row puts the shown layout aside and shows that row's layout, or that row's [Home](#home) the first time. Nothing closes or stops when you switch.
 - Each browser tab keeps the layout of the row it picked.
-- When you open a session that neither the picked row lists nor its tabs hold, from search, a link, or Back, the page picks a row that lists it. Of those rows, it picks the one whose tabs you saw last, else the session's worktree. With `All projects` picked, a session opens without switching.
+- When you open a session that neither the picked row lists nor its tabs hold, from search, a link, or Back, the page picks a row that lists it. Of those rows, it picks the one whose tabs you saw last, else the session's worktree. With `All projects` or a [space](/docs/spaces/#in-the-web-ui) picked, a session opens without switching.
 - When [`Open in terminal`](/docs/serve/terminals/) moves a session into a terminal, its chat leaves every layout.
 - A removed project or worktree takes its layout with it.
 
@@ -413,6 +415,7 @@ Home shows these lists, each hidden while empty:
 | `Projects & worktrees` | When the row holds more than one checkout, each checkout with what its sessions do, newest work first. A worktree that a session added follows the checkout where that session works, indented, and its chip opens that session. Click a row to pick it in the sidebar. Its `New session` button opens a `New session` tab there. Its `⋯` menu has `Open board`, `Open graph`, and `Open terminal` |
 
 - `Needs you`, `Working`, and `Resume` show three rows each, and `Projects & worktrees` shows five. `Show all` lists the rest.
+- With a [space](/docs/spaces/#in-the-web-ui) picked, `Needs you` and `Working` still show the sessions of every space.
 - When Home's pane is at least 896 pixels wide at the default text size, `Commit graph` or `Projects & worktrees` shows in a second column beside the sessions. Otherwise Home shows one column.
 
 These lists start folded to one line that sums them up. Click a line to open it, and this browser remembers which you left open.

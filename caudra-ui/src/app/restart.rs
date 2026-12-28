@@ -334,7 +334,10 @@ impl App {
             };
             match resumed.await {
                 Ok(card) => info!(task_id = %card.task_id, invocation_id = %card.invocation_id, "interrupted task resumed"),
-                Err(error) => warn!(task_id = %job.task_id, %error, "interrupted task did not resume"),
+                Err(error) => {
+                    warn!(task_id = %job.task_id, %error, "interrupted task did not resume");
+                    runtime.report_unresumed(&job, error).await;
+                }
             }
         })
         .detach();

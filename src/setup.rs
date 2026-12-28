@@ -8,7 +8,7 @@ use color_eyre::eyre::{Context, eyre};
 use caudra_config::settings::env_whole_number;
 use caudra_providers::manifest::ManifestRegistry;
 use caudra_providers::model::{Model, ModelPurpose};
-use caudra_providers::provider::{PROVIDER_PRIORITY, custom_default, signed_in_defaults};
+use caudra_providers::provider::{PROVIDER_PRIORITY, available_default};
 use caudra_providers::{HistoryItem, active_history_items, resolve_history_head};
 use caudra_storage::StateDir;
 use caudra_storage::id::{ItemId, SessionId};
@@ -29,6 +29,7 @@ use crate::progress::SessionLoadProgress;
 const RUST_LOG: &str = "RUST_LOG";
 const MAX_EAGER_LOAD_MB: &str = "CAUDRA_MAX_EAGER_LOAD_MB";
 const EVENT_STARTED: &str = "caudra_started";
+const UNUSABLE_DEFAULT: &str = "the configured default_model cannot be used";
 pub const MODE_TUI: &str = "tui";
 pub const MODE_BARE: &str = "bare";
 pub const MODE_BATCH: &str = "batch";
@@ -81,11 +82,7 @@ pub fn resolve_model(
 ) -> Result<Model> {
     let policy = &provider_config.model_policy;
     if let Some(spec) = explicit {
-        if !policy.allows(spec) {
-            return Err(eyre!(
-                "model {spec:?} is not allowed by provider model policy"
-            ));
-        }
+        policy.check(spec)?;
         return Model::from_spec(spec).context("invalid --model spec");
     }
     if let Some(spec) = read_model(storage, mode) {
@@ -99,21 +96,29 @@ pub fn resolve_model(
             "saved model unavailable or disallowed, falling back to default"
         );
     }
-    if let Some(spec) = provider_config.default_model.as_deref() {
-        if !policy.allows(spec) {
-            return Err(eyre!(
-                "default model {spec:?} is not allowed by provider model policy"
-            ));
-        }
+    let default = provider_config.default_model.as_deref();
+    if let Some(spec) = default
+        && policy.space_blocks(spec)
+        && let Some(allowed) = available_default(policy)
+    {
+        tracing::warn!(
+            spec,
+            model = %allowed.spec(),
+            "the space blocks default_model, falling back to an allowed one"
+        );
+        return Ok(allowed);
+    }
+    if let Some(spec) = default {
+        policy.check(spec).context(UNUSABLE_DEFAULT)?;
         return Model::from_spec(spec).context("invalid default_model in config");
     }
-    auto_detect_model(policy).ok_or_else(|| {
+    available_default(policy).ok_or_else(|| {
         let policy_note = if policy.is_restrictive() {
-            "\nnote: an allowed_models/excluded_models policy is active and may exclude every candidate"
+            "\nnote: allowed_models, excluded_models or the limits of a space are active and may exclude every candidate"
         } else {
             ""
         };
-        color_eyre::eyre::eyre!(
+        eyre!(
             "no provider available - set an API key (e.g. ANTHROPIC_API_KEY), run `caudra auth login`, or use -m to specify a model{policy_note}\n\nSee https://caudra.ai/docs/providers/ for setup instructions"
         )
     })
@@ -126,13 +131,6 @@ pub fn signed_out_model(policy: &caudra_config::ModelPolicy) -> Option<Model> {
         .iter()
         .filter_map(|slug| Model::curated_default(slug, ModelPurpose::Best))
         .find(|model| policy.allows(&model.spec()))
-}
-
-fn auto_detect_model(policy: &caudra_config::ModelPolicy) -> Option<Model> {
-    [ModelPurpose::Best, ModelPurpose::Fast]
-        .into_iter()
-        .find_map(|purpose| signed_in_defaults(purpose, policy).next())
-        .or_else(|| custom_default(policy))
 }
 
 /// Built-in slugs keep their compiled protocol, model catalog and auth wiring,
@@ -296,7 +294,11 @@ pub fn report_startup(mode: &'static str, model: Option<&Model>, cwd: &std::path
 mod tests {
     use super::*;
     use caudra_agent::History;
+    use caudra_config::spaces::SpaceContext;
+    use caudra_config::{ModelPolicy, ProviderConfig};
     use caudra_providers::{ContentBlock, Message, Role, project_messages};
+    use serde_json::{Value, json};
+    use test_case::test_case;
 
     const CWD: &str = "/repo";
     const MAIN_PROMPT: &str = "main prompt";
@@ -320,6 +322,34 @@ mod tests {
                 ..Default::default()
             },
         ]
+    }
+
+    /// The settings name one default model for every space.
+    #[test_case(json!({"except": ["anthropic/*"]}), None ; "another_one_takes_its_place")]
+    #[test_case(json!({"only": ["mistral/*"]}), Some(UNUSABLE_DEFAULT) ; "no_other_one_is_there")]
+    fn a_space_may_block_the_default_model(models: Value, expected: Option<&str>) {
+        unsafe {
+            std::env::set_var("OPENAI_API_KEY", "sk-test-space");
+            std::env::remove_var("MISTRAL_API_KEY");
+        }
+        let limits = serde_json::from_value(json!({"models": {"chat": models}})).unwrap();
+        let space = SpaceContext::detached()
+            .with_limits("scout", limits)
+            .unwrap();
+        let config = ProviderConfig {
+            default_model: Some("anthropic/claude-opus-5-5".to_owned()),
+            model_policy: ModelPolicy::default().within(&space),
+            ..ProviderConfig::default()
+        };
+        let temp = tempfile::tempdir().unwrap();
+        let storage = StateDir::from_path(temp.path().to_path_buf());
+
+        let opened = resolve_model(None, &config, &storage, StoredMode::Build);
+
+        match expected {
+            None => assert!(config.model_policy.allows(&opened.unwrap().spec())),
+            Some(error) => assert_eq!(opened.unwrap_err().to_string(), error),
+        }
     }
 
     #[test]

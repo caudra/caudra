@@ -131,7 +131,7 @@ function lost(ctx: Ctx, key: string, channel: number, code: number | null, hande
   }
   for (const request in ctx.m.starts) {
     const start = ctx.m.starts[request]!
-    if (start.key !== key || !start.waiting) continue
+    if (start.key !== key || !start.waiting || start.question !== undefined) continue
     emit(ctx, { type: "CancelTimer", id: `start:${request}` })
     ctx.m.starts = { ...ctx.m.starts, [request]: { ...start, waiting: false, attempt: start.attempt + 1 } }
   }

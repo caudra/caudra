@@ -1,11 +1,13 @@
 import { useState, type SubmitEvent } from "react"
 
+import { bareMemberships } from "@/spaces/names"
 import type { AgentDefinition, AgentView } from "@/store/messaging"
 import { Button } from "#web/components/ui/button"
 import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "#web/components/ui/dialog"
 import { Input } from "#web/components/ui/input"
 import { SELECT } from "./memberships"
 import { useMailRequest, type MessagingProps } from "./model"
+import { AGENT_SPACE, SpaceNote } from "./space-field"
 
 const LABELS = {
   create: "Create agent", edit: "Save definition", pause: "Pause agent", resume: "Resume agent", retire: "Retire agent", reclaim: "Reclaim name",
@@ -33,7 +35,7 @@ function definition(form: FormData, current?: AgentDefinition): AgentDefinition 
     daily_usd: optional("daily_usd"), chain_usd: optional("chain_usd"), chain_turns: optional("chain_turns"), max_hops: Number(field("max_hops")),
   }
   return {
-    ...current,
+    ...(current && bareMemberships(current)),
     cwd: field("cwd"), model: field("model") || null, profile: field("profile") || null, mode: "build",
     inbound_policy: field("inbound_policy"), permission_ceiling: field("permission_ceiling"), enabled: form.has("enabled"),
     wake: { max_concurrent: Number(field("max_concurrent")), per_hour: Number(field("per_hour")) },
@@ -138,6 +140,7 @@ export function AgentEditor({ data, search, go, refresh, command, close }: Messa
                 </select>
               </label>
             </div>}
+            {action === "create" && <SpaceNote text={AGENT_SPACE} testId="agent-space" />}
             {(action === "edit" || action === "create") && <DefinitionFields current={agent?.revision?.definition} />}
             {action === "reclaim" && <>
               <label className={FIELD}>Retired name<Input name="alias" required /></label>

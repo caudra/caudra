@@ -821,6 +821,7 @@ fn finish_rename(
         usage_buckets = moved.usage_buckets + late.usage_buckets,
         switches = moved.switches + late.switches,
         cache_warm_episodes = moved.cache_warm_episodes + late.cache_warm_episodes,
+        limits = moved.limits + late.limits,
         "renamed a provider account"
     );
     if let Some(Err(reason)) = lending {

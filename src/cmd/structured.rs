@@ -17,6 +17,7 @@ use caudra_agent::structured::{
     self, Answer, Caller, Effort, Report, Request, Schema, Target, complete, parse_effort,
 };
 use caudra_agent::{AgentEvent, CancelToken, EventSender};
+use caudra_config::spaces::SpaceContext;
 use caudra_config::{Config, ModelPolicy};
 use caudra_providers::{CacheKey, Message, Model, ThinkingConfig, Timeouts};
 use caudra_storage::StateDir;
@@ -26,7 +27,7 @@ use caudra_storage::usage_ledger::LedgerPurpose;
 
 use super::message::local_time;
 use super::restart::Finish;
-use super::tui::resolve_prompt;
+use super::tui::{resolve_prompt, working_space};
 use super::{ConfigFlags, layer_settings, resolve_config};
 use crate::cli::Cli;
 use crate::print::{NO_PROMPT, OutputFormat, load_images};
@@ -47,6 +48,8 @@ pub(super) struct Context {
     pub config: Config,
     pub storage: StateDir,
     pub ledger: Ledger,
+    /// Whose limits hold for every request, and which pays for it.
+    pub space: SpaceContext,
     pub policy: Arc<ModelPolicy>,
     pub timeouts: Timeouts,
     /// How much a model thinks when a request does not say.
@@ -63,16 +66,19 @@ impl Context {
         caudra_providers::model_registry::load_from_storage(&storage)
             .context("load model purpose bindings")?;
         let settings = layer_settings(&cli.startup, &cwd, |_| Ok(None))?;
-        let config = resolve_config(settings, &ConfigFlags::of(cli), &[], &cwd)?;
+        let mut config = resolve_config(settings, &ConfigFlags::of(cli), &[], &cwd)?;
         let logging = setup::init_logging(&config.storage);
         setup::init_telemetry(&config.telemetry);
         setup::install_panic_log_hook();
         setup::report_startup(mode, None, &cwd);
+        let space = working_space(cli, &storage, None, &cwd)?;
+        config.provider.model_policy = config.provider.model_policy.within(&space);
         Ok(Self {
             ledger: Ledger {
                 state: storage.clone(),
                 cwd: cwd.to_string_lossy().into_owned(),
             },
+            space,
             policy: Arc::new(config.provider.model_policy.clone()),
             timeouts: Timeouts {
                 connect: config.provider.connect_timeout,
@@ -222,17 +228,19 @@ pub(super) fn run_bare(mut cli: Cli) -> Result<Finish> {
         effort: asked.map_or(context.effort.clone(), Effort::Exact),
         ..Request::default()
     };
-    request.check(&target).map_err(|refusal| eyre!(refusal))?;
+    request
+        .check(&target, &context.space)
+        .map_err(|refusal| eyre!(refusal))?;
     if cli.dry_run {
         let wire = request
-            .wire(&target)
+            .wire(&target, &context.space)
             .map_err(|error| eyre!(error.user_message()))?;
         println!("{}", serde_json::to_string_pretty(&wire.body)?);
         return Ok(ExitCode::SUCCESS.into());
     }
 
     let started = Instant::now();
-    let answered = smol::block_on(send(&target, &request, &context.ledger));
+    let answered = smol::block_on(send(&target, &request, &context));
     let has_schema = request.schema.is_some();
     let (error, report) = match answered {
         Ok(answer) => (
@@ -285,7 +293,7 @@ pub(super) fn run_bare(mut cli: Cli) -> Result<Finish> {
 async fn send(
     target: &Target,
     request: &Request,
-    ledger: &Ledger,
+    context: &Context,
 ) -> Result<Answer, caudra_providers::AgentError> {
     let (events, seen) = flume::unbounded();
     let progress = EventSender::new(events, 0);
@@ -307,7 +315,8 @@ async fn send(
         Caller {
             cache_key: &CacheKey::structured(BARE_LANE),
             purpose: LedgerPurpose::Structured,
-            ledger: Some(ledger),
+            space: &context.space,
+            ledger: Some(&context.ledger),
             progress: Some(&progress),
             cancel: &CancelToken::none(),
         },

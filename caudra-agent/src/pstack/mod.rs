@@ -53,6 +53,9 @@ fn profile(agent: &Agent) -> SystemPromptProfile {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
+    use caudra_config::spaces::SpaceContext;
     use test_case::test_case;
 
     use super::*;
@@ -64,6 +67,11 @@ mod tests {
     const FIX: &str = "fix the flaky test";
     const FOLLOW_IT: &str = "and follow it.";
 
+    fn sent(command: &CustomCommand, args: &str) -> String {
+        let space = SpaceContext::detached();
+        command.render(args, &space, Path::new("")).unwrap()
+    }
+
     #[test]
     fn every_user_facing_skill_has_a_command() {
         let commands = commands(true);
@@ -72,7 +80,7 @@ mod tests {
             .find(|command| command.name == POTETO_MODE)
             .unwrap();
         assert_eq!(poteto.display_name(), "/pstack:poteto-mode");
-        let sent = poteto.render(FIX);
+        let sent = sent(poteto, FIX);
         assert!(
             sent.contains("`pstack/poteto-mode`") && sent.ends_with(FIX),
             "{sent}"
@@ -123,10 +131,7 @@ mod tests {
             .iter()
             .find(|command| command.name == POTETO_MODE)
             .unwrap();
-        assert!(
-            poteto.render("").ends_with(FOLLOW_IT),
-            "{:?}",
-            poteto.render("")
-        );
+        let sent = sent(poteto, "");
+        assert!(sent.ends_with(FOLLOW_IT), "{sent:?}");
     }
 }

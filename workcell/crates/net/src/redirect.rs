@@ -85,6 +85,9 @@ impl HttpClient {
         deadline: Instant,
     ) -> Result<(TransportResponse, bool), NetError> {
         let cancellation = &request.options.cancellation;
+        if let Some(check) = &self.hop_check {
+            check(url).map_err(NetError::HopRefused)?;
+        }
         // The route is decided per hop, not per operation: a redirect onto a
         // bypassed host is dialled directly and pinned, and a redirect off one
         // goes to the proxy.

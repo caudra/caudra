@@ -80,15 +80,15 @@ const GLOBAL_RULES: &[Rule] = &[
     (COMMANDS_SUBDIR, &[ConfigSource::Commands]),
 ];
 /// Under the working directory's `.caudra`, the only project directory these
-/// are read from. Project files refuse `{env:}`, so its `.env` feeds nothing
-/// else.
+/// are read from. Project files refuse `{env:}`, so its `.env` feeds only the
+/// servers of its `mcp.toml`.
 const PROJECT_RULES: &[Rule] = &[
     (CONFIG_FILE, &[ConfigSource::Settings]),
     (PERMISSIONS.name, &[ConfigSource::Permissions]),
     (MCP_FILE, &[ConfigSource::Mcp]),
     (INIT_LUA_FILE, &[ConfigSource::InitLua]),
     (LUA_MODULES_DIR, &[ConfigSource::InitLua]),
-    (ENV.name, &[ConfigSource::ProjectEnv]),
+    (ENV.name, &[ConfigSource::Mcp]),
 ];
 /// The sources a session reads from its library, as opposed to its settings.
 pub const LIBRARY_SOURCES: &[ConfigSource] = &[
@@ -146,7 +146,6 @@ pub enum ConfigSource {
     /// `init.lua` and the modules it requires.
     InitLua,
     GlobalEnv,
-    ProjectEnv,
 }
 
 impl ConfigSource {
@@ -161,8 +160,7 @@ impl ConfigSource {
             | Self::Providers
             | Self::Endpoints
             | Self::DecisionQuestions
-            | Self::GlobalEnv
-            | Self::ProjectEnv => false,
+            | Self::GlobalEnv => false,
         }
     }
 }
@@ -681,7 +679,6 @@ mod tests {
         ConfigSource::Skills,
         ConfigSource::Commands,
         ConfigSource::InitLua,
-        ConfigSource::ProjectEnv,
     ];
     const SKILLS_AND_COMMANDS: &[ConfigSource] = &[ConfigSource::Skills, ConfigSource::Commands];
 
@@ -778,7 +775,7 @@ mod tests {
     #[test_case(Base::Cwd, &[PROJECT_DIR, MCP_FILE], &[ConfigSource::Mcp]; "project_mcp")]
     #[test_case(Base::Cwd, &[PROJECT_DIR, INIT_LUA_FILE], &[ConfigSource::InitLua]; "project_init_lua")]
     #[test_case(Base::Cwd, &[PROJECT_DIR, LUA_MODULES_DIR, MODULE], &[ConfigSource::InitLua]; "project_lua_module")]
-    #[test_case(Base::Cwd, &[PROJECT_DIR, ENV.name], &[ConfigSource::ProjectEnv]; "project_env_feeds_nothing_else")]
+    #[test_case(Base::Cwd, &[PROJECT_DIR, ENV.name], &[ConfigSource::Mcp]; "project_env_feeds_its_servers")]
     #[test_case(Base::Cwd, &[PROJECT_DIR, SKILLS_SUBDIR, SKILL, SKILL_FILE], &[ConfigSource::Skills]; "project_skill")]
     #[test_case(Base::Cwd, &[PROJECT_DIR, COMMANDS_SUBDIR, COMMAND], &[ConfigSource::Commands]; "project_command")]
     #[test_case(Base::Cwd, &[PROJECT_DIR, PROVIDERS.name], &[]; "project_providers_are_not_read")]
@@ -846,11 +843,10 @@ mod tests {
 
     #[test_case(ConfigSource::Settings, &[CONFIG_FILE, ENV.name], &[CONFIG_FILE]; "settings")]
     #[test_case(ConfigSource::Permissions, &[PERMISSIONS.name, ENV.name], &[PERMISSIONS.name]; "permissions")]
-    #[test_case(ConfigSource::Mcp, &[MCP_FILE, ENV.name], &[MCP_FILE]; "mcp")]
+    #[test_case(ConfigSource::Mcp, &[MCP_FILE, ENV.name], &[MCP_FILE, ENV.name]; "mcp")]
     #[test_case(ConfigSource::Providers, &[PROVIDERS.name, ENV.name], &[]; "providers")]
     #[test_case(ConfigSource::DecisionQuestions, &[PERMISSION_QUESTION_FILE], &[]; "permission_questions")]
     #[test_case(ConfigSource::GlobalEnv, &[ENV.name], &[]; "global_env")]
-    #[test_case(ConfigSource::ProjectEnv, &[], &[ENV.name]; "project_env")]
     fn a_file_backed_source_lists_the_files_it_reads(
         source: ConfigSource,
         global: &[&str],
@@ -878,10 +874,9 @@ mod tests {
     }
 
     #[test_case(ConfigSource::Settings, &[CONFIG_FILE]; "settings")]
-    #[test_case(ConfigSource::Mcp, &[MCP_FILE]; "mcp")]
+    #[test_case(ConfigSource::Mcp, &[MCP_FILE, ENV.name]; "mcp")]
     #[test_case(ConfigSource::Providers, &[]; "providers")]
     #[test_case(ConfigSource::GlobalEnv, &[]; "global_env")]
-    #[test_case(ConfigSource::ProjectEnv, &[ENV.name]; "project_env")]
     fn a_missing_global_root_lists_only_project_files(source: ConfigSource, project: &[&str]) {
         let dir = TempDir::new().unwrap();
         let roots = WatchRoots {

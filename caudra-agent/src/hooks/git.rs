@@ -1,5 +1,6 @@
 use std::fmt::Display;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -12,6 +13,8 @@ use gix::bstr::ByteSlice;
 use gix::refs::FullName;
 use gix::state::InProgress;
 
+use super::authorization::HookRules;
+
 const QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 const THREAD_NAME: &str = "hook-git";
 const BRANCH_PREFIX: &str = "refs/heads/";
@@ -19,14 +22,20 @@ const INVALID_BASE: &str = "git_compare needs a local branch name";
 const TIMED_OUT: &str = "git_compare exceeded its five-second deadline";
 const WORKER_GONE: &str = "git_compare worker stopped without an answer";
 
-pub(super) fn compare(cwd: PathBuf, base: &str) -> Result<Option<GitCompare>, Failure> {
+/// Compares the repository `cwd` is in, unless `rules` close it: an agent can
+/// write the file that leads there.
+pub(super) fn compare(
+    cwd: PathBuf,
+    base: &str,
+    rules: Option<Arc<dyn HookRules>>,
+) -> Result<Option<GitCompare>, Failure> {
     let reference = branch_ref(base)?;
     let deadline = Instant::now() + QUERY_TIMEOUT;
     let (send, receive) = mpsc::sync_channel(1);
     thread::Builder::new()
         .name(THREAD_NAME.to_owned())
         .spawn(move || {
-            let _ = send.send(compare_at(&cwd, &reference, deadline));
+            let _ = send.send(compare_at(&cwd, &reference, rules.as_deref(), deadline));
         })
         .map_err(unavailable)?;
     receive
@@ -52,6 +61,7 @@ fn branch_ref(base: &str) -> Result<FullName, Failure> {
 fn compare_at(
     cwd: &Path,
     base: &FullName,
+    rules: Option<&dyn HookRules>,
     deadline: Instant,
 ) -> Result<Option<GitCompare>, Failure> {
     let repo = match workcell_git::discover(cwd) {
@@ -59,6 +69,11 @@ fn compare_at(
         Err(error) if error.is_not_found() => return Ok(None),
         Err(error) => return Err(unavailable(error)),
     };
+    if let Some(rules) = rules {
+        rules
+            .check_repository(repo.common_dir())
+            .map_err(unavailable)?;
+    }
     let branch = repo
         .head_name()
         .map_err(unavailable)?
@@ -124,6 +139,8 @@ mod tests {
     use std::fs;
     use std::process::Command;
 
+    use caudra_config::PermissionsConfig;
+    use caudra_storage::project_registry::DecidedBy;
     use gix::actor::SignatureRef;
     use tempfile::TempDir;
     use test_case::test_case;
@@ -131,9 +148,12 @@ mod tests {
     use gix::{ObjectId, Repository};
 
     use super::{
-        FailureKind, GitOperation, INVALID_BASE, Instant, MAX_GIT_COMMITS, Path, TIMED_OUT,
+        Arc, FailureKind, GitOperation, INVALID_BASE, Instant, MAX_GIT_COMMITS, Path, TIMED_OUT,
         Untrusted, branch_ref, compare, compare_at,
     };
+    use crate::permissions::PermissionManager;
+    use crate::projects::{self, GIT_MARKER};
+    use crate::spaces::tests::Fixture as SpaceFixture;
 
     const BASE: &str = "main";
     const BASE_REF: &str = "refs/heads/main";
@@ -199,7 +219,7 @@ mod tests {
     #[test_case(0, 0; "current")]
     fn compares_reachable_commits(ahead: u32, behind: u32) {
         let (dir, head, base) = fixture(ahead, behind);
-        let comparison = compare(dir.path().to_owned(), BASE).unwrap().unwrap();
+        let comparison = compare(dir.path().to_owned(), BASE, None).unwrap().unwrap();
         assert_eq!((comparison.ahead, comparison.behind), (ahead, behind));
         assert_eq!(comparison.branch, Some(Untrusted::text(BRANCH)));
         assert_eq!(
@@ -218,7 +238,7 @@ mod tests {
         } else {
             fixture(0, 0).0
         };
-        assert_eq!(compare(dir.path().to_owned(), MISSING).unwrap(), None);
+        assert_eq!(compare(dir.path().to_owned(), MISSING, None).unwrap(), None);
     }
 
     #[test_case(false; "detached_head")]
@@ -240,7 +260,7 @@ mod tests {
             fs::write(dir.path().join(".git/HEAD"), head.to_string()).unwrap();
             dir.path().to_owned()
         };
-        let comparison = compare(cwd, BASE).unwrap().unwrap();
+        let comparison = compare(cwd, BASE, None).unwrap().unwrap();
         assert_eq!(comparison.branch, linked.then(|| Untrusted::text(BRANCH)));
         assert_eq!((comparison.ahead, comparison.behind), (1, 2));
     }
@@ -256,12 +276,42 @@ mod tests {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, base.to_string()).unwrap();
         assert_eq!(
-            compare(dir.path().to_owned(), BASE)
+            compare(dir.path().to_owned(), BASE, None)
                 .unwrap()
                 .unwrap()
                 .operation,
             Some(operation)
         );
+    }
+
+    #[test]
+    fn an_agent_compares_no_repository_that_is_closed_to_it() {
+        let spaces = SpaceFixture::new(DecidedBy::Operator);
+        let (theirs, _, _) = fixture(1, 1);
+        projects::bind(
+            &spaces.state,
+            theirs.path(),
+            spaces.project,
+            DecidedBy::Operator,
+        )
+        .unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let link = format!("gitdir: {}", theirs.path().join(GIT_MARKER).display());
+        fs::write(folder.path().join(GIT_MARKER), link).unwrap();
+
+        let compared = [spaces.home, spaces.other].map(|space| {
+            let rules = PermissionManager::new_nonpersistent(
+                PermissionsConfig::default(),
+                folder.path().to_owned(),
+                Arc::default(),
+            );
+            rules.enter(&spaces.context(space));
+            compare(folder.path().to_owned(), BASE, Some(Arc::new(rules)))
+        });
+
+        let [open, closed] = compared;
+        assert!(open.unwrap().is_some());
+        assert_eq!(closed.unwrap_err().kind, FailureKind::Unavailable);
     }
 
     #[test_case("")]
@@ -272,7 +322,7 @@ mod tests {
     #[test_case("main\nother")]
     #[test_case("HEAD")]
     fn rejects_invalid_branch_names(base: &str) {
-        let error = compare(Path::new(".").to_owned(), base).unwrap_err();
+        let error = compare(Path::new(".").to_owned(), base, None).unwrap_err();
         assert_eq!(
             (error.kind, error.message.as_str()),
             (FailureKind::InvalidArgument, INVALID_BASE)
@@ -282,7 +332,8 @@ mod tests {
     #[test]
     fn traversal_observes_deadline() {
         let (dir, _, _) = fixture(1, 1);
-        let error = compare_at(dir.path(), &branch_ref(BASE).unwrap(), Instant::now()).unwrap_err();
+        let error =
+            compare_at(dir.path(), &branch_ref(BASE).unwrap(), None, Instant::now()).unwrap_err();
         assert_eq!(
             (error.kind, error.message.as_str()),
             (FailureKind::Unavailable, TIMED_OUT)
@@ -292,7 +343,7 @@ mod tests {
     #[test]
     fn commit_count_is_capped() {
         let (dir, _, _) = fixture(MAX_GIT_COMMITS + 1, 0);
-        let comparison = compare(dir.path().to_owned(), BASE).unwrap().unwrap();
+        let comparison = compare(dir.path().to_owned(), BASE, None).unwrap().unwrap();
         assert_eq!((comparison.ahead, comparison.behind), (MAX_GIT_COMMITS, 0));
     }
 
@@ -343,11 +394,13 @@ mod tests {
                 .parse()
                 .unwrap();
             let started = Instant::now();
-            let comparison = compare(cwd.to_owned(), BASE).unwrap().unwrap();
+            let comparison = compare(cwd.to_owned(), BASE, None).unwrap().unwrap();
             probes.push(started.elapsed());
             assert_eq!(comparison.head, head.to_string());
             let started = Instant::now();
-            let comparison = compare(lagging.path().to_owned(), BASE).unwrap().unwrap();
+            let comparison = compare(lagging.path().to_owned(), BASE, None)
+                .unwrap()
+                .unwrap();
             behind_probes.push(started.elapsed());
             assert_eq!(comparison.head, ancestor.to_string());
             assert_eq!(comparison.base_head, head.to_string());

@@ -12,6 +12,7 @@ use caudra_agent::tools::native::computer::wire::{
     AgentRequest, ClipboardReply, ControlReply, HoldState, InputReply, MAX_CLIPBOARD_BYTES,
     PointerButton, PreviewReply, ScreenshotReply,
 };
+use caudra_browser::codrive::RunEvent;
 use caudra_computer::backend::{Command, ExecEvent, ExecSpec, ProcessSpec};
 use caudra_computer::desktop::control::{
     AgentCursor, Control, GuestWrite, HoldEnd, HoldError, Owner,
@@ -500,6 +501,55 @@ pub(super) async fn hold(
         other => return Err(not_a_desktop_call(&other)),
     };
     Ok(json!(state))
+}
+
+/// Ends what `session` holds of a computer's desktop and `request` gives back: its wait for the
+/// desktop, or its run that drives it. `None` when it holds nothing there. A session may give back
+/// the desktop of a computer it may no longer use, since nobody else can drive it until then.
+pub(super) async fn give_back(
+    service: &ComputerService,
+    request: &AgentRequest,
+    expected: Option<ComputerId>,
+    session: &str,
+    lease: Option<u64>,
+) -> Result<Option<Value>, ComputerRefusal> {
+    let (AgentRequest::ForgetWait { name, .. }
+    | AgentRequest::Drive {
+        name,
+        event: RunEvent::End { .. },
+    }) = request
+    else {
+        return Ok(None);
+    };
+    let named = match expected {
+        Some(computer) => Some(computer),
+        None => service.computers().await?.id_of(name).await?,
+    };
+    let Some(computer) = named else {
+        return Ok(None);
+    };
+    let controls = service.desktops().controls();
+    let codrives = service.codrives();
+    let waits = controls
+        .holds()
+        .borrow()
+        .get(&computer)
+        .is_some_and(|held| held.session == session);
+    match request {
+        AgentRequest::ForgetWait { hold, .. } if waits => {
+            controls
+                .forget_wait(computer, session, *hold)
+                .map_err(DesktopError::from)?;
+            Ok(Some(json!(HoldState::Forgotten)))
+        }
+        AgentRequest::Drive { event, .. }
+            if codrives.driver(computer).as_deref() == Some(session) =>
+        {
+            codrives.on_run(computer, Some(session.to_owned()), lease, event.clone())?;
+            Ok(Some(json!({ "computer": name })))
+        }
+        _ => Ok(None),
+    }
 }
 
 fn button_of(button: PointerButton) -> Button {

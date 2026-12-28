@@ -43,6 +43,7 @@ data class Session(
     val hasReply: Boolean = false,
     val unseen: Boolean = false,
     val shells: SessionShells? = null,
+    val space: String? = null,
 )
 
 data class SessionShell(val callId: String, val subagent: String?, val task: String?)
@@ -93,7 +94,7 @@ private class SessionPage(private val node: String, private val machine: String)
         val project = cwd.trimEnd('/', '\\').substringAfterLast('/').substringAfterLast('\\')
         return Session(id, node, title, project, preview.replace(whitespace, " ").trim(), IDLE,
             millis(row.optString("updatedAt")), machine, cwd, meta?.opt("pinned") == true,
-            (meta?.opt("pinOrder") as? Number)?.toLong(), canArrange, hasReply = reply != null)
+            (meta?.opt("pinOrder") as? Number)?.toLong(), canArrange, hasReply = reply != null, space = meta?.textField("space"))
     }
 }
 
@@ -235,6 +236,9 @@ private data class Status(
     val mode: String?,
     val progress: TodoProgress?,
     val shells: SessionShells?,
+    val space: String?,
+    /** The session is open nowhere. No status follows when it changes, so its row stays as listed. */
+    val closed: Boolean,
 )
 
 private fun shellsOf(row: JSONObject): SessionShells? {
@@ -266,11 +270,10 @@ internal class SessionStates(private val now: () -> Long = System::currentTimeMi
         val terminal = if (row.node == SELF && local != null) states[local to row.id] else null
         val state = if (terminal != null && terminal.order > (direct?.order ?: 0)) terminal else direct
         when {
-            state == null -> row
-            state === terminal && state.holder == null -> if (state.label == IDLE) row else row.copy(status = UNAVAILABLE)
-            state === terminal && !online -> row.copy(status = UNAVAILABLE)
+            state == null || state.closed -> row
+            state === terminal && (state.holder == null || !online) -> row.copy(status = UNAVAILABLE)
             else -> row.copy(status = state.label, host = local.takeIf { state === terminal }, blocker = state.blocker,
-                waitingSince = state.waitingSince, mode = state.mode, progress = state.progress, shells = state.shells)
+                waitingSince = state.waitingSince, mode = state.mode, progress = state.progress, shells = state.shells, space = state.space)
         }
     }
 
@@ -312,7 +315,8 @@ internal class SessionStates(private val now: () -> Long = System::currentTimeMi
         val progress = if (unavailable) null else TodoProgress.fromSummary(row.optJSONObject("todos"))
         val shells = if (unavailable) null else shellsOf(row)
         val saved = row.opt("saved") == true
-        (snapshot ?: states)[key] = Status(++order, holder, saved, label, blocker, since, mode, progress, shells)
+        val closed = row.opt("holder") === JSONObject.NULL
+        (snapshot ?: states)[key] = Status(++order, holder, saved, label, blocker, since, mode, progress, shells, row.textField("space"), closed)
         if (snapshot != null) return
         val local = listing?.local
         val alias = when (node) {
@@ -340,7 +344,7 @@ internal class SessionStates(private val now: () -> Long = System::currentTimeMi
                     requests.value++
                 }
                 "status" -> if (connected) update(JSONObject(data)) else return false
-                "sessions", "node", "nodes" -> requests.value++
+                "sessions", "node", "nodes", "spaces" -> requests.value++
                 else -> return false
             }
         } catch (_: JSONException) {

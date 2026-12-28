@@ -3,8 +3,9 @@
 //! apply (no engine, the feature off or in shadow, a failure, or `rerank` turned off) the search
 //! is the keyword ranker's own, under a larger top-k.
 
-use caudra_storage::history_search::{HistoryHit, HistoryQuery, HistorySort};
-use caudra_storage::sessions::SessionError;
+use caudra_storage::history_search::{HistoryHit, HistoryQuery, HistoryScope, HistorySort};
+use caudra_storage::id::SpaceId;
+use caudra_storage::sessions::{SessionDatabase, SessionError};
 use serde_json::{Value, json};
 use tracing::warn;
 
@@ -173,7 +174,7 @@ impl PoolJudgement {
 }
 
 /// Searches stored history, catching the index up with the scope first. `judge` reranks when
-/// `search.rerank` asks for it and the `history_search` feature is on.
+/// `search.rerank` asks for it, the `history_search` feature is on and its space holds every match.
 pub async fn search(
     store: &HistoryStore,
     search: HistorySearch,
@@ -202,10 +203,16 @@ pub async fn search(
             per_session_cap: Some(MAX_POOL_PER_SESSION),
             ..query.clone()
         };
+        let own = judge.decisions.own_space();
         let pool = store
-            .read(move |database| database.search_history(&pool_query))
-            .await?
-            .hits;
+            .read(move |database| {
+                let pool = database.search_history(&pool_query)?.hits;
+                match own {
+                    Some(space) if !holds(database, space, &pool)? => Ok(Vec::new()),
+                    _ => Ok(pool),
+                }
+            })
+            .await?;
         let limit = limit.unwrap_or(RERANKED_LIMIT).min(MAX_LIMIT);
         let end = query.offset.saturating_add(limit);
         match judge_pool(judge, &query.text, &pool, query.sort).await {
@@ -240,6 +247,23 @@ pub async fn search(
         note: fell_back.then(|| FELL_BACK_NOTE.to_owned()),
         decision,
     })
+}
+
+fn holds(
+    database: &SessionDatabase,
+    space: SpaceId,
+    pool: &[HistoryHit],
+) -> Result<bool, SessionError> {
+    let scope = HistoryScope::All.within(space);
+    for hit in pool {
+        if database
+            .history_session(&scope, hit.reference.session)?
+            .is_none()
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Asks the engine about each match in `pool` against `query`. `Err` carries the row for a fresh
@@ -360,12 +384,12 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     use caudra_config::decisions::FeatureMode;
+    use caudra_config::spaces::SpaceContext;
     use caudra_storage::StateDir;
     use caudra_storage::decision_log::DecisionEffect;
-    use caudra_storage::history_search::{
-        HistoryKind, HistoryRef, HistoryScope, HistoryStream, Snippet,
-    };
+    use caudra_storage::history_search::{HistoryKind, HistoryRef, HistoryStream, Snippet};
     use caudra_storage::id::{ItemId, SessionId};
+    use caudra_storage::spaces::GENERAL;
     use tempfile::TempDir;
     use test_case::test_case;
 
@@ -376,6 +400,7 @@ mod tests {
     };
 
     const PROJECT: &str = "/work/project";
+    const SPACE: &str = "Client";
     const QUERY: &str = "retry";
     const BASE_MS: u64 = 1_767_225_600_000;
     const SECRET: &str = "do-not-send-this-value";
@@ -513,6 +538,31 @@ mod tests {
         assert!(results.more);
         assert_eq!(results.note, None);
         assert_eq!(calls.load(Ordering::Relaxed), 0);
+    }
+
+    #[test_case(true; "its_own")]
+    #[test_case(false; "one_of_the_space_it_left")]
+    fn the_engine_reads_only_sessions_of_its_space(own: bool) {
+        let fixture = fixture(3);
+        let state = StateDir::from_path(fixture.state.path().into());
+        let database = SessionDatabase::open_state(&state).unwrap();
+        let client = database.spaces().made(SPACE);
+        let engine = NoteEngine::scoring(&[]);
+        let calls = Arc::clone(&engine.calls);
+        let mut judge = judge(fixture.state.path(), FeatureMode::Enforce, engine);
+        let asking = seed(fixture.state.path(), PROJECT, &[]);
+        let space = SpaceContext::enter(&state, Some(asking), GENERAL).unwrap();
+        judge.decisions = judge.decisions.in_space(&space);
+        if !own {
+            let moved = database.spaces().move_sessions(&[asking], client, SPACE);
+            moved.unwrap();
+        }
+
+        let results = run(&fixture, HistorySort::Relevance, true, Some(&judge));
+
+        assert_eq!(calls.load(Ordering::Relaxed), usize::from(own));
+        assert_eq!(results.hits.is_empty(), own);
+        assert_eq!(results.note.is_some(), own);
     }
 
     #[test]

@@ -12,6 +12,7 @@ use caudra_agent::mcp::config::{McpConfig, RawServerConfig, RawStdioFields, RawT
 use caudra_agent::mcp::{McpHandle, start_with_config};
 use caudra_agent::native::WireMcp;
 use caudra_config::mcp::DEFAULT_TIMEOUT_MS;
+use caudra_config::spaces::SpaceContext;
 use caudra_link::Channel;
 use caudra_storage::StateDir;
 use caudra_storage::id::SessionId;
@@ -22,7 +23,7 @@ use test_case::test_case;
 
 use super::joins::{Serving, host, join, joined_across_a_link, next_frame, publish, session_of};
 use super::methods::SESSION_CLOSE;
-use super::native::PROJECT;
+use super::native::{PROJECT, in_general};
 use super::{Client, Host};
 use crate::errors::NOT_SERVED;
 use crate::native::WireChannelFrame;
@@ -58,14 +59,14 @@ fn served_mcp() -> (TabParams, Weak<dyn Any + Send + Sync>, McpHandle) {
         timeout: DEFAULT_TIMEOUT_MS,
         transport: RawTransport::Stdio(RawStdioFields {
             command: Vec::new(),
-            environment: HashMap::new(),
+            ..RawStdioFields::default()
         }),
     };
-    let servers = start_with_config(McpConfig {
+    let config = McpConfig {
         mcp: HashMap::from([(MCP_SERVER.to_owned(), server)]),
         ..McpConfig::default()
-    })
-    .expect(NO_SERVERS);
+    };
+    let servers = start_with_config(config, &SpaceContext::detached()).expect(NO_SERVERS);
     let hold: Arc<dyn Any + Send + Sync> = Arc::new(());
     let held = Arc::downgrade(&hold);
     let elsewhere: SharedMcpStart = Arc::new(|_: PathBuf| {
@@ -112,7 +113,7 @@ struct Joined {
 /// session's snapshot.
 fn joined(host: &Host, serving: Serving, cwd: &Path, tab: TabParams) -> Joined {
     let open = match serving {
-        Serving::Spawned => Open::New { cwd: cwd.into() },
+        Serving::Spawned => in_general(cwd),
         Serving::PublishedTab => {
             let session = StoredSession::new(SELECTED_SPEC, &cwd.to_string_lossy());
             let lease =

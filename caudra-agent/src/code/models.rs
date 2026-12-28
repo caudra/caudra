@@ -99,6 +99,7 @@ async fn ask(
         Caller {
             cache_key: &slot.cache_key(),
             purpose: LedgerPurpose::Structured,
+            space: &ctx.space,
             ledger: None,
             progress: None,
             cancel: &ctx.cancel,

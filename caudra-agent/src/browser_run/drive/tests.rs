@@ -15,6 +15,7 @@ use caudra_config::browser::BrowserDriver;
 use caudra_config::decisions::{
     DecisionEndpoint, DecisionFeatures, DecisionProtocol, DecisionsConfig, FeatureMode,
 };
+use caudra_config::spaces::SpaceContext;
 use caudra_decision::{
     Answer, Capabilities, ChoiceAnswer, DecisionEngine, DecisionError, DecisionRequest,
     DecisionResponse, NoulAnswer, QuestionType, Usage,
@@ -82,6 +83,8 @@ struct Form {
     crop_page_key: Option<String>,
     /// Observations after which the page is on another origin.
     away_after: Option<usize>,
+    /// The origins each observation may read frames of.
+    origins: Vec<Option<Vec<String>>>,
     /// Told when a perform comes, which then never answers.
     block: Option<Sender<()>>,
     /// The user took the tab over, so observations are refused.
@@ -123,8 +126,13 @@ impl Page {
         form.sessions.push(call.session);
         match call.request {
             AgentRequest::Observe {
-                marks, crops, run, ..
+                marks,
+                crops,
+                run,
+                origins,
+                ..
             } => {
+                form.origins.push(origins);
                 if form.taken {
                     return Err(AgentError::Held(Held {
                         tab: TAB.to_owned(),
@@ -399,6 +407,7 @@ fn harness(form: Form, sees: bool, answers: Box<Answers>, written: Option<&str>)
         progress: Box::new(|_| {}),
         configured: BrowserDriver::Auto,
         session: Some(SESSION.to_owned()),
+        space: SpaceContext::detached(),
         clock: Arc::clone(&clock) as Arc<dyn Clock>,
     };
     Harness {
@@ -680,6 +689,24 @@ fn a_page_off_the_allowed_origins_ends_the_run() {
 
     assert_eq!(result["reason"], OUTSIDE_ORIGINS);
     assert!(harness.requests.lock().unwrap().is_empty());
+}
+
+/// The engine then never sees a frame of another origin, which the observation leaves out.
+#[test]
+fn a_runs_observations_read_only_frames_of_the_allowed_origins() {
+    let allowed = Some(vec![PAGE_URL.to_owned()]);
+    let harness = harness(Form::default(), false, filling("i1", SURE), None);
+    let fenced = RunSpec {
+        allowed_origins: allowed.clone(),
+        ..spec(&[(EMAIL_KEY, EMAIL)])
+    };
+
+    let result = run(&harness, fenced, false);
+
+    assert_eq!(result["status"], "done");
+    let form = harness.page.0.lock().unwrap();
+    assert!(!form.origins.is_empty());
+    assert!(form.origins.iter().all(|origins| *origins == allowed));
 }
 
 #[test]

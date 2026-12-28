@@ -97,7 +97,6 @@ const VALUE_ID_EXPECTED: &str = "config option expects a value id";
 const BOOLEAN_EXPECTED: &str = "config option expects a boolean value";
 const UNKNOWN_CONFIG_OPTION: &str = "this session offers no config option";
 const UNKNOWN_PERMISSION_MODE: &str = "unknown permission mode";
-pub(crate) const MODEL_NOT_ALLOWED: &str = "model is not allowed by policy";
 const UNKNOWN_EFFORT: &str = "the session's model offers no effort level";
 const RELATIVE_DIRECTORY: &str = "additionalDirectories entries must be absolute paths";
 pub(crate) const MAX_STARTS_IN_FLIGHT: usize = 64;

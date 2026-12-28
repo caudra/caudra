@@ -27,7 +27,7 @@ impl Decisions {
         context: &DecisionContext,
     ) -> DecisionOutcome {
         let feature = DecisionFeature::Code;
-        let prepared = if self.enabled(&feature) {
+        let prepared = if self.configured(&feature) {
             self.prepare_scripted(request)
         } else {
             Err(DecisionError::Unreachable)
@@ -174,6 +174,7 @@ mod tests {
     use super::super::dialect::ScriptedRequest;
     use async_trait::async_trait;
     use caudra_config::decisions::{DecisionFeatures, DecisionsConfig};
+    use caudra_config::spaces::SpaceContext;
     use caudra_decision::{
         Answer, DecisionEngine, DecisionError, DecisionRequest, DecisionResponse, NoulAnswer, Usage,
     };
@@ -462,6 +463,35 @@ mod tests {
             );
             assert!(!path.exists());
         });
+    }
+
+    #[test_case(json!({"only": []}); "every_model")]
+    #[test_case(json!({"except": [format!("*/{MODEL}")]}); "the_one_the_script_names")]
+    fn a_blocked_model_is_refused_with_who_blocks_it(models: Value) {
+        let root = tempfile::tempdir().unwrap();
+        let calls = Arc::<Mutex<Vec<_>>>::default();
+        let engine = FakeEngine {
+            calls: Arc::clone(&calls),
+            pending: false,
+        };
+        let limits = json!({"models": {"decisions": models}});
+        let space = SpaceContext::detached()
+            .with_limits(SNIPPET_NAME, serde_json::from_value(limits).unwrap())
+            .unwrap();
+        let service = Decisions::with_engine(
+            config(false),
+            &StateDir::from_path(root.path().into()),
+            engine,
+        )
+        .unwrap()
+        .in_space(&space);
+        let refused =
+            smol::block_on(service.scripted(&request(), &DecisionContext::default())).result;
+        assert!(
+            matches!(&refused, Err(DecisionError::Blocked(reason)) if reason.contains(SNIPPET_NAME)),
+            "{refused:?}"
+        );
+        assert!(calls.lock().unwrap().is_empty());
     }
 
     #[test]

@@ -1,7 +1,8 @@
 use std::collections::HashSet;
 use std::env;
+use std::fs;
 #[cfg(unix)]
-use std::fs::{self, Permissions};
+use std::fs::Permissions;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
 #[cfg(unix)]
@@ -24,8 +25,9 @@ use caudra_agent::worktree::Backend;
 use caudra_docs::Library;
 use caudra_integrations::transport::{Request, Response, Transport, TransportError};
 use caudra_storage::StateDir;
-use caudra_storage::id::SessionId;
-use caudra_storage::sessions::{OpenSession, SessionLease};
+use caudra_storage::id::{SessionId, SpaceId};
+use caudra_storage::sessions::{OpenSession, SESSIONS_DB_FILE, SessionDatabase, SessionLease};
+use caudra_storage::spaces::limits::{Budget, BudgetPeriod};
 use flate2::read::GzDecoder;
 use futures_lite::future;
 use futures_lite::io::{AsyncBufReadExt, AsyncWriteExt};
@@ -33,6 +35,7 @@ use futures_util::{SinkExt, StreamExt};
 use http::header::ORIGIN;
 use http::{HeaderMap, HeaderValue, Method, StatusCode};
 use reqwest::{Client, Request as ClientRequest, RequestBuilder};
+use rusqlite::Connection;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::io::{AsyncRead as SocketRead, AsyncWrite as SocketWrite, ReadBuf};
@@ -66,6 +69,9 @@ pub(crate) const OWN_CONFIG_ENV: &str = "CAUDRA_TEST_OWN_CONFIG";
 /// What a test in its own config prints once it ran to its end.
 pub(crate) const OWN_CONFIG_DONE: &str = "ran to its end with a config of its own";
 const CONFIG_HOME_ENV: &str = "XDG_CONFIG_HOME";
+/// Set to `1`, rewrites the web client's fixtures instead of checking them.
+const BLESS: &str = "CAUDRA_SERVE_BLESS";
+const HIDE_SPACES: &str = "ALTER TABLE spaces RENAME TO hidden_spaces";
 
 /// Long enough for any request a test makes, so a server that never answers
 /// fails the test instead of hanging it.
@@ -145,6 +151,33 @@ pub(crate) fn own_acp_path() -> String {
 /// `path` among the services of the server's own node.
 pub(crate) fn self_path(path: &str) -> String {
     format!("{SELF_PREFIX}{path}")
+}
+
+/// Leaves the spaces saved in `state` unreadable.
+pub(crate) fn hide_spaces(state: &StateDir) {
+    Connection::open(state.path().join(SESSIONS_DB_FILE))
+        .unwrap()
+        .execute_batch(HIDE_SPACES)
+        .unwrap();
+}
+
+/// Checks `value` against the web client's fixture `name` in `directory`, so
+/// its parsers read what the API answers.
+pub(crate) fn web_fixture(directory: &str, name: &str, value: &Value) {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(directory)
+        .join(format!("{name}.json"));
+    let expected = format!("{}\n", serde_json::to_string_pretty(value).unwrap());
+    if env::var(BLESS).as_deref() == Ok("1") {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, &expected).unwrap();
+    }
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        expected,
+        "{} differs; {BLESS}=1 rewrites it",
+        path.display()
+    );
 }
 
 pub(crate) struct Reply {
@@ -372,6 +405,10 @@ impl TestServer {
 
     /// A server whose sessions go to a volatile root, as `--ephemeral` makes.
     pub(crate) fn start_ephemeral() -> Self {
+        Self::start_ephemeral_with_access(Access::default())
+    }
+
+    pub(crate) fn start_ephemeral_with_access(access: Access) -> Self {
         let state = private_dir();
         let root = state.path().canonicalize().unwrap();
         let state_dir = StateDir::split(root.join(VOLATILE_ROOT), root);
@@ -381,7 +418,7 @@ impl TestServer {
             state_dir,
             SERVE_LIMITS,
             SOCKET_LIMITS,
-            Access::default(),
+            access,
             echo(),
             projects_of,
             no_status(),
@@ -1049,6 +1086,18 @@ pub(crate) fn private_dir() -> TempDir {
     #[cfg(unix)]
     fs::set_permissions(dir.path(), Permissions::from_mode(PRIVATE_MODE)).unwrap();
     dir
+}
+
+/// Lets `space` spend `usd` a day.
+pub(crate) fn set_budget(state: &StateDir, space: SpaceId, usd: f64) {
+    let budget = Budget {
+        usd: Some(usd),
+        tokens: None,
+        per: BudgetPeriod::Day,
+    };
+    let database = SessionDatabase::open_state(state).unwrap();
+    let spaces = database.spaces();
+    spaces.changed(space, |space| space.limits.budget = Some(budget));
 }
 
 pub(crate) fn no_status() -> StatusFeed {

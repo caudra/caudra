@@ -513,6 +513,7 @@ fn op_description(op: Op) -> &'static str {
         Op::Press => "Press Enter in a field or on the page, such as to submit.",
         Op::ScrollDown => "Scroll the page or a list down to reveal more.",
         Op::ScrollUp => "Scroll the page or a list up.",
+        Op::Drag => "Drag from one point of the page to another.",
         Op::Wait => "Wait for the page to finish changing.",
     }
 }

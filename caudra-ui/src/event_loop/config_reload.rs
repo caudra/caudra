@@ -8,7 +8,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use caudra_agent::McpConfigErrors;
 use caudra_agent::command::{CustomCommand, discover_commands};
 use caudra_agent::config_watch::{ConfigSource, ConfigWatcher, WatchRoots, source_files};
 use caudra_agent::decisions::follow::{self, EndpointsListener, rebuilt_decisions};
@@ -20,6 +19,7 @@ use caudra_agent::prompt::profile::{PROFILE_EXTENSION, PromptProfileCatalog};
 use caudra_agent::session::control::SessionCommand;
 use caudra_agent::tools::ToolRegistry;
 use caudra_agent::tools::native::skill;
+use caudra_agent::{McpConfigErrors, McpHandle};
 use caudra_config::config_file::{global_config_path, project_config_path};
 use caudra_config::decisions::DecisionsConfig;
 use caudra_config::own_writes::{self, fingerprint};
@@ -62,17 +62,15 @@ const DECISIONS_TURNED_OFF: &str =
 const KEY_PATH_SEPARATOR: char = '.';
 const INIT_LUA_CHANGED: &str = "init.lua changed; /reload runs it again";
 const GLOBAL_ENV_CHANGED: &str = "the global .env changed: {env:NAME} references in config files and websearch backend variables follow it, but shell commands and other keys read from the environment keep their startup values until Caudra restarts";
-const PROJECT_ENV_CHANGED: &str = "the project .env changed; restart Caudra to apply it";
 /// Sources read from files, as opposed to directories, so their bytes tell
 /// an edit from a save that changed nothing.
-const FILE_SOURCES: [ConfigSource; 7] = [
+const FILE_SOURCES: [ConfigSource; 6] = [
     ConfigSource::Settings,
     ConfigSource::Permissions,
     ConfigSource::Mcp,
     ConfigSource::Providers,
     ConfigSource::DecisionQuestions,
     ConfigSource::GlobalEnv,
-    ConfigSource::ProjectEnv,
 ];
 /// What a directory only tabs work in reads of its own, merged over the
 /// global files of the same source.
@@ -646,7 +644,6 @@ impl EventLoop<'_> {
                     report,
                 );
             }
-            ConfigSource::ProjectEnv => report.note(PROJECT_ENV_CHANGED),
         }
         false
     }
@@ -982,8 +979,7 @@ impl EventLoop<'_> {
         let Some(cwd) = cwd else {
             return false;
         };
-        let servers = Arc::clone(&self.ctx.mcp);
-        match self.reload_servers(cwd, &servers, report) {
+        match self.reload_servers(cwd, report) {
             Err(errors) => {
                 self.ctx
                     .config_problems
@@ -992,57 +988,65 @@ impl EventLoop<'_> {
             }
             Ok(started) => {
                 self.ctx.config_problems.clear(MCP_FILE);
-                let Some(started) = started else {
-                    return false;
-                };
-                self.ctx.mcp = started;
-                true
+                started
             }
         }
     }
 
     /// [`Self::reload_mcp`] for a directory only tabs work in.
     fn reload_root_mcp(&mut self, root: &Path, report: &mut Report) -> bool {
-        let Some(servers) = self
-            .sessions_in(root)
-            .next()
-            .map(|runtime| Arc::clone(&runtime.mcp))
-        else {
-            return false;
-        };
-        matches!(self.reload_servers(root, &servers, report), Ok(Some(_)))
+        self.reload_servers(root, report).unwrap_or(false)
     }
 
-    /// Reloads `servers`, which the tabs in `root` share, from its `mcp.toml`,
-    /// with the servers it started when there were none before.
+    /// Reloads the servers of `root` from its `mcp.toml`, one set for each
+    /// space with tabs there, and says whether it started any where there were
+    /// none before.
     fn reload_servers(
         &mut self,
         root: &Path,
-        servers: &Arc<RootMcp>,
         report: &mut Report,
-    ) -> Result<Option<Arc<RootMcp>>, McpConfigErrors> {
-        let config = match try_load_config(root) {
-            Ok(config) => config,
+    ) -> Result<bool, McpConfigErrors> {
+        let sets = canonical_cwd(root)
+            .map(|root| self.ctx.root_mcps.of(&root))
+            .unwrap_or_default();
+        let configs = sets
+            .iter()
+            .map(|servers| try_load_config(root, &servers.space))
+            .collect::<Result<Vec<_>, _>>();
+        let configs = match configs {
+            Ok(configs) => configs,
             Err(errors) => {
                 warn!(%errors, root = %root.display(), "mcp config reload failed");
                 report
                     .problems
                     .push(format!("{MCP_ERROR_PREFIX}{errors}; {MCP_KEPT}"));
-                self.show_mcp_errors(servers, errors.clone());
+                for servers in &sets {
+                    self.show_mcp_errors(servers, errors.clone());
+                }
                 return Err(errors);
             }
         };
-        self.show_mcp_errors(servers, McpConfigErrors::new(root.to_path_buf()));
-        if let Some(handle) = &servers.handle {
-            handle.reload(config);
-            report.reloaded.push(MCP_FILE);
-            return Ok(None);
+        let (mut reloaded, mut started) = (false, false);
+        for (servers, config) in sets.iter().zip(configs) {
+            self.show_mcp_errors(servers, McpConfigErrors::new(root.to_path_buf()));
+            if let Some(handle) = &servers.handle {
+                handle.reload(config);
+                reloaded = true;
+            } else if let Some(handle) = start_with_config(config, &servers.space) {
+                self.adopt_servers(root, servers, handle);
+                started = true;
+            }
         }
-        let Some(handle) = start_with_config(config) else {
-            return Ok(None);
-        };
+        if reloaded || started {
+            report.reloaded.push(MCP_FILE);
+        }
+        Ok(started)
+    }
+
+    /// Puts the ones running on `servers`, which had none, on `handle`'s.
+    fn adopt_servers(&mut self, root: &Path, servers: &Arc<RootMcp>, handle: McpHandle) {
         let reader = handle.reader();
-        let started = Arc::new(RootMcp::new(Some(handle), servers.errors()));
+        let started = Arc::new(RootMcp::new(Some(handle), servers.errors(), &servers.space));
         if let Ok(root) = canonical_cwd(root) {
             self.ctx.root_mcps.replace(&root, &started);
         }
@@ -1050,8 +1054,9 @@ impl EventLoop<'_> {
             runtime.app.adopt_mcp_reader(reader.clone());
             runtime.mcp = Arc::clone(&started);
         }
-        report.reloaded.push(MCP_FILE);
-        Ok(Some(started))
+        if Arc::ptr_eq(&self.ctx.mcp, servers) {
+            self.ctx.mcp = started;
+        }
     }
 
     /// The tabs on `servers`, which one directory's `mcp.toml` drives.
@@ -1100,7 +1105,6 @@ impl EventLoop<'_> {
                     part.reloaded.push(COMMANDS_LABEL);
                 }
                 ConfigSource::Mcp => publish |= self.reload_root_mcp(root, &mut part),
-                ConfigSource::ProjectEnv => part.note(PROJECT_ENV_CHANGED),
                 _ => {}
             }
             report.merge(part, change);

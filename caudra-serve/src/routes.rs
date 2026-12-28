@@ -1,4 +1,5 @@
 use std::mem;
+use std::path::PathBuf;
 use std::process;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -41,8 +42,8 @@ use crate::apps::{self, AppFrames};
 use crate::assets::pages;
 use crate::auth::{
     self, Auth, DeviceToken, Hosts, LoginCode, LoginRefusal, NO_CREDENTIAL_REFUSED, PairingId,
-    Principal, SocketScope, request_host, require_cli, require_credential, require_known_host,
-    require_same_origin,
+    Principal, SocketScope, person_only, request_host, require_cli, require_credential,
+    require_known_host, require_same_origin,
 };
 use crate::browser::{CROSS_ORIGIN_RESOURCE_POLICY, VIEWER_TICKET_PATH};
 use crate::commissions;
@@ -84,6 +85,7 @@ use crate::push::{self, Live, PushOff, WebPush};
 use crate::remote_media;
 use crate::restart::{self, RESTART_PATH, Restarts};
 use crate::route::Route;
+use crate::spaces;
 use crate::terminal::TERMINAL_TICKET_PATH;
 use crate::websocket::{self, H3Upgrade};
 use crate::workbench::page::PAGE_SEGMENT;
@@ -297,6 +299,8 @@ pub(crate) struct AppState {
     pub triggers: Arc<Triggers>,
     /// Where the sessions a command-line caller proves it acts for keep their leases.
     pub state_dir: StateDir,
+    /// The global `caudra.toml`, `None` when this machine has no place for one.
+    pub config_path: Option<PathBuf>,
 }
 
 pub(crate) fn router(state: Arc<AppState>) -> Router {
@@ -304,6 +308,17 @@ pub(crate) fn router(state: Arc<AppState>) -> Router {
         .route(LOGIN_CODE_PATH, post(login_code))
         .route(SHUTDOWN_PATH, post(shutdown))
         .route_layer(middleware::from_fn(require_cli));
+    let messaging = Router::new()
+        .merge(mail_tokens::routes())
+        .merge(mail_stream::owner_routes())
+        .merge(agents::routes())
+        .merge(crate::messaging::routes())
+        .merge(inbox::routes())
+        .merge(commissions::routes())
+        .route_layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            require_mail_owner,
+        ));
     let api = Router::new()
         .route(INFO_PATH, get(info))
         .route(crate::setup::PATH, get(crate::setup::read))
@@ -328,12 +343,7 @@ pub(crate) fn router(state: Arc<AppState>) -> Router {
         .merge(remote_media::ticket_routes())
         .merge(link::routes())
         .merge(connect::routes())
-        .merge(mail_tokens::routes())
-        .merge(mail_stream::owner_routes())
-        .merge(agents::routes())
-        .merge(crate::messaging::routes())
-        .merge(inbox::routes())
-        .merge(commissions::routes())
+        .merge(messaging)
         .merge(push::routes())
         .merge(device_sessions::routes())
         .merge(notification_policy::routes())
@@ -341,6 +351,7 @@ pub(crate) fn router(state: Arc<AppState>) -> Router {
         .merge(hub_name::routes())
         .merge(apps::api_routes())
         .merge(crate::session_hosts::routes())
+        .merge(spaces::routes())
         .merge(command_line);
     #[cfg(caudra_computers)]
     let api = api.merge(transfers::routes(&state));
@@ -514,6 +525,17 @@ async fn socket_ticket(State(state): State<Arc<AppState>>, request: Request) -> 
             (StatusCode::INTERNAL_SERVER_ERROR, NO_SOCKET_TICKET).into_response()
         }
     }
+}
+
+/// [`person_only`] for the routes of the hub that show the messages of every space.
+async fn require_mail_owner(
+    State(state): State<Arc<AppState>>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let caller = auth::caller(&state, &request);
+    request.extensions_mut().insert(caller);
+    person_only(State(state.state_dir.clone()), request, next).await
 }
 
 /// The process of its node `uri` selects, if it selects one.

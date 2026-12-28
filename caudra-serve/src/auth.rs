@@ -9,12 +9,15 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use caudra_config::limits::Refusal;
+use caudra_config::spaces::{CallerSpace, SpaceContext};
 use caudra_connect::label::redact;
 use caudra_link::Acting;
 use caudra_storage::StateDir;
 use caudra_storage::id::SessionId;
 #[cfg(caudra_computers)]
 use caudra_storage::sessions::{holds_session_lease, process_started};
+use caudra_storage::spaces::is_divided;
 use hmac::{Hmac, KeyInit, Mac};
 use http::header::{AUTHORIZATION, HOST, ORIGIN, UPGRADE, WWW_AUTHENTICATE};
 use http::uri::Authority;
@@ -34,7 +37,7 @@ use crate::device_proof::refuse_pairing;
 use crate::devices::{DeviceId, Devices, UnsavedSignOut};
 use crate::instance::{HTTP_SCHEME, ServerUrl};
 use crate::interfaces::{PairChoice, PairInterface};
-use crate::link::SESSION_HEADER;
+use crate::link::{SESSION_HEADER, spawn_blocking};
 use crate::node::{Caller, HUB_OWN_READS};
 use crate::route::Route;
 use crate::routes::AppState;
@@ -93,6 +96,9 @@ pub(crate) const HUB_OWN_WORK_REFUSED: &str =
     "refused a request the hub made for no one beyond reading its lists";
 pub(crate) const HUB_OWN_WORK: &str =
     "Acting for no one, the hub may only read this machine's lists\n";
+const PERSON_ONLY: &str = "Only a person may do this, not an agent\n";
+const PERSON_ONLY_REFUSED: &str = "refused a session's agent a route of the user's";
+pub(crate) const UNKNOWN_SPACE: &str = "This machine does not know the space of this session yet. It takes its spaces from the hub that manages it.";
 /// How a node hears of the command line and of a device signed out since.
 const COMMAND_LINE: &str = "command line";
 const SIGNED_OUT_DEVICE: &str = "signed-out device";
@@ -1187,6 +1193,44 @@ pub(crate) fn proven_session(
     None
 }
 
+/// The space an agent's call comes from: the one `session` is stored under, else the one that
+/// `caller` says. A space this machine does not have refuses the call.
+pub(crate) async fn calling_space(
+    state_dir: &StateDir,
+    session: Option<&str>,
+    caller: CallerSpace,
+) -> Result<SpaceContext, String> {
+    let state_dir = state_dir.clone();
+    let session = session.and_then(|session| session.parse().ok());
+    spawn_blocking(move || SpaceContext::enter_caller(&state_dir, session, caller))
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|refusal| match refusal {
+            Refusal::Gone => UNKNOWN_SPACE.to_owned(),
+            refusal => refusal.to_string(),
+        })
+}
+
+/// Refuses a session's agent what only the user may see, once there are spaces to keep apart.
+pub(crate) async fn person_only(
+    State(state_dir): State<StateDir>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let agent = request
+        .extensions()
+        .get::<Caller>()
+        .is_some_and(|caller| caller.session.is_some());
+    if agent {
+        let divided = spawn_blocking(move || is_divided(&state_dir)).await;
+        if !matches!(divided, Ok(Ok(false))) {
+            tracing::debug!(route = route(&request), "{PERSON_ONLY_REFUSED}");
+            return (StatusCode::FORBIDDEN, PERSON_ONLY).into_response();
+        }
+    }
+    next.run(request).await
+}
+
 /// The template of the route a request matched, never its path, which may carry a ticket or a
 /// capability. A request no route matched has none.
 fn route(request: &Request) -> Option<&str> {
@@ -1310,6 +1354,7 @@ pub(crate) mod tests {
     use crate::events::EVENTS_PATH;
     use crate::grouped::{PROJECT_SESSIONS_PATH, WORKTREE_SESSIONS_PATH};
     use crate::hub_name::HUB_PATH;
+    use crate::inbox::PUT_OFF_PATH;
     use crate::instance::SERVE_DIRECTORY;
     use crate::integrations::{
         APPROVE_WORKFLOWS_PATH, AUTO_MERGE_PATH, BRANCH_PATH, CHANGE_LABELS_PATH,
@@ -1337,6 +1382,10 @@ pub(crate) mod tests {
     use crate::routes::{INFO_PATH, LOGIN_CODE_FIELD, LOGIN_CODE_PATH, LOGIN_PATH, SHUTDOWN_PATH};
     use crate::session_hosts::SESSION_HOSTS_PATH;
     use crate::sessions::{HELD_PATH, PROJECTS_PATH, SEARCH_PATH, search_path};
+    use crate::spaces::{
+        ACTIVITY_PATH, ALLOW_PATH, BLOCK_PATH, CHOICES_PATH, HISTORY_PATH, ITEMS_PATH,
+        SPACE_ITEMS_PATH, SPACE_PATH, SPACES_PATH, UNDO_PATH,
+    };
     use crate::take_over::TAKE_OVER_PATH;
     use crate::terminal::{
         TERMINAL_CONNECT_PATH, TERMINAL_PATH, TERMINAL_TICKET_PATH, TERMINALS_PATH,
@@ -1387,7 +1436,7 @@ pub(crate) mod tests {
     /// route the hub or a node gains must be listed here or in `NODE_ROUTES`,
     /// or these tests never check it.
     const DOCS_GUIDE_PAGE: &str = "/api/docs/pages/guide";
-    const HUB_ROUTES: [(Method, &str); 83] = [
+    const HUB_ROUTES: [(Method, &str); 96] = [
         (Method::GET, ADDRESSES_PATH),
         (Method::POST, DIRECT_PUNCH_PATH),
         (Method::POST, DIRECT_GATHER_PATH),
@@ -1471,6 +1520,19 @@ pub(crate) mod tests {
         (Method::GET, OWNERS_PATH),
         (Method::POST, TICKETS_PATH),
         (Method::GET, PAIRING_PATH),
+        (Method::GET, SPACES_PATH),
+        (Method::POST, SPACES_PATH),
+        (Method::PATCH, SPACE_PATH),
+        (Method::DELETE, SPACE_PATH),
+        (Method::GET, ITEMS_PATH),
+        (Method::PUT, SPACE_ITEMS_PATH),
+        (Method::POST, ALLOW_PATH),
+        (Method::POST, BLOCK_PATH),
+        (Method::GET, ACTIVITY_PATH),
+        (Method::GET, HISTORY_PATH),
+        (Method::POST, UNDO_PATH),
+        (Method::GET, CHOICES_PATH),
+        (Method::POST, PUT_OFF_PATH),
     ];
     /// Every node route that a credential guards, relative to its node.
     const NODE_ROUTES: [(Method, &str); 33] = [

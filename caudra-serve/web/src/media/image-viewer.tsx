@@ -18,8 +18,8 @@ const SWIPE_DISTANCE = 60
 const NOOP = () => undefined
 type Point = { x: number; y: number }
 type Read = (signal: AbortSignal) => Promise<Blob>
-/** The images a finger turns to from the one shown. */
-export type Neighbours = { previous: ImageMedia; next: ImageMedia }
+/** The images a finger turns to from the one shown, on the sides that have one. */
+export type Neighbours = { previous?: ImageMedia; next?: ImageMedia }
 /** Marks drawn over the image, in the pixels of the image at `size`. Those at `faded` show faintly. */
 export type MarksOverlay = { list: Mark[]; size: Size; faded?: number[] }
 const distance = (a: Point, b: Point) => Math.hypot(a.x - b.x, a.y - b.y)
@@ -66,13 +66,13 @@ export default function ImageViewer({
   const read = (image: ImageMedia): Read => (signal) =>
     readImage(image.source, scope, signal)
   const pager = useSwipePager({
-    previous: !!neighbours,
-    next: !!neighbours,
+    previous: !!neighbours?.previous,
+    next: !!neighbours?.next,
     enabled: transform.zoom === MIN_ZOOM,
     onTurn: (to) => move?.(to === "previous" ? -1 : 1)
   })
-  const previousKey = neighbours && imageKey(neighbours.previous.source, scope)
-  const nextKey = neighbours && imageKey(neighbours.next.source, scope)
+  const previousKey = neighbours?.previous && imageKey(neighbours.previous.source, scope)
+  const nextKey = neighbours?.next && imageKey(neighbours.next.source, scope)
   const overlay = useRef(marks)
   overlay.current = marks
   /** The marks the canvas shows now. */
@@ -132,7 +132,7 @@ export default function ImageViewer({
     cache.keep([key, previousKey, nextKey].filter((kept) => kept !== undefined))
     const beside = shown.current.neighbours
     if (beside && coarse)
-      for (const image of [beside.previous, beside.next])
+      for (const image of [beside.previous, beside.next].filter((image) => image !== undefined))
         cache.decoded(imageKey(image.source, scope), read(image)).catch(NOOP)
   }, [key, previousKey, nextKey, coarse, cache, worktree, treeKey, node, session])
   const zoom = (factor: number) =>
@@ -274,12 +274,8 @@ export default function ImageViewer({
               {button}
             </p>
           )}
-          {pager.peeking && neighbours && previousKey && nextKey && (
-            <>
-              <ImagePeek image={previousKey} side="previous" cache={cache} read={read(neighbours.previous)} />
-              <ImagePeek image={nextKey} side="next" cache={cache} read={read(neighbours.next)} />
-            </>
-          )}
+          {pager.peeking && neighbours?.previous && previousKey && <ImagePeek image={previousKey} side="previous" cache={cache} read={read(neighbours.previous)} />}
+          {pager.peeking && neighbours?.next && nextKey && <ImagePeek image={nextKey} side="next" cache={cache} read={read(neighbours.next)} />}
         </div>
       </div>
     </>

@@ -22,12 +22,14 @@ use std::io;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 
+use crate::id::SpaceId;
 use crate::memory_collections::{
     Collection, CollectionMeta, CollectionStoreError, CreateRefusal, CreatedBy, insert_shared,
-    upsert_row,
+    place_new, read_row, upsert_row,
 };
-use crate::memory_journal::{LIVE, MemoryJournal, MemoryJournalError, row_u64};
+use crate::memory_journal::{LIVE, MemoryJournal, MemoryJournalError, row_u64, stands};
 use crate::private_file::PrivateFile;
+use crate::spaces::{self, GENERAL, HUB_ACTOR, ItemKind};
 
 pub const HUB_PINS_FILE: &str = "link/hubs.json";
 pub const HUB_PINS_LIMIT: usize = 1024 * 1024;
@@ -1098,7 +1100,7 @@ impl MemoryJournal {
     ) -> Result<Membership, MemoryJournalError> {
         let transaction = self.begin_write(ADD_MEMBER_OPERATION)?;
         if let Ok(key) = Collection::new(collection) {
-            crate::memory_journal::writable(&transaction, &key.scope())?;
+            stands(&transaction, &key.scope())?;
         }
         let accepted = transaction
             .query_row(
@@ -1323,13 +1325,21 @@ impl MemoryJournal {
         Ok(membership)
     }
 
+    /// Records that hub `hub` created `collection`, which this node asked for
+    /// while it was in `space`. One that is in another space by now joins
+    /// nothing, as a new one of the same name may be.
     pub fn acknowledged_create(
         &self,
         collection: &str,
+        space: SpaceId,
         hub: &str,
         epoch: u64,
     ) -> Result<(), MemoryJournalError> {
-        self.write_one(CREATES_OPERATION, "UPDATE memory_sync_creates SET acknowledged = ?3, refused = NULL WHERE collection = ?1 AND hub = ?2 AND (refused IS NULL OR refused = ?4)", params![collection,hub,sql_u64(epoch)?,CreateRefusal::UnknownProject.as_str()])?;
+        let transaction = self.begin_write(CREATES_OPERATION)?;
+        if spaces::home(&transaction, ItemKind::Memory, collection)? == space {
+            transaction.execute("UPDATE memory_sync_creates SET acknowledged = ?3, refused = NULL WHERE collection = ?1 AND hub = ?2 AND (refused IS NULL OR refused = ?4)", params![collection,hub,sql_u64(epoch)?,CreateRefusal::UnknownProject.as_str()])?;
+            transaction.commit()?;
+        }
         Ok(())
     }
 
@@ -1351,13 +1361,18 @@ impl MemoryJournal {
     }
 
     /// Accepts the collection `row` describes from hub `hub`, which shares
-    /// it with this node. A locally owned name other than `default` joins
-    /// only when this hub acknowledged its create for this membership. A
-    /// mirrored collection is the hub's to place, so one this machine
-    /// stopped using is used here again.
+    /// it with this node. A locally owned name joins only when this hub
+    /// acknowledged its create for this membership. `default` joins without
+    /// that while it is in `space` here too. In another space it keeps its
+    /// notes to itself. A mirrored collection is the hub's to place, so one
+    /// this machine stopped using is used here again. One it accepts for the
+    /// first time from the hub that manages it goes to `space`, where the hub
+    /// has it, and fails with [`spaces::SpaceError::NotFound`] until that space
+    /// is here. One that is new here from another hub goes to General.
     pub fn adopt_collection(
         &self,
         row: &CollectionMeta,
+        space: SpaceId,
         hub: &str,
         epoch: u64,
         now_ms: i64,
@@ -1366,7 +1381,7 @@ impl MemoryJournal {
             return Ok(Membership::OtherRole);
         };
         let transaction = self.begin_write(ADOPT_OPERATION)?;
-        crate::memory_journal::writable(&transaction, &row.scope)?;
+        stands(&transaction, &row.scope)?;
         let accepted = acceptance_in(&transaction, collection.as_str())?;
         if accepted
             .as_ref()
@@ -1375,6 +1390,12 @@ impl MemoryJournal {
             return Ok(Membership::OtherRole);
         }
         if accepted.is_none() {
+            let managed = spaces::managed_by(&transaction)?.as_deref() == Some(hub);
+            if managed {
+                spaces::check_holder(&transaction, space)?;
+            }
+            let joins = collection == Collection::fallback()
+                && spaces::home(&transaction, ItemKind::Memory, collection.as_str())? == space;
             let acknowledged = transaction
                 .query_row(
                     "SELECT hub IS ?2 AND acknowledged IS ?3 AND refused IS NULL \
@@ -1383,15 +1404,22 @@ impl MemoryJournal {
                     |row| row.get::<_, bool>(0),
                 )
                 .optional()?;
-            if acknowledged == Some(false) {
+            if acknowledged == Some(false) && !joins {
                 return Ok(Membership::OtherRole);
             }
-            if acknowledged.is_none() && collection != Collection::fallback() && transaction.query_row(
+            if acknowledged.is_none() && !joins && transaction.query_row(
                 "SELECT EXISTS(SELECT 1 FROM memory_collections WHERE scope = ?1 AND origin_node IS NULL)",
                 [&row.scope], |r|r.get::<_,bool>(0))? {
                 transaction.execute("INSERT INTO memory_sync_creates(collection, hub, requested_ms, refused) VALUES (?1, ?2, ?3, ?4)", params![collection.as_str(),hub,now_ms, CreateRefusal::NameTaken.as_str()])?;
                 transaction.commit()?;
                 return Ok(Membership::OtherRole);
+            }
+            if read_row(&transaction, &row.scope)?.is_none() {
+                let space = if managed { space } else { GENERAL };
+                place_new(&transaction, &collection, space, HUB_ACTOR)?;
+            } else if managed {
+                let name = collection.as_str();
+                spaces::place(&transaction, ItemKind::Memory, name, space, HUB_ACTOR)?;
             }
         }
         let membership = accept(&transaction, collection.as_str(), hub, now_ms)?;
@@ -1423,13 +1451,18 @@ impl MemoryJournal {
     }
 
     /// The names of the collections this node asks hub `hub` to create,
-    /// oldest first. A create no hub took on yet is `hub`'s from now on; a
-    /// refusal is final unless the hub did not know a target project.
+    /// oldest first. A create no hub took on yet is `hub`'s from now on,
+    /// though outside General only when `hub` manages this machine, as the
+    /// spaces are its own; a refusal is final unless the hub did not know a
+    /// target project or the space.
     pub fn pending_creates(&self, hub: &str) -> Result<Vec<String>, MemoryJournalError> {
         let transaction = self.begin_write(CREATES_OPERATION)?;
+        let manages = spaces::managed_by(&transaction)?.as_deref() == Some(hub);
         transaction.execute(
-            "UPDATE memory_sync_creates SET hub = ?1 WHERE hub IS NULL AND refused IS NULL",
-            [hub],
+            "UPDATE memory_sync_creates SET hub = ?1 WHERE hub IS NULL AND refused IS NULL \
+             AND (?2 OR collection NOT IN \
+                 (SELECT item FROM space_items WHERE kind = 'memory' AND access = 'home'))",
+            params![hub, manages],
         )?;
         let pending = transaction
             .prepare(
@@ -1468,15 +1501,15 @@ impl MemoryJournal {
     }
 
     /// Drops every sync row of `collection`, which hub `hub` no longer
-    /// shares with this node, and its collection row: what it mirrored, its
-    /// changes still queued, its deletes and Forgets waiting, its create.
-    /// Answers how many queued changes went, `None` and nothing changed
-    /// unless it was accepted from `hub`.
+    /// shares with this node, its collection row and its place among the
+    /// spaces: what it mirrored, its changes still queued, its deletes and
+    /// Forgets waiting, its create. Answers how many queued changes went,
+    /// `None` and nothing changed unless it was accepted from `hub`.
     pub fn drop_mirror(
         &self,
         collection: &Collection,
         hub: &str,
-    ) -> Result<Option<u64>, MemoryJournalError> {
+    ) -> Result<Option<u64>, CollectionStoreError> {
         let name = collection.as_str();
         let scope = collection.scope();
         let transaction = self.begin_write(DROP_MIRROR_OPERATION)?;
@@ -1516,6 +1549,7 @@ impl MemoryJournal {
         for table in [DELETED_TABLE, FORGOTTEN_TABLE, "memory_collections"] {
             transaction.execute(&format!("DELETE FROM {table} WHERE scope = ?1"), [&scope])?;
         }
+        spaces::forget(&transaction, ItemKind::Memory, name, HUB_ACTOR)?;
         transaction.commit()?;
         Ok(Some((discarded - kept) as u64))
     }
@@ -2080,12 +2114,15 @@ mod tests {
         Answer, AppliedOp, Collected, Membership, Mirrored, Outgoing, Settle, SyncLedger, receipt,
     };
     use crate::StateDir;
+    use crate::id::SpaceId;
     use crate::memory_collections::{
-        Collection, CollectionDraft, CollectionMeta, CreateRefusal, CreatedBy,
+        Collection, CollectionDraft, CollectionMeta, CollectionStoreError, CreateRefusal, CreatedBy,
     };
     use crate::memory_journal::{EntryOrigin, JournalChange, MemoryJournal, Provenance, body_hash};
+    use crate::spaces::{GENERAL, ItemKind, SpaceError};
 
     const COLLECTION: &str = "team";
+    const OTHER_COLLECTION: &str = "work";
     const SCOPE: &str = "global/team";
     const HUB: &str = "hub-a";
     const OTHER_HUB: &str = "hub-b";
@@ -2113,19 +2150,35 @@ mod tests {
         }
     }
 
-    /// Queues an edit of the note over `base` in `collection`, as the node
-    /// collects it from the note's live entry, and answers its id.
-    fn queued(journal: &MemoryJournal, collection: &str, base: Option<u64>) -> u64 {
-        let scope = Collection::new(collection).unwrap().scope();
+    fn append(journal: &MemoryJournal, scope: &str, change: JournalChange) {
+        journal
+            .append(scope, change, &EntryOrigin::External, || Ok(()))
+            .unwrap();
+    }
+
+    fn write_note(journal: &MemoryJournal, scope: &str) {
         let note = JournalChange::Note {
             name: NAME.to_owned(),
             body: BODY.to_owned(),
             created_ms: 0,
             provenance: Provenance::default(),
         };
-        journal
-            .append(&scope, note, &EntryOrigin::External, || Ok(()))
-            .unwrap();
+        append(journal, scope, note);
+    }
+
+    fn delete_note(journal: &MemoryJournal, scope: &str) {
+        let delete = JournalChange::Delete {
+            name: NAME.to_owned(),
+            created_ms: 0,
+        };
+        append(journal, scope, delete);
+    }
+
+    /// Queues an edit of the note over `base` in `collection`, as the node
+    /// collects it from the note's live entry, and answers its id.
+    fn queued(journal: &MemoryJournal, collection: &str, base: Option<u64>) -> u64 {
+        let scope = Collection::new(collection).unwrap().scope();
+        write_note(journal, &scope);
         let seq = journal.live(&scope, NAME).unwrap().unwrap().meta.seq;
         let acceptance = journal.acceptance(collection).unwrap().unwrap();
         let source = Collected {
@@ -2249,6 +2302,7 @@ mod tests {
                 &Collection::new(COLLECTION).unwrap(),
                 &CollectionDraft::default(),
                 CreatedBy::Learner,
+                GENERAL,
             )
             .unwrap()
     }
@@ -2271,16 +2325,16 @@ mod tests {
 
         assert_eq!(
             journal
-                .adopt_collection(&hub_row(origin), HUB, VERSION, 0)
+                .adopt_collection(&hub_row(origin), GENERAL, HUB, VERSION, 0)
                 .unwrap(),
             Membership::OtherRole
         );
         journal.pending_creates(HUB).unwrap();
         journal
-            .acknowledged_create(COLLECTION, HUB, VERSION)
+            .acknowledged_create(COLLECTION, GENERAL, HUB, VERSION)
             .unwrap();
         let adopted = journal
-            .adopt_collection(&hub_row(origin), HUB, VERSION, 0)
+            .adopt_collection(&hub_row(origin), GENERAL, HUB, VERSION, 0)
             .unwrap();
 
         let row = journal.collections().get(SCOPE).unwrap().unwrap();
@@ -2310,7 +2364,9 @@ mod tests {
             ..rows.get(&fallback.scope()).unwrap().unwrap()
         };
 
-        let adopted = journal.adopt_collection(&hub_row, HUB, VERSION, 0).unwrap();
+        let adopted = journal
+            .adopt_collection(&hub_row, GENERAL, HUB, VERSION, 0)
+            .unwrap();
 
         let row = rows.get(&fallback.scope()).unwrap().unwrap();
         assert_eq!(adopted, Membership::Changed);
@@ -2321,10 +2377,10 @@ mod tests {
     fn a_collection_mirrored_from_one_hub_is_never_adopted_from_another() {
         let (_root, journal) = journal();
         journal
-            .adopt_collection(&hub_row(None), HUB, VERSION, 0)
+            .adopt_collection(&hub_row(None), GENERAL, HUB, VERSION, 0)
             .unwrap();
 
-        let other = journal.adopt_collection(&hub_row(None), OTHER_HUB, VERSION, 0);
+        let other = journal.adopt_collection(&hub_row(None), GENERAL, OTHER_HUB, VERSION, 0);
 
         assert_eq!(other.unwrap(), Membership::OtherRole);
         assert_eq!(journal.acceptance(COLLECTION).unwrap().unwrap().hub, HUB);
@@ -2340,11 +2396,16 @@ mod tests {
         };
         let local = journal
             .collections()
-            .create(&Collection::new(COLLECTION).unwrap(), &draft, creator, None)
+            .create(
+                &Collection::new(COLLECTION).unwrap(),
+                &draft,
+                creator,
+                GENERAL,
+            )
             .unwrap();
         assert_eq!(
             journal
-                .adopt_collection(&hub_row(None), HUB, VERSION, 0)
+                .adopt_collection(&hub_row(None), GENERAL, HUB, VERSION, 0)
                 .unwrap(),
             Membership::OtherRole
         );
@@ -2378,6 +2439,117 @@ mod tests {
             )]
         );
         assert!(journal.collections().get(SCOPE).unwrap().is_some());
+    }
+
+    /// A machine that [`HUB`] manages, and a space of that hub.
+    fn managed() -> (TempDir, MemoryJournal, SpaceId) {
+        let (_hub_root, hub) = journal();
+        let space = hub.spaces().made(COLLECTION);
+        let (root, journal) = journal();
+        let sent = hub.spaces().tree_for(NODE).unwrap();
+        journal.spaces().install(HUB, &sent).unwrap();
+        (root, journal, space)
+    }
+
+    #[test]
+    fn another_hub_is_never_asked_for_a_space_of_this_one() {
+        let (_root, journal, space) = managed();
+        for (name, space) in [(COLLECTION, space), (OTHER_COLLECTION, GENERAL)] {
+            let collection = Collection::new(name).unwrap();
+            journal
+                .collections()
+                .request(
+                    &collection,
+                    &CollectionDraft::default(),
+                    CreatedBy::Learner,
+                    space,
+                )
+                .unwrap();
+        }
+
+        assert_eq!(
+            journal.pending_creates(OTHER_HUB).unwrap(),
+            [OTHER_COLLECTION]
+        );
+        assert_eq!(journal.pending_creates(HUB).unwrap(), [COLLECTION]);
+    }
+
+    #[test_case(HUB, true ; "the_hub_that_manages_the_machine")]
+    #[test_case(OTHER_HUB, false ; "another_hub")]
+    fn only_the_managing_hub_says_where_a_collection_goes(hub: &str, manages: bool) {
+        let (_root, journal, _) = managed();
+        let unknown = SpaceId::generate();
+
+        let adopted = journal.adopt_collection(&hub_row(None), unknown, hub, VERSION, 0);
+
+        assert_eq!(
+            matches!(adopted, Err(CollectionStoreError::Space(SpaceError::NotFound(space))) if space == unknown),
+            manages
+        );
+        assert_eq!(journal.acceptance(COLLECTION).unwrap().is_none(), manages);
+    }
+
+    /// Whoever uses the other space would read them.
+    #[test_case(HUB ; "the_hub_that_manages_the_machine")]
+    #[test_case(OTHER_HUB ; "another_hub")]
+    fn the_default_notes_of_a_machine_join_only_those_of_the_same_space(hub: &str) {
+        let (_root, journal, space) = managed();
+        let fallback = Collection::fallback();
+        let rows = journal.collections();
+        rows.ensure_shared(&fallback, CreatedBy::System, None)
+            .unwrap();
+        write_note(&journal, &fallback.scope());
+        let own = rows.get(&fallback.scope()).unwrap();
+        let hub_row = CollectionMeta {
+            revision: HUB_REVISION,
+            ..own.clone().unwrap()
+        };
+        let adopt = |space| {
+            journal
+                .adopt_collection(&hub_row, space, hub, VERSION, 0)
+                .unwrap()
+        };
+
+        assert_eq!(adopt(space), Membership::OtherRole);
+        assert_eq!(rows.get(&fallback.scope()).unwrap(), own);
+        assert_eq!(
+            journal.refused_creates().unwrap(),
+            [(fallback.to_string(), CreateRefusal::NameTaken.to_string())]
+        );
+
+        assert_eq!(adopt(GENERAL), Membership::Changed);
+        assert!(journal.refused_creates().unwrap().is_empty());
+    }
+
+    /// The view tells of old entries, and an agent can read them whole.
+    #[test_case(HUB, true, true ; "from_general_to_a_space")]
+    #[test_case(HUB, false, false ; "in_one_space")]
+    #[test_case(OTHER_HUB, false, true ; "from_a_space_to_general")]
+    fn a_mirror_starts_without_what_a_retired_collection_left(
+        hub: &str,
+        retired_from_general: bool,
+        starts_empty: bool,
+    ) {
+        let (_root, journal, space) = managed();
+        let collection = Collection::new(COLLECTION).unwrap();
+        let former = if retired_from_general { GENERAL } else { space };
+        let draft = CollectionDraft::default();
+        let rows = journal.collections();
+        let retired = rows
+            .create(&collection, &draft, CreatedBy::Operator, former)
+            .unwrap();
+        write_note(&journal, SCOPE);
+        delete_note(&journal, SCOPE);
+        rows.retire(SCOPE, retired.revision, || Ok(())).unwrap();
+
+        journal
+            .adopt_collection(&hub_row(None), space, hub, VERSION, 0)
+            .unwrap();
+
+        assert_eq!(journal.len(SCOPE).unwrap() == 0, starts_empty);
+        let tree = journal.spaces().tree().unwrap();
+        let home = if hub == HUB { space } else { GENERAL };
+        assert_eq!(tree.home(ItemKind::Memory, COLLECTION), home);
     }
 
     #[test]

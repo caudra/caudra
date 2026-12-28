@@ -30,7 +30,12 @@ use crate::computers::ComputerService;
 use crate::link::registry::computers::WorkHost;
 
 const MAX_FRAME: usize = 4096;
+/// Room for a turn's limits, which every space above the computer's own may add to.
+const MAX_REQUEST_FRAME: usize = 4 * 1024 * 1024;
 const MAX_DIRECTORY: usize = 1024;
+/// A workspace no computer has, which a guest that can hold a turn's limits says it has. A guest
+/// from before turns had limits ends its link over a request it cannot read, but says no to this.
+const HOLDS_LIMITS: &str = "/limits";
 const EXCHANGE: Duration = Duration::from_secs(15);
 
 #[derive(Deserialize)]
@@ -185,7 +190,7 @@ async fn connect(link: &Link, hub: NodeId) -> Result<Channel> {
 
 async fn open(link: &Link, binding: &ComputerBinding, request: &Request) -> Result<Channel> {
     let mut channel = connect(link, binding.hub).await?;
-    write_json(&mut channel, request, MAX_FRAME).await?;
+    write_json(&mut channel, request, MAX_REQUEST_FRAME).await?;
     Ok(channel)
 }
 
@@ -237,7 +242,10 @@ mod guest {
 
     use super::ask::MAX_ASKS;
     use super::turn::guest::{self as turns, GuestTools};
-    use super::{EXCHANGE, MAX_FRAME, Request, connect, denied, history, valid};
+    use super::{
+        EXCHANGE, HOLDS_LIMITS, MAX_FRAME, MAX_REQUEST_FRAME, Request, connect, denied, history,
+        valid,
+    };
     use crate::link::blocking;
     use crate::roots::Roots;
 
@@ -277,7 +285,7 @@ mod guest {
         scope: Binding,
         tools: Arc<GuestTools>,
     ) -> Result<()> {
-        let request = timeout(EXCHANGE, read_json(channel, MAX_FRAME))
+        let request = timeout(EXCHANGE, read_json(channel, MAX_REQUEST_FRAME))
             .await
             .map_err(|_| LinkError::Timeout)??;
         if let Request::Turn { start } = request {
@@ -290,8 +298,8 @@ mod guest {
         let answer = async {
             match request {
                 Request::PrepareWorkspace { directory } => {
-                    let available =
-                        blocking(move || workspace(&home, &directory).is_some()).await?;
+                    let available = directory == HOLDS_LIMITS
+                        || blocking(move || workspace(&home, &directory).is_some()).await?;
                     write_json(channel, &available, MAX_FRAME).await
                 }
                 Request::Servers => {

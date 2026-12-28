@@ -9,6 +9,8 @@ import { envRefusal } from "@/headless/use-node-env"
 import { Refused } from "@/lib/api"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import type { LinkedNode } from "@/nodes/api"
+import { GENERAL } from "@/spaces/api"
+import { sessionSpace } from "@/spaces/scope"
 import { useApp, type AppState } from "@/store"
 import { listedNodes } from "@/store/nodes"
 
@@ -22,10 +24,10 @@ export type HubKeep = { kind: "replace"; entry: HubEntry; others: number } | { k
 export type HubKept = { entry: string; digest: string } | { problem: string }
 
 /** The node a session runs on when the hub manages it and can lend it a secret. The hub's own sessions, and nodes
- * it does not manage, keep their secrets themselves. */
-function hubLendingNode(state: Pick<AppState, "sessions" | "nodeListing">, sessionId: string): LinkedNode | null {
+ * it does not manage, keep their secrets themselves, and the hub lends nothing to sessions outside General. */
+function hubLendingNode(state: Pick<AppState, "sessions" | "nodeListing" | "statuses" | "known">, sessionId: string): LinkedNode | null {
   const node = sessionNode(state, sessionId)
-  if (node === SELF_NODE) return null
+  if (node === SELF_NODE || sessionSpace(state, state.known[sessionId] ?? { id: sessionId }) !== GENERAL) return null
   return listedNodes(state).find((linked) => linked.id === node && linked.managed === true && linked.revoked_at === null) ?? null
 }
 

@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+use super::command::show_item;
 use super::{MailFrame, MailRouter, MailStore, Owner, RouterState, lock};
 use crate::native::{WireHeldReview, WirePeerDecision, WirePeerDecisionResult};
 use crate::peers::{NO_PEER, NOT_HELD, STALE_REVIEW};
@@ -124,8 +125,9 @@ impl<S: MailStore> MailRouter<S> {
     }
 
     /// Up to `limit` items of the consumer groups paused for a person to
-    /// retry or cancel, newest first, and how many are paused in all. Empty
-    /// while the hub keeps no history.
+    /// retry or cancel, newest first, and how many are paused in all. Each
+    /// names its group as `Space/name` outside General. Empty while the hub
+    /// keeps no history.
     pub async fn paused_work(&self, limit: usize) -> Result<(Vec<WorkItem>, usize), String> {
         let Some(history) = &self.0.history else {
             return Ok((Vec::new(), 0));
@@ -134,9 +136,16 @@ impl<S: MailStore> MailRouter<S> {
             states: vec![WorkState::Paused],
             ..WorkFilter::default()
         };
+        let tree = lock(&self.0.state).tree()?;
         history
             .history
-            .query(move |log| Ok((log.work(&paused, None, limit)?, log.count_work(&paused)?)))
+            .query(move |log| {
+                let mut items = log.work(None, &paused, None, limit)?;
+                for item in &mut items {
+                    show_item(&tree, item);
+                }
+                Ok((items, log.count_work(&paused)?))
+            })
             .await
     }
 

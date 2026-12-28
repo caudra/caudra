@@ -122,10 +122,11 @@ impl EmbedOptions {
     }
 }
 
-/// Vectors of length 1 in the order of the inputs, all of one width.
-#[derive(Debug, Clone, PartialEq)]
+/// One answer. The endpoint bills it even when its vectors cannot be used.
+#[derive(Debug)]
 pub struct Embeddings {
-    pub vectors: Vec<Vec<f32>>,
+    /// Of length 1 in the order of the inputs, all of one width.
+    pub vectors: Result<Vec<Vec<f32>>, EmbeddingError>,
     /// The input tokens the server counted, or an estimate when it named none.
     pub tokens: u64,
 }
@@ -231,11 +232,7 @@ impl EmbeddingClient {
         let body = read_body(response, timeout).await?;
         let reply: Reply =
             serde_json::from_slice(&body).map_err(|_| EmbeddingError::Invalid(NOT_VECTORS))?;
-        let mut vectors = in_input_order(reply.data, inputs.len())?;
-        self.fit_width(&mut vectors, width)?;
-        for vector in &mut vectors {
-            normalize(vector)?;
-        }
+        let vectors = self.unit_vectors(reply.data, inputs.len(), width);
         let tokens = reply
             .usage
             .and_then(|usage| usage.prompt_tokens.or(usage.total_tokens))
@@ -255,7 +252,7 @@ impl EmbeddingClient {
             .embed(&[TEST_INPUT], EmbedOptions::within(timeout))
             .await?;
         Ok(EmbeddingProbe {
-            width: embeddings.vectors[0].len(),
+            width: embeddings.vectors?[0].len(),
             latency: started.elapsed(),
         })
     }
@@ -281,6 +278,20 @@ impl EmbeddingClient {
                 None => Cow::Borrowed(*input),
             })
             .collect()
+    }
+
+    fn unit_vectors(
+        &self,
+        items: Vec<Item>,
+        inputs: usize,
+        width: Option<u32>,
+    ) -> Result<Vec<Vec<f32>>, EmbeddingError> {
+        let mut vectors = in_input_order(items, inputs)?;
+        self.fit_width(&mut vectors, width)?;
+        for vector in &mut vectors {
+            normalize(vector)?;
+        }
+        Ok(vectors)
     }
 
     /// Checks that `vectors` have one width, `wanted` when it is given. Some
@@ -478,7 +489,10 @@ mod tests {
         let embeddings =
             smol::block_on(client(&base_url, None).embed(&["a", "b"], EmbedOptions::within(WAIT)))
                 .unwrap();
-        assert_eq!(embeddings.vectors, vec![vec![1.0, 0.0], vec![0.0, 1.0]]);
+        assert_eq!(
+            embeddings.vectors.unwrap(),
+            vec![vec![1.0, 0.0], vec![0.0, 1.0]]
+        );
     }
 
     #[test_case(json!({"data": [{"embedding": "AAAA"}]}).to_string(), NOT_VECTORS; "base64_vector")]
@@ -506,6 +520,8 @@ mod tests {
         );
         let error =
             smol::block_on(client(&base_url, None).embed(&["a", "b"], EmbedOptions::within(WAIT)))
+                .unwrap()
+                .vectors
                 .unwrap_err();
         assert!(
             matches!(error, EmbeddingError::Invalid(UNEVEN_WIDTHS)),
@@ -544,7 +560,7 @@ mod tests {
         let embeddings =
             smol::block_on(client_of(model, &base_url, Some(configured)).embed(&["a"], options))
                 .unwrap();
-        assert_eq!(embeddings.vectors, vec![vec![0.6, 0.8]]);
+        assert_eq!(embeddings.vectors.unwrap(), vec![vec![0.6, 0.8]]);
         let body = sent_body(&requests.recv_timeout(WAIT).unwrap());
         assert_eq!(body["dimensions"], 2);
     }

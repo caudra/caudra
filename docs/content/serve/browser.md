@@ -149,7 +149,7 @@ A project `caudra.toml` cannot set `[browser]`.
 
 When the server finds no browser, opening a browser tab starts a download of full Chrome for Testing, which has DevTools. The download is 100 to 200 MB, depending on platform and version, and the tab shows its progress.
 
-- If the download fails, `Download browser` tries again, and `Download options` picks the smaller headless shell instead.
+- If the download fails, `Download browser` tries again, and `Download options` picks the smaller headless shell instead. Agents whose space [limits websites](/docs/spaces/computers/#browser-profiles-of-a-space) cannot use the headless shell.
 - `Download options` also says why the server found no browser.
 - The server downloads Chrome for Testing only when a signed-in browser sends `POST /api/n/self/browser/install` with `"consent": true`. The agent and the server secret cannot start a download.
 
@@ -198,15 +198,18 @@ A profile's browser starts when a project first opens a viewer or makes a browse
 
 - The agent may open `http`, `https`, `data:`, and `about:blank` URLs only.
 - Page text, titles, and console lines reach the model marked as untrusted.
-- `browser.screenshot` needs a `path`, and a relative one starts at the session's directory. Caudra writes the PNG there and returns the path and size.
+- `browser.screenshot` needs a `path`, and a relative one starts at the session's directory. Caudra writes the PNG there and returns the path, the size, and what an op [at a point](#act-at-a-point) needs.
 
 Browser calls ask for [approval](/docs/permissions/) by kind:
 
 | Asks like | Calls |
 | --- | --- |
 | a read | `status`, `observe`, `read`, `console`, `network`, `wait_for` |
-| an edit | `open`, `navigate`, `perform`, `evaluate`, `dialog`, `run`, `step`, `handoff`, and a screenshot |
+| an edit | `open`, `navigate`, `perform`, `evaluate`, `dialog`, `run`, `step`, `handoff` |
+| a write of the file it saves | `screenshot`, `save` |
 | a read of each file it sends | an [upload](#browser-uploads) |
+
+In [Auto mode](/docs/permissions/auto-mode/), `screenshot` and `save` write in the project and in the [scratch directory](/docs/configuration/#directory-layout) without asking. A rule that allows the `browser` tool lets them write anywhere. Caudra still asks before they write a protected file such as `.env` or a file in `.git`.
 
 ### Tab ids
 
@@ -233,7 +236,7 @@ caudra browser profile use            # back to the project's own profile
 caudra browser profile delete work    # deletes its cookies, history, and downloads
 ```
 
-The agent opens a tab in a named profile with `browser.open(url, { profile: "work" })`, and `browser.status()` names the project's profile and lists the named ones.
+The agent opens a tab in a named profile with `browser.open(url, { profile: "work" })`, and `browser.status()` names the project's profile and lists the named ones. Agents of a [space](/docs/spaces/computers/#browser-profiles-of-a-space) see only its own named profiles and those shared with it.
 
 - A second Caudra process cannot run or delete a profile that one process uses.
 - The state directory must sit on a file system with file locks. On one without them, the browser refuses to start.
@@ -253,7 +256,7 @@ The agent works on a page in three steps: `observe` lists what it can act on, `p
 
 ### Observe a page
 
-`browser.observe()` lists the elements of a page that the agent can act on, through open shadow roots and same-origin frames. Each element has an `id` such as `e12` and a `guard`, with its role, label, value, state, position, and the ops it takes.
+`browser.observe()` lists the elements of a page that the agent can act on, through open shadow roots and [embedded frames](#act-in-an-embedded-frame). Each element has an `id` such as `e12` and a `guard`, with its role, label, value, state, position, and the ops it takes.
 
 - `observe` also returns the text in view, within a budget, and says what it left out.
 - Password and one-time code fields carry no value.
@@ -269,12 +272,40 @@ The agent works on a page in three steps: `observe` lists what it can act on, `p
 | `type` | Replaces the field's contents, including in rich text editors. |
 | `press` | Sends a key or combination such as `Control+A` or `ControlOrMeta+A`. `ControlOrMeta` means `Command` on macOS. |
 | `select`, `scroll_up`, `scroll_down`, `wait` | Selects an option, scrolls the page, or waits. |
+| `drag` | Holds the left button down from one [point](#act-at-a-point) to another. |
 
 - A changed or missing element or a page reload invalidates the target. Observe again.
 - Instead of `element` and `guard`, pass `{ label, role }`. An exact label takes precedence over a prefix. Matches include elements omitted from the observation.
 - Zero or multiple matches return candidates without acting. Labels cannot target a page too large to scan in full.
 
 Once the page settles, `perform` reports navigation, dialogs, new tabs, downloads, and up to 20 changed, added, or removed elements.
+
+### Act in an embedded frame
+
+`browser.observe()` also reads frames from other sites, such as a planner, a payment form, or a consent dialog that a page embeds. Elements in frame `f1` have ids such as `f1e3`. Every op, label, and upload works on them as on the page.
+
+- `frames` lists the `id`, `url`, and `origin` of each frame the agent read. The text of a frame follows a line `[frame f1 https://origin]`.
+- An observation reads up to 16 frames of at least 24 by 24 pixels. Frames in view come first, then the largest. `left_out.frames` lists the origins of the others.
+- If the agent's space [limits websites](/docs/spaces/limits/#limit-websites), it neither reads nor acts in a frame from a blocked website.
+- The agent never reads or clicks inside a captcha. `challenge: "captcha"` reports it, and the agent [hands the tab to you](#take-over-and-hand-back).
+- When a frame loads another document, its ids stop working. Observe again.
+- `browser.evaluate(expression, { frame: "f1" })` runs JavaScript in that frame.
+- `read` and `wait_for` cover the page without its frames from other sites. Use `observe` for those.
+
+### Act at a point
+
+`browser.perform(op, { at: [x, y], guard })` acts at a point of the viewport. Use it for what `observe` lists no element for, such as a canvas, a map, or a drawing.
+
+| Op | Behavior at a point |
+| --- | --- |
+| `click` | Clicks the point. |
+| `scroll_up`, `scroll_down` | Turns the mouse wheel there by `value` pixels, 100 by default. Many canvases zoom with it. |
+| `drag` | Presses at `at`, moves in steps to `to`, and releases. |
+
+- Points count in CSS pixels from the top left of the viewport, as `bbox` does.
+- `guard` is the `view_guard` from the `observe` or `screenshot` the agent read the point from. `perform` refuses when the page has navigated, scrolled, or changed its size since then.
+- A screenshot can have more pixels than the viewport. `viewport` in its answer gives the CSS size to scale a point to.
+- An approval of an op at a point outlines the point, or the area of the drag. If the page scrolls or changes its size before you approve, the op does not run, and the agent has to ask again.
 
 ### Wait for a page
 
@@ -317,7 +348,7 @@ The agent never sees the original server path outside the project. Download list
 | --- | --- |
 | `max_steps` | Limits actions per call, 60 by default. |
 | `max_decisions` | Limits decisions per call, 120 by default. |
-| `allowed_origins` | Stops the run before the engine sees a page outside these origins. |
+| `allowed_origins` | Stops the run before the engine sees a page outside these origins. The run neither reads nor acts in an embedded frame from another origin, but a page image for the engine can still show it. |
 
 The result reports `status`. A run that lacks confidence stops for guidance.
 
@@ -617,7 +648,8 @@ Caudra can import encrypted Chrome cookies when it has access to the browser's k
 The built-in browser has these limits:
 
 - Agent navigation opens any `http` or `https` URL, private and loopback addresses included. The `[web]` private-network settings apply only to [pages that `webfetch` renders](/docs/web-search/#pages-that-need-javascript).
-- `observe` lists frames from other sites in `left_out.frames` and does not reach into them.
+- In a same-origin frame with a CSS transform, such as `scale()`, element positions are off, and clicks can miss.
+- Ops at a point have no double click, right click, or modifier keys.
 - A guard covers an element's value and nearby text, so on a page that updates often, `perform` may refuse as stale and ask for a fresh observation.
 - Hidden tabs can use as much CPU as visible tabs.
 - Restarting the server ends all waits for tabs and clears their reasons and [waiting runs](#resume-a-run).

@@ -37,7 +37,7 @@ const SNAPSHOT: Omit<Snapshot, "agents"> & { next: null } = {
 const STATUS = { facts: { hub: { status: { agents: [] } } } }
 const HELD: InboxItem = {
   kind: "held", row: 7, agent: "agt_qa", alias: "qa", sender: null, reason: null, created_ms: SENT, expires_ms: null, finished_ms: null,
-  attempts: 1, session: null, node: null, block: null, commission: null, work: null,
+  attempts: 1, session: null, node: null, block: null, commission: null, work: null, budget: null,
 }
 const INBOX: InboxPage = { items: [HELD], next: null, more: { commission: 0, commission_failed: 0, work_review: 0 } }
 

@@ -185,7 +185,13 @@ impl Choice {
         let nodes = nodes(state).await.unwrap_or_default();
         let label = |id: &str| machine_label(state, &nodes, id);
         let to_label = label(&self.to);
+        let links = state.nodes.links().ok();
+        let spaces_in_use = match links {
+            Some(links) => links.spaces().in_use().await,
+            None => false,
+        };
         let mut machines = HashMap::new();
+        let mut blocked = HashMap::new();
         for id in self.items.iter().map(|item| &item.node).chain([&self.to]) {
             if machines.contains_key(id) {
                 continue;
@@ -196,6 +202,12 @@ impl Choice {
                 Ok::<_, String>((remote.node, review))
             }
             .await;
+            if response.is_ok()
+                && let Some(links) = links
+                && let Err(reason) = links.ready(id).await
+            {
+                blocked.insert(id.as_str(), reason);
+            }
             machines.insert(id.clone(), response);
         }
         let hub = Remote::connect(state, caller, SELF_NODE)
@@ -242,6 +254,10 @@ impl Choice {
                     .unwrap_or(TemplateMode::Mirror)
             });
             let mirror = template_mode == Some(TemplateMode::Mirror);
+            let ungoverned = [&node, &self.to]
+                .into_iter()
+                .find_map(|id| blocked.get(id.as_str()))
+                .filter(|_| !explicit);
             let reason = match (source, target, computer) {
                 (Err(error), _, _) | (_, Err(error), _) => Some(error.clone()),
                 _ if explicit && template.is_none() => Some(MISSING.into()),
@@ -253,6 +269,10 @@ impl Choice {
                 (_, _, Some(c)) if c.kind == ComputerKind::Disposable => Some(DISPOSABLE.into()),
                 (_, _, Some(c)) if c.kind == ComputerKind::Draft && !explicit => {
                     Some(TEMPLATE.into())
+                }
+                _ if ungoverned.is_some() => ungoverned.cloned(),
+                (Ok((_, from)), _, _) if !spaces_in_use && from.outside_general.contains(&id) => {
+                    Some(own_space(&label(&node)))
                 }
                 (_, _, Some(c)) if c.missing && !mirror => Some(NO_DISK.into()),
                 (_, _, Some(c)) if c.enrolled && self.mode == Mode::Move => Some(ENROLLED.into()),
@@ -463,6 +483,13 @@ struct MirrorRoute<'a> {
     node: &'a str,
     target: &'a str,
     target_label: &'a str,
+}
+
+/// Why a computer stays on `machine`, whose spaces no other machine has.
+fn own_space(machine: &str) -> String {
+    format!(
+        "This computer belongs to a space that only {machine} knows. Move it to General on {machine} first."
+    )
 }
 
 /// The same id on both machines keeps linked computers on their template, so a copy there that

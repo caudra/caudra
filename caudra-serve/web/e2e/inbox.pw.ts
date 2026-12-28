@@ -3,7 +3,10 @@ import { execFile } from "node:child_process"
 import { readFile } from "node:fs/promises"
 import { promisify } from "node:util"
 
+import { INBOX_PATH } from "../client/src/inbox/api"
 import { NO_COMMISSIONS } from "../client/src/inbox/model"
+import { partInSpace } from "../client/src/spaces/text"
+import { signIn } from "./linked-machine"
 import { hideSidebarSheet, openSettings } from "./settings"
 
 const exec = promisify(execFile)
@@ -14,6 +17,12 @@ const SEND_PATH = "/mail/send"
 const TEXT = "Deploy 2210 is ready for review"
 const OK = 200
 const CREATED = 201
+const DAY_MS = 86_400_000
+const DOLLAR_MICROS = 1_000_000
+const BUDGET = "1/day"
+const RAISED_USD = "20"
+/** Bun, which runs this file only when Playwright's runner is Bun itself. */
+const BUN = process.versions.bun === undefined ? "bun" : process.execPath
 
 /** `body` sent to `path` as the browser signed in on `page`, answering the status and reply. */
 async function api(page: Page, path: string, body: unknown): Promise<{ status: number; reply: Record<string, unknown> }> {
@@ -28,6 +37,31 @@ async function api(page: Page, path: string, body: unknown): Promise<{ status: n
     },
     { key: DEVICE_TOKEN, path, body },
   )
+}
+
+/** Opens the Inbox from the settings menu, and answers its sheet once the hub answered what waits. */
+async function openInbox(page: Page) {
+  const read = page.waitForResponse((response) => new URL(response.url()).pathname === INBOX_PATH)
+  await openSettings(page)
+  await page.getByTestId("open-inbox").click()
+  await read
+  const sheet = page.getByRole("dialog", { name: "Inbox", exact: true })
+  await expect(sheet).toBeVisible()
+  return sheet
+}
+
+/** Charges a dollar to `space` today, as a reply in it would, through `bun:sqlite` on the server's `caudra.db`. */
+async function chargeDollar(stateHome: string, space: string) {
+  const script = `
+    import { Database } from "bun:sqlite"
+    const [root, ...params] = JSON.parse(process.argv.at(-1))
+    const file = [...new Bun.Glob("**/caudra.db").scanSync({ cwd: root, absolute: true })][0]
+    const db = new Database(file, { readwrite: true, create: false })
+    db.exec("PRAGMA busy_timeout = 5000")
+    db.prepare("INSERT INTO space_spend (space, node, day, micros, tokens) SELECT id, '', ?, ?, 0 FROM spaces WHERE name = ?").run(...params)
+    db.close()
+  `
+  await exec(BUN, ["--eval", script, JSON.stringify([stateHome, Math.floor(Date.now() / DAY_MS), DOLLAR_MICROS, space])])
 }
 
 test("the Inbox lists a webhook message held for a persistent agent, approving it hands it over, and its Commissions filter reads the hub's commissions", async ({ page }, info) => {
@@ -64,10 +98,7 @@ test("the Inbox lists a webhook message held for a persistent agent, approving i
   })
   expect(webhook.status).toBe(CREATED)
 
-  await openSettings(page)
-  await page.getByTestId("open-inbox").click()
-  const sheet = page.getByRole("dialog", { name: "Inbox", exact: true })
-  await expect(sheet).toBeVisible()
+  const sheet = await openInbox(page)
   const sent = await fetch(`${runtime.origin}${SEND_PATH}`, {
     method: "POST",
     headers: { Authorization: `Bearer ${webhook.reply.secret}`, "Content-Type": "application/json" },
@@ -94,5 +125,29 @@ test("the Inbox lists a webhook message held for a persistent agent, approving i
 
   await page.keyboard.press("Escape")
   await expect(sheet).not.toBeVisible()
+  await hideSidebarSheet(page)
+})
+
+test("a spent budget is raised from the Inbox in the editor of its space, and no longer waits there", async ({ page }, info) => {
+  const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
+  const [outer, space] = [`Caudra ${info.project.name}`, `Release ${info.project.name}`]
+  for (const args of [[outer], [space, "--in", outer, "--budget", BUDGET]]) await exec(runtime.binary, ["space", "new", ...args], { env: runtime.env, cwd: runtime.project })
+  await chargeDollar(runtime.env.XDG_STATE_HOME, space)
+  await signIn(page, runtime)
+  const sheet = await openInbox(page)
+  const spent = sheet.getByTestId("inbox-item").filter({ hasText: `${outer}/${space}` })
+  await expect(spent).toHaveAttribute("data-kind", "budget")
+
+  await spent.getByTestId("raise-budget").click()
+  await expect(sheet).not.toBeVisible()
+  const editor = page.getByRole("dialog", { name: partInSpace("budget", space), exact: true })
+  await editor.getByTestId("budget-usd").fill(RAISED_USD)
+  await editor.getByTestId("space-edit-save").click()
+  await expect(editor).not.toBeVisible()
+  await page.goBack()
+
+  await openInbox(page)
+  await expect(spent).toHaveCount(0)
+  await page.keyboard.press("Escape")
   await hideSidebarSheet(page)
 })

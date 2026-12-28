@@ -40,6 +40,7 @@ use caudra_agent::{
     ShellFilterInfo, ShellOutput, SkillOutput, SnapshotLine, SnapshotSpan, SourceCodeGraphRow,
     SpanStyle, SubagentActivity, SubagentProgress, ToolAccounting, ToolInput, ToolOutput,
 };
+use caudra_config::limits::{Blocked, LevelOwner, LimitPart, Refusal};
 use caudra_providers::{
     PeerAudience, PeerCommission, PeerMessageOrigin, TokenScale, estimate_tokens_cached,
     token_label,
@@ -47,6 +48,7 @@ use caudra_providers::{
 use caudra_storage::background::ShellJobMetadata;
 use caudra_storage::id::{AgentId, CommissionId, ItemId, SessionId};
 use caudra_storage::messages::{Approval, Commission, CommissionState};
+use caudra_storage::spaces::GENERAL;
 use caudra_storage::tool_outputs::ToolOutputRef;
 use caudra_workbench::scroll::SCROLLBAR_THUMB;
 use ratatui::Terminal;
@@ -16483,4 +16485,94 @@ fn a_click_on_a_batch_childs_picture_opens_it() {
         panel.image_at(row, column, buffer.area).is_some(),
         "{BATCH_PICTURE_CLICK_MSG}"
     );
+}
+
+const BLOCKS_IT: &str = "blocks the tool shell";
+
+#[derive(Clone, Copy)]
+enum Place {
+    Live,
+    Replayed,
+    InBatch,
+    InCode,
+}
+
+/// The card of a `shell` call that the limits of `by` blocked.
+fn blocked_shell(by: LevelOwner, place: Place) -> String {
+    let refusal = Refusal::from(Blocked {
+        part: LimitPart::Tool,
+        item: SHELL_TOOL_NAME.to_owned(),
+        by,
+    });
+    let refused = ToolOutput::Plain(TextOutput::refused(refusal.to_string(), &refusal));
+    let (tool, output) = match place {
+        Place::Live => (SHELL_TOOL_NAME, refused),
+        Place::Replayed => {
+            let stored = serde_json::to_value(refused).unwrap();
+            (SHELL_TOOL_NAME, serde_json::from_value(stored).unwrap())
+        }
+        Place::InBatch => {
+            let entries = vec![BatchToolEntry {
+                status: BatchToolStatus::Error,
+                output: Some(refused),
+                refused: true,
+                ..batch_child(SHELL_TOOL_NAME, "")
+            }];
+            let text = String::new();
+            (BATCH_TOOL_NAME, ToolOutput::Batch { entries, text })
+        }
+        Place::InCode => {
+            let calls = vec![CodeCall {
+                server: SHELL_TOOL_NAME.to_owned(),
+                tool: SHELL_TOOL_NAME.to_owned(),
+                status: CodeCallStatus::Refused,
+                error: Some(refusal.to_string()),
+                refusal: Some(Box::new(refusal)),
+                ..CodeCall::default()
+            }];
+            let output = CodeOutput {
+                calls,
+                ..CodeOutput::default()
+            };
+            (CODE_TOOL_NAME, ToolOutput::Code(output))
+        }
+    };
+    let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
+    panel.set_view(ViewMode::Expanded);
+    panel.tool_start(start(TOOL_ID, tool));
+    panel.tool_done(ToolDoneEvent {
+        tool: tool.into(),
+        output,
+        is_error: true,
+        ..done(TOOL_ID)
+    });
+    if matches!(place, Place::InBatch | Place::InCode) {
+        panel.toggle_batch_child(TOOL_ID, 0);
+    }
+    buffer_text(&render(&mut panel, 100, 24))
+}
+
+#[test_case(Place::Live ; "live")]
+#[test_case(Place::Replayed ; "replayed")]
+#[test_case(Place::InBatch ; "in_a_batch")]
+#[test_case(Place::InCode ; "in_code")]
+fn a_blocked_call_names_the_command_that_allows_it(place: Place) {
+    let release = LevelOwner::Space {
+        id: GENERAL,
+        name: "Release".to_owned(),
+    };
+    let card = blocked_shell(release, place);
+    assert!(card.contains(BLOCKS_IT), "{card}");
+    let to_allow_it = format!("To allow it there, run: caudra space allow {GENERAL} tools shell");
+    assert!(card.contains(&to_allow_it), "{card}");
+}
+
+/// The limits of a task end with it, so there is nothing to change.
+#[test_case(Place::Live ; "live")]
+#[test_case(Place::InBatch ; "in_a_batch")]
+#[test_case(Place::InCode ; "in_code")]
+fn a_task_limit_names_no_command(place: Place) {
+    let card = blocked_shell(LevelOwner::Task("Survey".to_owned()), place);
+    assert!(card.contains(BLOCKS_IT), "{card}");
+    assert!(!card.contains("caudra space"), "{card}");
 }

@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { readdirSync, readFileSync } from "node:fs"
-import { structuredEventNotificationSchema, structuredTool, structuredToolSchema, toolOutputSchema } from "./structured"
+import { codeCallSchema, deferredOutputSchema, structuredEventNotificationSchema, structuredTool, structuredToolSchema, toolOutputSchema } from "./structured"
 
 const fixtures = new URL("../../../src/chat/fixtures/structured/", import.meta.url)
 
@@ -28,6 +28,13 @@ describe("Rust structured ACP contract", () => {
     for (const invalid of [{ tone: "loud" }, { observation: "true" }, { slot: 1 }, { extra: true }, { type: "goal_evaluation" }]) {
       expect(structuredEventNotificationSchema.safeParse({ ...frame, event: { ...event, ...invalid } }).success).toBe(false)
     }
+  })
+  test("a call refused for a reason this client does not know stays readable", () => {
+    const refusal = { refusal: "future_reason" }
+    const [call] = JSON.parse(readFileSync(new URL("code-refused.json", fixtures), "utf8")).output.Code.calls
+    expect(codeCallSchema.parse({ ...call, refusal })).toEqual({ ...call, refusal: undefined })
+    const { output } = JSON.parse(readFileSync(new URL("deferred-refused.json", fixtures), "utf8"))
+    expect(deferredOutputSchema.parse({ ...output, refusals: [{ path: [], refusal }] })).toEqual({ ...output, refusals: undefined })
   })
   test("rejects an unknown variant or malformed nested output", () => {
     expect(toolOutputSchema.safeParse({ NewVariant: {} }).success).toBe(false)

@@ -2,11 +2,13 @@ import type { EnumOption } from "@agentclientprotocol/sdk"
 import { useState, type FormEvent, type ReactNode } from "react"
 
 import { AskFooter, type AskSeat } from "#web/chat/ask-actions"
+import { BlockInSpace } from "#web/chat/block-in-space"
 import { DISMISS, DISMISS_HINT, SKIP, SUBMIT, TIP_DISMISS, TIP_SKIP } from "@/chat/ask-words"
 import { choiceKey } from "#web/chat/attention"
 import { brief } from "@/chat/budget"
 import { byField, draftsOf, fieldLabel, fieldsOf, optionLabel, submission, withDraft, type Draft, type Drafts, type Field } from "@/chat/form"
 import { QuestionCard } from "#web/chat/question-card"
+import { LimitsHint } from "#web/chat/limits-hint"
 import { BoundedText } from "#web/chat/show-more"
 import { Diff, ToolContent } from "#web/chat/tool-content"
 import { JsonTree } from "#web/chat/tools/bodies/json-tree"
@@ -59,9 +61,9 @@ function ShellCommand({ command }: { command: string }) {
 
 /** The call to allow as the agent asked about it: what it runs or writes,
  * the scopes and cautions the agent sent, its whole input, and the options
- * by the agent's own names. One that stands in for a call too long to show
- * can only be rejected or dismissed. */
-export function PermissionCard({ ask, answer }: { ask: PermissionAsk; answer: Answer }) {
+ * by the agent's own names, with `children` after them. One that stands in
+ * for a call too long to show can only be rejected or dismissed. */
+export function PermissionCard({ ask, answer, children }: { ask: PermissionAsk; answer: Answer; children?: ReactNode }) {
   const { toolCall } = ask
   const options = shownOptions(ask)
   const command = commandOf(toolCall.rawInput)
@@ -105,6 +107,7 @@ export function PermissionCard({ ask, answer }: { ask: PermissionAsk; answer: An
             {DISMISS}
           </Button>
         )}
+        {children}
       </CardFooter>
     </Card>
   )
@@ -267,7 +270,14 @@ export function FormCard({ ask, answer, seat }: { ask: FormAsk; answer: Answer; 
 export function AskCard({ ask, answer, seat }: { ask: Ask; answer: Answer; seat: AskSeat }) {
   switch (ask.kind) {
     case "permission":
-      return <PermissionCard ask={ask} answer={answer} />
+      return (
+        <>
+          <PermissionCard ask={ask} answer={answer}>
+            <BlockInSpace sessionId={seat.sessionId} ask={ask} answer={answer} />
+          </PermissionCard>
+          <LimitsHint sessionId={seat.sessionId} />
+        </>
+      )
     case "form":
       return <FormCard ask={ask} answer={answer} seat={seat} />
     case "question":

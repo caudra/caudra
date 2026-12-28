@@ -9,11 +9,13 @@ use super::lifecycle::{
     held, insert_draft, release, required,
 };
 use super::{
-    ComputerRecord, ComputerStore, TemplateSource, insert_record, mirrors, parse_computer_id,
+    ComputerRecord, ComputerStore, SPACE_ACTOR, TemplateSource, insert_record, mirrors,
+    parse_computer_id,
 };
 use crate::columns::{UnknownVariant, parse_column, text_enum};
 use crate::id::ComputerId;
 use crate::sessions::{SessionError, deserialize_json, from_i64, to_i64};
+use crate::spaces::{self, GENERAL, ItemKind};
 
 pub(super) const SYSTEM: &str = "template system";
 pub(super) const LAUNCH: &str = "be launched";
@@ -114,7 +116,7 @@ impl ComputerStore {
                 name: name.to_owned(),
             });
         }
-        insert_record(&transaction, draft)?;
+        insert_record(&transaction, draft, GENERAL)?;
         transaction.execute(
             "INSERT INTO computer_templates (template_id, name, last_version, revision, created_ms) \
              VALUES (?1, ?2, 0, 0, ?3)",
@@ -392,6 +394,7 @@ impl ComputerStore {
             [&id],
         )?;
         transaction.execute("DELETE FROM computers WHERE computer_id = ?1", [&id])?;
+        spaces::forget(&transaction, ItemKind::Computer, &id, SPACE_ACTOR)?;
         transaction.commit()?;
         Ok(())
     }
@@ -690,12 +693,13 @@ pub(super) fn version_number(version: i64, field: &'static str) -> Result<u32, S
 #[cfg(test)]
 mod tests {
     use super::{Sealed, SystemId, SystemState};
-    use crate::computers::tests::{claim, fixture, record};
+    use crate::computers::tests::{claim, fixture, inserted, record};
     use crate::computers::{
         BootPurpose, ComputerStore, Intent, Launch, Lease, LifecycleError, Mirror, MirrorStatus,
         Origin, Reference, TemplateSource,
     };
     use crate::id::ComputerId;
+    use crate::spaces::GENERAL;
 
     const TEMPLATE_NAME: &str = "dev-tools";
     const DRAFT: &str = "dev-tools-draft";
@@ -803,13 +807,7 @@ mod tests {
     }
 
     fn linked(store: &mut ComputerStore, template: ComputerId, pinned: Option<u32>) -> Lease {
-        store
-            .insert_as(
-                &record(LINKED),
-                &Origin::Linked { template, pinned },
-                &claim(),
-            )
-            .unwrap()
+        inserted(store, LINKED, &Origin::Linked { template, pinned })
     }
 
     #[test]
@@ -1013,13 +1011,8 @@ mod tests {
         let system = seal(&mut store, template, ARTIFACT, None);
         publish(&mut store, template, system);
 
-        let created = store
-            .insert_as(
-                &record(LINKED),
-                &Origin::Independent { from: Some(system) },
-                &claim(),
-            )
-            .unwrap();
+        let origin = Origin::Independent { from: Some(system) };
+        let created = inserted(&mut store, LINKED, &origin);
         assert!(
             store
                 .references(system)
@@ -1051,6 +1044,7 @@ mod tests {
                 &Origin::Independent {
                     from: Some(candidate)
                 },
+                GENERAL,
                 &claim()
             ),
             Err(LifecycleError::State {
@@ -1058,9 +1052,7 @@ mod tests {
                 ..
             })
         ));
-        let created = store
-            .insert_as(&record(LINKED), &preview, &claim())
-            .unwrap();
+        let created = inserted(&mut store, LINKED, &preview);
         for id in [template, created.computer] {
             assert_eq!(
                 store.lifecycle(id).unwrap().unwrap().boot_purpose,

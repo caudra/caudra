@@ -9,20 +9,25 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::ops::Deref;
 use std::str::FromStr;
 
-use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
 use crate::auth::now_millis;
 use crate::columns::{UnknownVariant, parse_column, text_enum};
+use crate::id::SpaceId;
 use crate::project_identity::ProjectId;
+use crate::scope::Scope;
 use crate::sessions::{SessionDatabase, SessionError, from_i64, to_i64};
+use crate::spaces::{self, ItemKind, SpaceError};
 
 /// The node an issuer or reporter is when it is this machine.
 pub const LOCAL_NODE: &str = "self";
 const FIRST_REVISION: u64 = 1;
+/// Who the history of a space names when a project was created, deleted or
+/// became another one.
+const SPACE_ACTOR: &str = "projects";
 const PROJECT_ID_FIELD: &str = "projects.id";
 const PROJECT_KIND_FIELD: &str = "projects.kind";
 const CREATED_FIELD: &str = "projects.created_ms";
@@ -189,6 +194,7 @@ const MARK_SYNCED: &str = "UPDATE projects SET synced = 1 WHERE id = ?1";
 const PROJECT_EXISTS: &str = "SELECT EXISTS(SELECT 1 FROM projects WHERE id = ?1)";
 const DELETE_PROJECT: &str = "DELETE FROM projects WHERE id = ?1";
 const DELETE_ALIASES_TO: &str = "DELETE FROM project_aliases WHERE project_id = ?1";
+const DELETE_ALIAS: &str = "DELETE FROM project_aliases WHERE alias = ?1 AND project_id = ?2";
 const REFUSE_BINDINGS: &str = "UPDATE project_bindings SET project_id = NULL, state = 'refused', \
      decided_by = 'operator', absent_ms = NULL WHERE project_id = ?1";
 const REFUSE_NODE_BINDINGS: &str = "UPDATE project_node_bindings SET project_id = NULL, \
@@ -251,7 +257,11 @@ const TOUCH_BINDING: &str =
     "UPDATE project_bindings SET last_seen_ms = max(last_seen_ms, ?2) WHERE local_id = ?1";
 const MARK_ONE_ABSENT: &str = "UPDATE project_bindings SET state = 'absent', absent_ms = ?2 \
      WHERE local_id = ?1 AND state != 'absent'";
-const PRUNE_ABSENT: &str = "DELETE FROM project_bindings WHERE state = 'absent' AND absent_ms < ?1";
+/// Forgetting a folder would hand what is kept for it to the folder around it
+/// that the user bound, else to General. That may be another space once one
+/// other than General has a project.
+const PRUNE_ABSENT: &str = "DELETE FROM project_bindings WHERE state = 'absent' AND absent_ms < ?1 \
+     AND NOT EXISTS (SELECT 1 FROM space_items WHERE kind = 'project' AND access = 'home')";
 const FORGET_BINDING: &str = "DELETE FROM project_bindings WHERE local_id = ?1";
 
 const UPSERT_NODE_BINDING: &str = concat!(
@@ -388,7 +398,7 @@ pub struct NodeBinding {
     pub node: String,
     pub local_id: String,
     pub decision: Decision,
-    /// The folder's name, or its full path when the node sends paths.
+    /// The folder's full path on the node.
     pub display_path: String,
     pub updated_ms: u64,
 }
@@ -409,6 +419,12 @@ pub enum ProjectRegistryError {
         expected: u64,
         found: u64,
     },
+    #[error(
+        "projects {from} and {into} belong to different spaces; move one of them to the other's space first"
+    )]
+    Apart { from: ProjectId, into: ProjectId },
+    #[error(transparent)]
+    Space(#[from] SpaceError),
 }
 
 impl From<rusqlite::Error> for ProjectRegistryError {
@@ -458,6 +474,49 @@ impl ProjectRegistry<'_> {
     /// anything was written; an id merged into another is never stored again.
     pub fn insert(&self, record: &ProjectRecord) -> Result<bool, ProjectRegistryError> {
         self.store(ADOPT_PROJECT, record)
+    }
+
+    /// Makes `project`, which was just stored here, belong to `space`, or, if
+    /// it was here before, to the space it had then. Else whoever brings its id
+    /// back would move what is left of it to their own space.
+    pub fn place(&self, project: ProjectId, space: SpaceId) -> Result<(), ProjectRegistryError> {
+        let space = self.last_home(project)?.unwrap_or(space);
+        Ok(spaces::place(
+            self.connection,
+            ItemKind::Project,
+            &project.to_string(),
+            space,
+            SPACE_ACTOR,
+        )?)
+    }
+
+    /// The space `project` was in last, also when it is no longer here, or the
+    /// one that took over from that. `None` if nobody ever placed it.
+    pub fn last_home(&self, project: ProjectId) -> Result<Option<SpaceId>, ProjectRegistryError> {
+        Ok(spaces::last_home(
+            self.connection,
+            ItemKind::Project,
+            &project.to_string(),
+        )?)
+    }
+
+    /// Records again where `project` belongs, so that the tree for each machine
+    /// names it, also one that never left General.
+    pub fn affirm_home(&self, project: ProjectId) -> Result<(), ProjectRegistryError> {
+        Ok(spaces::affirm(
+            self.connection,
+            ItemKind::Project,
+            &project.to_string(),
+            SPACE_ACTOR,
+        )?)
+    }
+
+    pub fn home(&self, project: ProjectId) -> Result<SpaceId, ProjectRegistryError> {
+        Ok(spaces::home(
+            self.connection,
+            ItemKind::Project,
+            &project.to_string(),
+        )?)
     }
 
     /// Stores a project as the registry that owns it holds it: its name,
@@ -552,9 +611,12 @@ impl ProjectRegistry<'_> {
                 .prepare_cached(rewrite)?
                 .execute(params![id, None::<String>])?;
         }
-        let deleted = transaction.prepare_cached(DELETE_PROJECT)?.execute([&id])?;
+        let deleted = transaction.prepare_cached(DELETE_PROJECT)?.execute([&id])? > 0;
+        if deleted {
+            spaces::retire(&transaction, ItemKind::Project, &id, None, SPACE_ACTOR)?;
+        }
         transaction.commit()?;
-        Ok(deleted > 0)
+        Ok(deleted)
     }
 
     /// Marks the project as part of a hub's registry.
@@ -579,7 +641,8 @@ impl ProjectRegistry<'_> {
     }
 
     /// Merges `from` into `into`: `into` takes its evidence, bindings and
-    /// candidacies, and `from` becomes an alias of it.
+    /// candidacies, and `from` becomes an alias of it. `into` stays shared with
+    /// the spaces it was shared with before.
     pub fn merge(&self, from: ProjectId, into: ProjectId) -> Result<(), ProjectRegistryError> {
         let transaction = self.transaction()?;
         let from = canonical(&transaction, from)?;
@@ -592,13 +655,25 @@ impl ProjectRegistry<'_> {
                 return Err(ProjectRegistryError::NotFound(id));
             }
         }
+        if self.home(from)? != self.home(into)? {
+            return Err(ProjectRegistryError::Apart { from, into });
+        }
+        spaces::retire(
+            &transaction,
+            ItemKind::Project,
+            &from.to_string(),
+            Some(&into.to_string()),
+            SPACE_ACTOR,
+        )?;
         fold(&transaction, from, into)?;
         transaction.commit()?;
         Ok(())
     }
 
     /// Records that `alias` now resolves to `project`, as when this machine
-    /// adopts a hub's id. A project stored under `alias` merges into it.
+    /// adopts a hub's id. A project stored under `alias` merges into it and
+    /// hands over its space, unless a hub manages this machine. Then only the
+    /// hub says where `project` belongs.
     pub fn add_alias(
         &self,
         alias: ProjectId,
@@ -612,7 +687,36 @@ impl ProjectRegistry<'_> {
         if exists(&transaction, alias)? && !exists(&transaction, project)? {
             return Err(ProjectRegistryError::NotFound(project));
         }
+        if spaces::managed_by(&transaction)?.is_some() {
+            spaces::forget_merged(
+                &transaction,
+                ItemKind::Project,
+                &alias.to_string(),
+                Some(&project.to_string()),
+                SPACE_ACTOR,
+            )?;
+        }
         fold(&transaction, alias, project)?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Turns round a merge made here of the project of `record` into `alias`:
+    /// `record` is stored as in [`Self::take`] and gets all that `alias` has,
+    /// which becomes an alias of it. Changes nothing without such a merge.
+    pub fn turn_merge(
+        &self,
+        alias: ProjectId,
+        record: &ProjectRecord,
+    ) -> Result<(), ProjectRegistryError> {
+        let transaction = self.transaction()?;
+        let turned = transaction
+            .prepare_cached(DELETE_ALIAS)?
+            .execute([record.id.to_string(), alias.to_string()])?;
+        if turned > 0 {
+            self.take(record)?;
+            fold(&transaction, alias, record.id)?;
+        }
         transaction.commit()?;
         Ok(())
     }
@@ -789,7 +893,8 @@ impl ProjectRegistry<'_> {
         Ok(touched > 0)
     }
 
-    /// Forgets the folders absent since before `cutoff`.
+    /// Forgets the folders absent since before `cutoff`, unless a project
+    /// belongs to another space than General.
     pub fn prune_absent_before(&self, cutoff: u64) -> Result<usize, ProjectRegistryError> {
         Ok(self
             .connection
@@ -884,37 +989,7 @@ impl ProjectRegistry<'_> {
     }
 
     fn transaction(&self) -> Result<Scope<'_>, rusqlite::Error> {
-        if !self.connection.is_autocommit() {
-            return Ok(Scope::Joined(self.connection));
-        }
-        Transaction::new_unchecked(self.connection, TransactionBehavior::Immediate).map(Scope::Own)
-    }
-}
-
-/// A transaction of its own, or a part of the one already open.
-enum Scope<'a> {
-    Own(Transaction<'a>),
-    Joined(&'a Connection),
-}
-
-impl Deref for Scope<'_> {
-    type Target = Connection;
-
-    fn deref(&self) -> &Connection {
-        match self {
-            Self::Own(transaction) => transaction,
-            Self::Joined(connection) => connection,
-        }
-    }
-}
-
-impl Scope<'_> {
-    /// Commits a transaction of its own; a joined one commits with its owner.
-    fn commit(self) -> Result<(), rusqlite::Error> {
-        match self {
-            Self::Own(transaction) => transaction.commit(),
-            Self::Joined(_) => Ok(()),
-        }
+        Scope::open(self.connection, TransactionBehavior::Immediate)
     }
 }
 
@@ -948,7 +1023,11 @@ impl StoredDecision {
 }
 
 /// Moves everything naming `from` to `into` and leaves `from` an alias of it.
-fn fold(connection: &Connection, from: ProjectId, into: ProjectId) -> Result<(), SessionError> {
+fn fold(
+    connection: &Connection,
+    from: ProjectId,
+    into: ProjectId,
+) -> Result<(), ProjectRegistryError> {
     let from = from.to_string();
     let into = into.to_string();
     for statement in [
@@ -964,8 +1043,16 @@ fn fold(connection: &Connection, from: ProjectId, into: ProjectId) -> Result<(),
             .prepare_cached(statement)?
             .execute(params![from, into])?;
     }
-    connection.prepare_cached(DELETE_PROJECT)?.execute([from])?;
-    Ok(())
+    connection
+        .prepare_cached(DELETE_PROJECT)?
+        .execute([&from])?;
+    Ok(spaces::rename(
+        connection,
+        ItemKind::Project,
+        &from,
+        &into,
+        SPACE_ACTOR,
+    )?)
 }
 
 fn canonical(connection: &Connection, id: ProjectId) -> Result<ProjectId, SessionError> {
@@ -1056,7 +1143,7 @@ fn parse_project(text: &str, field: &'static str) -> Result<ProjectId, SessionEr
     text.parse().map_err(|error| corrupt(field, error))
 }
 
-fn corrupt(field: &'static str, error: impl fmt::Display) -> SessionError {
+pub(crate) fn corrupt(field: &'static str, error: impl fmt::Display) -> SessionError {
     SessionError::CorruptDatabaseValue {
         field,
         reason: error.to_string(),
@@ -1072,6 +1159,7 @@ mod tests {
 
     use super::*;
     use crate::StateDir;
+    use crate::spaces::{Access, GENERAL};
 
     const NAME: &str = "caudra";
     const OTHER_NAME: &str = "workcell";
@@ -1427,6 +1515,146 @@ mod tests {
         );
     }
 
+    /// Two projects of this machine, the first of them in a space of its own.
+    fn apart(database: &SessionDatabase) -> ([ProjectId; 2], SpaceId) {
+        let projects = [NAME, OTHER_NAME].map(|name| {
+            database
+                .project_registry()
+                .create(name, ProjectKind::Git, LOCAL_NODE, false)
+                .unwrap()
+                .id
+        });
+        let spaces = database.spaces();
+        let space = spaces.made(NAME);
+        spaces
+            .set_home(
+                ItemKind::Project,
+                &projects[0].to_string(),
+                space,
+                SPACE_ACTOR,
+            )
+            .unwrap();
+        (projects, space)
+    }
+
+    fn home_of(database: &SessionDatabase, project: ProjectId) -> SpaceId {
+        let tree = database.spaces().tree().unwrap();
+        tree.home(ItemKind::Project, &project.to_string())
+    }
+
+    #[test]
+    fn projects_of_different_spaces_do_not_merge() {
+        let (_temp, database) = open();
+        let ([caudra, workcell], space) = apart(&database);
+        let registry = database.project_registry();
+        for (from, into) in [(caudra, workcell), (workcell, caudra)] {
+            assert!(matches!(
+                registry.merge(from, into),
+                Err(ProjectRegistryError::Apart { .. })
+            ));
+        }
+        assert_eq!(registry.list().unwrap().len(), 2);
+
+        database
+            .spaces()
+            .set_home(ItemKind::Project, &workcell.to_string(), space, SPACE_ACTOR)
+            .unwrap();
+        registry.merge(caudra, workcell).unwrap();
+        assert_eq!(home_of(&database, workcell), space);
+        assert_eq!(home_of(&database, caudra), GENERAL);
+    }
+
+    #[test]
+    fn a_merge_shares_the_project_with_no_further_space() {
+        let (_temp, database) = open();
+        let ([_, from], space) = apart(&database);
+        let registry = database.project_registry();
+        let into = registry
+            .create(NAME, ProjectKind::Git, HUB_NODE, false)
+            .unwrap()
+            .id;
+        database
+            .spaces()
+            .share(
+                ItemKind::Project,
+                &from.to_string(),
+                space,
+                Some(Access::Use),
+                SPACE_ACTOR,
+            )
+            .unwrap();
+        registry.merge(from, into).unwrap();
+        let tree = database.spaces().tree().unwrap();
+        for project in [from, into] {
+            assert_eq!(
+                tree.access(space, ItemKind::Project, &project.to_string()),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn a_project_keeps_its_space_under_the_id_it_adopts() {
+        let (_temp, database) = open();
+        let ([local, hub], space) = apart(&database);
+        database.project_registry().add_alias(local, hub).unwrap();
+        assert_eq!(home_of(&database, hub), space);
+    }
+
+    #[test]
+    fn a_managed_machine_leaves_the_space_of_an_adopted_id_to_its_hub() {
+        let (_hub_temp, hub) = open();
+        let ([local, _], space) = apart(&hub);
+        let (_temp, machine) = open();
+        let tree = hub.spaces().tree_for(LOCAL_NODE).unwrap();
+        machine.spaces().install(HUB_NODE, &tree).unwrap();
+        assert_eq!(home_of(&machine, local), space);
+
+        let registry = machine.project_registry();
+        let adopted = registry.create(NAME, ProjectKind::Git, HUB_NODE, true);
+        registry.add_alias(local, adopted.unwrap().id).unwrap();
+        assert_eq!(machine.spaces().tree().unwrap().items().count(), 0);
+    }
+
+    #[test]
+    fn a_deleted_project_leaves_its_space() {
+        let (_temp, database) = open();
+        let ([project, _], _) = apart(&database);
+        assert!(database.project_registry().delete(project).unwrap());
+        assert_eq!(database.spaces().tree().unwrap().items().count(), 0);
+    }
+
+    /// A checkout with its marker can bring it back in any space.
+    #[test]
+    fn a_project_that_comes_back_is_where_it_was() {
+        let (_temp, database) = open();
+        let ([held, in_general], space) = apart(&database);
+        let (registry, spaces) = (database.project_registry(), database.spaces());
+        let asked = spaces.made(OTHER_NAME);
+        let create = || registry.create(NAME, ProjectKind::Git, LOCAL_NODE, false);
+        let [merged, new] = [create(), create()].map(|project| project.unwrap().id);
+        let known = |project| registry.get(project).unwrap().unwrap();
+        let [held, in_general, merged, new] = [held, in_general, merged, new].map(known);
+        let back = |project: &ProjectRecord| {
+            registry.insert(project).unwrap();
+            registry.place(project.id, asked).unwrap();
+            home_of(&database, project.id)
+        };
+
+        registry.merge(merged.id, in_general.id).unwrap();
+        for project in [&held, &in_general] {
+            assert!(registry.delete(project.id).unwrap());
+        }
+        assert_eq!(
+            [&held, &in_general, &merged, &new].map(back),
+            [space, GENERAL, GENERAL, asked]
+        );
+
+        registry.delete(held.id).unwrap();
+        spaces.delete(space, GENERAL, SPACE_ACTOR).unwrap();
+        assert_eq!(back(&held), GENERAL);
+    }
+
     #[test]
     fn projects_with_and_matches_follow_merges() {
         let (_temp, database) = open();
@@ -1616,6 +1844,24 @@ mod tests {
         );
         assert!(registry.forget_binding(OTHER_LOCAL_ID).unwrap());
         assert!(registry.bindings().unwrap().is_empty());
+    }
+
+    #[test]
+    fn what_is_kept_for_an_absent_folder_stays_with_it_while_another_space_has_a_project() {
+        let (_temp, database) = open();
+        let (projects, _) = apart(&database);
+        let registry = database.project_registry();
+        let folders = [LOCAL_ID, OTHER_LOCAL_ID];
+        for (folder, project) in folders.into_iter().zip(projects) {
+            let bound = decision(BindingState::Bound, Some(project));
+            registry.upsert_binding(&binding(folder, bound)).unwrap();
+            registry.mark_absent(folder, EARLY).unwrap();
+        }
+
+        assert_eq!(registry.prune_absent_before(LATEST).unwrap(), 0);
+
+        let kept = folders.map(|folder| registry.binding(folder).unwrap().unwrap());
+        assert_eq!(kept.map(|kept| kept.decision.project), projects.map(Some));
     }
 
     #[test]

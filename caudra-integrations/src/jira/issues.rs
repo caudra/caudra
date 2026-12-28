@@ -12,7 +12,7 @@ use crate::connection::{Connection, Host};
 use crate::issues::{ISSUE_PAGE_SIZE, IssueTracker, MAX_ISSUE_COMMENTS};
 use crate::model::{Comment, Issue, IssueDetail, Page, Person, RepoRef};
 
-const ISSUE: &str = "issue";
+pub(super) const ISSUE: &str = "issue";
 const COMMENT: &str = "comment";
 const SEARCH: &str = "search";
 const JQL: &str = "jql";

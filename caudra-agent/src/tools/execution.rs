@@ -162,6 +162,7 @@ mod tests {
                 filter: &ToolFilter::All,
                 audience,
                 permissions: None,
+                space: None,
             },
             examples,
         )

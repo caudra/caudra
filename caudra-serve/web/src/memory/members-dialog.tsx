@@ -19,6 +19,7 @@ import {
   adds,
   CANCEL,
   DONE,
+  GENERAL_ELSEWHERE,
   hubVisibility,
   LOADING_NODES,
   MANAGE_DETAIL,
@@ -37,7 +38,7 @@ import {
   syncsExisting,
   WHEN_ONLINE,
 } from "@/memory/text"
-import { OFFLINE, ONLINE } from "@/store"
+import { OFFLINE, ONLINE, useApp } from "@/store"
 
 function rowDetail(row: MemberRow, chosen: boolean): string | null {
   if (!changeable(row)) return NO_GRANT_DETAIL
@@ -107,6 +108,7 @@ function Results({ flow }: { flow: MemoryAssignmentsFlow }) {
 /** Local session visibility and the nodes that sync one shared collection, saved in one step. */
 export function MembersDialog({ collection, onClose, onChanged }: { collection: MemoryCollection; onClose: () => void; onChanged: (notice: string | null) => void }) {
   const flow = useMemoryAssignments(collection.id)
+  const usesSpaces = useApp((state) => state.spaces?.used === true)
   const hubId = useId()
   const save = async () => {
     const results = await flow.save()
@@ -134,6 +136,7 @@ export function MembersDialog({ collection, onClose, onChanged }: { collection: 
                 <Label htmlFor={hubId}><MachineMark node={SELF_NODE} />{THIS_HUB}</Label>
               </div>
               <Targets flow={flow} />
+              {usesSpaces && flow.rows.length > 0 && <p className="text-xs text-muted-foreground" data-testid="memory-members-spaces">{GENERAL_ELSEWHERE}</p>}
               <Plan flow={flow} notes={collection.note_count} name={collection.id} />
             </>
           )}

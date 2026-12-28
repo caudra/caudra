@@ -43,6 +43,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use caudra_storage::StateDir;
 use caudra_storage::anchored::AnchoredDir;
 use caudra_storage::fault::{self, Fault};
+use caudra_storage::id::SpaceId;
 use caudra_storage::memory_collections::{
     Collection, CollectionDraft, CollectionKind, CollectionMeta, CollectionStoreError,
     CreateRefusal, CreatedBy, GLOBAL_DIR, on_change,
@@ -57,6 +58,7 @@ use caudra_storage::memory_sync::{
 };
 use caudra_storage::project_identity::Target;
 use caudra_storage::project_registry::ProjectRegistryError;
+use caudra_storage::spaces::{GENERAL, ItemKind, SpaceError, SpaceTree};
 use event_listener::{Event, EventListener};
 use futures_lite::io::{self, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use jiff::Timestamp;
@@ -170,11 +172,13 @@ pub enum Refusal {
 
 impl Refusal {
     /// Whether a change refused so is kept to send again later: a Forget
-    /// always is, unless it can never be taken.
-    pub fn kept(self, forget: bool) -> bool {
+    /// always is, unless it can never be taken. For a collection this node
+    /// has `left`, that is once the hub no longer knows it was a member.
+    pub fn kept(self, forget: bool, left: bool) -> bool {
         match self {
             Self::Unavailable => true,
             Self::Invalid => false,
+            Self::NotMember => forget && !left,
             _ => forget,
         }
     }
@@ -220,11 +224,17 @@ pub struct SharedMeta {
     pub created_ms: i64,
     pub updated_ms: i64,
     pub revision: u64,
+    /// The space the collection belongs to; `None` for General.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space: Option<SpaceId>,
 }
 
 impl SharedMeta {
-    /// `row`, collection `collection`'s, as it travels.
-    pub fn of(collection: &Collection, row: CollectionMeta) -> Self {
+    /// `row`, collection `collection`'s, as it travels from a machine with
+    /// `spaces`. Both must be of one moment, because a collection that the
+    /// spaces do not list counts as one of General.
+    pub fn of(collection: &Collection, row: CollectionMeta, spaces: &SpaceTree) -> Self {
+        let space = spaces.home(ItemKind::Memory, collection.as_str());
         Self {
             name: collection.to_string(),
             epoch: 0,
@@ -239,6 +249,7 @@ impl SharedMeta {
             created_ms: row.created_ms,
             updated_ms: row.updated_ms,
             revision: row.revision,
+            space: (space != GENERAL).then_some(space),
         }
     }
 
@@ -458,33 +469,35 @@ pub fn request_create(
     collection: &Collection,
     draft: &CollectionDraft,
     created_by: CreatedBy,
+    space: SpaceId,
 ) -> Result<CollectionMeta, SyncError> {
     let created = MemoryJournal::open(state)?
         .collections()
-        .request(collection, draft, created_by)?;
+        .request(collection, draft, created_by, space)?;
     fs::create_dir_all(collection_dir(state, collection))?;
     tell_changed();
     Ok(created)
 }
 
-/// Creates `collection` as `draft` describes it, for a learner or dreamer:
-/// through [`request_create`] on a node, which mirrors collections from a
-/// hub that must create it too, and directly, with its folder, on a hub or
-/// a machine that syncs with none.
+/// Creates `collection` in `space` as `draft` describes it, for a learner or
+/// dreamer: through [`request_create`] on a node, which mirrors collections
+/// from a hub that must create it too, and directly, with its folder, on a
+/// hub or a machine that syncs with none.
 pub fn create_collection(
     state: &StateDir,
     collection: &Collection,
     draft: &CollectionDraft,
     created_by: CreatedBy,
+    space: SpaceId,
 ) -> Result<CollectionMeta, SyncError> {
     let journal = MemoryJournal::open(state)?;
     if journal.mirrors_any()? {
         drop(journal);
-        return request_create(state, collection, draft, created_by);
+        return request_create(state, collection, draft, created_by, space);
     }
     let created = journal
         .collections()
-        .create(collection, draft, created_by, None)?;
+        .create(collection, draft, created_by, space)?;
     fs::create_dir_all(collection_dir(state, collection))?;
     Ok(created)
 }
@@ -703,24 +716,30 @@ impl HubSync {
     /// The collections shared with `node`, each with its row. A membership
     /// of a collection whose row went shares nothing.
     pub fn shared_with(&self, node: &str) -> Result<BTreeMap<Collection, SharedMeta>, SyncError> {
-        let journal = self.journal();
-        let mut shared = BTreeMap::new();
-        for name in journal.sync_memberships(node)? {
-            let Ok(collection) = Collection::new(&name) else {
-                continue;
-            };
-            if let Some(row) = journal.collections().get(&collection.scope())? {
-                let Some(epoch) = journal.member_epoch(&name, node)? else {
+        self.journal().read_snapshot(|journal| {
+            let spaces = journal
+                .spaces()
+                .tree()
+                .map_err(CollectionStoreError::from)?;
+            fault::reached(Fault::SpacesRead)?;
+            let mut shared = BTreeMap::new();
+            for name in journal.sync_memberships(node)? {
+                let Ok(collection) = Collection::new(&name) else {
                     continue;
                 };
-                let meta = SharedMeta {
-                    epoch,
-                    ..SharedMeta::of(&collection, row)
-                };
-                shared.insert(collection, meta);
+                if let Some(row) = journal.collections().get(&collection.scope())? {
+                    let Some(epoch) = journal.member_epoch(&name, node)? else {
+                        continue;
+                    };
+                    let meta = SharedMeta {
+                        epoch,
+                        ..SharedMeta::of(&collection, row, &spaces)
+                    };
+                    shared.insert(collection, meta);
+                }
             }
-        }
-        Ok(shared)
+            Ok(shared)
+        })
     }
 
     /// The welcome for `node`: the row of each collection shared with it.
@@ -733,23 +752,39 @@ impl HubSync {
 
     /// Creates the collection node `node` asked for as `asked` describes
     /// it, with the node as its origin, and shares it with that node alone.
-    /// Asking again for one it created and still shares answers as the
-    /// first time did.
+    /// Only a node this hub `manages` may name a space, and one deleted
+    /// meanwhile means the space that took over what it held. Asking again
+    /// for a collection it created and still shares answers as the first
+    /// time did.
     pub fn create(
         &self,
         node: &str,
+        manages: bool,
         asked: &SharedMeta,
     ) -> Result<Result<u64, CreateRefusal>, SyncError> {
         let Ok(collection) = Collection::new(&asked.name) else {
             return Ok(Err(CreateRefusal::Invalid));
         };
-        let created = self.journal().collections().create_for(
+        let journal = self.journal();
+        let space = match asked.space {
+            None => Some(GENERAL),
+            Some(space) if manages => journal
+                .spaces()
+                .resolve(space)
+                .map_err(CollectionStoreError::from)?,
+            Some(_) => None,
+        };
+        let Some(space) = space else {
+            return Ok(Err(CreateRefusal::UnknownProject));
+        };
+        let created = journal.collections().create_for(
             &collection,
             asked.draft(),
             match asked.created_by {
                 CreatedBy::Operator | CreatedBy::System => CreatedBy::Agent,
                 creator => creator,
             },
+            space,
             node,
         );
         match created {
@@ -1485,6 +1520,9 @@ pub struct NodeSync {
     hub: String,
     journal: Mutex<MemoryJournal>,
     running: Mutex<()>,
+    /// The hub's rows of the collections whose space this node does not have
+    /// yet.
+    waiting: Mutex<BTreeMap<Collection, SharedMeta>>,
 }
 
 impl NodeSync {
@@ -1494,6 +1532,7 @@ impl NodeSync {
             state,
             hub,
             running: Mutex::default(),
+            waiting: Mutex::default(),
         })
     }
 
@@ -1527,12 +1566,8 @@ impl NodeSync {
     /// from this hub that the welcome leaves out is removed. Answers the
     /// collections this node syncs with the hub.
     pub fn welcomed(&self, shared: &[SharedMeta]) -> Result<BTreeSet<Collection>, SyncError> {
-        let mut synced = BTreeSet::new();
-        for meta in shared {
-            if let Some(collection) = self.adopt(meta)? {
-                synced.insert(collection);
-            }
-        }
+        lock(&self.waiting).clear();
+        let synced = self.adopt_each(shared)?;
         let listed: HashSet<&str> = shared.iter().map(|meta| meta.name.as_str()).collect();
         for name in self.accepted()? {
             if let Ok(collection) = Collection::new(&name)
@@ -1544,21 +1579,42 @@ impl NodeSync {
         Ok(synced)
     }
 
+    /// Adopts each collection that waited for a space this node has by now,
+    /// and answers those it syncs from then on.
+    pub fn adopt_waiting(&self) -> Result<BTreeSet<Collection>, SyncError> {
+        let waiting = mem::take(&mut *lock(&self.waiting));
+        self.adopt_each(waiting.values())
+    }
+
+    fn adopt_each<'a>(
+        &self,
+        shared: impl IntoIterator<Item = &'a SharedMeta>,
+    ) -> Result<BTreeSet<Collection>, SyncError> {
+        let mut synced = BTreeSet::new();
+        for meta in shared {
+            synced.extend(self.adopt(meta)?);
+        }
+        Ok(synced)
+    }
+
     /// Takes the hub's row `meta` of a collection it shares with this node,
     /// which this node mirrors from then on, unless it shares the collection
     /// itself or mirrors it from another hub. Answers the collection while
-    /// it syncs with this hub.
+    /// it syncs with this hub. One in a space this node does not have yet
+    /// waits for [`Self::adopt_waiting`].
     pub fn adopt(&self, meta: &SharedMeta) -> Result<Option<Collection>, SyncError> {
         let Some((collection, row)) = meta.row() else {
             return Ok(None);
         };
+        let space = meta.space.unwrap_or(GENERAL);
         let _running = self.run();
+        lock(&self.waiting).remove(&collection);
         let old_epoch = self
             .journal()
             .accepted_epoch(collection.as_str(), &self.hub)?;
         if old_epoch.is_some_and(|epoch| epoch != meta.epoch) {
             self.remove_held(&collection)?;
-        } else if old_epoch.is_none() && collection != Collection::fallback() {
+        } else if old_epoch.is_none() {
             let folder =
                 AnchoredDir::new(self.state.persistent_path().to_owned(), collection.subdir());
             match folder.exists() {
@@ -1568,6 +1624,7 @@ impl NodeSync {
                         CreatedBy::System,
                         None,
                     )?;
+                    MemoryStore::global(&self.state, &collection)?.reconcile()?;
                 }
                 Ok(false) => (),
                 Err(error) => {
@@ -1575,18 +1632,63 @@ impl NodeSync {
                     return Ok(None);
                 }
             }
+            if collection == Collection::fallback() {
+                self.make_way(&folder, space)?;
+            }
         }
         let adopted = self.journal().adopt_collection(
             &row,
+            space,
             &self.hub,
             meta.epoch,
             Timestamp::now().as_millisecond(),
-        )?;
+        );
+        let adopted = match adopted {
+            Err(CollectionStoreError::Space(SpaceError::NotFound(space))) => {
+                debug!(%collection, %space, hub = %self.hub, "a memory collection waits for its space");
+                lock(&self.waiting).insert(collection, meta.clone());
+                return Ok(None);
+            }
+            adopted => adopted?,
+        };
         if adopted == Membership::OtherRole {
             warn!(%collection, hub = %self.hub, "not adopting a memory collection with a conflicting local name or owner");
             return Ok(None);
         }
         Ok(Some(collection))
+    }
+
+    /// Retires the `default` of this machine, which is in `folder`, so that the
+    /// one a hub has in `space` can take its name. It stays while it is in that
+    /// space too, while this machine waits for that space, or while anything is
+    /// in its folder, also a file that the journal leaves out.
+    fn make_way(&self, folder: &AnchoredDir, space: SpaceId) -> Result<(), SyncError> {
+        let fallback = Collection::fallback();
+        let journal = self.journal();
+        let rows = journal.collections();
+        let spaces = journal.spaces();
+        let tree = spaces.tree().map_err(CollectionStoreError::from)?;
+        let hub = spaces.managed_by().map_err(CollectionStoreError::from)?;
+        let waits = hub.as_ref() == Some(&self.hub) && tree.get(space).is_none();
+        let joins = tree.home(ItemKind::Memory, fallback.as_str()) == space;
+        let own = rows.get(&fallback.scope())?;
+        let Some(own) = own.filter(|_| !waits && !joins) else {
+            return Ok(());
+        };
+        match rows.retire(&own.scope, own.revision, || folder.remove_empty_tree()) {
+            Ok(_)
+            | Err(
+                CollectionStoreError::HoldsNotes(_)
+                | CollectionStoreError::SharedWithNodes(_)
+                | CollectionStoreError::Mirrored(_),
+            ) => Ok(()),
+            Err(CollectionStoreError::Journal(MemoryJournalError::Io(error)))
+                if error.kind() == ErrorKind::DirectoryNotEmpty =>
+            {
+                Ok(())
+            }
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// Stops mirroring `collection`, which the hub no longer shares with
@@ -1595,6 +1697,7 @@ impl NodeSync {
     /// it is mirrored from this hub.
     pub fn removed(&self, collection: &Collection) -> Result<(), SyncError> {
         let _running = self.run();
+        lock(&self.waiting).remove(collection);
         self.remove_held(collection)
     }
 
@@ -1616,24 +1719,34 @@ impl NodeSync {
     /// created for it, each with the row this node holds of it now.
     pub fn creates(&self) -> Result<Vec<SyncFrame>, SyncError> {
         let journal = self.journal();
-        let mut frames = Vec::new();
-        for name in journal.pending_creates(&self.hub)? {
-            let Ok(collection) = Collection::new(&name) else {
-                continue;
-            };
-            if let Some(row) = journal.collections().get(&collection.scope())? {
-                frames.push(SyncFrame::Create {
-                    collection: SharedMeta::of(&collection, row),
-                });
+        let pending = journal.pending_creates(&self.hub)?;
+        journal.read_snapshot(|journal| {
+            let spaces = journal
+                .spaces()
+                .tree()
+                .map_err(CollectionStoreError::from)?;
+            fault::reached(Fault::SpacesRead)?;
+            let mut frames = Vec::new();
+            for name in pending {
+                let Ok(collection) = Collection::new(&name) else {
+                    continue;
+                };
+                if let Some(row) = journal.collections().get(&collection.scope())? {
+                    frames.push(SyncFrame::Create {
+                        collection: SharedMeta::of(&collection, row, &spaces),
+                    });
+                }
             }
-        }
-        Ok(frames)
+            Ok(frames)
+        })
     }
 
-    pub fn created(&self, collection: &str, epoch: u64) -> Result<(), SyncError> {
+    /// Takes the hub's answer that it created `collection`, asked for while it
+    /// was in `space`.
+    pub fn created(&self, collection: &str, space: SpaceId, epoch: u64) -> Result<(), SyncError> {
         Ok(self
             .journal()
-            .acknowledged_create(collection, &self.hub, epoch)?)
+            .acknowledged_create(collection, space, &self.hub, epoch)?)
     }
 
     pub fn detached_forgets(&self) -> Result<Vec<SyncFrame>, SyncError> {
@@ -1654,7 +1767,7 @@ impl NodeSync {
     }
 
     /// Takes the hub's refusal to create `collection`, which stays on this
-    /// node. An unknown target project may still reach the hub.
+    /// node. An unknown target project or space may still reach the hub.
     pub fn not_created(&self, collection: &str, reason: CreateRefusal) -> Result<(), SyncError> {
         if self
             .journal()
@@ -2124,13 +2237,16 @@ mod tests {
     use std::sync::Arc;
 
     use caudra_storage::StateDir;
+    use caudra_storage::fault::{self, Fault};
+    use caudra_storage::id::SpaceId;
     use caudra_storage::memory_collections::{
         Collection, CollectionDraft, CreateRefusal, CreatedBy,
     };
-    use caudra_storage::memory_journal::{EntryOrigin, MAX_ENTRY_BODY_BYTES};
+    use caudra_storage::memory_journal::{EntryOrigin, MAX_ENTRY_BODY_BYTES, MemoryJournal};
     use caudra_storage::memory_sync::{
         Answer, Mirrored, Queued, Settle, Sibling, SyncLedger, SyncedNote,
     };
+    use caudra_storage::spaces::{GENERAL, ItemKind};
     use futures_lite::future::block_on;
     use futures_lite::io::Cursor;
     use tempfile::{TempDir, tempdir};
@@ -2139,16 +2255,19 @@ mod tests {
     use super::{
         Held, HubSync, LENGTH_BYTES, MANIFEST_PAGE, MAX_MEMORY_FRAME, MAX_SIBLING_ATTEMPTS,
         MAX_SIBLING_LABEL, MAX_SIBLING_STEM, NodeChange, NodeSync, Plan, Planned, Refusal,
-        SyncError, SyncFrame, read_frame, request_create, sibling_names, sibling_stem, text_hash,
-        write_frame,
+        SharedMeta, SyncError, SyncFrame, read_frame, request_create, sibling_names, sibling_stem,
+        text_hash, write_frame,
     };
     use crate::memory::store::{MemoryStore, collection_dir};
+    use crate::spaces::tests::space;
 
     const COLLECTION: &str = "team";
+    const ASKED: &str = "work";
     const NODE: &str = "node-a";
     const LABEL: &str = "Laptop";
     const HUB: &str = "hub-a";
     const OTHER_HUB: &str = "hub-b";
+    const OTHER_SPACE: &str = "Client";
     const NAME: &str = "release.md";
     const BODY: &str = "# Release\nTag from main.";
     const EDIT: &str = "# Release\nTag from a release branch.";
@@ -2161,8 +2280,13 @@ mod tests {
     const NESTED_NAME: &str = "ops/release.md";
     const COLLECTIONS_FIELD: &str = "collections";
     const USED_HERE_FIELD: &str = "used_here";
+
     fn collection() -> Collection {
         Collection::new(COLLECTION).unwrap()
+    }
+
+    fn asked() -> Collection {
+        Collection::new(ASKED).unwrap()
     }
 
     fn store(state: &StateDir) -> Arc<MemoryStore> {
@@ -2206,6 +2330,39 @@ mod tests {
         assert_eq!(new.journal().sync_head(COLLECTION).unwrap(), 0);
         assert!(new.journal().synced_meta(COLLECTION, 0).unwrap().is_empty());
         assert_eq!(hub.written(EDIT), 1);
+    }
+
+    #[test]
+    fn a_name_another_space_reuses_sends_no_old_note_and_obeys_no_old_forget() {
+        let hub = Hub::new();
+        let old = hub.written(BODY);
+        hub.sync.unshare(&collection(), NODE).unwrap();
+        let store = hub.store();
+        store.delete(NAME, &EntryOrigin::External).unwrap();
+        let other = space(&hub.state, OTHER_SPACE);
+        {
+            let journal = store.journal();
+            let rows = journal.collections();
+            let row = rows.get(store.scope()).unwrap().unwrap();
+            rows.retire(&row.scope, row.revision, || Ok(())).unwrap();
+            let draft = CollectionDraft::default();
+            rows.create(&collection(), &draft, CreatedBy::Operator, other)
+                .unwrap();
+        }
+
+        hub.sync.share(&collection(), NODE).unwrap();
+
+        assert!(hub.planned(&[]).is_empty());
+        assert!(hub.files().is_empty());
+        assert_eq!(hub.written(EDIT), 1);
+        assert_eq!(
+            hub.send(OP, Some(old), None, true),
+            [SyncFrame::Refused {
+                id: OP,
+                code: Refusal::NotMember,
+            }]
+        );
+        assert_eq!(hub.files()[NAME], EDIT);
     }
 
     #[test]
@@ -2306,6 +2463,55 @@ mod tests {
                 .unwrap()
                 .planned
         }
+    }
+
+    #[test_case(|gone| gone, None ; "a_space_the_hub_deleted_meanwhile")]
+    #[test_case(|_| SpaceId::generate(), Some(CreateRefusal::UnknownProject) ; "a_space_it_never_had")]
+    fn a_collection_a_node_asks_for_goes_to_the_space_it_names(
+        named: fn(SpaceId) -> SpaceId,
+        refusal: Option<CreateRefusal>,
+    ) {
+        let hub = Hub::new();
+        let journal = MemoryJournal::open(&hub.state).unwrap();
+        let [heir, gone] = [COLLECTION, ASKED].map(|name| journal.spaces().made(name));
+        journal.spaces().delete(gone, heir, NODE).unwrap();
+        let team = hub.sync.shared_with(NODE).unwrap().remove(&collection());
+        let asked = SharedMeta {
+            name: ASKED.to_owned(),
+            space: Some(named(gone)),
+            ..team.unwrap()
+        };
+
+        let answer = hub.sync.create(NODE, true, &asked).unwrap();
+
+        assert_eq!(answer.err(), refusal);
+        let home = journal
+            .spaces()
+            .tree()
+            .unwrap()
+            .home(ItemKind::Memory, ASKED);
+        assert_eq!(home == heir, refusal.is_none());
+    }
+
+    #[test]
+    fn a_collection_made_meanwhile_is_shared_in_its_space() {
+        let hub = Hub::new();
+        let journal = MemoryJournal::open(&hub.state).unwrap();
+        let space = journal.spaces().made(ASKED);
+        fault::at(Fault::SpacesRead, move || {
+            let draft = CollectionDraft::default();
+            journal
+                .collections()
+                .create_for(&asked(), draft, CreatedBy::Agent, space, NODE)
+                .unwrap();
+            Ok(())
+        });
+
+        let shared = || {
+            let mut shared = hub.sync.shared_with(NODE).unwrap();
+            shared.remove(&asked()).map(|meta| meta.space)
+        };
+        assert_eq!([shared(), shared()], [None, Some(Some(space))]);
     }
 
     fn holding(version: u64) -> Held {
@@ -2572,8 +2778,8 @@ mod tests {
                 code: Refusal::Invalid
             }]
         );
-        assert!(!Refusal::Invalid.kept(false));
-        assert!(!Refusal::Invalid.kept(true));
+        assert!(!Refusal::Invalid.kept(false, false));
+        assert!(!Refusal::Invalid.kept(true, false));
         assert!(hub.files().is_empty());
     }
 
@@ -2784,6 +2990,7 @@ mod tests {
             &collection(),
             &CollectionDraft::default(),
             CreatedBy::Agent,
+            GENERAL,
         )
         .unwrap();
         store(&state)
@@ -2802,6 +3009,214 @@ mod tests {
         assert!(sync.creates().unwrap().is_empty());
         assert_eq!(store(&state).file(NAME).unwrap().as_deref(), Some(BODY));
         assert!(!sync.accepted().unwrap().contains(COLLECTION));
+    }
+
+    #[test]
+    fn a_collection_made_anew_meanwhile_is_asked_for_in_its_space() {
+        let (hub, node) = (Hub::new(), Node::new());
+        let hub_journal = MemoryJournal::open(&hub.state).unwrap();
+        let space = hub_journal.spaces().made(ASKED);
+        let sent = hub_journal.spaces().tree_for(NODE).unwrap();
+        let journal = MemoryJournal::open(&node.state).unwrap();
+        journal.spaces().install(HUB, &sent).unwrap();
+        let request = |journal: &MemoryJournal, everywhere, space| {
+            let draft = CollectionDraft {
+                everywhere,
+                ..CollectionDraft::default()
+            };
+            let collections = journal.collections();
+            collections
+                .request(&asked(), &draft, CreatedBy::Agent, space)
+                .unwrap()
+        };
+        let old = request(&journal, false, GENERAL);
+        fault::at(Fault::SpacesRead, move || {
+            let collections = journal.collections();
+            collections
+                .retire(&asked().scope(), old.revision, || Ok(()))
+                .unwrap();
+            request(&journal, true, space);
+            Ok(())
+        });
+
+        let asked_for = || match &node.sync.creates().unwrap()[..] {
+            [SyncFrame::Create { collection }] => (collection.everywhere, collection.space),
+            frames => panic!("{frames:?}"),
+        };
+        assert_eq!(
+            [asked_for(), asked_for()],
+            [(false, None), (true, Some(space))]
+        );
+    }
+
+    #[test]
+    fn a_collection_made_anew_in_another_space_joins_no_former_one_on_the_hub() {
+        let (hub, node) = (Hub::new(), Node::new());
+        let [hub_journal, journal] =
+            [&hub.state, &node.state].map(|state| MemoryJournal::open(state).unwrap());
+        let space = hub_journal.spaces().made(ASKED);
+        let sent = hub_journal.spaces().tree_for(NODE).unwrap();
+        journal.spaces().install(HUB, &sent).unwrap();
+        let rows = journal.collections();
+        let request = |space| {
+            let draft = CollectionDraft::default();
+            rows.request(&asked(), &draft, CreatedBy::Agent, space)
+                .unwrap()
+        };
+        let asked_for = || match node.sync.creates().unwrap().pop() {
+            Some(SyncFrame::Create { collection }) => collection,
+            frame => panic!("{frame:?}"),
+        };
+
+        let former = request(GENERAL);
+        let created = hub.sync.create(NODE, true, &asked_for()).unwrap();
+        rows.retire(&former.scope, former.revision, || Ok(()))
+            .unwrap();
+        request(space);
+        node.sync.creates().unwrap();
+        node.sync.created(ASKED, GENERAL, created.unwrap()).unwrap();
+
+        let shared = hub.sync.shared_with(NODE).unwrap();
+        assert_eq!(node.sync.adopt(&shared[&asked()]).unwrap(), None);
+        assert_eq!(
+            hub.sync.create(NODE, true, &asked_for()).unwrap(),
+            Err(CreateRefusal::NameTaken)
+        );
+        let home = |journal: &MemoryJournal| {
+            let spaces = journal.spaces().tree().unwrap();
+            spaces.home(ItemKind::Memory, ASKED)
+        };
+        assert_eq!([home(&hub_journal), home(&journal)], [GENERAL, space]);
+    }
+
+    #[test_case(|_, _| {}, true ; "still_shared")]
+    #[test_case(|sync, waiting| sync.removed(waiting).unwrap(), false ; "removed_meanwhile")]
+    #[test_case(|sync, _| drop(sync.welcomed(&[]).unwrap()), false ; "missing_in_the_next_welcome")]
+    fn a_collection_waits_for_its_space_and_holds_up_no_other(
+        meanwhile: fn(&NodeSync, &Collection),
+        adopted: bool,
+    ) {
+        let (hub, node) = (Hub::new(), Node::new());
+        let [hub_journal, journal] =
+            [&hub.state, &node.state].map(|state| MemoryJournal::open(state).unwrap());
+        let install = || {
+            let sent = hub_journal.spaces().tree_for(NODE).unwrap();
+            journal.spaces().install(HUB, &sent).unwrap();
+        };
+        install();
+        let space = hub_journal.spaces().made(ASKED);
+        let draft = CollectionDraft::default();
+        hub_journal
+            .collections()
+            .create_for(&asked(), draft, CreatedBy::Agent, space, NODE)
+            .unwrap();
+        let shared = hub.sync.shared_with(NODE).unwrap();
+        let shared = [asked(), collection()].map(|collection| shared[&collection].clone());
+
+        let synced = node.sync.welcomed(&shared).unwrap();
+        assert_eq!(synced, [collection()].into());
+        assert!(node.sync.adopt_waiting().unwrap().is_empty());
+        meanwhile(&node.sync, &asked());
+        install();
+
+        let expected = adopted.then(asked).into_iter().collect();
+        assert_eq!(node.sync.adopt_waiting().unwrap(), expected);
+        let home = journal
+            .spaces()
+            .tree()
+            .unwrap()
+            .home(ItemKind::Memory, ASKED);
+        assert_eq!(home == space, adopted);
+    }
+
+    /// The `default` that `hub` shares with [`NODE`], and the space it is in.
+    fn fallback_in_a_space(hub: &Hub) -> (SharedMeta, SpaceId) {
+        let journal = MemoryJournal::open(&hub.state).unwrap();
+        let space = journal.spaces().made(ASKED);
+        let fallback = Collection::fallback();
+        journal
+            .spaces()
+            .set_home(ItemKind::Memory, fallback.as_str(), space, HUB)
+            .unwrap();
+        hub.sync.share(&fallback, NODE).unwrap();
+        let shared = hub.sync.shared_with(NODE).unwrap();
+        (shared[&fallback].clone(), space)
+    }
+
+    /// The user can put a file into the folder by hand. The journal leaves out
+    /// one that is hidden, too large or no text.
+    #[test_case(NAME, BODY.into() ; "a_note")]
+    #[test_case(".env", BODY.into() ; "a_hidden_one")]
+    #[test_case(NAME, vec![b'x'; MAX_ENTRY_BODY_BYTES + 1] ; "one_over_the_limit")]
+    #[test_case(NAME, vec![u8::MAX] ; "one_that_is_no_text")]
+    fn a_default_with_a_file_nobody_read_yet_stays_out_of_another_space(name: &str, file: Vec<u8>) {
+        let (hub, node) = (Hub::new(), Node::new());
+        let (shared, _) = fallback_in_a_space(&hub);
+        let fallback = Collection::fallback();
+        let notes = collection_dir(&node.state, &fallback);
+        fs::create_dir_all(&notes).unwrap();
+        fs::write(notes.join(name), file).unwrap();
+
+        assert_eq!(node.sync.adopt(&shared).unwrap(), None);
+        let journal = MemoryJournal::open(&node.state).unwrap();
+        assert_eq!(
+            journal.refused_creates().unwrap(),
+            [(fallback.to_string(), CreateRefusal::NameTaken.to_string())]
+        );
+    }
+
+    /// It would lose its description for nothing if the hub took the one it has
+    /// back before the space arrived.
+    #[test]
+    fn a_default_makes_way_once_the_space_of_the_one_of_a_hub_is_here() {
+        let (hub, node) = (Hub::new(), Node::new());
+        let [hub_journal, journal] =
+            [&hub.state, &node.state].map(|state| MemoryJournal::open(state).unwrap());
+        let install = || {
+            let sent = hub_journal.spaces().tree_for(NODE).unwrap();
+            journal.spaces().install(HUB, &sent).unwrap();
+        };
+        install();
+        let (shared, _) = fallback_in_a_space(&hub);
+        let fallback = Collection::fallback();
+        let rows = journal.collections();
+        rows.ensure_shared(&fallback, CreatedBy::System, None)
+            .unwrap();
+        let own = rows.get(&fallback.scope()).unwrap();
+
+        assert_eq!(node.sync.adopt(&shared).unwrap(), None);
+        assert_eq!(rows.get(&fallback.scope()).unwrap(), own);
+        install();
+        assert_eq!(node.sync.adopt_waiting().unwrap(), [fallback].into());
+    }
+
+    /// Nobody could move the one of a managed machine out of the way.
+    #[test_case(true ; "the_hub_that_manages_the_machine")]
+    #[test_case(false ; "another_hub")]
+    fn a_default_that_holds_no_file_makes_way_for_the_one_of_a_hub(manages: bool) {
+        let (hub, node) = (Hub::new(), Node::new());
+        let (shared, space) = fallback_in_a_space(&hub);
+        let journal = MemoryJournal::open(&node.state).unwrap();
+        if manages {
+            let hub_journal = MemoryJournal::open(&hub.state).unwrap();
+            let sent = hub_journal.spaces().tree_for(NODE).unwrap();
+            journal.spaces().install(HUB, &sent).unwrap();
+        }
+        let fallback = Collection::fallback();
+        journal
+            .collections()
+            .ensure_shared(&fallback, CreatedBy::System, None)
+            .unwrap();
+        let own = MemoryStore::global(&node.state, &fallback).unwrap();
+        own.write(NAME, BODY, &EntryOrigin::External).unwrap();
+        own.delete(NAME, &EntryOrigin::External).unwrap();
+
+        assert_eq!(node.sync.adopt(&shared).unwrap(), Some(fallback.clone()));
+
+        let home = if manages { space } else { GENERAL };
+        let tree = journal.spaces().tree().unwrap();
+        assert_eq!(tree.home(ItemKind::Memory, fallback.as_str()), home);
+        assert_eq!(journal.len(&fallback.scope()).unwrap() == 0, manages);
     }
 
     #[test]
@@ -3610,10 +4025,12 @@ mod tests {
                     Meanwhile::OtherHub => journal
                         .accept_collection(COLLECTION, OTHER_HUB, 0)
                         .map(drop),
-                    Meanwhile::AcceptedAgain => journal
-                        .drop_mirror(&collection(), HUB)
-                        .and_then(|_| journal.accept_collection(COLLECTION, HUB, 0))
-                        .map(drop),
+                    Meanwhile::AcceptedAgain => {
+                        journal
+                            .drop_mirror(&collection(), HUB)
+                            .map_err(io::Error::other)?;
+                        journal.accept_collection(COLLECTION, HUB, 0).map(drop)
+                    }
                 }
                 .map_err(io::Error::other)
             });

@@ -29,6 +29,7 @@ use url::Url;
 use super::tool_dispatch::mcp_call_scope;
 use crate::mcp::resources::ResourceContents;
 use crate::mentions::{Mention, MentionTarget, ResourceMention};
+use crate::permissions::{PermissionResourceAccess, PermissionResourceKind};
 use crate::tools::image_bytes;
 use crate::tools::{ToolContext, ToolRegistry};
 
@@ -88,6 +89,10 @@ pub(crate) async fn build_beside(
             continue;
         }
         seen.push(mention);
+        if let Some(note) = refused(mention, &resolution).await {
+            messages.push(note);
+            continue;
+        }
         match pdf(mention, &resolution, &mut pdfs).await {
             PdfMention::Attached(message) => messages.push(*message),
             PdfMention::Repeated => {}
@@ -95,6 +100,26 @@ pub(crate) async fn build_beside(
         }
     }
     messages
+}
+
+/// The note for a file that the agent's space closes to it, because nothing
+/// asks for permission before a mention is read. An image is not read by
+/// `file_read`, which knows `~`.
+async fn refused(mention: &Mention, resolution: &Resolution<'_>) -> Option<Message> {
+    let path = mention.local_path()?;
+    let path = match is_image(path) {
+        true => resolution.root.join(path),
+        false => path.to_path_buf(),
+    };
+    let read = resolution
+        .whole_file
+        .check_unasked(
+            &path.to_string_lossy(),
+            PermissionResourceKind::File,
+            PermissionResourceAccess::Read,
+        )
+        .await;
+    Some(note(mention, &read.err()?.message))
 }
 
 /// What a prompt's PDFs have spent of its allowance, and which files they
@@ -471,15 +496,20 @@ mod tests {
     use crate::AgentMode;
     use crate::mcp::resources::ResourceLists;
     use crate::mcp::{McpSession, resource_stub_session};
+    use crate::spaces::tests::Fixture;
     use crate::tools::image_bytes::test_support::png;
-    use crate::tools::test_support::stub_ctx;
+    use crate::tools::test_support::{stub_ctx, stub_ctx_in};
     use base64::Engine;
     use base64::engine::general_purpose::STANDARD as BASE64;
+    use caudra_config::spaces::SpaceContext;
     use caudra_providers::model::Model;
     use caudra_providers::{ContentBlock, DOCUMENT_UNREADABLE_PREFIX, adapt_attachments_for_model};
     use caudra_storage::media::{MediaHash, StoredMedia};
+    use caudra_storage::project_registry::DecidedBy;
     use std::fs;
     use std::ops::RangeInclusive;
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
     use std::path::PathBuf;
     use std::sync::Arc;
     use std::time::{Duration, SystemTime};
@@ -498,6 +528,11 @@ mod tests {
     const PDF_FILE: &str = "spec.pdf";
     const PDF_PAGES: usize = 3;
     const NOT_A_PDF: &str = "notes on the spec";
+    const TEXT_FILE: &str = "notes.txt";
+    const IMAGE_FILE: &str = "shot.png";
+    #[cfg(unix)]
+    const HOME: &str = "~";
+    const ERROR_ATTRIBUTE: &str = " error=";
     const MODEL_SPEC: &str = "anthropic/claude-sonnet-4-5";
     const CONTEXT_WINDOW: u32 = 200_000;
     const CARRIED_URL: &str = "attachment:carried.pdf";
@@ -809,6 +844,65 @@ mod tests {
             "{}",
             text_of(&sent[0])
         );
+    }
+
+    #[test_case(TEXT_FILE, NOT_A_PDF.as_bytes() ; "text")]
+    #[test_case(PDF_FILE, &pdf_bytes(PDF_PAGES) ; "a_pdf")]
+    #[test_case(IMAGE_FILE, &png(1, 1) ; "an_image")]
+    fn a_mention_shows_only_what_the_space_opens(name: &str, contents: &[u8]) {
+        let spaces = Fixture::new(DecidedBy::Operator);
+        let file = spaces.cwd.join(name);
+        fs::write(&file, contents).unwrap();
+        let blocked = json!({"blocked": [{"tool": READ_TOOL, "scope": file}]});
+        let blocking = spaces
+            .context(spaces.home)
+            .with_limits(name, serde_json::from_value(blocked).unwrap())
+            .unwrap();
+        let contexts = [
+            spaces.context(spaces.home),
+            spaces.context(spaces.other),
+            blocking,
+        ];
+
+        let folder = TempDir::new().unwrap();
+        let refused = contexts.map(|space| is_refused(&space, folder.path(), &file));
+
+        assert_eq!(refused, [false, true, true]);
+    }
+
+    /// Whether an agent of `space` that works in `root` gets an error for a mention of `file`.
+    fn is_refused(space: &SpaceContext, root: &Path, file: &Path) -> bool {
+        let mut ctx = stub_ctx_in(root, Vec::new());
+        ctx.model = Arc::new(pdf_model(true));
+        ctx.permissions.enter(space);
+        register_text_read(&ctx.registry, root);
+        let resolution = Resolution {
+            root,
+            registry: &ctx.registry,
+            whole_file: &ctx,
+            slice: &ctx,
+            vision: true,
+        };
+        let mut budget = MAX_TOTAL_BYTES;
+        let mention = [Mention::new(file, None)];
+        let messages = smol::block_on(build(&mention, resolution, &mut budget));
+        text_of(&messages[0]).contains(ERROR_ATTRIBUTE)
+    }
+
+    /// An image is read from the project's own folder `~`, not from the home directory.
+    #[cfg(unix)]
+    #[test]
+    fn an_image_is_refused_by_the_place_it_is_read_from() {
+        let spaces = Fixture::new(DecidedBy::Operator);
+        fs::write(spaces.cwd.join(IMAGE_FILE), png(1, 1)).unwrap();
+        let root = TempDir::new().unwrap();
+        symlink(&spaces.cwd, root.path().join(HOME)).unwrap();
+        let image = Path::new(HOME).join(IMAGE_FILE);
+
+        let refused = [spaces.home, spaces.other]
+            .map(|space| is_refused(&spaces.context(space), root.path(), &image));
+
+        assert_eq!(refused, [false, true]);
     }
 
     #[test_case(carried(MAX_PROMPT_PDF_BYTES, 0), pdfs_too_large() ; "bytes_past_the_cap")]

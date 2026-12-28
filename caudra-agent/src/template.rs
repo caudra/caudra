@@ -3,26 +3,31 @@ use std::env;
 use std::path::{Path, PathBuf};
 
 use caudra_storage::checkout::{self, Checkout};
+use caudra_storage::id::SpaceId;
+use caudra_storage::spaces::GENERAL;
 use jiff::Timestamp;
 
 use crate::prompt::CHECKOUT_SLOT;
+use crate::scratch;
 
 const DETACHED_HEAD: &str = "detached HEAD";
 const CURRENT_DIR: &str = ".";
 const CWD_SLOT: &str = "{cwd}";
+const SCRATCH_SLOT: &str = "{scratch}";
 
 pub fn env_vars() -> Vars {
     env_vars_at(&env::current_dir().unwrap_or_else(|_| PathBuf::from(CURRENT_DIR)))
 }
 
-/// [`env_vars`] for a session working in `cwd`, wherever the process is.
+/// [`env_vars`] for a session working in `cwd`, wherever the process is, in
+/// General until [`Vars::within`] names its space.
 pub fn env_vars_at(cwd: &Path) -> Vars {
     let date = Timestamp::now().strftime("%Y-%m-%d").to_string();
     Vars::new()
         .at(cwd)
         .set("{platform}", env::consts::OS)
         .set("{date}", date)
-        .set("{scratch}", crate::scratch::environment_section())
+        .within(GENERAL)
         .set(
             "{task_system_prompt_profiles}",
             "- `builtin`: Caudra's built-in task prompt",
@@ -69,6 +74,11 @@ impl Vars {
     pub fn at(self, cwd: &Path) -> Self {
         self.set(CWD_SLOT, cwd.to_string_lossy().into_owned())
             .set(CHECKOUT_SLOT, checkout_section(cwd))
+    }
+
+    /// These variables with the scratch directory of `space`.
+    pub fn within(self, space: SpaceId) -> Self {
+        self.set(SCRATCH_SLOT, scratch::environment_section(space))
     }
 
     pub fn apply<'a>(&self, s: &'a str) -> Cow<'a, str> {

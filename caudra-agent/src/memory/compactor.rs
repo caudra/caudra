@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use caudra_config::ModelPolicy;
+use caudra_config::spaces::{SpaceContext, SpaceView};
 use caudra_providers::model_registry::{self, Binding};
 use caudra_providers::provider::{Provider, from_model_async};
 use caudra_providers::{
@@ -20,9 +21,11 @@ use caudra_providers::{
 };
 use caudra_storage::StateDir;
 use caudra_storage::id::OwnerId;
+use caudra_storage::memory_collections::Collection;
 use caudra_storage::memory_journal::{
     Entry, EntryMeta, EntryOrigin, MemoryJournal, MemoryJournalError, StoredNode,
 };
+use caudra_storage::spaces::{Access, ItemKind};
 use caudra_storage::usage_ledger::LedgerPurpose;
 use flume::Sender;
 use futures_lite::future::{self, Boxed};
@@ -190,20 +193,23 @@ fn resolver(policy: Arc<ModelPolicy>, timeouts: Timeouts) -> Resolve {
     })
 }
 
-/// What the summarizer was chosen from: the chat model, its provider, and
-/// every job binding, since the Memory job may follow another job's.
+/// What the summarizer was chosen from: the chat model, its provider, every
+/// job binding, since the Memory job may follow another job's, and the space,
+/// which may block the model of a binding.
 struct Seen {
     provider: Arc<dyn Provider>,
     spec: String,
     bindings: [Option<Binding>; ModelPurpose::ALL.len()],
+    view: Arc<SpaceView>,
 }
 
 impl Seen {
-    fn now(provider: Arc<dyn Provider>, spec: String) -> Self {
+    fn now(provider: Arc<dyn Provider>, spec: String, space: &SpaceContext) -> Self {
         Self {
             provider,
             spec,
             bindings: ModelPurpose::ALL.map(model_registry::binding),
+            view: space.shown(),
         }
     }
 
@@ -211,12 +217,13 @@ impl Seen {
         Arc::ptr_eq(&self.provider, &other.provider)
             && self.spec == other.spec
             && self.bindings == other.bindings
+            && Arc::ptr_eq(&self.view, &other.view)
     }
 }
 
 /// The summarizer last chosen, looked up again only when the session
-/// switches chat model or provider, or a job binding changes. Lines in
-/// progress keep the summarizer they started with.
+/// switches chat model or provider, or a job binding or a space changes. Lines
+/// in progress keep the summarizer they started with.
 #[derive(Default)]
 struct Choice {
     seen: Option<Seen>,
@@ -224,12 +231,17 @@ struct Choice {
 }
 
 impl Choice {
-    /// True when the chat model or a binding changed since the last look,
-    /// and with it, perhaps, the summarizer.
-    async fn follow(&mut self, chat: &ModelResolver, resolve: &Resolve) -> bool {
+    /// True when the chat model, a binding or a space changed since the last
+    /// look, and with it, perhaps, the summarizer.
+    async fn follow(
+        &mut self,
+        chat: &ModelResolver,
+        resolve: &Resolve,
+        space: &SpaceContext,
+    ) -> bool {
         let (provider, model) = chat();
         let spec = model.spec();
-        let seen = Seen::now(Arc::clone(&provider), spec.clone());
+        let seen = Seen::now(Arc::clone(&provider), spec.clone(), space);
         if self.seen.as_ref().is_some_and(|last| last.same(&seen)) {
             return false;
         }
@@ -259,12 +271,13 @@ pub struct Pump {
 impl Pump {
     /// Builds every node the view needs, each with the summarizer for the
     /// chat model `chat` names when the node starts. Waits, logged, while
-    /// that chat model has no summarizer. `ledger` is for a runtime that
-    /// records no spend from `events`.
+    /// that chat model has no summarizer. `space` pays for the lines.
+    /// `ledger` is for a runtime that records no spend from `events`.
     pub fn start(
         store: Arc<MemoryStore>,
         chat: ModelResolver,
         policy: Arc<ModelPolicy>,
+        space: SpaceContext,
         timeouts: Timeouts,
         events: EventSender,
         ledger: Option<Ledger>,
@@ -274,6 +287,7 @@ impl Pump {
             Arc::clone(&store),
             chat,
             resolver(policy, timeouts),
+            space,
             SpendFiler { events, ledger },
             Arc::new(SystemTimer),
         );
@@ -386,6 +400,7 @@ struct Shared {
     store: Arc<MemoryStore>,
     chat: ModelResolver,
     resolve: Resolve,
+    space: SpaceContext,
     spend: SpendFiler,
     timer: Arc<dyn Timer>,
     /// Unique to this pump, so two pumps never build one node, even in one
@@ -399,6 +414,7 @@ impl Shared {
         store: Arc<MemoryStore>,
         chat: ModelResolver,
         resolve: Resolve,
+        space: SpaceContext,
         spend: SpendFiler,
         timer: Arc<dyn Timer>,
     ) -> Self {
@@ -408,6 +424,7 @@ impl Shared {
             store,
             chat,
             resolve,
+            space,
             spend,
             timer,
         }
@@ -426,12 +443,13 @@ impl Shared {
         // its turn instead of being lost.
         let mut nudged = nudge.listen();
         loop {
-            if choice.follow(&self.chat, &self.resolve).await {
+            if choice.follow(&self.chat, &self.resolve, &self.space).await {
                 held.clear();
             }
             if let Some(summarizer) = &choice.summarizer {
                 match self.load().await {
-                    Ok(state) => {
+                    Ok(None) => {}
+                    Ok(Some(state)) => {
                         let state = match building.is_empty() {
                             true => self.unbuild_stale(state, &mut rebuilt).await,
                             false => state,
@@ -701,7 +719,8 @@ impl Shared {
             SYSTEM,
             &tools,
             &events,
-            RequestOptions::for_purpose(LedgerPurpose::Memory.storage_name()).clamped(model),
+            RequestOptions::for_purpose(LedgerPurpose::Memory.storage_name(), &self.space)
+                .clamped(model),
             Some(&self.key),
         );
         let timeout = self.timer.after(CALL_TIMEOUT);
@@ -718,9 +737,19 @@ impl Shared {
         clean(&response_text(&response.message)).ok_or(BuildError::Empty)
     }
 
-    async fn load(&self) -> Result<MemoryState, MemoryError> {
-        let store = Arc::clone(&self.store);
-        smol::unblock(move || store.load()).await
+    /// `None` once the memory is a collection of another space, which
+    /// summarizes it from then on.
+    async fn load(&self) -> Result<Option<MemoryState>, MemoryError> {
+        let (store, space) = (Arc::clone(&self.store), self.space.clone());
+        smol::unblock(move || {
+            let own = Collection::from_scope(store.scope()).is_none_or(|collection| {
+                space.current().is_ok_and(|view| {
+                    view.access(ItemKind::Memory, collection.as_str()) == Some(Access::Home)
+                })
+            });
+            own.then(|| store.load()).transpose()
+        })
+        .await
     }
 
     async fn journal<T: Send + 'static>(
@@ -960,6 +989,8 @@ mod tests {
     use caudra_providers::provider::BoxFuture;
     use caudra_providers::{ModelInfo, ProviderEvent, StopReason, StreamResponse, TokenUsage};
     use caudra_storage::memory_journal::EntryOrigin;
+    use caudra_storage::sessions::SessionDatabase;
+    use caudra_storage::spaces::GENERAL;
     use caudra_storage::usage_ledger::UsageLedger;
     use flume::Receiver;
     use serde_json::Value;
@@ -967,12 +998,16 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+    use crate::hold::tests::limit;
     use crate::memory::store::Source;
     use crate::tools::test_support::{SERVING_ACCOUNT, api_key_account};
     use crate::types::{Envelope, MEMORY_EVENT_RUN_ID};
 
     const SCOPE: &str = "projects/compactor";
     const SESSION: &str = "session-a";
+    const COLLECTION: &str = "shared";
+    const SPACE: &str = "Company";
+    const ACTOR: &str = "test";
     const NOTES_DIR: &str = "memories";
     const NOTE_SUFFIX: &str = ".md";
     const CWD: &str = "/work/project";
@@ -1193,6 +1228,23 @@ mod tests {
         events: Sender<Envelope>,
         ledger: Option<Ledger>,
     ) -> (Nudge, Task<()>) {
+        let spend = SpendFiler {
+            events: EventSender::new(events, MEMORY_EVENT_RUN_ID),
+            ledger,
+        };
+        let shared = following(store, chat, timer, spend, SpaceContext::detached());
+        let nudge = Nudge::default();
+        (nudge.clone(), smol::spawn(Arc::new(shared).run(nudge)))
+    }
+
+    /// What the pump of [`spawn_following`] shares, for a session in `space`.
+    fn following(
+        store: Arc<MemoryStore>,
+        chat: &Arc<Mutex<Arc<ScriptedProvider>>>,
+        timer: &Arc<ManualTimer>,
+        spend: SpendFiler,
+        space: SpaceContext,
+    ) -> Shared {
         let chat: ModelResolver = Arc::new({
             let chat = Arc::clone(chat);
             move || {
@@ -1208,13 +1260,7 @@ mod tests {
                 })
             })
         });
-        let spend = SpendFiler {
-            events: EventSender::new(events, MEMORY_EVENT_RUN_ID),
-            ledger,
-        };
-        let shared = Shared::new(store, chat, resolve, spend, timer.clone());
-        let nudge = Nudge::default();
-        (nudge.clone(), smol::spawn(Arc::new(shared).run(nudge)))
+        Shared::new(store, chat, resolve, space, spend, timer.clone())
     }
 
     /// The events up to the `count`th stored line, nudging `pumps` after each
@@ -1556,7 +1602,9 @@ mod tests {
             let resolve = resolver(Arc::new(policy), Timeouts::default());
             let mut choice = Choice::default();
 
-            choice.follow(&chat, &resolve).await;
+            choice
+                .follow(&chat, &resolve, &SpaceContext::detached())
+                .await;
 
             if bound.is_some() {
                 model_registry::clear_binding_and_persist(ModelPurpose::Memory, &state).unwrap();
@@ -1594,10 +1642,10 @@ mod tests {
         });
     }
 
-    /// Binding the Memory job mid-session changes the summarizer, with the
-    /// chat model left as it was.
+    /// Binding the Memory job mid-session changes the summarizer, and so does
+    /// blocking its model, with the chat model left as it was.
     #[test]
-    fn a_new_binding_is_followed_without_a_chat_switch() {
+    fn a_new_binding_or_limit_is_followed_without_a_chat_switch() {
         smol::block_on(async {
             let state = TempDir::new().unwrap();
             let state = StateDir::from_path(state.path().to_path_buf());
@@ -1606,18 +1654,30 @@ mod tests {
                 let model = Model::from_spec(CHAT_SPEC).unwrap();
                 (Arc::clone(&provider), Arc::new(model))
             });
-            let resolve = resolver(Arc::new(ModelPolicy::default()), Timeouts::default());
+            let space = SpaceContext::enter(&state, None, GENERAL).unwrap();
+            let policy = ModelPolicy::default().within(&space);
+            let resolve = resolver(Arc::new(policy), Timeouts::default());
             let mut choice = Choice::default();
-            choice.follow(&chat, &resolve).await;
+            choice.follow(&chat, &resolve, &space).await;
 
             let binding = Binding::Exact(FAST_SPEC.to_owned());
             model_registry::set_binding_and_persist(ModelPurpose::Memory, binding, &state).unwrap();
-            let looked = choice.follow(&chat, &resolve).await;
+            let mut chosen = Vec::new();
+            for blocked in [
+                json!({}),
+                json!({"models": {"chat": {"except": [FAST_SPEC]}}}),
+            ] {
+                limit(&state, GENERAL, blocked);
+                assert!(
+                    choice.follow(&chat, &resolve, &space).await,
+                    "{BINDING_MISSED}"
+                );
+                let summarizer = choice.summarizer.as_ref().unwrap();
+                chosen.push(summarizer.model.spec());
+            }
             model_registry::clear_binding_and_persist(ModelPurpose::Memory, &state).unwrap();
 
-            let chosen = choice.summarizer.map(|summarizer| summarizer.model.spec());
-            assert!(looked, "{BINDING_MISSED}");
-            assert_eq!(chosen.as_deref(), Some(FAST_SPEC), "{BINDING_MISSED}");
+            assert_eq!(chosen, [FAST_SPEC, CHAT_SPEC], "{BINDING_MISSED}");
         });
     }
 
@@ -1643,6 +1703,33 @@ mod tests {
 
             let calls = (before.calls().len(), after.calls().len());
             assert_eq!(calls, (1, 1), "{SWITCH_MISSED}");
+        });
+    }
+
+    #[test]
+    fn a_collection_another_space_took_over_is_left_to_it() {
+        smol::block_on(async {
+            let directory = TempDir::new().unwrap();
+            let state = StateDir::from_path(directory.path().to_path_buf());
+            let store = MemoryStore::global(&state, &COLLECTION.parse().unwrap()).unwrap();
+            let chat = Arc::new(Mutex::new(ScriptedProvider::new([])));
+            let spend = SpendFiler {
+                events: EventSender::new(flume::unbounded().0, MEMORY_EVENT_RUN_ID),
+                ledger: None,
+            };
+            let general = SpaceContext::enter(&state, None, GENERAL).unwrap();
+            let shared = following(store, &chat, &ManualTimer::new().0, spend, general);
+            let loaded = async || shared.load().await.unwrap().is_some();
+            assert!(loaded().await);
+
+            let database = SessionDatabase::open_state(&state).unwrap();
+            let spaces = database.spaces();
+            let other = spaces.made(SPACE);
+            spaces
+                .set_home(ItemKind::Memory, COLLECTION, other, ACTOR)
+                .unwrap();
+
+            assert!(!loaded().await);
         });
     }
 

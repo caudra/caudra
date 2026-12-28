@@ -36,6 +36,7 @@ use super::headless::{Unnamed, host_label, named_among};
 use super::relay::relay;
 use super::{LOCAL_LABEL, LinkHub, NodeKind, blocking};
 use crate::access::{Action, Requester, Resource, Scope, Target, authorize};
+use crate::inbox::SpentBudgets;
 
 /// Frames of one channel whose work runs at once, past which the hub reads
 /// no more of its frames until some of that work ends.
@@ -229,6 +230,11 @@ impl LinkHub {
     /// Whose version moves each time the hub's inbox may have changed.
     pub(crate) fn inbox_changes(&self) -> watch::Receiver<u64> {
         self.inbox.subscribe()
+    }
+
+    /// The spent budgets that wait in the hub's inbox.
+    pub(crate) fn budgets(&self) -> &Arc<SpentBudgets> {
+        &self.budgets
     }
 
     pub(crate) fn mail_router(&self) -> Option<HubRouter> {

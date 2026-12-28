@@ -26,7 +26,7 @@ use rusqlite::types::Value as SqlValue;
 use thiserror::Error;
 
 use crate::checkout;
-use crate::id::{ItemId, SessionId};
+use crate::id::{ItemId, SessionId, SpaceId};
 use crate::paths::canonicalize_clean;
 use crate::sessions::{AFTER_SEPARATOR, SessionDatabase, SessionError};
 
@@ -254,11 +254,21 @@ pub enum HistoryScope {
     Session(SessionId),
     Project(ProjectScope),
     All,
+    /// What sessions of one space hold of another scope.
+    Space(SpaceId, Box<Self>),
 }
 
 impl HistoryScope {
+    pub fn within(self, space: SpaceId) -> Self {
+        Self::Space(space, Box::new(self))
+    }
+
     fn spans_sessions(&self) -> bool {
-        !matches!(self, Self::Session(_))
+        match self {
+            Self::Session(_) => false,
+            Self::Project(_) | Self::All => true,
+            Self::Space(_, scope) => scope.spans_sessions(),
+        }
     }
 
     /// A condition on the `sessions` table aliased `s`, with its parameters.
@@ -266,6 +276,11 @@ impl HistoryScope {
         match self {
             Self::All => ("1".to_owned(), Vec::new()),
             Self::Session(id) => ("s.id = ?".to_owned(), vec![id_value(*id)]),
+            Self::Space(space, scope) => {
+                let (filter, mut values) = scope.filter();
+                values.insert(0, SqlValue::Text(space.to_string()));
+                (format!("(s.space_id = ? AND {filter})"), values)
+            }
             Self::Project(ProjectScope::Local(roots)) if roots.is_empty() => {
                 ("0".to_owned(), Vec::new())
             }

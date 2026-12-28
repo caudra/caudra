@@ -1,0 +1,114 @@
+{
+  "used": [
+    {
+      "part": "tools",
+      "item": "shell",
+      "sessions": 6,
+      "first": {
+        "id": "ses_01kd0000000000000000000005",
+        "title": "Fix the build",
+        "at": 1793000000000
+      }
+    },
+    {
+      "part": "connections",
+      "item": "github:octo on github.com",
+      "sessions": 1,
+      "first": {
+        "id": "ses_01kd0000000000000000000005",
+        "title": "Fix the build",
+        "at": 1793000000000
+      }
+    },
+    {
+      "part": "models.chat",
+      "item": "openai/gpt-5",
+      "sessions": 1,
+      "first": {
+        "id": "ses_01kd0000000000000000000005",
+        "title": "Fix the build",
+        "at": 1793000000000
+      }
+    },
+    {
+      "part": "models.decisions",
+      "item": "openai/gpt-5-mini",
+      "sessions": 1,
+      "first": {
+        "id": "ses_01kd0000000000000000000005",
+        "title": "Fix the build",
+        "at": 1793000000000
+      }
+    },
+    {
+      "part": "models.embeddings",
+      "item": "openai/text-embedding-3-small",
+      "sessions": 1,
+      "first": {
+        "id": "ses_01kd0000000000000000000005",
+        "title": "Fix the build",
+        "at": 1793000000000
+      }
+    },
+    {
+      "part": "models.images",
+      "item": "openai/gpt-image-2",
+      "sessions": 1,
+      "first": {
+        "id": "ses_01kd0000000000000000000005",
+        "title": "Fix the build",
+        "at": 1793000000000
+      }
+    },
+    {
+      "part": "provider_accounts",
+      "item": "openai:work",
+      "sessions": 1,
+      "first": {
+        "id": "ses_01kd0000000000000000000005",
+        "title": "Fix the build",
+        "at": 1793000000000
+      }
+    },
+    {
+      "part": "websites",
+      "item": "docs.rs",
+      "sessions": 1,
+      "first": {
+        "id": "ses_01kd0000000000000000000005",
+        "title": "Fix the build",
+        "at": 1793000000000
+      }
+    }
+  ],
+  "blocked": [
+    {
+      "refusal": {
+        "refusal": "blocked",
+        "part": "tool",
+        "item": "browser:open",
+        "by": {
+          "space": {
+            "id": "spc_01kd0000000000000000000001",
+            "name": "Caudra"
+          }
+        }
+      },
+      "text": "The space \"Caudra\" blocks the tool browser:open",
+      "session": {
+        "id": "ses_01kd0000000000000000000005",
+        "title": "Fix the build",
+        "at": 1793000000000
+      }
+    }
+  ],
+  "commands": [
+    "cargo build --release"
+  ],
+  "nodes": [],
+  "offer": {
+    "tools": [
+      "shell"
+    ]
+  }
+}

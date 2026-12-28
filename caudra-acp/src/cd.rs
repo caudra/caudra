@@ -11,6 +11,8 @@ use agent_client_protocol_schema::v1::{
 };
 use caudra_agent::session::cd::cd_target;
 use caudra_agent::session::control::{SessionCommand, Transition, WorkspaceRebindTarget};
+use caudra_agent::spaces::check_folder;
+use caudra_config::spaces::SpaceContext;
 use caudra_config::{fail_closed_permissions, try_load_permissions};
 
 use crate::errors::{control_error, invalid_request, invalid_target, session_ended};
@@ -23,8 +25,9 @@ use crate::session::SessionState;
 pub(crate) const CD_BUSY: &str = "cd: wait for the session to finish or stop it first";
 
 impl SessionState {
-    /// Moves the session to the directory `/cd args` names, refused while it works. A
-    /// connection held to `policy` moves it only within the policy's roots.
+    /// Moves the session to the directory `/cd args` names, refused while it works and where
+    /// its space may not. A connection held to `policy` moves it only within the policy's
+    /// roots.
     pub(crate) fn change_directory(
         &self,
         caller: Caller,
@@ -46,12 +49,13 @@ impl SessionState {
         }
         let args = args.to_owned();
         let base = self.cwd.clone();
+        let space = self.space.clone();
         let control = self.owner.detached_control();
         let outbound = self.outbound.clone();
         self.owner.dispatch(async move {
             let moved = async {
                 let transition =
-                    smol::unblock(move || rebind(&args, &base, policy.as_deref())).await?;
+                    smol::unblock(move || rebind(&args, &base, policy.as_deref(), &space)).await?;
                 tell(control.as_ref(), |reply| SessionCommand::Transition {
                     transition,
                     reply,
@@ -74,11 +78,13 @@ fn rebind(
     args: &str,
     base: &Path,
     policy: Option<&ConnectionPolicy>,
+    space: &SpaceContext,
 ) -> Result<Transition, AcpError> {
     let cwd = cd_target(args, base).map_err(|error| invalid_target(&error))?;
     if let Some(policy) = policy {
         policy.admit_cwd(&cwd)?;
     }
+    check_folder(space, &cwd).map_err(|error| invalid_target(&error.to_string()))?;
     let permissions = try_load_permissions(&cwd).unwrap_or_else(|_| fail_closed_permissions());
     Ok(Transition::Rebind(Box::new(WorkspaceRebindTarget::Local {
         cwd,
@@ -94,7 +100,9 @@ mod tests {
     use caudra_agent::headless::HeldRewinds;
     use caudra_agent::session::cd::CD_NOT_A_DIRECTORY;
     use caudra_agent::session::control::{ControlError, TransitionReceipt};
+    use caudra_storage::StateDir;
     use caudra_storage::sessions::PermissionMode;
+    use caudra_storage::spaces::GENERAL;
     use serde_json::{Value, json};
     use tempfile::TempDir;
     use test_case::test_case;
@@ -104,7 +112,9 @@ mod tests {
     use crate::commands::CD_COMMAND;
     use crate::outbound::ConnectionId;
     use crate::policy::OUTSIDE_ROOTS;
-    use crate::test_support::{AgentQueue, PROMPT_ID, TestServer, settled};
+    use crate::test_support::{
+        AgentQueue, CLIENT_SPACE, PROMPT_ID, TestServer, client_space, settled,
+    };
 
     const SESSION_PROMPT: &str = "session/prompt";
     const NESTED: &str = "nested";
@@ -116,6 +126,7 @@ mod tests {
     const END_TURN: &str = "end_turn";
     const RUN: u64 = 1;
     const ASKED: &str = "the move";
+    const STATE: &str = "state";
 
     /// A session working in a directory holding [`NESTED`] and [`FILE`], whose moves wait on
     /// the test's answer.
@@ -243,6 +254,19 @@ mod tests {
         moving.cd("..");
         let refused = moving.refusal();
         assert!(refused.ends_with(OUTSIDE_ROOTS), "{refused}");
+    }
+
+    #[test]
+    fn cd_into_a_project_of_another_space_is_refused() {
+        let mut moving = Moving::new();
+        let state = StateDir::from_path(moving.dir.path().join(STATE));
+        client_space(&state, &moving.nested());
+        moving.test.session_mut().space = SpaceContext::enter(&state, None, GENERAL).unwrap();
+
+        moving.cd(NESTED);
+
+        let refused = moving.refusal();
+        assert!(refused.contains(CLIENT_SPACE), "{refused}");
     }
 
     #[test_case(false ; "from_a_plain_client")]

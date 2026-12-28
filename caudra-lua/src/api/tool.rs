@@ -2213,6 +2213,7 @@ mod tests {
             filter: &ToolFilter::All,
             audience: ToolAudience::MAIN,
             permissions: None,
+            space: None,
         };
         assert_eq!(tool.description(&ctx), "test");
     }

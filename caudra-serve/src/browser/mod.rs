@@ -2,6 +2,7 @@
 //! viewer and DevTools sockets, the download the user consents to, the ports this user listens
 //! on, and the agent calls a terminal sends over the control socket.
 
+mod asker;
 mod command;
 mod dom;
 mod profiles;
@@ -25,7 +26,9 @@ use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use caudra_agent::tools::native::browser::{self, BrowserReach};
 use caudra_agent::tools::native::html_render::MAX_HTML_BYTES;
-use caudra_browser::agent::{AGENT_PATH, AGENT_PROTOCOL_VERSION, AgentCall, AgentReply};
+use caudra_browser::agent::{
+    AGENT_PATH, AGENT_PROTOCOL_VERSION, AgentCall, AgentError, AgentReply,
+};
 use caudra_browser::capture::{CaptureInfo, CaptureKind};
 use caudra_browser::deck_export::MAX_ENCODED_DECK_BYTES;
 use caudra_browser::devtools::{FRONTEND_PAGE, NO_FRONTEND};
@@ -43,17 +46,16 @@ use http::header::{
 };
 use http::{HeaderMap, HeaderValue, StatusCode, Uri};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use tokio::runtime::Handle;
-use tokio::task;
 use tokio_util::sync::CancellationToken;
 
-use crate::auth::{Principal, request_host};
+use crate::auth::{Principal, calling_space, request_host};
 use crate::instance::{ServiceHost, serves_here, service_host};
 use crate::lifetime::Lifetime;
 use crate::link::{Selection, spawn_blocking};
 use crate::media::{self, PLAYBACK_CACHE, PlayTicketReply, TicketQuery};
 use crate::node::NodeState;
-use crate::projects::project_id;
 use crate::routes::{NO_SNIFF, attachment};
 use crate::websocket;
 
@@ -67,8 +69,9 @@ pub use reach::browser_reach;
 #[cfg(all(test, not(feature = "web-ui")))]
 pub(crate) use service::NO_PRINT_PAGE;
 use service::ServingError;
-pub(crate) use service::{BrowserState, Browsers, ExportError, project_downloads};
+pub(crate) use service::{BrowserState, Browsers, ExportError, export_drawing, project_downloads};
 
+use asker::Asker;
 use reach::{AGENT_CALL_TIMEOUT, InProcess, Linked, OverSocket, keep_linked};
 #[cfg(all(test, unix))]
 pub(crate) use reach::{NODE_UNREACHABLE, NOT_SERVING};
@@ -612,14 +615,19 @@ async fn answer(browsers: Arc<Browsers>, call: AgentCall) -> AgentReply {
     if call.version != AGENT_PROTOCOL_VERSION {
         return other_protocol(call.version);
     }
-    let directory: PathBuf = call.directory;
-    let Ok(Some(project)) = task::spawn_blocking(move || project_id(&directory)).await else {
-        return AgentReply::Error(NOT_A_PROJECT.to_owned());
-    };
-    browsers
-        .agent(&project, call.session.as_deref(), call.request)
+    answered(&browsers, call).await.into()
+}
+
+async fn answered(browsers: &Browsers, call: AgentCall) -> Result<Value, AgentError> {
+    if let Some(ended) = browsers.end_own_run(call.session.as_deref(), &call.request) {
+        return Ok(ended);
+    }
+    let state_dir = browsers.state_dir().clone();
+    let space = calling_space(&state_dir, call.session.as_deref(), call.space).await?;
+    let asker = spawn_blocking(move || Asker::at(&state_dir, &call.directory, call.session, space))
         .await
-        .into()
+        .map_err(|error| error.to_string())??;
+    browsers.agent(&asker, call.request).await
 }
 
 /// Makes this server's browsers the ones the sessions this process hosts reach.

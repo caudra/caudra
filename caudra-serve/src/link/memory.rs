@@ -7,6 +7,7 @@
 //! change this process makes to a global collection, and look again every
 //! [`RESCAN`] for the rest.
 
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -22,9 +23,11 @@ use caudra_link::control::{Control, MEMORY_FEATURE, Message};
 use caudra_link::identity::random_id;
 use caudra_link::{Channel, ChannelKind, CloseCode, Link, OpenHeader, Responder};
 use caudra_storage::StateDir;
+use caudra_storage::id::SpaceId;
 use caudra_storage::memory_collections::Collection;
 use caudra_storage::memory_journal::MemoryJournal;
 use caudra_storage::memory_sync::{Answer, Settle};
+use caudra_storage::spaces::GENERAL;
 use futures_lite::future;
 use futures_lite::io::{AsyncRead, AsyncWrite, AsyncWriteExt, split};
 use tokio::sync::{mpsc, watch};
@@ -150,7 +153,7 @@ impl LinkHub {
         };
         let label = self.mail_node(&id, kind).await.label;
         match responder.accept().await {
-            Ok(channel) => serve_memory(&syncing, label, channel, control).await,
+            Ok(channel) => serve_memory(self, &syncing, label, channel, control).await,
             Err(error) => tracing::debug!(node = %id, %error, "a memory channel did not open"),
         }
     }
@@ -289,11 +292,18 @@ fn ended(ended: Result<(), SyncError>, id: u32, control: &Control) {
     }
 }
 
-async fn serve_memory(syncing: &Syncing, label: String, channel: Channel, control: Control) {
+async fn serve_memory(
+    links: Arc<LinkHub>,
+    syncing: &Syncing,
+    label: String,
+    channel: Channel,
+    control: Control,
+) {
     let id = channel.id();
     let (reader, mut writer) = split(channel);
     let (frames, reading) = incoming(reader);
     let mut hub = HubChannel {
+        links,
         sync: Arc::clone(&syncing.memory.sync),
         node: syncing.node.clone(),
         label,
@@ -319,6 +329,7 @@ struct Pages {
 
 /// The hub's end of one node's memory channel.
 struct HubChannel {
+    links: Arc<LinkHub>,
     sync: Arc<HubSync>,
     node: String,
     label: String,
@@ -627,7 +638,8 @@ impl HubChannel {
     ) -> Result<(), SyncError> {
         let collection = asked.name.clone();
         let node = self.node.clone();
-        let answer = match off(&self.sync, move |sync| sync.create(&node, &asked)).await? {
+        let manages = self.links.manages(&node);
+        let answer = match off(&self.sync, move |sync| sync.create(&node, manages, &asked)).await? {
             Ok(epoch) => SyncFrame::Created { collection, epoch },
             Err(reason) => {
                 tracing::info!(node = %self.node, %collection, %reason, "did not create the memory collection a node asked for");
@@ -773,7 +785,7 @@ async fn sync_over(
         sync: Arc::clone(sync),
         synced: BTreeSet::new(),
         in_flight: HashMap::new(),
-        creating: HashSet::new(),
+        creating: HashMap::new(),
     };
     let served = future::or(reading, async {
         tokio::select! {
@@ -790,6 +802,8 @@ async fn sync_over(
 struct InFlight {
     collection: Collection,
     forget: bool,
+    /// Whether this node had left the collection when it was sent.
+    left: bool,
 }
 
 /// A node's end of its memory channel.
@@ -801,8 +815,8 @@ struct NodeChannel {
     /// answers to these count.
     in_flight: HashMap<u64, InFlight>,
     /// The collections this channel asked the hub to create, not yet
-    /// answered.
-    creating: HashSet<String>,
+    /// answered, each with the space it was in then.
+    creating: HashMap<String, SpaceId>,
 }
 
 impl NodeChannel {
@@ -855,9 +869,12 @@ impl NodeChannel {
         self.wake(writer).await
     }
 
-    /// Asks the hub to create each collection created here since, and
-    /// sends the manifest of each collection it syncs.
+    /// Adopts each collection whose space arrived since, asks the hub to
+    /// create each one created here since, and sends the manifest of each
+    /// collection it syncs.
     async fn wake(&mut self, writer: &mut (impl AsyncWrite + Unpin)) -> Result<(), SyncError> {
+        let arrived = off(&self.sync, NodeSync::adopt_waiting).await?;
+        self.synced.extend(arrived);
         self.send_creates(writer).await?;
         for frame in off(&self.sync, NodeSync::detached_forgets).await? {
             if let SyncFrame::Forget {
@@ -873,6 +890,7 @@ impl NodeChannel {
                     InFlight {
                         collection: collection(name)?,
                         forget: true,
+                        left: true,
                     },
                 );
             }
@@ -889,8 +907,9 @@ impl NodeChannel {
     ) -> Result<(), SyncError> {
         for create in off(&self.sync, NodeSync::creates).await? {
             if let SyncFrame::Create { collection } = &create
-                && self.creating.insert(collection.name.clone())
+                && let Entry::Vacant(asked) = self.creating.entry(collection.name.clone())
             {
+                asked.insert(collection.space.unwrap_or(GENERAL));
                 write_frame(writer, &create).await?;
             }
         }
@@ -941,8 +960,9 @@ impl NodeChannel {
             }
             SyncFrame::Created { collection, epoch } => {
                 tracing::debug!(%collection, "the hub created a memory collection this machine asked for");
-                if self.creating.remove(&collection) {
-                    off(&self.sync, move |sync| sync.created(&collection, epoch)).await?;
+                if let Some(space) = self.creating.remove(&collection) {
+                    let created = move |sync: &NodeSync| sync.created(&collection, space, epoch);
+                    off(&self.sync, created).await?;
                 }
                 Ok(())
             }
@@ -1050,6 +1070,7 @@ impl NodeChannel {
                 InFlight {
                     collection: collection.clone(),
                     forget,
+                    left: false,
                 },
             );
             waiting = true;
@@ -1074,7 +1095,7 @@ impl NodeChannel {
         };
         let settle = match answer {
             Ok(answer) => Settle::Taken(answer),
-            Err(code) if code.kept(sent.forget) => {
+            Err(code) if code.kept(sent.forget, sent.left) => {
                 tracing::info!(
                     id,
                     ?code,
@@ -1111,7 +1132,7 @@ mod tests {
     use caudra_storage::memory_collections::Collection;
     use futures_lite::future::block_on;
     use futures_lite::io::Cursor;
-    use std::collections::{BTreeSet, HashMap, HashSet};
+    use std::collections::{BTreeSet, HashMap};
     use std::sync::Arc;
     use tempfile::tempdir;
     use test_case::test_case;
@@ -1125,7 +1146,7 @@ mod tests {
         let mut channel = NodeChannel {
             sync: Arc::new(sync),
             synced: synced.clone(),
-            creating: HashSet::new(),
+            creating: HashMap::new(),
             in_flight: HashMap::new(),
         };
         block_on(channel.receive(

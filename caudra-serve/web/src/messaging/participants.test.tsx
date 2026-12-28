@@ -4,6 +4,7 @@ import { createRoot, type Root } from "react-dom/client"
 
 import { createAppStore, StoreContext } from "@/store"
 import type { AgentView, Participant, Snapshot } from "@/store/messaging"
+import { CLIENT } from "@/test/spaces"
 import { Routed } from "#web/test/router"
 import { matches, validTopic } from "./memberships"
 import type { MessagingProps, MessagingSearch } from "./model"
@@ -172,6 +173,13 @@ test("new topics reject wildcard names and preserve exact routing keys", async (
   await submit()
   expect(writes[0].body).toEqual({ name: "jobs.done", description: "", archived: false, revision: 0 })
   expect(moves[0].topic).toBe("jobs.done")
+})
+
+test("a new topic cannot take the name of one that another space shares", async () => {
+  const shared = { ...DATA.topics[0]!, name: `${CLIENT}/ci.deploys`, also: ["ci.deploys"] }
+  await mount({ view: "overview" }, { ...DATA, topics: [shared] })
+  await input(document.querySelector<HTMLInputElement>("form input")!, "ci.deploys")
+  expect([button("Adopt topic").disabled, text().includes("This name is already taken.")]).toEqual([true, true])
 })
 
 test("editing an agent keeps its memberships and uses the reviewed revision", async () => {

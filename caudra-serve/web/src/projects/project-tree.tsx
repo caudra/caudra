@@ -58,6 +58,7 @@ import { Note } from "#web/sessions/session-list"
 import { useOpenInTab } from "#web/workbench/open"
 import { worktreeRefOf } from "#web/workbench/use-worktree"
 import { maxStickyRows } from "#web/workbench/sticky-rows"
+import type { SpaceId } from "@/spaces/api"
 import {
   ADDING,
   machineOf,
@@ -114,14 +115,16 @@ function usePicked(row: SessionGroup): boolean {
   return useProjectRow((state) => state.group !== null && scopeKey(state.group) === scopeKey(row))
 }
 
-export function usePick(): (group: SessionGroup | null) => void {
+/** Picks a project or worktree row, else a space, else every project. */
+export function usePick(): (group: SessionGroup | null, space?: SpaceId | null) => void {
   const store = useContext(StoreContext)!
   const picked = useContext(ScopePickedContext)
   const follow = useFollowLayout()
-  return (group) => {
+  return (group, space = null) => {
     const state = store.getState()
-    if (scopeKey(state.group) !== scopeKey(group)) {
-      state.pickProject(group)
+    if (scopeKey(state.group) !== scopeKey(group) || state.space !== space) {
+      if (space === null) state.pickProject(group)
+      else state.pickSpace(space)
       follow()
     }
     picked()
@@ -566,7 +569,7 @@ function MachineProjects({ node, alone, all }: { node: NodeId; alone: boolean; a
   const projects = useApp((state) => projectsOf(state, node))
   const projectsError = useApp((state) => (node === SELF_NODE ? state.projectsError : null))
   const reachable = useApp((state) => machineReachable(state, node))
-  const allPicked = useApp((state) => state.group === null)
+  const allPicked = useApp((state) => state.group === null && state.space === null)
   const pick = usePick()
   const picked = useContext(ScopePickedContext)
   const [adding, setAdding] = useState(false)

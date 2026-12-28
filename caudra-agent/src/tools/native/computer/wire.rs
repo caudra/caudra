@@ -6,13 +6,14 @@ use std::ops::Not;
 
 use caudra_browser::codrive::{RunControl, RunEvent};
 use caudra_config::computers::ComputerNetwork;
+use caudra_config::spaces::CallerSpace;
 use caudra_storage::id::ComputerId;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use workcell_shell::RenderedStream;
 
 /// Raised whenever a request or a reply changes shape.
-pub const PROTOCOL_VERSION: u32 = 18;
+pub const PROTOCOL_VERSION: u32 = 19;
 const SHA256_HEX: usize = 64;
 /// How a transfer plan names a firewall that follows the target's copy of a hub profile.
 const HUB_PROFILE_BINDING: &str = "hub_profile";
@@ -21,6 +22,9 @@ const HUB_PROFILE_BINDING: &str = "hub_profile";
 pub const AGENT_PATH: &str = "/computers/agent";
 /// The largest file `write`, `upload` and `download` move.
 pub const MAX_FILE_BYTES: usize = 16 * 1024 * 1024;
+/// The largest call is an upload of the largest file in base64; the rest fits in the headroom.
+pub const MAX_CALL_BYTES: usize = MAX_FILE_BYTES.div_ceil(3) * 4 + CALL_HEADROOM_BYTES;
+const CALL_HEADROOM_BYTES: usize = 64 * 1024;
 /// The bytes of a file one `read` answers when the call names no `length`.
 pub const DEFAULT_READ_BYTES: usize = 256 * 1024;
 /// The most one `read` answers: a page of control characters, each escaped to six bytes in JSON,
@@ -62,6 +66,10 @@ pub struct AgentCall {
     /// keeps only once the caller proves it holds the session.
     #[serde(skip)]
     pub session: Option<String>,
+    /// The space the agent works in. A session the server has stored counts in the space it is
+    /// stored under instead.
+    #[serde(default)]
+    pub space: CallerSpace,
     /// Made by the user at the command line, which a computer it creates records as its creator.
     #[serde(default, skip_serializing_if = "Not::not")]
     pub user: bool,
@@ -724,6 +732,28 @@ impl AgentRequest {
                 | Self::TransferStatus { .. }
                 | Self::TransferCancel { .. }
                 | Self::TemplateMirrors { .. }
+        )
+    }
+
+    /// Whether the request only reads, so plan mode allows it.
+    pub fn is_read_only(&self) -> bool {
+        matches!(
+            self,
+            Self::Images
+                | Self::Published {}
+                | Self::List
+                | Self::Get { .. }
+                | Self::Read { .. }
+                | Self::Screen { .. }
+                | Self::Since { .. }
+                | Self::Screenshot { .. }
+                | Self::Observe { .. }
+                | Self::WaitFor { .. }
+                | Self::Clipboard { text: None, .. }
+                | Self::UpdatePlan { .. }
+                | Self::TransferPlan { .. }
+                | Self::TransferStatus { .. }
+                | Self::UpdateStatus { .. }
         )
     }
 

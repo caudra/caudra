@@ -13,6 +13,7 @@ use caudra_apps::{
 };
 use caudra_config::decisions::DecisionsConfig;
 use caudra_config::providers::ProvidersConfig;
+use caudra_config::spaces::SpaceContext;
 use caudra_decision::DecisionError;
 use caudra_storage::StateDir;
 use caudra_storage::endpoint_usage::UsageClass;
@@ -78,15 +79,16 @@ pub fn readiness(state: &StateDir) -> EndpointReadiness {
     )
 }
 
-/// Asks `call` of the apps' service of `state`, remembering whether the engine refused its key.
-/// Blocks.
+/// Asks `call` of the apps' service of `state` in `space`, remembering whether the engine
+/// refused its key. Blocks.
 pub(crate) fn decide(
     state: &StateDir,
+    space: &SpaceContext,
     call: DecisionCall,
     cancel: &CancelToken,
 ) -> Result<Value, EndpointFailure> {
     let built = service(state)?;
-    let answer = ask(&built.decisions, call, cancel);
+    let answer = ask(&built.decisions.in_space(space), call, cancel);
     endpoints::remember(state, UsageClass::Decisions, built.key, &answer);
     answer
 }
@@ -185,6 +187,7 @@ fn refused(error: CallError) -> EndpointFailure {
             let cause = engine.as_ref().and_then(engine_cause);
             let kind = match engine {
                 Some(DecisionError::Timeout) => FailureKind::Timeout,
+                Some(DecisionError::Blocked(_)) => FailureKind::Refused,
                 _ => FailureKind::Unavailable,
             };
             let message = match cause {

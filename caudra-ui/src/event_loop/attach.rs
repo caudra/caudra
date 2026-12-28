@@ -18,6 +18,7 @@ use caudra_agent::session::anchor::HistoryAnchor;
 use caudra_agent::session::control::{
     ControlError, ForkDraft, HostFork, HostImplemented, PlanImplementation,
 };
+use caudra_config::limits::EffectiveLimits;
 use caudra_storage::id::{ItemId, Node, SessionId, canonical_id};
 use caudra_storage::sessions::SessionLease;
 use caudra_storage::{EphemeralRoot, StateDir};
@@ -343,7 +344,7 @@ impl SpawnCtx {
         mcp: McpSnapshotReader,
     ) -> Result<Box<App>, String> {
         let (system_prompt_profile_name, system_prompt_profile) =
-            self.resolve_prompt_profile(&session)?;
+            self.resolve_prompt_profile(&session, &EffectiveLimits::default())?;
         let mut app = App::new(
             &model.load().model,
             session,
@@ -918,6 +919,8 @@ mod tests {
     };
     use caudra_agent::peers::ReleaseWhen;
     #[cfg(unix)]
+    use caudra_agent::projects::client_space;
+    #[cfg(unix)]
     use caudra_agent::session::control::{
         ForkDraft, ForkedSession, HostFork, HostImplemented, QueuedMessage,
     };
@@ -927,6 +930,8 @@ mod tests {
     use caudra_agent::{AgentConfig, AgentEvent, AgentMode, Envelope, McpHandle, SubagentInfo};
     #[cfg(unix)]
     use caudra_config::mcp::DEFAULT_TIMEOUT_MS;
+    #[cfg(unix)]
+    use caudra_config::spaces::SpaceContext;
     use caudra_lua::LuaCommandReader;
     #[cfg(unix)]
     use caudra_providers::provider::Provider;
@@ -939,11 +944,17 @@ mod tests {
     #[cfg(unix)]
     use caudra_storage::sessions::{SessionLease, StoredMode};
     #[cfg(unix)]
+    use caudra_storage::spaces::GENERAL;
+    #[cfg(unix)]
     use caudra_storage::version::UpdateChannel;
     use caudra_terminal_host::status::PaneState;
     use crossterm::event::KeyCode;
     use flume::Sender;
     use futures_lite::future::Boxed;
+    #[cfg(unix)]
+    use serde_json::{from_value, json};
+    #[cfg(unix)]
+    use tempfile::TempDir;
     use test_case::test_case;
 
     use super::super::watch::{CommissionDesk, DeskError, OwnerCommission};
@@ -962,7 +973,9 @@ mod tests {
     use crate::app::App;
     use crate::app::Msg;
     #[cfg(unix)]
-    use crate::app::tests::{PendingProvider, plan_app, test_app};
+    use crate::app::step::Landed;
+    #[cfg(unix)]
+    use crate::app::tests::{PendingProvider, plan_app, rendered, test_app};
     use crate::components::attach_picker::state_words;
     use crate::components::command::{CommandPalette, SourceValue};
     use crate::components::commission_watch::{
@@ -971,12 +984,16 @@ mod tests {
     };
     #[cfg(unix)]
     use crate::components::commission_watch::{UNKNOWN_MACHINE, UNTRUSTED, WHOLE_SESSION};
+    #[cfg(unix)]
+    use crate::components::status_bar::StatusBarHitTarget;
     use crate::components::{Action, key};
     #[cfg(unix)]
     use crate::components::{ExitRequest, PlanHandoff, Status, test_model};
+    #[cfg(unix)]
+    use crate::event_loop::canonical_cwd;
     use crate::event_loop::config_reload::tests::tab_roots_only;
     #[cfg(unix)]
-    use crate::event_loop::tests::{captured_plan_action, plan_spawn_context};
+    use crate::event_loop::tests::{captured_plan_action, change_general, plan_spawn_context};
     use crate::event_loop::tests::{
         drive_while, idle_runtime_with_context, quiet_event_loop, undrawn_terminal,
     };
@@ -989,6 +1006,8 @@ mod tests {
     use crate::{AppSession, RunOutcome, TabOpener, finish_run};
 
     const NODE: &str = "node-key";
+    #[cfg(unix)]
+    const BLOCKED_PROFILE: &str = "terse";
     #[cfg(unix)]
     const HOSTED_PROMPT: &str = "what the host's session holds";
     #[cfg(unix)]
@@ -1203,6 +1222,101 @@ mod tests {
                 Hosted::transcript(&hosted.app)
             );
             assert!(Hosted::transcript(&hosted.app).contains(HOSTED_PROMPT));
+        });
+        hosted.stop();
+    }
+
+    /// The permissions a remote tab starts from are in a space of this process, and its session
+    /// works in one of its host.
+    #[cfg(unix)]
+    #[test]
+    fn an_attached_tab_names_no_space() {
+        let hosted = Hosted::start();
+        with_loop(Some(hosted.attacher()), None, |event_loop| {
+            let storage = event_loop.ctx.storage.clone();
+            change_general(&storage, |general| general.paused = true);
+            let space = SpaceContext::enter(&storage, None, GENERAL).unwrap();
+            event_loop.ctx.permissions.enter(&space);
+            attach(event_loop, &hosted.address());
+
+            let named = [0, 1].map(|index| {
+                event_loop.focused = index;
+                let _ = event_loop.tick();
+                let app = &mut event_loop.sessions[index].app;
+                let _ = rendered(app);
+                app.status_hits
+                    .iter()
+                    .any(|hit| hit.target == StatusBarHitTarget::Space)
+            });
+
+            assert_eq!(named, [true, false]);
+        });
+        hosted.stop();
+    }
+
+    /// Its host asks the space the session works in there.
+    #[cfg(unix)]
+    #[test]
+    fn an_attached_tab_is_held_to_no_space_of_this_process() {
+        let hosted = Hosted::start();
+        let folder = TempDir::new().unwrap();
+        with_loop(Some(hosted.attacher()), None, |event_loop| {
+            let storage = event_loop.ctx.storage.clone();
+            change_general(&storage, |general| {
+                let limits = json!({"profiles": {"except": [BLOCKED_PROFILE]}});
+                general.limits = from_value(limits).unwrap();
+            });
+            let enter = |space| SpaceContext::enter(&storage, None, space).unwrap();
+            event_loop.ctx.permissions.enter(&enter(GENERAL));
+            attach(event_loop, &hosted.address());
+
+            let blocked = [0, 1].map(|index| {
+                event_loop.sessions[index]
+                    .profile_switch_needed(BLOCKED_PROFILE, &event_loop.ctx)
+                    .is_err()
+            });
+            assert_eq!(blocked, [true, false]);
+
+            let client = client_space(&storage, folder.path());
+            let process = event_loop.ctx.permissions.project_cwd();
+            for (index, space) in [(0, client), (1, GENERAL)] {
+                let app = &mut event_loop.sessions[index].app;
+                app.permissions.enter(&enter(space));
+                app.state.session_mut().cwd = process.to_string_lossy().into_owned();
+            }
+            event_loop.change_working_directory(0, folder.path().to_owned());
+            let step = event_loop.sessions[0].app.step.as_ref().unwrap();
+            let Landed::Reserved(reserved) = step.wait() else {
+                panic!("another step landed");
+            };
+            assert_eq!(reserved.map(|held| held.len()), Ok(2));
+        });
+        hosted.stop();
+    }
+
+    /// The folder belongs to the space of the other tab.
+    #[cfg(unix)]
+    #[test]
+    fn a_tab_stays_where_it_is_when_its_host_refuses_the_folder() {
+        let hosted = Hosted::start();
+        let folder = TempDir::new().unwrap();
+        let destination = canonical_cwd(folder.path()).unwrap();
+        with_loop(Some(hosted.attacher()), None, |event_loop| {
+            attach(event_loop, &hosted.address());
+            let storage = event_loop.ctx.storage.clone();
+            let client = client_space(&storage, &destination);
+            let client = SpaceContext::enter(&storage, None, client).unwrap();
+            event_loop.sessions[0].app.permissions.enter(&client);
+            let process = event_loop.ctx.permissions.project_cwd();
+            for runtime in &mut event_loop.sessions {
+                runtime.app.state.session_mut().cwd = process.to_string_lossy().into_owned();
+            }
+
+            assert!(event_loop.change_working_directory_now(0, destination.clone()));
+
+            let folders = [0, 1]
+                .map(|index| PathBuf::from(&event_loop.sessions[index].app.state.session.cwd));
+            assert_eq!(folders, [destination, process]);
         });
         hosted.stop();
     }
@@ -1586,14 +1700,14 @@ mod tests {
             timeout: DEFAULT_TIMEOUT_MS,
             transport: RawTransport::Stdio(RawStdioFields {
                 command: Vec::new(),
-                environment: HashMap::new(),
+                ..RawStdioFields::default()
             }),
         };
-        let servers = start_with_config(McpConfig {
+        let config = McpConfig {
             mcp: HashMap::from([(HOSTED_MCP_SERVER.to_owned(), idle)]),
             ..McpConfig::default()
-        })
-        .unwrap();
+        };
+        let servers = start_with_config(config, &SpaceContext::detached()).unwrap();
         let hosted = Hosted::serving(Some(McpHandle::clone(&servers)));
         let address = hosted.address();
         let remote_servers = |event_loop: &EventLoop<'_>| {
@@ -2296,7 +2410,10 @@ mod tests {
     fn a_commission_no_attempt_claimed_says_why_without_attaching() {
         let asked = Arc::new(Mutex::new(Vec::new()));
         let refusing: TabAttacher = Arc::new(|_, _, _| Box::pin(async { Err(String::new()) }));
-        let commission = watched_commission(None);
+        let commission = Commission {
+            state: CommissionState::Accepted,
+            ..watched_commission(None)
+        };
 
         with_loop(Some(recording(refusing, &asked)), None, |event_loop| {
             event_loop.dispatch(0, vec![watch(commission)]);

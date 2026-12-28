@@ -22,6 +22,7 @@ use caudra_storage::StateDir;
 use caudra_storage::auth::now_millis;
 use caudra_storage::computers::{Claim, ComputerKind, ComputerStore, Intent, SystemState};
 use caudra_storage::id::ComputerId;
+use caudra_storage::spaces::GENERAL;
 use color_eyre::eyre::{OptionExt, Result, ensure};
 use futures_util::future::try_join;
 use microsandbox::sandbox::{NetworkPolicy, PullPolicy};
@@ -271,7 +272,7 @@ async fn copy_flow(computers: &Computers, image: &str, tag: &str, state: &StateD
         firewall: Policy::restricted(Vec::new()),
     };
     let manual = computers
-        .new_disposable(request.clone(), USER_CREATOR)
+        .new_disposable(request.clone(), USER_CREATOR, GENERAL)
         .await?;
     let active = firewall::listed(computers, &manual.record.name).await?;
     ensure!(

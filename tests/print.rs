@@ -19,9 +19,10 @@ use std::time::Duration;
 use caudra_agent::StoredSession;
 use caudra_agent::peers::NO_HUB;
 use caudra_agent::session::hooks::{TOOL_DONE, TOOL_START, TURN_END, TURN_ERROR, TURN_START};
-use caudra_config::CODE_TOOL_NAME;
 use caudra_config::config_file::{CONFIG_FILE, CONFIG_VERSION, INIT_LUA_FILE};
+use caudra_config::files::ENV;
 use caudra_config::providers::{PROVIDERS_FILE, PROVIDERS_FORMAT};
+use caudra_config::{CODE_TOOL_NAME, PROJECT_DIR};
 use caudra_providers::manifest::ManifestRegistry;
 use caudra_storage::StateDir;
 use caudra_storage::id::SessionId;
@@ -82,6 +83,11 @@ const LUA_PLUGINS: &str = "lua_plugins";
 /// Grants the global init.lua beside it every permission, writes among them.
 const PLUGIN_MANIFEST: &str = "plugin.toml";
 const HOOK_LOG: &str = "hooks.log";
+const USERS_VARIABLE: &str = "FROM_THE_USER";
+const PROJECTS_VARIABLE: &str = "FROM_THE_PROJECT";
+const SET: &str = "set";
+/// What Lua calls a variable that is not set.
+const UNSET: &str = "nil";
 const ANSWER_SNIPPET: &str = "return 1";
 const PLUGIN_CONTEXT_PREFIX: &str = "notes about: ";
 const SUMMARY: &str = "## Objective\nLook something up.";
@@ -94,6 +100,7 @@ const FAILED_TURN_KEEPS_ITS_LENGTH: &str = "a print run that fails records its f
 const CUSTOM_MODEL: &str = "engine/answers";
 const CONTENT_LENGTH: &str = "content-length:";
 const STRUCTURED_OUTPUT: &str = "structured_output";
+const BROKEN_CALL: &str = "the model wrote a tool call that cannot be parsed";
 const SCHEMA_NOT_SENT: &str = "every request of the run asks for the schema, tool turns included";
 
 /// A chat model the catalog prices cache reads for, so a compaction repeats the chat request on
@@ -153,8 +160,8 @@ fn home_with(experimental: &[&str]) -> TempDir {
     home
 }
 
-/// An OpenAI-compatible server that streams `deltas` in order, one per request. Joining it
-/// gives the request bodies.
+/// An OpenAI-compatible server that streams `deltas` in order, one per request, and ends the
+/// stream with one that holds an `error`. Joining it gives the request bodies.
 fn serve_chat(deltas: Vec<Value>) -> (String, thread::JoinHandle<Vec<Value>>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let base = format!("http://{}/v1", listener.local_addr().expect("address"));
@@ -183,8 +190,11 @@ fn serve_chat(deltas: Vec<Value>) -> (String, thread::JoinHandle<Vec<Value>>) {
                 } else {
                     "stop"
                 };
-                let chunk =
-                    json!({"choices": [{"index": 0, "delta": delta, "finish_reason": finish}]});
+                let chunk = if delta.get("error").is_some() {
+                    delta
+                } else {
+                    json!({"choices": [{"index": 0, "delta": delta, "finish_reason": finish}]})
+                };
                 write!(
                     stream,
                     "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {chunk}\n\ndata: [DONE]\n\n"
@@ -277,6 +287,8 @@ fn a_failed_print_run_stores_how_long_its_turn_took() {
     );
 }
 
+/// The model writes text beside its tool call, which is no answer, and one of its calls breaks
+/// off, which the server reports in the stream.
 #[test]
 fn a_print_run_with_tools_asks_for_the_schema_and_prints_the_object() {
     let home = home_with(&[]);
@@ -288,7 +300,12 @@ fn a_print_run_with_tools_asks_for_the_schema_and_prints_the_object() {
     });
     let object = json!({"number": 1});
     let (base, server) = serve_chat(vec![
-        json!({"tool_calls": [{
+        json!({"error": {
+            "type": "server_error",
+            "code": "malformed_tool_call",
+            "message": BROKEN_CALL,
+        }}),
+        json!({"content": EARLIER_TEXT, "tool_calls": [{
             "index": 0,
             "id": CALL_ID,
             "type": "function",
@@ -330,7 +347,7 @@ id = "answers"
     assert!(output.status.success(), "{said}");
     let result: Value = serde_json::from_slice(&output.stdout).expect("a JSON result");
     assert_eq!(result[STRUCTURED_OUTPUT], object);
-    for request in server.join().expect("the server answered both requests") {
+    for request in server.join().expect("the server answered every request") {
         assert!(request["tools"].is_array(), "{request}");
         assert_eq!(
             request["response_format"]["json_schema"]["schema"], schema,
@@ -382,6 +399,47 @@ end
         [TURN_START, TOOL_START, TOOL_DONE, TURN_END],
         "{said}"
     );
+}
+
+/// A repository cannot set what Caudra and the user's plugins read from the environment.
+#[test]
+fn a_print_run_reads_the_users_env_file_and_not_the_projects() {
+    let home = home_with(&[LUA_PLUGINS]);
+    let config = home.path().join(CONFIG_HOME).join(NAMESPACE);
+    let work = home.path().join(WORK_DIR);
+    let project = work.join(PROJECT_DIR);
+    fs::create_dir(&project).expect("project config directory");
+    for (directory, variable) in [(&config, USERS_VARIABLE), (&project, PROJECTS_VARIABLE)] {
+        fs::write(directory.join(ENV.name), format!("{variable}={SET}\n")).expect("env file");
+    }
+    fs::write(config.join(PLUGIN_MANIFEST), "").expect("plugin manifest");
+    fs::write(
+        config.join(INIT_LUA_FILE),
+        format!(
+            r#"
+caudra.api.create_autocmd("{TURN_START}", {{ callback = function()
+    local read = {{}}
+    for _, name in ipairs({{ "{USERS_VARIABLE}", "{PROJECTS_VARIABLE}" }}) do
+        read[#read + 1] = tostring(caudra.uv.os_getenv(name))
+    end
+    local _, err = caudra.fs.write("{HOOK_LOG}", table.concat(read, "\n"))
+    assert(not err, err)
+end }})
+"#
+        ),
+    )
+    .expect("init.lua");
+    write_cassette(
+        home.path(),
+        &[answer(json!([{"type": "text", "text": DONE}]), END_TURN)],
+    );
+
+    let output = print_run(home.path(), JSON, &[]);
+
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{said}");
+    let read = fs::read_to_string(work.join(HOOK_LOG)).expect("hook log");
+    assert_eq!(read.lines().collect::<Vec<_>>(), [SET, UNSET], "{said}");
 }
 
 /// A print run hands its prompt to the plugins' prompt submit hooks, and the context they

@@ -6,11 +6,15 @@
 //! as a tool result.
 
 use std::borrow::Cow;
+use std::fmt::Display;
 use std::path::Path;
 
+use caudra_config::limits::Level;
 use caudra_config::{AgentConfig, resolve_task_background};
 use caudra_storage::id::{Task, canonical_slug};
+use caudra_storage::spaces::limits::Limits;
 use caudra_storage::thinking::StoredThinking;
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::agent::subagent::{self, TaskIdentity, TaskModel};
@@ -104,6 +108,9 @@ static THINKING_PARAM: ParamSchema = ParamSchema::Enum {
     variants: THINKING_LEVELS,
     description: "Reasoning level for a new task, snapped to the nearest level its model supports. Omit it to inherit. Omitted continuations keep the stored level.",
 };
+static LIMITS_PARAM: ParamSchema = ParamSchema::Any {
+    description: "Limits for a new task and its subagents, added to the ones you work under, such as `{\"tools\":{\"except\":[\"shell\"]},\"websites\":{\"only\":[\"docs.rs\"]},\"budget\":{\"usd\":2,\"per\":\"day\"}}`. Omitted continuations keep the stored limits.",
+};
 static OUTPUT_SCHEMA_PARAM: ParamSchema = ParamSchema::Any {
     description: "JSON Schema (object) for the successful final payload. The successful result is returned as validated JSON.",
 };
@@ -119,6 +126,7 @@ static PROPERTIES: &[Property] = &[
     ("profile", &PROFILE_PARAM, false, &[]),
     (MODEL_PROPERTY, &MODEL_PARAM, false, &[]),
     (THINKING_PROPERTY, &THINKING_PARAM, false, &[]),
+    ("limits", &LIMITS_PARAM, false, &[]),
     ("output_schema", &OUTPUT_SCHEMA_PARAM, false, &[]),
     ("background", &BACKGROUND_PARAM, false, &[]),
 ];
@@ -248,6 +256,12 @@ impl Tool for TaskTool {
                     .transpose()?,
                 ..TaskModel::default()
             },
+            limits: input
+                .get("limits")
+                .map(parse_limits)
+                .transpose()?
+                .filter(|limits| !limits.is_empty())
+                .map(Box::new),
             output_schema: input.get("output_schema").cloned(),
             background: input.get("background").and_then(Value::as_bool),
         }))
@@ -256,6 +270,13 @@ impl Tool for TaskTool {
 
 fn parse_thinking(raw: &str) -> Result<StoredThinking, ParseError> {
     StoredThinking::parse_setting(raw).map_err(|error| ParseError::custom(error.to_string()))
+}
+
+fn parse_limits(document: &Value) -> Result<Limits, ParseError> {
+    let refused = |error: &dyn Display| ParseError::custom(format!("invalid limits: {error}"));
+    let limits = Limits::deserialize(document).map_err(|error| refused(&error))?;
+    Level::check(&limits).map_err(|error| refused(&error))?;
+    Ok(limits)
 }
 
 fn parse_mode(raw: &str) -> Result<SubagentTaskMode, ParseError> {
@@ -275,6 +296,7 @@ struct TaskCall {
     profile: Option<String>,
     mode: Option<SubagentTaskMode>,
     model: TaskModel,
+    limits: Option<Box<Limits>>,
     output_schema: Option<Value>,
 }
 
@@ -301,6 +323,7 @@ impl ToolInvocation for TaskCall {
                 mode: self.mode,
                 profile: self.profile,
                 model: self.model,
+                limits: self.limits,
                 output_schema: self.output_schema,
                 call_id: ctx
                     .tool_use_id
@@ -638,6 +661,22 @@ mod tests {
         json!({ "description": "find auth", "prompt": "search the codebase" })
     }
 
+    #[test_case(json!({"tools": {"except": ["shell"]}}), None; "known_parts")]
+    #[test_case(json!({"tool": {}}), Some("unknown field `tool`"); "an_unknown_part")]
+    #[test_case(json!({"websites": {"only": ["https://docs.rs/serde"]}}), Some("docs.rs"); "no_plain_host")]
+    fn limits_are_checked_before_a_task_starts(limits: Value, refusal: Option<&str>) {
+        let mut input = minimal();
+        input["limits"] = limits;
+        match (parse(input), refusal) {
+            (Ok(_), None) => {}
+            (Err(error), Some(expected)) => {
+                let error = error.to_string();
+                assert!(error.contains(expected), "{error}");
+            }
+            (parsed, _) => panic!("expected {refusal:?}, parsed {}", parsed.is_ok()),
+        }
+    }
+
     fn choosing(model: Option<&str>, thinking: Option<&str>) -> Value {
         let mut input = minimal();
         if let Some(model) = model {
@@ -761,6 +800,7 @@ mod tests {
                 filter: &crate::tools::ToolFilter::All,
                 audience: ToolAudience::MAIN,
                 permissions: None,
+                space: None,
             }),
             "input_schema": TaskTool.schema(),
         }]);

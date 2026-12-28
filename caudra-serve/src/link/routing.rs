@@ -1,5 +1,6 @@
 use axum::Json;
 use axum::response::{IntoResponse, Response};
+use caudra_agent::projects::operator::below;
 use caudra_config::LinkService;
 use caudra_link::control::ProcessKind;
 use caudra_link::identity::Locator;
@@ -373,16 +374,6 @@ impl Linked {
     }
 }
 
-// The root belongs to another machine. The selected node resolves symlinks
-// and enforces roots again before serving the request.
-fn below(path: &str, root: &str) -> bool {
-    let windows = root.starts_with("\\\\") || root.as_bytes().get(1) == Some(&b':');
-    match (components(path, windows), components(root, windows)) {
-        (Some(path), Some(root)) => path.starts_with(&root),
-        _ => false,
-    }
-}
-
 /// Of `processes`, the `caudra node`, else the one linked longest. A paired
 /// node links one process, so only the hub's own machine, whose TUIs link
 /// beside its node, ever has a choice.
@@ -395,32 +386,6 @@ fn preferred<'a>(processes: impl Iterator<Item = &'a Attached>) -> Option<&'a At
     })
 }
 
-fn components(path: &str, windows: bool) -> Option<Vec<&str>> {
-    let separator = |ch| ch == '/' || (windows && ch == '\\');
-    let drive = windows && path.as_bytes().get(1) == Some(&b':');
-    if !path.starts_with(separator) && !(drive && path[2..].starts_with(separator)) {
-        return None;
-    }
-    let prefix = if windows && path.starts_with("\\\\") {
-        2
-    } else {
-        usize::from(drive)
-    };
-    let mut parts = Vec::new();
-    for part in path.split(separator) {
-        match part {
-            "" | "." => {}
-            ".." => {
-                if parts.len() > prefix {
-                    parts.pop();
-                }
-            }
-            _ => parts.push(part),
-        }
-    }
-    Some(parts)
-}
-
 #[cfg(test)]
 mod tests {
     use caudra_config::LinkService;
@@ -428,7 +393,7 @@ mod tests {
     use test_case::test_case;
 
     use super::{
-        CONTROL_PAUSED, InstanceRefusal, NEW_SESSIONS_OFF, SESSION_OUTSIDE_ROOTS, Selection, below,
+        CONTROL_PAUSED, InstanceRefusal, NEW_SESSIONS_OFF, SESSION_OUTSIDE_ROOTS, Selection,
         explain,
     };
     use crate::link::PolicyView;
@@ -587,25 +552,6 @@ mod tests {
             selection.reason(&policy),
             (!admitted).then(|| format!("{cwd} {SESSION_OUTSIDE_ROOTS}")),
         );
-    }
-
-    #[test_case("/work/project", ROOT, true; "root")]
-    #[test_case("/work/project/child", ROOT, true; "descendant")]
-    #[test_case("/work/project-other", ROOT, false; "shared_prefix")]
-    #[test_case("/work/project/../other", ROOT, false; "parent_components")]
-    #[test_case("/work/project/./child", ROOT, true; "current_components")]
-    #[test_case("/work/project/child/..", ROOT, true; "parent_inside")]
-    #[test_case("/work/project", "/", true; "filesystem_root")]
-    #[test_case(r"C:\work\project\child", r"C:\work\project", true; "windows_descendant")]
-    #[test_case(r"C:\work\project-other", r"C:\work\project", false; "windows_prefix")]
-    #[test_case(r"C:\work\project\..\other", r"C:\work\project", false; "windows_traversal")]
-    #[test_case(r"C:\work\project\child\..", r"C:\work\project", true; "windows_parent_inside")]
-    fn remote_paths_are_matched_without_probing_the_hub_filesystem(
-        path: &str,
-        root: &str,
-        admitted: bool,
-    ) {
-        assert_eq!(below(path, root), admitted);
     }
 
     #[test_case(false, true, true; "allowed_new")]

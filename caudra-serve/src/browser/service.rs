@@ -13,7 +13,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use caudra_browser::agent::{self, AgentError, AgentRequest};
 use caudra_browser::capture::{CaptureError, CaptureInfo, CapturedFile};
-use caudra_browser::codrive::Waiting;
+use caudra_browser::codrive::{RunEvent, Waiting};
 use caudra_browser::cookies::{self, CookieError, Cookies};
 use caudra_browser::deck_export::{self, ExportOptions, Exported, Slot};
 use caudra_browser::devtools::Assets;
@@ -49,6 +49,7 @@ use tokio::task::{self, JoinError};
 use tokio::time;
 use tokio_util::sync::CancellationToken;
 
+use super::asker::Asker;
 use crate::link::now_ms;
 use crate::node::{NodeChanges, SessionNames};
 use crate::print_assets;
@@ -76,7 +77,7 @@ const RUNNING_FIELD: &str = "running";
 const TABS_FIELD: &str = "tabs";
 const ACTIVE_FIELD: &str = "active";
 const DOWNLOADS_FIELD: &str = "downloads";
-const CAPTURES_FIELD: &str = "captures";
+pub(super) const CAPTURES_FIELD: &str = "captures";
 /// Marks a deleted profile's directory, moved aside until it is removed. A profile name holds no
 /// dot, so no profile ever takes this name.
 pub(crate) const DELETED_SUFFIX: &str = ".deleted-";
@@ -173,6 +174,56 @@ impl From<BrowserError> for ExportError {
             BrowserError::ExportBusy => Self::Busy(error.to_string()),
             error => Self::Failed(error.to_string()),
         }
+    }
+}
+
+impl From<ServingError> for ExportError {
+    fn from(error: ServingError) -> Self {
+        match error {
+            ServingError::Browser(error) => error.into(),
+            error => Self::Failed(error.to_string()),
+        }
+    }
+}
+
+/// The browsers a lookup goes through, by profile name.
+struct Shown(Vec<Arc<Supervisor>>);
+
+impl Shown {
+    fn running(&self) -> Vec<Arc<Browser>> {
+        self.0
+            .iter()
+            .filter_map(|supervisor| supervisor.current())
+            .collect()
+    }
+
+    /// The browser that holds project `project`'s active tab.
+    fn active_holder(&self, project: &str) -> Option<Arc<Supervisor>> {
+        self.0
+            .iter()
+            .filter_map(|supervisor| {
+                let (_, activation) = supervisor.current()?.activation(project)?;
+                Some((activation, supervisor))
+            })
+            .max_by_key(|(activation, _)| *activation)
+            .map(|(_, supervisor)| Arc::clone(supervisor))
+    }
+
+    /// The running browser that holds project `project`'s tab `tab`.
+    fn holding(&self, project: &str, tab: &str) -> Option<Arc<Supervisor>> {
+        self.running_one(|browser| browser.belongs(tab, project))
+    }
+
+    /// The supervisor whose running browser keeps capture `capture` of project `project`.
+    fn capture_holder(&self, project: &str, capture: &str) -> Option<Arc<Supervisor>> {
+        self.running_one(|browser| browser.captures().holds(capture, project))
+    }
+
+    fn running_one(&self, wanted: impl Fn(&Browser) -> bool) -> Option<Arc<Supervisor>> {
+        self.0
+            .iter()
+            .find(|supervisor| supervisor.current().is_some_and(|browser| wanted(&browser)))
+            .cloned()
     }
 }
 
@@ -366,6 +417,10 @@ impl Browsers {
         &self.assets
     }
 
+    pub(super) fn state_dir(&self) -> &StateDir {
+        &self.storage
+    }
+
     /// Where discovery looks: `executable` when set, then this machine's browsers, then the
     /// downloads under `cache`, Caudra's cache directory.
     pub(crate) fn places(executable: Option<PathBuf>, cache: &Path) -> Places {
@@ -391,11 +446,17 @@ impl Browsers {
 
     /// The profile project `project` uses: its named one, else its own.
     pub(crate) async fn profile_for(&self, project: &str) -> Result<Profile, StoreError> {
-        Ok(self.profile(
-            self.named(project)
-                .await?
-                .unwrap_or_else(|| profile::auto_name(project)),
-        ))
+        self.profile_seen(project, |_| true).await
+    }
+
+    /// The profile project `project` uses: its named one when `sees` admits it, else its own.
+    async fn profile_seen(
+        &self,
+        project: &str,
+        sees: impl Fn(&str) -> bool,
+    ) -> Result<Profile, StoreError> {
+        let named = self.named(project).await?.filter(|name| sees(name));
+        Ok(self.profile(named.unwrap_or_else(|| profile::auto_name(project))))
     }
 
     fn profile(&self, name: String) -> Profile {
@@ -435,21 +496,34 @@ impl Browsers {
         Ok(self.serving(self.profile_for(project).await?, Some(project))?)
     }
 
-    /// The browser a viewer of project `project` shows: the one holding its tab `tab`, else the
-    /// project's own.
-    async fn viewed(
-        &self,
-        project: &str,
-        tab: Option<&str>,
-    ) -> Result<Arc<Supervisor>, ServingError> {
-        match tab.and_then(|tab| self.holding(project, tab)) {
-            Some(holding) => Ok(holding),
-            None => self.supervisor(project).await,
-        }
+    /// The browser of `asker`'s project, not started yet when nothing used it.
+    async fn supervisor_of(&self, asker: &Asker) -> Result<Arc<Supervisor>, ServingError> {
+        let project = asker.project.as_str();
+        let profile = self.profile_seen(project, |name| asker.sees(name)).await?;
+        Ok(self.serving(profile, Some(project))?)
     }
 
-    /// The browser a new viewer of project `project` shows and what it sees of the project, read
-    /// together: a profile switch comes before both, or ends the viewer.
+    /// The browsers of the profiles `sees` admits. `sees` may read the session database, so it is
+    /// asked without the lock that every other call takes.
+    fn shown(&self, sees: impl Fn(&str) -> bool) -> Shown {
+        let supervisors = locked(&self.supervisors).clone();
+        Shown(
+            supervisors
+                .into_iter()
+                .filter(|(name, _)| sees(name))
+                .map(|(_, supervisor)| supervisor)
+                .collect(),
+        )
+    }
+
+    /// Every browser, as the user sees them.
+    fn all(&self) -> Shown {
+        self.shown(|_| true)
+    }
+
+    /// The browser a new viewer of project `project` shows, which is the one holding its tab
+    /// `tab`, else the project's own, and what it sees of the project. Both are read together:
+    /// a profile switch comes before them, or ends the viewer.
     pub(crate) async fn admit(
         self: &Arc<Self>,
         project: &str,
@@ -457,7 +531,10 @@ impl Browsers {
     ) -> Result<(Arc<Supervisor>, ProjectView), ServingError> {
         let switch = self.switches.of(project);
         let _admitting = switch.read().await;
-        let supervisor = self.viewed(project, tab).await?;
+        let supervisor = match tab.and_then(|tab| self.holding(project, tab)) {
+            Some(holding) => holding,
+            None => self.supervisor(project).await?,
+        };
         Ok((supervisor, self.view(project)))
     }
 
@@ -645,6 +722,7 @@ impl Browsers {
         let assigned = self.database()?.browser_project_profiles()?;
         let known: Vec<String> = locked(&self.known).iter().cloned().collect();
         let install = self.install.borrow().clone();
+        let all = self.all();
         Ok(known
             .into_iter()
             .map(|project| {
@@ -652,7 +730,7 @@ impl Browsers {
                 let own = profile
                     .clone()
                     .unwrap_or_else(|| profile::auto_name(&project));
-                let (running, tabs, _) = self.project_state(&project, &own);
+                let (running, tabs, _) = self.project_state(&all, &project, &own);
                 BrowserState {
                     running,
                     profile,
@@ -664,10 +742,16 @@ impl Browsers {
             .collect())
     }
 
-    /// Whether project `project`'s browsers run, its tabs in all of them and its active one, read
-    /// together. It runs while its own profile `own`'s browser does or any of its tabs is open.
-    fn project_state(&self, project: &str, own: &str) -> (bool, Vec<TabSummary>, Option<String>) {
-        let (tabs, active) = self.tabs(project);
+    /// Whether project `project`'s browsers run, its tabs in all of `shown` and its active one,
+    /// read together. It runs while its own profile `own`'s browser does or any of its tabs is
+    /// open.
+    fn project_state(
+        &self,
+        shown: &Shown,
+        project: &str,
+        own: &str,
+    ) -> (bool, Vec<TabSummary>, Option<String>) {
+        let (tabs, active) = self.tabs(shown, project);
         let running = self.running_profile(own).is_some() || !tabs.is_empty();
         (running, tabs, active)
     }
@@ -681,16 +765,13 @@ impl Browsers {
 
     /// Every running browser, by profile name.
     fn running_browsers(&self) -> Vec<Arc<Browser>> {
-        locked(&self.supervisors)
-            .values()
-            .filter_map(|supervisor| supervisor.current())
-            .collect()
+        self.all().running()
     }
 
-    /// Project `project`'s tabs in every browser, and its active one: the one it made active
-    /// last in any of them.
-    fn tabs(&self, project: &str) -> (Vec<TabSummary>, Option<String>) {
-        let browsers = self.running_browsers();
+    /// Project `project`'s tabs in every browser of `shown`, and its active one: the one it made
+    /// active last in any of them.
+    fn tabs(&self, shown: &Shown, project: &str) -> (Vec<TabSummary>, Option<String>) {
+        let browsers = shown.running();
         let active = browsers
             .iter()
             .filter_map(|browser| browser.activation(project))
@@ -740,51 +821,21 @@ impl Browsers {
 
     /// Project `project`'s tabs in every browser, as a viewer sends them.
     pub(crate) fn tabs_message(&self, project: &str) -> ServerMessage {
-        let (tabs, active) = self.tabs(project);
+        let (tabs, active) = self.tabs(&self.all(), project);
         ServerMessage::Tabs { tabs, active }
     }
 
     /// The running browser that holds project `project`'s active tab, found without the
     /// database, so a DevTools frontend reading its many files reads none.
     pub(crate) fn running(&self, project: &str) -> Option<Arc<Browser>> {
-        self.active_holder(project)
+        self.all()
+            .active_holder(project)
             .and_then(|supervisor| supervisor.current())
-    }
-
-    /// The browser that holds project `project`'s active tab.
-    fn active_holder(&self, project: &str) -> Option<Arc<Supervisor>> {
-        locked(&self.supervisors)
-            .values()
-            .filter_map(|supervisor| {
-                let (_, activation) = supervisor.current()?.activation(project)?;
-                Some((activation, supervisor))
-            })
-            .max_by_key(|(activation, _)| *activation)
-            .map(|(_, supervisor)| Arc::clone(supervisor))
     }
 
     /// The running browser that holds project `project`'s tab `tab`.
     pub(crate) fn holding(&self, project: &str, tab: &str) -> Option<Arc<Supervisor>> {
-        locked(&self.supervisors)
-            .values()
-            .find(|supervisor| {
-                supervisor
-                    .current()
-                    .is_some_and(|browser| browser.belongs(tab, project))
-            })
-            .cloned()
-    }
-
-    /// The supervisor whose running browser keeps capture `capture` of project `project`.
-    fn capture_holder(&self, project: &str, capture: &str) -> Option<Arc<Supervisor>> {
-        locked(&self.supervisors)
-            .values()
-            .find(|supervisor| {
-                supervisor
-                    .current()
-                    .is_some_and(|browser| browser.captures().holds(capture, project))
-            })
-            .cloned()
+        self.all().holding(project, tab)
     }
 
     /// The finished download `guid` of project `project`, and the file it wrote.
@@ -873,7 +924,7 @@ impl Browsers {
             .clone()
             .unwrap_or_else(|| profile::auto_name(project));
         let found = self.find();
-        let (running, tabs, _) = self.project_state(project, &own);
+        let (running, tabs, _) = self.project_state(&self.all(), project, &own);
         let sandbox = self.sandbox.unsandboxed();
         let (filter_lists, extensions) = match &profile {
             Some(name) => {
@@ -950,31 +1001,55 @@ impl Browsers {
         started
     }
 
-    /// Runs one agent call for project `project`: an `open` in the profile it names, else in the
-    /// project's own; a call that names a tab on the browser holding it; a `download` on whichever
-    /// browser holds it; a call that names a capture on the browser that keeps it; any other on the
-    /// browser holding the project's active tab, else the project's own. A `status` lists the
-    /// project's tabs, downloads and captures in every browser and the named profiles. An `open`
-    /// holds the project's switch and its profile's guard, so neither a switch nor a deletion
-    /// strands its tab. Session `session` opens no tab while it waits for one the user holds in
-    /// any browser.
-    pub(crate) async fn agent(
+    /// Ends the run of `session` that `request` ends, and answers as its tab does. `None` when no
+    /// such run drives a tab. A session may end its run in a profile or a project it may no longer
+    /// use, or once its space is gone, since no other run can start on the tab until then.
+    pub(super) fn end_own_run(
         &self,
-        project: &str,
         session: Option<&str>,
+        request: &AgentRequest,
+    ) -> Option<Value> {
+        let AgentRequest::Drive {
+            tab: Some(tab),
+            event: RunEvent::End { run, waiting },
+        } = request
+        else {
+            return None;
+        };
+        let session = session?;
+        self.running_browsers()
+            .iter()
+            .any(|browser| browser.end_own_run(tab, session, run, waiting.as_deref()))
+            .then(|| json!({ "tab": tab }))
+    }
+
+    /// Runs one agent call of `asker` in the browsers of the profiles they see: an `open` in the
+    /// profile it names, else in the project's own; a call that names a tab on the browser holding
+    /// it; a `download` on whichever browser holds it; a call that names a capture on the browser
+    /// that keeps it; any other on the browser holding the project's active tab, else the
+    /// project's own. A `status` lists the project's tabs, downloads and captures in every browser
+    /// and the named profiles. An `open` holds the project's switch and its profile's guard, so
+    /// neither a switch nor a deletion strands its tab. A session opens no tab while it waits for
+    /// one the user holds in any browser.
+    pub(super) async fn agent(
+        &self,
+        asker: &Asker,
         request: AgentRequest,
     ) -> Result<Value, AgentError> {
+        let project = asker.project.as_str();
+        let caller = asker.caller();
+        let shown = self.shown(|name| asker.sees(name));
         if agent::opens_without_a_tab(&request)
-            && let Some(held) = self
-                .running_browsers()
+            && let Some(held) = shown
+                .running()
                 .iter()
-                .find_map(|browser| browser.awaited_by(project, session))
+                .find_map(|browser| browser.awaited_by(project, caller.session))
         {
             return Err(BrowserError::UserHolds(held).into());
         }
         if let AgentRequest::Download { guid } = &request {
-            let found = self
-                .running_browsers()
+            let found = shown
+                .running()
                 .iter()
                 .find_map(|browser| browser.agent_download(guid, project));
             return Ok(agent::downloaded(found, guid)?);
@@ -982,8 +1057,7 @@ impl Browsers {
         if let AgentRequest::DrawingExport { drawing, options } = request {
             let slot = deck_export::admit(project)?;
             let drawing = deck_export::drawing_text(&drawing)?;
-            let exported = self
-                .export_drawing(&slot, project, &drawing, options)
+            let exported = export_drawing(&slot, self.supervisor_of(asker), &drawing, options)
                 .await
                 .map_err(|error| error.to_string())?;
             return Ok(json!(exported));
@@ -1000,41 +1074,46 @@ impl Browsers {
                 let profile = match profile {
                     Some(name) => self.chosen(project, name)?,
                     None => self
-                        .profile_for(project)
+                        .profile_seen(project, |name| asker.sees(name))
                         .await
                         .map_err(|error| failed(error.into()))?,
                 };
                 _opening_in = Some(self.profile_guards.of(&profile.name).read_owned().await);
                 if profile.name != profile::auto_name(project)
-                    && !self.names().await?.contains(&profile.name)
+                    && !self.names(asker).await?.contains(&profile.name)
                 {
                     return Err(NO_SUCH_PROFILE.to_owned().into());
                 }
                 self.serving(profile, Some(project))?
             }
             AgentRequest::Status | AgentRequest::Render { .. } | AgentRequest::Prerender { .. } => {
-                self.supervisor(project).await.map_err(failed)?
+                self.supervisor_of(asker).await.map_err(failed)?
             }
-            request if let Some(capture) = request.capture() => self
+            request if let Some(capture) = request.capture() => shown
                 .capture_holder(project, capture)
                 .ok_or_else(|| BrowserError::from(CaptureError::Missing(capture.to_owned())))?,
-            request => match request.tab() {
-                Some(tab) => self.viewed(project, Some(tab)).await.map_err(failed)?,
-                None => match self.active_holder(project) {
+            request => {
+                let holding = match request.tab() {
+                    Some(tab) => shown.holding(project, tab),
+                    None => shown.active_holder(project),
+                };
+                match holding {
                     Some(holding) => holding,
-                    None => self.supervisor(project).await.map_err(failed)?,
-                },
-            },
+                    None => self.supervisor_of(asker).await.map_err(failed)?,
+                }
+            }
         };
+        let own = &supervisor.profile().name;
+        asker.check(own, &request)?;
         let listing = matches!(request, AgentRequest::Status);
-        let mut answer = agent::run(&supervisor, project, session, request).await?;
+        let mut answer = agent::run(&supervisor, project, caller, request).await?;
         if listing {
-            let (running, tabs, active) = self.project_state(project, &supervisor.profile().name);
+            let (running, tabs, active) = self.project_state(&shown, project, own);
             answer[RUNNING_FIELD] = json!(running);
             answer[TABS_FIELD] = json!(agent::listed(&tabs));
             answer[ACTIVE_FIELD] = json!(active);
-            answer[PROFILES_FIELD] = json!(self.names().await?);
-            let browsers = self.running_browsers();
+            answer[PROFILES_FIELD] = json!(self.names(asker).await?);
+            let browsers = shown.running();
             answer[DOWNLOADS_FIELD] = json!(
                 browsers
                     .iter()
@@ -1048,33 +1127,8 @@ impl Browsers {
                     .collect::<Vec<_>>()
             );
         }
+        asker.mask(&mut answer);
         Ok(answer)
-    }
-
-    /// Exports the deck the drawing file `drawing` holds in a throwaway tab of project
-    /// `project`'s browser, with the print page of the embedded web UI, by the deadline of `slot`,
-    /// which starting the browser counts against.
-    pub(crate) async fn export_drawing(
-        &self,
-        slot: &Slot<'_>,
-        project: &str,
-        drawing: &str,
-        options: ExportOptions,
-    ) -> Result<Exported, ExportError> {
-        let assets =
-            print_assets().ok_or_else(|| ExportError::Unavailable(NO_PRINT_PAGE.to_owned()))?;
-        slot.within(async {
-            let supervisor = self
-                .supervisor(project)
-                .await
-                .map_err(|error| match error {
-                    ServingError::Browser(error) => ExportError::from(error),
-                    error => ExportError::Failed(error.to_string()),
-                })?;
-            let browser = supervisor.browser().await?;
-            Ok(deck_export::export(&browser, assets, drawing, options).await?)
-        })
-        .await
     }
 
     /// Profile `name` for project `project`'s `open`: its own, or one a named profile may take.
@@ -1085,13 +1139,17 @@ impl Browsers {
         Ok(self.profile(name.to_owned()))
     }
 
-    /// The named profiles' names.
-    async fn names(&self) -> Result<Vec<String>, String> {
+    /// The names of the named profiles `asker` sees.
+    async fn names(&self, asker: &Asker) -> Result<Vec<String>, String> {
         let profiles = self
             .stored(SessionDatabase::browser_profiles)
             .await
             .map_err(|error| error.to_string())?;
-        Ok(profiles.into_iter().map(|profile| profile.name).collect())
+        Ok(profiles
+            .into_iter()
+            .map(|profile| profile.name)
+            .filter(|name| asker.sees(name))
+            .collect())
     }
 
     /// The named profiles, each with the projects that use it.
@@ -1511,6 +1569,24 @@ impl Browsers {
     }
 }
 
+/// Exports the deck the drawing file `drawing` holds in a throwaway tab of `supervisor`'s browser,
+/// with the print page of the embedded web UI, by the deadline of `slot`, which starting the
+/// browser counts against.
+pub(crate) async fn export_drawing(
+    slot: &Slot<'_>,
+    supervisor: impl Future<Output = Result<Arc<Supervisor>, ServingError>>,
+    drawing: &str,
+    options: ExportOptions,
+) -> Result<Exported, ExportError> {
+    let assets =
+        print_assets().ok_or_else(|| ExportError::Unavailable(NO_PRINT_PAGE.to_owned()))?;
+    slot.within(async {
+        let browser = supervisor.await?.browser().await?;
+        Ok(deck_export::export(&browser, assets, drawing, options).await?)
+    })
+    .await
+}
+
 /// The cookies `request` names, read off the async runtime.
 async fn read_cookies(request: CookieImport) -> Result<Cookies, ProfileError> {
     let domains = cookies::domains(&request.domains)?;
@@ -1623,6 +1699,8 @@ async fn tell_progress(mut progress: watch::Receiver<InstallProgress>, changes: 
 
 #[cfg(test)]
 mod tests {
+    use std::env;
+
     use caudra_browser::observe::Op;
     use caudra_browser::wire::{ApprovalOp, Owner, TabApproval, TabHold};
     use caudra_storage::sessions::Session;
@@ -1631,6 +1709,8 @@ mod tests {
     use super::*;
     use crate::sessions::tests::Message;
 
+    const ALLOW_UNSANDBOXED: bool = true;
+    const PROJECT: &str = "project-1";
     const MODEL: &str = "anthropic/claude-test";
     const CWD: &str = "/project";
     const TITLE: &str = "Order the parts";
@@ -1723,5 +1803,20 @@ mod tests {
             tabs[0].approval.as_ref().unwrap().title.as_deref(),
             Some(TITLE)
         );
+    }
+
+    #[tokio::test]
+    async fn no_call_waits_while_a_space_is_asked_which_browsers_it_sees() {
+        let temp = TempDir::new().unwrap();
+        let browsers = Browsers::new(&StateDir::from_path(temp.path().to_owned())).configured(
+            Some(env::current_exe().unwrap()),
+            temp.path().to_owned(),
+            ALLOW_UNSANDBOXED,
+        );
+        browsers.supervisor(PROJECT).await.unwrap();
+
+        let shown = browsers.shown(|_| browsers.supervisors.try_lock().is_ok());
+
+        assert_eq!(shown.0.len(), 1);
     }
 }

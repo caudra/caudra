@@ -452,10 +452,13 @@ impl Computers {
         let record = plan.record.clone();
         let target = serde_json::to_string(&CloneTarget { source: source.id })
             .map_err(|error| RegistryError::Invalid(error.to_string()))?;
+        let source = source.id;
         self.with_store(move |store| {
+            let space = store.space(source)?;
             store.insert_as(
                 &record,
                 &Origin::Independent { from: None },
+                space,
                 &claim(Some(target)),
             )
         })
@@ -783,6 +786,8 @@ mod tests {
         ComputerKind, ComputerStore, ComputerStoreError, Intent, LifecycleError, SystemId,
     };
     use caudra_storage::id::{ComputerId, NodeId};
+    use caudra_storage::sessions::SessionDatabase;
+    use caudra_storage::spaces::{Access, ItemKind};
     use tempfile::TempDir;
     use test_case::test_case;
 
@@ -798,6 +803,7 @@ mod tests {
     use crate::microsandbox::node::NodeTransport;
     use crate::registry::templates::UNSUPPORTED_BASE;
     use crate::registry::templates::disposable::{DisposableRequest, DisposableSource, NewNode};
+    use crate::registry::tests::{access, space};
     use crate::registry::{
         AdminAccess, Computer, Computers, CreateRequest, DraftRequest, LinkedRequest,
         RegistryError, USER_CREATOR,
@@ -1393,6 +1399,44 @@ mod tests {
         assert_eq!(fixture.backend.node_disks(WORK), None);
         computers.start(WORK, Some(&id)).await.unwrap();
         assert_eq!(fixture.backend.node_disks(WORK), Some(id));
+    }
+
+    #[tokio::test]
+    async fn clone_inherits_home_not_shares() {
+        let fixture = Fixture::new();
+        let state = &fixture.state;
+        let (release, client) = (space(state, "Release"), space(state, "Client"));
+        let computers = fixture.open().await;
+        let source = computers
+            .create(CreateRequest {
+                name: WORK.to_owned(),
+                image: IMAGE.to_owned(),
+                space: Some(release),
+                created_by: USER_CREATOR.to_owned(),
+                ..CreateRequest::default()
+            })
+            .await
+            .unwrap();
+        let id = source.record.id.to_string();
+        SessionDatabase::open_state(state)
+            .unwrap()
+            .spaces()
+            .share(
+                ItemKind::Computer,
+                &id,
+                client,
+                Some(Access::Use),
+                USER_CREATOR,
+            )
+            .unwrap();
+
+        let copy = computers
+            .clone_computer(request(&source, true))
+            .await
+            .unwrap();
+
+        let held = [release, client].map(|space| access(state, space, copy.record.id));
+        assert_eq!(held, [Some(Access::Home), None]);
     }
 
     #[tokio::test]

@@ -7,6 +7,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use caudra_agent::tools::native::skill::BuiltinSkill;
+use caudra_storage::SKILL_REFERENCES_DIR;
 use mlua::{Lua, Table};
 
 use crate::docs::{DocKind, FnDoc, ModuleDoc, api_docs};
@@ -360,7 +361,9 @@ pub fn plugin_dev_skill() -> BuiltinSkill {
 }
 
 fn spill_reference(reference: &str) -> Option<PathBuf> {
-    let dir = caudra_storage::paths::state_dir().ok()?.join("docs");
+    let dir = caudra_storage::paths::state_dir()
+        .ok()?
+        .join(SKILL_REFERENCES_DIR);
     let path = dir.join(REFERENCE_FILE);
     if let Err(error) = std::fs::create_dir_all(&dir).and_then(|()| fs::write(&path, reference)) {
         tracing::warn!(path = %path.display(), %error, "failed to write lua api reference");

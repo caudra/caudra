@@ -188,11 +188,26 @@ macro_rules! hooks_downgrade {
     };
 }
 
-/// Undoes schema 98.
+/// Undoes schema 99.
+#[cfg(test)]
+macro_rules! spaces_downgrade {
+    () => {
+        "ALTER TABLE agent_sessions DROP COLUMN name; ALTER TABLE agent_sessions DROP COLUMN limits; \
+         ALTER TABLE agent_revisions DROP COLUMN limits; ALTER TABLE deliveries DROP COLUMN space_id; \
+         ALTER TABLE messages DROP COLUMN space_id; DROP INDEX sessions_by_space; ALTER TABLE sessions DROP COLUMN space_id; \
+         DROP TABLE session_uses; DROP TABLE space_spend; DROP TABLE space_revisions; \
+         DROP TABLE space_items; DROP TABLE spaces;\n"
+    };
+}
+
+/// Undoes schema 98 and later.
 #[cfg(test)]
 macro_rules! computer_history_downgrade {
     () => {
-        "DROP TRIGGER computer_history_saved; DROP TABLE computer_history; DROP TABLE computer_archives;\n"
+        concat!(
+            spaces_downgrade!(),
+            "DROP TRIGGER computer_history_saved; DROP TABLE computer_history; DROP TABLE computer_archives;\n"
+        )
     };
 }
 
@@ -875,11 +890,11 @@ use super::change_stores::{ChangeStores, registered_change_stores, release_every
 use super::lease::{SessionLease, held_server, held_sessions};
 use super::progress::{CHECKPOINT_PHASE, MIGRATION, MigrationEvent, PRUNE, PruneEvent};
 use super::{
-    Deferred, ListingKey, Pin, ProjectUsageRelocation, ProjectedRows, RewriteStamps,
+    Deferred, ItemUse, ListingKey, Pin, ProjectUsageRelocation, ProjectedRows, RewriteStamps,
     SESSION_VERSION, Session, SessionArrangement, SessionError, SessionListing, SessionLocation,
     SessionMeta, SessionRelocation, SessionRelocationResult, SessionRows, SessionSummary,
     StoredSubagent, StoredSubagentOutcome, StoredSubagentTaskSpec, StoredTokenUsage,
-    StoredToolUsage, next_epoch,
+    StoredToolUsage, UsedBySession, next_epoch,
 };
 use crate::background::{JobOwner, accept_owned_job_event, copy_background_tasks};
 use crate::backups::{database_migration_backup, permission_review_backup};
@@ -889,11 +904,12 @@ use crate::hooks::{
     SESSION_HOOK_BYTES, accept_hook_delivery, hook_delivery_of, hook_running, hook_totals,
     relocate_hooks, trim_hooks,
 };
-use crate::id::{Id, IdKind, ItemId, MessageId, SessionId};
+use crate::id::{Id, IdKind, ItemId, MessageId, SessionId, SpaceId};
 use crate::mail_journal::{self, JournalEntry, JournalWrite};
 use crate::media::MediaStore;
 use crate::retention::SessionFacts;
 use crate::script_runs::{SESSION_SCRIPT_BYTES, trim_script_runs};
+use crate::spaces::{self, session_space};
 use crate::state::{
     WorkspaceTabs, remove_relocated_workspace_tabs, write_relocated_workspace_tabs,
 };
@@ -965,7 +981,7 @@ const BUCKET_COLUMNS: &str = "bucket_start, provider, provider_account, model, c
     subscription, input_tokens, output_tokens, cache_creation, cache_read, cost, priced_turns, unpriced_turns,
     project, worktree";
 
-const SCHEMA_VERSION: i64 = 98;
+const SCHEMA_VERSION: i64 = 99;
 const PROVIDER_ACCOUNTS_VERSION: i64 = 85;
 const REASONING_ESTIMATED_VERSION: i64 = 86;
 const ENDPOINT_USAGE_VERSION: i64 = 87;
@@ -979,6 +995,8 @@ const INFERENCE_VERSION: i64 = 94;
 const BOOT_PURPOSE_VERSION: i64 = 95;
 const COMPUTER_NODES_VERSION: i64 = 96;
 const NODE_RESTART_VERSION: i64 = 97;
+const COMPUTER_HISTORY_VERSION: i64 = 98;
+const SPACES_VERSION: i64 = 99;
 const APPLICATION_ID: i64 = i32::from_be_bytes(*b"CAUD") as i64;
 /// Pages copied per step of the pre-migration backup. The whole file is copied
 /// under the initialization lock, so this only bounds how long the backup holds
@@ -2088,8 +2106,13 @@ const MIGRATIONS: &[Migration] = &[
     },
     Migration {
         from: NODE_RESTART_VERSION,
-        to: SCHEMA_VERSION,
+        to: COMPUTER_HISTORY_VERSION,
         sql: computer_history::TABLES,
+    },
+    Migration {
+        from: COMPUTER_HISTORY_VERSION,
+        to: SCHEMA_VERSION,
+        sql: spaces::TABLES,
     },
 ];
 
@@ -2260,8 +2283,21 @@ CREATE INDEX sessions_listing ON sessions(
 "#;
 const LISTING_FINGERPRINT_QUERY: &str = "SELECT id, title, cwd, model, pin_order, archived_at \
      FROM sessions ORDER BY updated_at DESC, id DESC";
+const OUTSIDE_GENERAL_QUERY: &str = "SELECT id, space_id FROM sessions WHERE space_id IS NOT ?1";
 const LOCAL_SESSION_LOCATIONS_QUERY: &str = "SELECT id, title, cwd, updated_at, write_version FROM sessions \
      WHERE ?1 IS NULL OR cwd = ?1 ORDER BY updated_at DESC, id DESC";
+/// Looks the space up once the page is cut: `sessions_listing` does not hold it,
+/// so the inner query would read every session's row for it.
+const LOCAL_SESSION_PAGE_QUERY: &str = "SELECT page.*, \
+     (SELECT space_id FROM sessions WHERE id = page.id) FROM \
+     (SELECT id, title, cwd, model, updated_at, pin_order, archived_at FROM sessions \
+      WHERE (?1 IS NULL OR cwd = ?1) \
+      AND (archived_at IS NOT NULL) = ?2 \
+      AND (?4 IS NULL OR (pin_order IS NULL) > (?3 IS NULL) \
+       OR ((pin_order IS NULL) = (?3 IS NULL) AND (coalesce(pin_order, 0) > coalesce(?3, 0) \
+        OR (coalesce(pin_order, 0) = coalesce(?3, 0) \
+         AND (updated_at < ?4 OR (updated_at = ?4 AND id < ?5)))))) \
+      ORDER BY pin_order IS NULL, pin_order, updated_at DESC, id DESC LIMIT ?6) AS page";
 
 /// How a call went, as [`ToolCallRecord`] JSON beside the output it produced,
 /// and what each user turn spent and how long it took, keyed by the id of
@@ -2634,6 +2670,7 @@ fn full_schema() -> String {
             crate::computers::NODE_BINDINGS,
             crate::computers::NODE_RESTART,
             computer_history::TABLES,
+            spaces::TABLES,
         ]
         .concat(),
         usage_ledger = provider_account_names(USAGE_LEDGER_TABLE),
@@ -2882,6 +2919,9 @@ pub struct SessionRecreation {
     removed_existing: bool,
     permissions: Option<String>,
     permission_generation: u64,
+    /// The space it was in, which somebody may have moved it to since its writer
+    /// read it.
+    space: Option<SpaceId>,
 }
 
 impl SessionRecreation {
@@ -3498,6 +3538,15 @@ impl SessionDatabase {
             change_stores: registered_change_stores(),
             _migration_lock: migration_lock,
         }))
+    }
+
+    /// [`Self::open_existing_state`], and `None` while a Caudra that knows no
+    /// spaces still uses the database.
+    pub fn open_with_spaces(state_dir: &StateDir) -> Result<Option<Self>, SessionError> {
+        match Self::open_existing_state(state_dir) {
+            Err(SessionError::MigrationBlocked { found, .. }) if found < SPACES_VERSION => Ok(None),
+            opened => opened,
+        }
     }
 
     pub fn open_runtime(
@@ -4302,6 +4351,21 @@ impl SessionDatabase {
             );
         }
         Ok(arrangements)
+    }
+
+    /// The space of every session outside General, `None` while nobody decided it.
+    pub fn sessions_outside_general(
+        &self,
+    ) -> Result<HashMap<SessionId, Option<SpaceId>>, SessionError> {
+        let mut statement = self.connection.prepare(OUTSIDE_GENERAL_QUERY)?;
+        let mut rows = statement.query([spaces::GENERAL.to_string()])?;
+        let mut outside = HashMap::new();
+        while let Some(row) = rows.next()? {
+            let space: Option<String> = row.get(1)?;
+            let space = space.map(|space| spaces::parse_space(&space)).transpose()?;
+            outside.insert(id_from_row(row, 0)?, space);
+        }
+        Ok(outside)
     }
 
     /// Folds one turn into its hourly bucket. Accumulating rather than
@@ -5241,7 +5305,8 @@ impl SessionDatabase {
                 reason: "write version overflow".into(),
             }
         })?;
-        insert_root(&transaction, session, &serialized)?;
+        let space = recreation.space.or(session.space);
+        insert_root(&transaction, &self.state_dir, session, space, &serialized)?;
         transaction.execute(
             "UPDATE sessions SET write_version = ?2, permission_generation = ?3 WHERE id = ?1",
             params![
@@ -5645,16 +5710,7 @@ impl SessionDatabase {
         let after_updated = after
             .map(|key| to_i64(key.updated_at, "sessions.updated_at"))
             .transpose()?;
-        let mut statement = self.connection.prepare(
-            "SELECT id, title, cwd, model, updated_at, pin_order, archived_at FROM sessions \
-             WHERE (?1 IS NULL OR cwd = ?1) \
-             AND (archived_at IS NOT NULL) = ?2 \
-             AND (?4 IS NULL OR (pin_order IS NULL) > (?3 IS NULL) \
-              OR ((pin_order IS NULL) = (?3 IS NULL) AND (coalesce(pin_order, 0) > coalesce(?3, 0) \
-               OR (coalesce(pin_order, 0) = coalesce(?3, 0) \
-                AND (updated_at < ?4 OR (updated_at = ?4 AND id < ?5)))))) \
-             ORDER BY pin_order IS NULL, pin_order, updated_at DESC, id DESC LIMIT ?6",
-        )?;
+        let mut statement = self.connection.prepare(LOCAL_SESSION_PAGE_QUERY)?;
         let mut rows = statement.query(params![
             cwd,
             archived,
@@ -5678,6 +5734,10 @@ impl SessionDatabase {
                         .map(|at| from_i64(at, "sessions.archived_at"))
                         .transpose()?,
                 },
+                space: row
+                    .get::<_, Option<String>>(7)?
+                    .map(|space| spaces::parse_space(&space))
+                    .transpose()?,
             });
         }
         Ok(listings)
@@ -5870,12 +5930,23 @@ impl SessionDatabase {
         Ok(saved)
     }
 
-    pub fn latest_id(&self, cwd: &str) -> Result<Option<SessionId>, SessionError> {
+    /// The newest session in `cwd`, of `space` when one is given. One saved
+    /// without a space is General's.
+    pub fn latest_id(
+        &self,
+        cwd: &str,
+        space: Option<SpaceId>,
+    ) -> Result<Option<SessionId>, SessionError> {
         self.connection
             .query_row(
                 "SELECT id FROM sessions WHERE cwd = ?1 \
+                 AND (?2 IS NULL OR coalesce(space_id, ?3) = ?2) \
                  ORDER BY updated_at DESC, id DESC LIMIT 1",
-                params![cwd],
+                params![
+                    cwd,
+                    space.map(|space| space.to_string()),
+                    spaces::GENERAL.to_string()
+                ],
                 |row| row.get::<_, Vec<u8>>(0),
             )
             .optional()?
@@ -5956,6 +6027,36 @@ impl SessionDatabase {
             .optional()?)
     }
 
+    /// The `provider/model` that session `id` sends its requests to. `None`
+    /// for no session.
+    pub fn session_model(&self, id: SessionId) -> Result<Option<String>, SessionError> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT model FROM sessions WHERE id = ?1",
+                params![id.as_bytes().as_slice()],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    /// What session `id` used, as its usage files it.
+    pub fn used_by_session(&self, id: SessionId) -> Result<UsedBySession, SessionError> {
+        let mut tools = self.connection.prepare_cached(
+            "SELECT tool, source FROM session_tool_usage WHERE session_id = ?1 AND outcome = ?2",
+        )?;
+        let answered = params![id.as_bytes().as_slice(), ToolOutcome::Ok.storage_name()];
+        let tools = tools.query_map(answered, |row| Ok((row.get(0)?, row.get(1)?)))?;
+        let mut models = self
+            .connection
+            .prepare_cached("SELECT model FROM model_usage WHERE session_id = ?1")?;
+        let models = models.query_map([id.as_bytes().as_slice()], |row| row.get(0))?;
+        Ok(UsedBySession {
+            tools: tools.collect::<Result<_, _>>()?,
+            models: models.collect::<Result<_, _>>()?,
+        })
+    }
+
     /// The messaging name a session saved: the one its user chose, else the one its title gave
     /// it. `None` for no session, or one that saved neither.
     pub fn saved_messaging_name(&self, id: SessionId) -> Result<Option<String>, SessionError> {
@@ -5969,6 +6070,12 @@ impl SessionDatabase {
             )
             .optional()?
             .flatten())
+    }
+
+    /// Where the usage ledger last placed each directory it names, which it
+    /// still tells once the directory is gone.
+    pub fn recorded_places(&self) -> Result<HashMap<String, Place>, SessionError> {
+        Ok(SessionPlaces::read(&self.connection)?.0)
     }
 
     /// Where a session works. `None` for no session.
@@ -6014,6 +6121,7 @@ impl SessionDatabase {
             });
         }
         let removed_existing = actual.is_some();
+        let space = session_space(&transaction, id)?;
         let deleted_write_version = match (actual, deleted_version(&transaction, id)?) {
             (Some(version), _) => version,
             (None, None) if expected_write_version.is_none() => -1,
@@ -6040,6 +6148,7 @@ impl SessionDatabase {
             removed_existing,
             permissions,
             permission_generation,
+            space,
         })
     }
 
@@ -6337,7 +6446,13 @@ impl SessionDatabase {
                     })?;
                 // The bounded recovery export is already durable under a
                 // pending name. Final publication waits for commit.
-                update_root(&transaction, session, &serialized, expected)?;
+                update_root(
+                    &transaction,
+                    &self.state_dir,
+                    session,
+                    &serialized,
+                    expected,
+                )?;
                 expected + 1
             }
             None => {
@@ -6347,7 +6462,8 @@ impl SessionDatabase {
                 if is_tombstoned(&transaction, session.id)? {
                     return Err(StorageError::NotFound(session.id.to_string()).into());
                 }
-                match insert_root(&transaction, session, &serialized) {
+                let space = session.space;
+                match insert_root(&transaction, &self.state_dir, session, space, &serialized) {
                     Ok(()) => {}
                     Err(SessionError::Sqlite(error))
                         if error.sqlite_error_code()
@@ -6493,6 +6609,7 @@ impl SessionDatabase {
             })?;
         update_root_values(
             &transaction,
+            &self.state_dir,
             session,
             &root,
             logical_bytes,
@@ -7557,6 +7674,7 @@ where
     let usage_by_model = query_usage(connection, &MODEL_USAGE, id)?;
     let usage_by_purpose = query_usage(connection, &PURPOSE_USAGE, id)?;
     let tool_usage = query_tool_usage(connection, id)?;
+    let uses = query_uses(connection, id)?;
     let (turn_totals, subagent_turn_totals) = query_turn_totals(connection, id)?;
     let subagent_item_count = subagent_messages
         .values()
@@ -7601,6 +7719,7 @@ where
         |row| row.get::<_, i64>(0),
     )?;
     meta.permission_generation = from_i64(permission_generation, "sessions.permission_generation")?;
+    let space = session_space(connection, id)?;
     let workspace_binding: StoredWorkspaceBinding =
         deserialize_json(&root.workspace_binding, "sessions.workspace_binding")?;
     let write_version = Arc::new(std::sync::atomic::AtomicI64::new(root.write_version));
@@ -7611,6 +7730,7 @@ where
         cwd: root.cwd,
         model: root.model,
         workspace_binding: Some(Box::new(workspace_binding)),
+        space,
         messages: Arc::new(messages),
         token_usage,
         tool_outputs,
@@ -7623,6 +7743,7 @@ where
         usage_by_model,
         usage_by_purpose,
         tool_usage,
+        uses,
         meta,
         created_at: root.created_at,
         updated_at: root.updated_at,
@@ -7911,6 +8032,7 @@ fn auxiliary_digest<M, U, T>(session: &Session<M, U, T>) -> Option<RowDigest> {
         sorted(&session.usage_by_model),
         sorted(&session.usage_by_purpose),
         &session.tool_usage,
+        &session.uses,
     ))
     .ok()?;
     Some(Sha256::digest(encoded).into())
@@ -9569,17 +9691,33 @@ fn validate_len(kind: &'static str, actual: usize, maximum: usize) -> Result<(),
     Ok(())
 }
 
+/// The space to store a session of `space` in: the one that took over, when that
+/// was deleted meanwhile. An ephemeral database has no spaces to look that up in.
+fn stored_space(
+    transaction: &Transaction<'_>,
+    state_dir: &StateDir,
+    space: Option<SpaceId>,
+) -> Result<Option<String>, SessionError> {
+    let space = match space {
+        Some(space) if !state_dir.is_ephemeral() => spaces::resolve(transaction, space)?,
+        space => space,
+    };
+    Ok(space.map(|space| space.to_string()))
+}
+
 fn insert_root<M, U, T>(
     transaction: &Transaction<'_>,
+    state_dir: &StateDir,
     session: &Session<M, U, T>,
+    space: Option<SpaceId>,
     serialized: &SerializedSession,
 ) -> Result<(), SessionError> {
     transaction.execute(
         "INSERT INTO sessions (\
              id, format_version, title, cwd, model, created_at, updated_at, write_version,\
              logical_bytes, history_item_count, tool_output_count, subagent_item_count,\
-             token_usage, metadata, workspace_binding\
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+             token_usage, metadata, workspace_binding, space_id\
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
         params![
             session.id.as_bytes().as_slice(),
             i64::from(session.version),
@@ -9595,6 +9733,7 @@ fn insert_root<M, U, T>(
             serialized.root.token_usage,
             serialized.root.metadata,
             serialized.root.workspace_binding,
+            stored_space(transaction, state_dir, space)?,
         ],
     )?;
     Ok(())
@@ -9602,12 +9741,14 @@ fn insert_root<M, U, T>(
 
 fn update_root<M, U, T>(
     transaction: &Transaction<'_>,
+    state_dir: &StateDir,
     session: &Session<M, U, T>,
     serialized: &SerializedSession,
     expected: i64,
 ) -> Result<(), SessionError> {
     update_root_values(
         transaction,
+        state_dir,
         session,
         &serialized.root,
         serialized.logical_bytes,
@@ -9640,25 +9781,30 @@ fn ensure_write_version(
 
 fn update_root_values<M, U, T>(
     transaction: &Transaction<'_>,
+    state_dir: &StateDir,
     session: &Session<M, U, T>,
     root: &SerializedRoot,
     logical_bytes: usize,
     expected: i64,
 ) -> Result<(), SessionError> {
-    let stored_binding: Option<String> = transaction
+    let stored: Option<(String, bool)> = transaction
         .query_row(
-            "SELECT workspace_binding FROM sessions WHERE id = ?1",
+            "SELECT workspace_binding, space_id IS NULL FROM sessions WHERE id = ?1",
             params![session.id.as_bytes().as_slice()],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
-    if let Some(stored) = stored_binding.as_deref() {
+    let mut space = None;
+    if let Some((stored, undecided)) = stored {
         let stored: StoredWorkspaceBinding =
-            deserialize_json(stored, "sessions.workspace_binding")?;
+            deserialize_json(&stored, "sessions.workspace_binding")?;
         let next: StoredWorkspaceBinding =
             deserialize_json(&root.workspace_binding, "sessions.workspace_binding")?;
         if !stored.same_workspace_identity(&next) {
             return Err(SessionError::WorkspaceIdentityImmutable);
+        }
+        if undecided {
+            space = stored_space(transaction, state_dir, session.space)?;
         }
     }
     let changed = transaction.execute(
@@ -9667,7 +9813,7 @@ fn update_root_values<M, U, T>(
              created_at = ?5, updated_at = ?6, write_version = write_version + 1,\
              logical_bytes = ?7, history_item_count = ?8, tool_output_count = ?9,\
              subagent_item_count = ?10, token_usage = ?11, metadata = ?12,\
-             workspace_binding = ?13 \
+             workspace_binding = ?13, space_id = coalesce(space_id, ?16) \
          WHERE id = ?14 AND write_version = ?15",
         params![
             i64::from(session.version),
@@ -9685,6 +9831,7 @@ fn update_root_values<M, U, T>(
             root.workspace_binding,
             session.id.as_bytes().as_slice(),
             expected,
+            space,
         ],
     )?;
     if changed != 1 {
@@ -10317,6 +10464,22 @@ fn replace_auxiliary<M, U, T>(
             ],
         )?;
     }
+    transaction.execute(
+        "DELETE FROM session_uses WHERE session_id = ?1",
+        params![session.id.as_bytes().as_slice()],
+    )?;
+    for used in &session.uses {
+        transaction.execute(
+            "INSERT INTO session_uses (session_id, kind, item, blocked_by) \
+             VALUES (?1, ?2, ?3, coalesce(?4, ''))",
+            params![
+                session.id.as_bytes().as_slice(),
+                used.kind,
+                used.item,
+                used.blocked_by.map(|space| space.to_string()),
+            ],
+        )?;
+    }
     Ok(())
 }
 
@@ -10812,6 +10975,28 @@ fn query_tool_usage(
     Ok(values)
 }
 
+pub(crate) fn query_uses(
+    connection: &Connection,
+    id: SessionId,
+) -> Result<BTreeSet<ItemUse>, SessionError> {
+    let mut statement = connection.prepare_cached(
+        "SELECT kind, item, nullif(blocked_by, '') FROM session_uses WHERE session_id = ?1",
+    )?;
+    let mut rows = statement.query(params![id.as_bytes().as_slice()])?;
+    let mut uses = BTreeSet::new();
+    while let Some(row) = rows.next()? {
+        uses.insert(ItemUse {
+            kind: row.get(0)?,
+            item: row.get(1)?,
+            blocked_by: row
+                .get::<_, Option<String>>(2)?
+                .map(|space| spaces::parse_space(&space))
+                .transpose()?,
+        });
+    }
+    Ok(uses)
+}
+
 pub(crate) fn id_from_row<K: IdKind>(
     row: &rusqlite::Row<'_>,
     index: usize,
@@ -11046,6 +11231,8 @@ mod tests {
     const OUTCOME_SPLITS_ROWS: &str = "each outcome keeps a row of its own";
     const TOOL_HISTORY_OUTLIVES_SESSION: &str =
         "forgetting a transcript must not erase what the project did";
+    const LISTING_INDEX: &str = "sessions_listing";
+    const SPACE_INDEX: &str = "sessions_by_space";
     const MIGRATED_MATCHES_FRESH: &str =
         "a migrated database must end with exactly the schema a fresh one gets";
     const MIGRATION_KEEPS_TRANSCRIPTS: &str =
@@ -14628,6 +14815,55 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         assert_eq!(ok.latency.percentile(1.0), Some(P95_OF_30_MS));
     }
 
+    fn used_website(blocked_by: Option<SpaceId>) -> ItemUse {
+        ItemUse {
+            kind: "websites".into(),
+            item: "docs.rs".into(),
+            blocked_by,
+        }
+    }
+
+    #[test]
+    fn uses_survive_a_save_and_load() {
+        let (_temp, state_dir) = state_dir();
+        let mut database = SessionDatabase::open(&state_dir).unwrap();
+        let mut session = TestSession::new(MODEL, CWD);
+        let uses = BTreeSet::from([used_website(None), used_website(Some(spaces::GENERAL))]);
+        for used in &uses {
+            session.add_use(used.clone());
+        }
+        database.save(&session, None).unwrap();
+
+        let loaded: TestSession = database.load(session.id).unwrap();
+        database.delete(session.id, None).unwrap();
+
+        assert_eq!(loaded.uses(), &uses);
+        let left: i64 = database
+            .connection
+            .query_row("SELECT count(*) FROM session_uses", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(left, 0);
+    }
+
+    #[test]
+    fn a_new_use_alone_is_saved() {
+        let (_temp, state_dir) = state_dir();
+        let mut database = SessionDatabase::open(&state_dir).unwrap();
+        let mut session = TestSession::new(MODEL, CWD);
+        session.add_use(used_website(None));
+        let cursor = database.save(&session, None).unwrap();
+        let saved = session.revision();
+
+        session.add_use(used_website(None));
+        assert_eq!(session.revision(), saved, "a repeated use needs no save");
+        session.add_use(used_website(Some(spaces::GENERAL)));
+        assert_ne!(session.revision(), saved, "a new use needs one");
+        database.save(&session, Some(&cursor)).unwrap();
+
+        let loaded: TestSession = database.load(session.id).unwrap();
+        assert_eq!(loaded.uses(), session.uses());
+    }
+
     #[test]
     fn forgetting_a_session_keeps_the_project_tool_history() {
         let (_temp, state_dir) = state_dir();
@@ -16180,6 +16416,27 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         );
     }
 
+    /// The user moved the session after its writer had read it.
+    #[test]
+    fn a_session_created_anew_stays_in_the_space_it_was_moved_to() {
+        let (_temp, state_dir) = state_dir();
+        let mut session = TestSession::new(MODEL, CWD);
+        session.space = Some(spaces::GENERAL);
+        session.save(&state_dir).unwrap();
+        let mut database = SessionDatabase::open(&state_dir).unwrap();
+        let space = database.spaces().made("Client");
+        database
+            .spaces()
+            .move_sessions(&[session.id], space, "test")
+            .unwrap();
+
+        let recreation = database.delete(session.id, None).unwrap();
+        database.recreate(&session, &recreation).unwrap();
+
+        let stored = database.spaces().session_space(session.id).unwrap();
+        assert_eq!(stored, Some(space));
+    }
+
     #[cfg(unix)]
     #[test]
     fn cleanup_never_follows_symlinked_artifact_roots() {
@@ -16614,7 +16871,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         assert_eq!(fs::metadata(&wal).unwrap().len(), 0);
         let before = database_file_snapshot(&state_dir);
         let read_only = SessionDatabase::open_read_only_nonblocking(&state_dir).unwrap();
-        assert_eq!(read_only.latest_id(CWD).unwrap(), Some(session.id));
+        assert_eq!(read_only.latest_id(CWD, None).unwrap(), Some(session.id));
         drop(read_only);
 
         let after = database_file_snapshot(&state_dir);
@@ -16669,7 +16926,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
     fn posix_lock_observation_resolves_aliases() {
         let (temp, state_dir) = state_dir();
         let live = SessionDatabase::open_state(&state_dir).unwrap();
-        live.latest_id(CWD).unwrap();
+        live.latest_id(CWD, None).unwrap();
         let alias = temp.path().join(LOCK_PATH_ALIAS);
         symlink(live.path(), &alias).unwrap();
 
@@ -16684,7 +16941,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
     fn posix_lock_observation_detects_descriptor_close(suffix: &str) {
         let (_temp, state_dir) = state_dir();
         let live = SessionDatabase::open_state(&state_dir).unwrap();
-        live.latest_id(CWD).unwrap();
+        live.latest_id(CWD, None).unwrap();
         let path = database_sidecar(&live.path(), suffix);
         let files = [path.clone()];
         assert_eq!(posix_locks(&files).len(), 1);
@@ -16745,7 +17002,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let (_temp, state_dir) = state_dir();
         let live = SessionDatabase::open_state(&state_dir).unwrap();
         // A read maps and locks the WAL index, as it is in any working session.
-        live.latest_id(CWD).unwrap();
+        live.latest_id(CWD, None).unwrap();
         let path = live.path();
         let files = [path.clone(), database_sidecar(&path, SHM_SUFFIX)];
         let held = posix_locks(&files);
@@ -16881,7 +17138,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             true,
         )
         .unwrap();
-        assert_eq!(read_only.latest_id(CWD).unwrap(), Some(session.id));
+        assert_eq!(read_only.latest_id(CWD, None).unwrap(), Some(session.id));
         assert_eq!(database_file_snapshot(&state_dir), before);
         drop(read_only);
         assert_eq!(database_file_snapshot(&state_dir), before);
@@ -16906,7 +17163,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             true,
         )
         .unwrap();
-        assert_eq!(read_only.latest_id(CWD).unwrap(), Some(session.id));
+        assert_eq!(read_only.latest_id(CWD, None).unwrap(), Some(session.id));
         drop(read_only);
 
         let after = database_file_snapshot(&state_dir);
@@ -17028,7 +17285,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             true,
         )
         .unwrap();
-        assert_eq!(read_only.latest_id(CWD).unwrap(), Some(session.id));
+        assert_eq!(read_only.latest_id(CWD, None).unwrap(), Some(session.id));
         assert_eq!(database_file_snapshot(&state_dir), before);
         drop(read_only);
         assert_eq!(database_file_snapshot(&state_dir), before);
@@ -17141,6 +17398,29 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         }
     }
 
+    const ADD_SPACE_COLUMN: &str = "ALTER TABLE sessions ADD COLUMN space_id TEXT;";
+    const DROP_SPACE_COLUMN: &str = "ALTER TABLE sessions DROP COLUMN space_id;";
+    const LEND_USES: &str = "CREATE TABLE session_uses (session_id, kind, item, blocked_by);";
+    const DROP_USES: &str = "DROP TABLE session_uses;";
+
+    /// Runs `write`, which uses today's code, on a database from before spaces,
+    /// lending it the column for the write only.
+    fn write_below_spaces(connection: &Connection, write: impl FnOnce(&Transaction<'_>)) {
+        let transaction = connection.unchecked_transaction().unwrap();
+        transaction.execute_batch(ADD_SPACE_COLUMN).unwrap();
+        write(&transaction);
+        transaction.execute_batch(DROP_SPACE_COLUMN).unwrap();
+        transaction.commit().unwrap();
+    }
+
+    fn insert_root_below_spaces(connection: &Connection, session: &TestSession) {
+        let state_dir = StateDir::from_path(PathBuf::new());
+        let serialized = SerializedSession::new(session).unwrap();
+        write_below_spaces(connection, |transaction| {
+            insert_root(transaction, &state_dir, session, None, &serialized).unwrap();
+        });
+    }
+
     /// Every save writes the purpose table, so a save with today's code into a
     /// database downgraded below it needs the table for the write and must
     /// drop it again, or the upgrade under test finds it already there.
@@ -17162,7 +17442,14 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             .connection
             .execute_batch(projections::COLUMNS)
             .unwrap();
+        database.connection.execute_batch(ADD_SPACE_COLUMN).unwrap();
+        database.connection.execute_batch(LEND_USES).unwrap();
         database.save(session, None).unwrap();
+        database.connection.execute_batch(DROP_USES).unwrap();
+        database
+            .connection
+            .execute_batch(DROP_SPACE_COLUMN)
+            .unwrap();
         database
             .connection
             .execute_batch(session_projections_downgrade!())
@@ -18116,6 +18403,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
     #[test_case(USAGE_NO_COST_ESTIMATE_DOWNGRADE, USAGE_NO_COST_ESTIMATE_PREVIOUS_SCHEMA; "usage_cost_estimates_from_forty_one")]
     #[test_case(SPEED_SAMPLES_DOWNGRADE, SPEED_SAMPLES_PREVIOUS_SCHEMA; "speed_samples_from_seventy_five")]
     #[test_case(computer_history_downgrade!(), NODE_RESTART_VERSION; "computer_history_from_ninety_five")]
+    #[test_case(spaces_downgrade!(), COMPUTER_HISTORY_VERSION; "spaces_from_ninety_eight")]
     fn added_tables_migrate_from_the_schema_before_them(downgrade: &str, previous: i64) {
         let (_temp, state) = state_dir();
         let database = SessionDatabase::open_state(&state).unwrap();
@@ -18135,6 +18423,33 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             schema_objects(&migrated),
             schema_objects(&fresh),
             "{MIGRATED_MATCHES_FRESH}"
+        );
+    }
+
+    #[test]
+    fn sessions_from_before_spaces_belong_to_general() {
+        let (_temp, state) = state_dir();
+        let mut database = SessionDatabase::open_state(&state).unwrap();
+        let mut session = TestSession::new(MODEL, CWD);
+        session.push_message(TestMessage(ARTIFACT_NAME.into()));
+        database.save(&session, None).unwrap();
+        database
+            .connection
+            .execute_batch(spaces_downgrade!())
+            .unwrap();
+        database
+            .connection
+            .pragma_update(None, "user_version", COMPUTER_HISTORY_VERSION)
+            .unwrap();
+        drop(database);
+
+        let migrated = SessionDatabase::open_state(&state).unwrap();
+        let kept: TestSession = migrated.load(session.id).unwrap();
+        assert_eq!(kept.space(), Some(spaces::GENERAL));
+        assert_eq!(
+            kept.messages(),
+            session.messages(),
+            "{MIGRATION_KEEPS_TRANSCRIPTS}"
         );
     }
 
@@ -20424,9 +20739,11 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         );
     }
 
-    #[test_case(LISTING_FINGERPRINT_QUERY ; "fingerprint")]
-    #[test_case(LOCAL_SESSION_LOCATIONS_QUERY ; "locations")]
-    fn a_session_listing_reads_only_the_listing_index(query: &str) {
+    #[test_case(LISTING_FINGERPRINT_QUERY, LISTING_INDEX ; "fingerprint")]
+    #[test_case(LOCAL_SESSION_LOCATIONS_QUERY, LISTING_INDEX ; "locations")]
+    #[test_case(LOCAL_SESSION_PAGE_QUERY, LISTING_INDEX ; "page")]
+    #[test_case(OUTSIDE_GENERAL_QUERY, SPACE_INDEX ; "outside_general")]
+    fn a_session_listing_reads_only_its_index(query: &str, index: &str) {
         let (_temp, state) = state_dir();
         let database = SessionDatabase::open_state(&state).unwrap();
         let mut statement = database
@@ -20442,7 +20759,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
 
         assert!(
             plan.iter()
-                .any(|step| step.contains("COVERING INDEX sessions_listing")),
+                .any(|step| step.contains(&format!("COVERING INDEX {index}"))),
             "{plan:?}"
         );
     }
@@ -21245,7 +21562,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
         let (_temp, dir) = state_dir();
         let path = dir.path().join(SESSIONS_DB_FILE);
         create_owner_only(&path).unwrap();
-        let mut old = Connection::open(&path).unwrap();
+        let old = Connection::open(&path).unwrap();
         old.pragma_update(None, "auto_vacuum", "INCREMENTAL")
             .unwrap();
         old.execute_batch("VACUUM").unwrap();
@@ -21265,10 +21582,7 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
                 "lifetime": "conversation", "effect": "deny"}
         }]))
         .unwrap();
-        let serialized = SerializedSession::new(&session).unwrap();
-        let transaction = old.transaction().unwrap();
-        insert_root(&transaction, &session, &serialized).unwrap();
-        transaction.commit().unwrap();
+        insert_root_below_spaces(&old, &session);
         let mut before = raw_permission_snapshot_on(&old).unwrap();
         let backup_path = dir.path().join(BACKUPS_DIR).join(format!(
             "{SESSIONS_DB_FILE}.v{PERMISSION_PREVIOUS_SCHEMA}.bak"
@@ -21300,9 +21614,9 @@ ALTER TABLE sessions DROP COLUMN workspace_binding;
             session.meta.structured_permission_rules[0].rule.effect =
                 StructuredPermissionEffect::Ask;
             let serialized = SerializedSession::new(&session).unwrap();
-            let transaction = old.transaction().unwrap();
-            update_root(&transaction, &session, &serialized, 0).unwrap();
-            transaction.commit().unwrap();
+            write_below_spaces(&old, |transaction| {
+                update_root(transaction, &dir, &session, &serialized, 0).unwrap();
+            });
             before = raw_permission_snapshot_on(&old).unwrap();
             drop(reader);
         }
@@ -21535,6 +21849,7 @@ CREATE TABLE subagent_history_items (
         connection
             .execute_batch(
                 &full_schema()
+                    .replace(spaces::TABLES, "")
                     .replace(crate::computers::NODE_RESTART, "")
                     .replace(computer_history::TABLES, "")
                     .replace(crate::computers::NODE_BINDINGS, "")
@@ -21630,10 +21945,7 @@ CREATE TABLE subagent_history_items (
             HISTORY_STREAM.into(),
             vec![TestMessage(ARTIFACT_NAME.into())],
         );
-        let serialized = SerializedSession::new(&session).unwrap();
-        let transaction = connection.unchecked_transaction().unwrap();
-        insert_root(&transaction, &session, &serialized).unwrap();
-        transaction.commit().unwrap();
+        insert_root_below_spaces(&connection, &session);
 
         let payload = serde_json::to_string(&TestMessage(ARTIFACT_NAME.into())).unwrap();
         let id = session.id.as_bytes();
@@ -21708,6 +22020,7 @@ CREATE TABLE subagents (
         connection
             .execute_batch(
                 &full_schema()
+                    .replace(spaces::TABLES, "")
                     .replace(crate::computers::NODE_RESTART, "")
                     .replace(computer_history::TABLES, "")
                     .replace(crate::computers::NODE_BINDINGS, "")
@@ -21797,10 +22110,7 @@ CREATE TABLE subagents (
             .unwrap();
 
         let session = TestSession::new(MODEL, CWD);
-        let serialized = SerializedSession::new(&session).unwrap();
-        let transaction = connection.unchecked_transaction().unwrap();
-        insert_root(&transaction, &session, &serialized).unwrap();
-        transaction.commit().unwrap();
+        insert_root_below_spaces(&connection, &session);
         connection
             .execute(
                 "INSERT INTO subagents (\
@@ -22254,6 +22564,23 @@ CREATE TABLE subagents (
 
     const BLOCKED_NAMES_SESSIONS: &str =
         "a blocked migration must name the open sessions holding it up";
+
+    #[test]
+    fn a_database_an_older_caudra_still_uses_has_no_spaces() {
+        let (_temp, state) = state_dir();
+        let older = SessionDatabase::open_state(&state).unwrap().connection;
+        older.execute_batch(spaces_downgrade!()).unwrap();
+        older
+            .pragma_update(None, "user_version", COMPUTER_HISTORY_VERSION)
+            .unwrap();
+        drop(older);
+        let lease = SessionLease::acquire(&state, SessionId::generate()).unwrap();
+
+        assert!(SessionDatabase::open_with_spaces(&state).unwrap().is_none());
+
+        drop(lease);
+        assert!(SessionDatabase::open_with_spaces(&state).unwrap().is_some());
+    }
 
     #[test]
     fn a_blocked_migration_names_the_open_sessions_by_id_and_title() {

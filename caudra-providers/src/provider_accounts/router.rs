@@ -23,8 +23,8 @@ use super::policy::{
     Selection, Unusable,
 };
 use super::registry::{
-    PoolSnapshot, SlugState, no_local_provider_account_error, no_provider_account_error,
-    only_lend_only, percent, slug_state,
+    PoolSnapshot, SlugState, blocked_account, no_local_provider_account_error,
+    no_provider_account_error, only_lend_only, percent, slug_state,
 };
 use super::resolved::{CredentialSource, ResolvedProviderAccount, SourceKind};
 use super::route::{
@@ -40,6 +40,8 @@ use crate::types::{
     CacheKey, Message, ProviderEvent, ProviderUsage, ReasoningTransport, RequestOptions,
     StreamResponse,
 };
+use caudra_config::limits::{EffectiveLimits, Refusal as SpaceRefusal};
+use caudra_config::spaces::{SpaceContext, SpaceView};
 use caudra_storage::provider_accounts::ProviderAccountSelection;
 
 /// A rate limit this short waits on the same provider account, which keeps its cache.
@@ -199,7 +201,7 @@ impl RoutedProvider {
         };
         let snapshot = router.state.snapshot();
         let provider_account = router
-            .preferred(&snapshot, "")
+            .preferred(&snapshot, "", None)
             .map(|routed| routed.provider_account)
             .or_else(|_| {
                 snapshot
@@ -232,6 +234,7 @@ impl RoutedProvider {
         snapshot: &'s PoolSnapshot,
         healths: &'s [ProviderAccountHealth],
         model_id: &str,
+        limits: Option<&EffectiveLimits>,
     ) -> Vec<Candidate<'s>> {
         snapshot
             .provider_accounts
@@ -241,7 +244,7 @@ impl RoutedProvider {
                 name: slot.name.as_str(),
                 billing: slot.billing(),
                 fallback: slot.fallback,
-                unusable: self.state.unusable(slot, model_id),
+                unusable: self.state.unusable(slot, model_id, limits),
                 windows: &health.windows,
                 blocked_until: health.blocked_until,
             })
@@ -252,17 +255,18 @@ impl RoutedProvider {
         &self,
         snapshot: &PoolSnapshot,
         model_id: &str,
+        limits: Option<&EffectiveLimits>,
         lineage: Lineage<'_>,
         now_ms: u64,
     ) -> Decision {
         let healths = self.healths(snapshot);
-        let candidates = self.candidates(snapshot, &healths, model_id);
+        let candidates = self.candidates(snapshot, &healths, model_id, limits);
         policy::decide(&PolicyInput {
             candidates: &candidates,
-            selection: match &snapshot.selection {
-                ProviderAccountSelection::Auto => Selection::Auto,
-                ProviderAccountSelection::Pinned(name) => Selection::Pinned(name.as_str()),
-            },
+            selection: self
+                .state
+                .pinned(snapshot, limits)
+                .map_or(Selection::Auto, |name| Selection::Pinned(name.as_str())),
             strategy: snapshot.strategy,
             thresholds: snapshot.thresholds,
             watched: snapshot.watched.as_deref(),
@@ -304,6 +308,7 @@ impl RoutedProvider {
         snapshot: &PoolSnapshot,
         decision: Decision,
         model_id: &str,
+        limits: Option<&EffectiveLimits>,
     ) -> Result<Routed, AgentError> {
         let slug = &self.state.slug;
         match decision {
@@ -321,25 +326,37 @@ impl RoutedProvider {
                 })
             }
             Decision::NoProviderAccount { reason } => {
-                Err(no_route_error(slug, snapshot, reason, model_id))
+                Err(no_route_error(slug, snapshot, reason, model_id, limits))
             }
         }
     }
 
     /// The provider account a request with no lineage goes to.
-    fn preferred(&self, snapshot: &PoolSnapshot, model_id: &str) -> Result<Routed, AgentError> {
+    fn preferred(
+        &self,
+        snapshot: &PoolSnapshot,
+        model_id: &str,
+        limits: Option<&EffectiveLimits>,
+    ) -> Result<Routed, AgentError> {
         let decision = self.decide(
             snapshot,
             model_id,
+            limits,
             Lineage::New { parent: None },
             self.state.now_ms(),
         );
-        self.resolve(snapshot, decision, model_id)
+        self.resolve(snapshot, decision, model_id, limits)
     }
 
-    fn preferred_instance(&self, model_id: &str) -> Result<Arc<dyn Provider>, AgentError> {
+    fn preferred_instance(
+        &self,
+        model_id: &str,
+        space: Option<&SpaceContext>,
+    ) -> Result<Arc<dyn Provider>, AgentError> {
         let snapshot = self.state.snapshot();
-        let routed = self.preferred(&snapshot, model_id)?;
+        let view = space.map(SpaceContext::held);
+        let limits = view.as_deref().map(SpaceView::limits);
+        let routed = self.preferred(&snapshot, model_id, limits)?;
         self.state
             .instance(&routed.provider_account, self.timeouts, &self.model_data)
     }
@@ -524,12 +541,14 @@ impl RoutedProvider {
         &self,
         model_id: &str,
         cross: Arc<CrossRoute>,
+        view: Option<Arc<SpaceView>>,
         cold: bool,
         cached_tokens: u32,
     ) -> Option<Reroute> {
         let departure = Departure {
             state: &self.state,
             model_id,
+            limits: view.as_deref().map(SpaceView::limits),
             cold,
             cached_tokens,
         };
@@ -543,6 +562,7 @@ impl RoutedProvider {
                 &Departure {
                     state: &state,
                     model_id: &model_id,
+                    limits: view.as_deref().map(SpaceView::limits),
                     cold,
                     cached_tokens,
                 },
@@ -594,12 +614,13 @@ impl RoutedProvider {
         snapshot: &PoolSnapshot,
         current: usize,
         model_id: &str,
+        limits: Option<&EffectiveLimits>,
         until_ms: Option<u64>,
     ) -> ProviderAccountExhaustion {
         let healths = self.healths(snapshot);
         let now_ms = self.state.now_ms();
         let current_name = snapshot.provider_accounts[current].name.to_string();
-        let candidates = self.candidates(snapshot, &healths, model_id);
+        let candidates = self.candidates(snapshot, &healths, model_id, limits);
         let alternatives = policy::alternatives(
             &PolicyInput {
                 candidates: &candidates,
@@ -647,7 +668,13 @@ fn no_route_error(
     snapshot: &PoolSnapshot,
     reason: NoProviderAccountReason,
     model_id: &str,
+    limits: Option<&EffectiveLimits>,
 ) -> AgentError {
+    if reason == NoProviderAccountReason::NothingUsable
+        && let Some(blocked) = limits.and_then(|limits| blocked_account(snapshot, slug, limits))
+    {
+        return SpaceRefusal::from(blocked).into();
+    }
     let pinned = match &snapshot.selection {
         ProviderAccountSelection::Pinned(name) => name.to_string(),
         ProviderAccountSelection::Auto => String::new(),
@@ -678,7 +705,8 @@ fn no_route_error(
         NoProviderAccountReason::NothingUsable if only_lend_only(&snapshot.provider_accounts) => {
             return no_local_provider_account_error(slug, &snapshot.provider_accounts);
         }
-        NoProviderAccountReason::NothingUsable => format!(
+        NoProviderAccountReason::NothingUsable
+        | NoProviderAccountReason::PinnedUnusable(Unusable::Blocked) => format!(
             "no {slug} account can take this request; check `caudra auth status` or sign in again"
         ),
     };
@@ -710,6 +738,7 @@ struct RoutedWarm {
     router: RoutedProvider,
     key: String,
     model_id: String,
+    space: Option<SpaceContext>,
 }
 
 impl CacheWarm for RoutedWarm {
@@ -728,12 +757,15 @@ impl CacheWarm for RoutedWarm {
             smol::unblock(move || fresh.refresh_with_data(false, &data)).await;
             let state = &self.router.state;
             let snapshot = state.snapshot();
+            let view = self.space.as_ref().map(SpaceContext::held);
             let current = snapshot
                 .position(&self.provider_account.name)
                 .filter(|index| {
-                    snapshot.provider_accounts[*index]
-                        .local_provider_account()
-                        .is_some()
+                    let slot = &snapshot.provider_accounts[*index];
+                    slot.local_provider_account().is_some()
+                        && view
+                            .as_deref()
+                            .is_none_or(|view| slot.check(view.limits(), &state.slug).is_ok())
                 })
                 .map(|index| {
                     self.router.routed_provider_account(
@@ -785,6 +817,8 @@ impl Provider for RoutedProvider {
     ) -> BoxFuture<'a, Result<StreamResponse, AgentError>> {
         Box::pin(async move {
             let key = cache_key.map(CacheKey::as_str);
+            let view = opts.space.as_ref().map(SpaceContext::held);
+            let limits = view.as_deref().map(SpaceView::limits);
             let system_hash = hash_text(system);
             let mut standing = self.standing(key, model, system_hash, messages.len());
             if !matches!(standing, Standing::Warm { .. }) {
@@ -802,6 +836,7 @@ impl Provider for RoutedProvider {
                     .cross_reroute(
                         &model.id,
                         cross,
+                        view.clone(),
                         !matches!(standing, Standing::Warm { .. }),
                         standing.prompt_tokens(),
                     )
@@ -811,8 +846,8 @@ impl Provider for RoutedProvider {
             }
             let snapshot = self.state.snapshot();
             let now_ms = self.state.now_ms();
-            let decision = self.decide(&snapshot, &model.id, standing.lineage(), now_ms);
-            let routed = self.resolve(&snapshot, decision, &model.id)?;
+            let decision = self.decide(&snapshot, &model.id, limits, standing.lineage(), now_ms);
+            let routed = self.resolve(&snapshot, decision, &model.id, limits)?;
             let name = routed.provider_account.id.name.to_string();
             let before = self.routed_provider_account(&snapshot, routed.index, &model.id, now_ms);
             let (pending, followed) = self.take_pending(key);
@@ -904,7 +939,7 @@ impl Provider for RoutedProvider {
     /// Without an account to ask, the send fails with what to sign in to.
     fn refuses(&self, model: &Model, opts: &RequestOptions) -> Option<String> {
         opts.output.as_ref()?;
-        self.preferred_instance(&model.id)
+        self.preferred_instance(&model.id, opts.space.as_ref())
             .ok()?
             .refuses(model, opts)
     }
@@ -929,19 +964,20 @@ impl Provider for RoutedProvider {
                 .map(|lineage| lineage.provider_account.clone())
         });
         let snapshot = self.state.snapshot();
-        let provider_account = match lineage_name
+        let instance = match lineage_name
             .and_then(|name| snapshot.position(&name))
             .and_then(|index| {
                 snapshot.provider_accounts[index]
                     .local_provider_account()
                     .cloned()
             }) {
-            Some(provider_account) => provider_account,
-            None => self.preferred(&snapshot, &model.id)?.provider_account,
+            Some(provider_account) => {
+                self.state
+                    .instance(&provider_account, self.timeouts, &self.model_data)?
+            }
+            None => self.preferred_instance(&model.id, opts.space.as_ref())?,
         };
-        self.state
-            .instance(&provider_account, self.timeouts, &self.model_data)?
-            .wire_request(model, messages, system, tools, opts, cache_key)
+        instance.wire_request(model, messages, system, tools, opts, cache_key)
     }
 
     /// Warms only the provider account the lineage is on, and only while it has quota
@@ -967,6 +1003,7 @@ impl Provider for RoutedProvider {
             },
             key: cache_key?.as_str().to_owned(),
             model_id: model.id.clone(),
+            space: opts.space.clone(),
         }))
     }
 
@@ -986,7 +1023,7 @@ impl Provider for RoutedProvider {
         Box::pin(async move {
             let snapshot = self.state.snapshot();
             let preferred = self
-                .preferred(&snapshot, "")
+                .preferred(&snapshot, "", None)
                 .ok()
                 .map(|routed| routed.index);
             let mut order: Vec<usize> = preferred.into_iter().collect();
@@ -1039,7 +1076,7 @@ impl Provider for RoutedProvider {
     fn fetch_usage(&self) -> BoxFuture<'_, Result<Option<ProviderUsage>, AgentError>> {
         Box::pin(async move {
             let snapshot = self.state.snapshot();
-            let routed = self.preferred(&snapshot, "")?;
+            let routed = self.preferred(&snapshot, "", None)?;
             let name = routed.provider_account.id.name.to_string();
             let usage = self
                 .state
@@ -1116,10 +1153,13 @@ impl Provider for RoutedProvider {
     fn failover<'a>(
         &'a self,
         error: &'a AgentError,
+        space: Option<&'a SpaceContext>,
         cache_key: Option<&'a CacheKey>,
     ) -> BoxFuture<'a, Failover> {
         Box::pin(async move {
             let key = cache_key.map(CacheKey::as_str);
+            let view = space.map(SpaceContext::held);
+            let limits = view.as_deref().map(SpaceView::limits);
             let snapshot = self.state.snapshot();
             let lineage = key.and_then(|key| {
                 self.state
@@ -1139,7 +1179,7 @@ impl Provider for RoutedProvider {
             });
             let (current_name, model_id, cross, prompt_tokens) = match lineage {
                 Some(found) => found,
-                None => match self.preferred(&snapshot, "") {
+                None => match self.preferred(&snapshot, "", limits) {
                     Ok(routed) => (
                         routed.provider_account.id.name.to_string(),
                         String::new(),
@@ -1153,7 +1193,7 @@ impl Provider for RoutedProvider {
                 return Failover::STAY;
             };
             let now_ms = self.state.now_ms();
-            let pinned = matches!(snapshot.selection, ProviderAccountSelection::Pinned(_));
+            let pinned = self.state.pinned(&snapshot, limits).is_some();
             let Some(refusal) = self.classify(error, &snapshot, current, &model_id, now_ms) else {
                 return Failover::STAY;
             };
@@ -1199,7 +1239,7 @@ impl Provider for RoutedProvider {
                     } else {
                         Some(until)
                     };
-                    router.exhaustion(&snapshot, current, &model_id, reset)
+                    router.exhaustion(&snapshot, current, &model_id, limits, reset)
                 }),
             };
             if pinned {
@@ -1207,7 +1247,7 @@ impl Provider for RoutedProvider {
             }
             if let Some(cross) = cross
                 && let Some(reroute) = self
-                    .cross_reroute(&model_id, cross, false, prompt_tokens)
+                    .cross_reroute(&model_id, cross, view.clone(), false, prompt_tokens)
                     .await
             {
                 return Failover::Reroute(Box::new(reroute));
@@ -1215,6 +1255,7 @@ impl Provider for RoutedProvider {
             let decision = self.decide(
                 &snapshot,
                 &model_id,
+                limits,
                 Lineage::Warm {
                     current: &current_name,
                 },
@@ -1289,7 +1330,7 @@ impl Provider for RoutedProvider {
 
     fn adjust_model(&self, model: &mut Model) {
         let snapshot = self.state.snapshot();
-        let Ok(routed) = self.preferred(&snapshot, &model.id) else {
+        let Ok(routed) = self.preferred(&snapshot, &model.id, None) else {
             return;
         };
         if let Ok(instance) =
@@ -1302,14 +1343,14 @@ impl Provider for RoutedProvider {
     }
 
     fn reasoning_transport(&self, model: &Model) -> ReasoningTransport {
-        self.preferred_instance(&model.id)
+        self.preferred_instance(&model.id, None)
             .map_or(ReasoningTransport::Other, |instance| {
                 instance.reasoning_transport(model)
             })
     }
 
     fn prompt_cache_ttl(&self, model: &Model) -> Option<Duration> {
-        self.preferred_instance(&model.id)
+        self.preferred_instance(&model.id, None)
             .ok()
             .and_then(|instance| instance.prompt_cache_ttl(model))
     }

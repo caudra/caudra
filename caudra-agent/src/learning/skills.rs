@@ -883,7 +883,14 @@ mod tests {
             fixture.write_skill(NAME, HAND_WRITTEN);
         }
 
-        let reverted = dream::revert_op(&fixture.learning, run, 0, &fixture.store_for()).unwrap();
+        let reverted = dream::revert_op(
+            &fixture.learning,
+            run,
+            0,
+            &fixture.root,
+            &fixture.store_for(),
+        )
+        .unwrap();
 
         let now = read_optional(&fixture.skill_path()).unwrap();
         let expected = if taken {
@@ -908,7 +915,7 @@ mod tests {
         let (run, _) = fixture.propose_removal(DREAM);
         assert!(dream::accept_op(&fixture.learning, run, 0, &fixture.store_for()).unwrap());
 
-        dream::revert_run(&fixture.learning, run, &fixture.store_for()).unwrap();
+        dream::revert_run(&fixture.learning, run, &fixture.root, &fixture.store_for()).unwrap();
 
         assert!(!fixture.skill_path().exists());
         assert!(fixture.learning.edits(run).unwrap()[0].standing());

@@ -92,6 +92,7 @@ import { NO_PROJECTS, PLACE_SEPARATOR } from "@/projects/api"
 import { sessionTitle, UNTITLED_SESSION } from "#web/chat/chat-pane"
 import { ATTENTION_LABELS, sessionAttention, sessionMode } from "@/sessions/organization"
 import { MODE_TONES } from "#web/sessions/session-row"
+import { pickedName } from "@/spaces/place"
 import { machineLabel, NO_STATUS, projectsOf, StoreContext, terminalKey, useApp, watchFields } from "@/store"
 import { computerTerminalLabel, terminalLabel } from "@/terminal/api"
 import { PROGRESS_FAILED, PROGRESS_PAUSED, progressLabel, type Progress } from "@/terminal/signals"
@@ -104,7 +105,7 @@ import { useCommitDetail } from "#web/workbench/source-control/commit-detail"
 import { keyOf, useWorktree } from "#web/workbench/use-worktree"
 
 export const EXITED = "Exited"
-const useTabDetails = watchFields("integrations", "projectTree", "nodeProjects", "changeRequestTitles", "terminals", "nodeListing", "info", "group", "terminalStatus", "browserPages", "untitled")
+const useTabDetails = watchFields("integrations", "projectTree", "nodeProjects", "changeRequestTitles", "terminals", "nodeListing", "info", "group", "space", "spaces", "terminalStatus", "browserPages", "untitled")
 const useTabLayout = watchFields("center", "focusCenterTab", "keepCenterTab", "unpinCenterTab")
 export const NEEDS_ATTENTION = "Rang the bell"
 export const SYNC_MARK = "sync"
@@ -213,17 +214,17 @@ export function useTabFace(tab: CenterTab): TabFace {
   )
   const machine = useTabDetails((state) => (tab.kind === "terminal" || tab.kind === "chat" || tab.kind === "computer" ? machineLabel(state, tab.node) : null))
   const chatTitle = useApp((state) =>
-    tab.kind === "chat" ? (state.sessions[tab.session]?.title ?? state.listed?.find((row) => row.id === tab.session)?.title ?? null) : null
+    tab.kind === "chat" ? (state.sessions[tab.session]?.title ?? state.known[tab.session]?.title ?? null) : null
   )
   const chatCwd = useApp((state) =>
-    tab.kind === "chat" ? (state.sessions[tab.session]?.cwd ?? state.listed?.find((row) => row.id === tab.session)?.cwd ?? null) : null
+    tab.kind === "chat" ? (state.sessions[tab.session]?.cwd ?? state.known[tab.session]?.cwd ?? null) : null
   )
   const projectRoot = useTabDetails((state) =>
     tab.kind === "browser" || tab.kind === "browser-new" ? (projectsOf(state, tab.node)?.find((project) => project.id === tab.project)?.root ?? null) : null
   )
   const pill = useApp((state) => (tab.kind === "chat" ? sessionAttention(state, tab.session) : null))
   const mode = useApp((state) => (tab.kind === "chat" ? sessionMode(state, tab.session) : "build"))
-  const scopeName = useTabDetails((state) => (tab.kind === "home" && state.group !== null ? baseName(state.group.root) : null))
+  const scopeName = useTabDetails((state) => (tab.kind !== "home" ? null : state.group === null ? pickedName(state) : baseName(state.group.root)))
   const status = useTabDetails((state) => (tab.kind === "terminal" ? state.terminalStatus[terminalKey(tab.id, tab.node)] : undefined)) ?? NO_STATUS
   const page = useTabDetails((state) =>
     tab.kind === "browser" ? state.browserPages[browserProjectKey(tab.node, tab.project)]?.find((listed) => listed.id === tab.page) : undefined
@@ -676,7 +677,7 @@ export function TabGroupView({ group }: { group: GroupId | null }) {
   const titles = useApp(useShallow((state) => tabs.map((id) => {
     const tab = state.center.tabs[id]
     if (tab?.kind !== "chat") return null
-    return sessionTitle({ title: state.sessions[tab.session]?.title ?? state.listed?.find((row) => row.id === tab.session)?.title ?? null })
+    return sessionTitle({ title: state.sessions[tab.session]?.title ?? state.known[tab.session]?.title ?? null })
   })))
   const duplicates = useMemo(() => {
     const first = new Map<string, TabId>()

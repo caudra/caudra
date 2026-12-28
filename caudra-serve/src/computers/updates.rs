@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 use tokio::sync::watch;
 use tokio::time::timeout;
 
+use super::asker::Asker;
 use super::service::lock;
 use super::{ComputerRefusal, ComputerService, service, versioned};
 use crate::node::NodeState;
@@ -89,7 +90,8 @@ pub(super) struct Updates {
 
 struct Job {
     plan: UpdatePlan,
-    /// The session whose agent started it, `None` for the user.
+    /// The session whose agent started it, or the space of an agent outside one. `None` for the
+    /// user.
     by: Option<String>,
     items: Vec<Item>,
     nodes: Vec<Option<NodeUpdateResult>>,
@@ -204,6 +206,7 @@ pub(super) async fn request(
     service: &Arc<ComputerService>,
     body: Value,
 ) -> Result<Value, ComputerRefusal> {
+    let user = Asker::the_user();
     match versioned(body, PROTOCOL, WRONG_PROTOCOL)? {
         Action::Plan { names, ids } => Ok(json!(plan(service, names, ids).await?)),
         Action::Start {
@@ -219,20 +222,21 @@ pub(super) async fn request(
                 _ => restart_followers.into(),
             };
             let job = start(service, plan, restarts, None).await?;
-            status(service, job).await
+            status(service, job, &user).await
         }
         Action::List => {
             let ids: Vec<u64> = lock(&service.updates.jobs).keys().copied().collect();
             let mut jobs = Vec::with_capacity(ids.len());
             for id in ids {
-                if let Ok(job) = status(service, id).await {
+                if let Ok(job) = status(service, id, &user).await {
                     jobs.push(job);
                 }
             }
             Ok(json!({"jobs": jobs}))
         }
         Action::Status { job, wait: seconds } => {
-            wait(service, job, Duration::from_secs(seconds.min(MAX_WAIT))).await
+            let within = Duration::from_secs(seconds.min(MAX_WAIT));
+            wait(service, job, within, &user).await
         }
         Action::Log { id, after } => match service.update_logs.read(id, after) {
             Ok(part) => Ok(json!(part)),
@@ -246,7 +250,7 @@ pub(super) async fn request(
         },
         Action::Cancel { job } => {
             service.updates.cancel(job)?;
-            status(service, job).await
+            status(service, job, &user).await
         }
         Action::Restart { targets } => {
             service
@@ -411,11 +415,12 @@ pub(super) fn check_started_by(
     }
 }
 
-/// Job `id` once it ends, or as it stands after `wait`.
+/// Job `id` once it ends, or as it stands after `wait`, as `asker` may hear of it.
 pub(super) async fn wait(
     service: &Arc<ComputerService>,
     id: u64,
     wait: Duration,
+    asker: &Asker,
 ) -> Result<Value, ComputerRefusal> {
     let mut ended = service.updates.ended.subscribe();
     let done = || {
@@ -431,13 +436,15 @@ pub(super) async fn wait(
         }
     })
     .await;
-    status(service, id).await
+    status(service, id, asker).await
 }
 
-/// Job `id` as it stands, with the followers of each template it published.
-pub(super) async fn status(
+/// Job `id` as it stands, with the followers of each template it published. A job about computers
+/// `asker` sees none of is unknown to it.
+async fn status(
     service: &Arc<ComputerService>,
     id: u64,
+    asker: &Asker,
 ) -> Result<Value, ComputerRefusal> {
     let (plan, items, nodes, finished) = {
         let jobs = lock(&service.updates.jobs);
@@ -449,14 +456,22 @@ pub(super) async fn status(
             job.finished.is_some(),
         )
     };
+    if !plan.targets.is_empty() && !plan.targets.iter().any(|target| asker.sees(target.id)) {
+        return Err(unknown_job());
+    }
     let computers = service.computers().await?;
     let mut views = Vec::with_capacity(items.len());
-    for (target, item) in plan.targets.iter().zip(items) {
+    for (target, mut item) in plan.targets.iter().zip(items) {
+        if !asker.sees(target.id) {
+            continue;
+        }
+        item.restarted.retain(|restart| asker.sees(restart.id));
         let followers = match item.result {
             Some(UpdateResult::Published { .. }) => computers
                 .followers(target.id)
                 .await?
                 .iter()
+                .filter(|follower| asker.sees(follower.record.id))
                 .map(|follower| {
                     json!({
                         "id": follower.record.id,

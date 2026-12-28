@@ -139,6 +139,9 @@ const PUBLICATION: &str = "R-6EXC2: a joined tab holds no publication of its own
     since a remote tab forks through its host (fork_on_host) and serve adopts its own forks, so \
     when the hubs serve such a fork is an in-place tab's publication";
 #[cfg(unix)]
+const SPACE: &str = "a joined tab's session works in the space its host enters for it, so one the \
+    test has the tab or the process enter never reaches it";
+#[cfg(unix)]
 const CEILING: &str = "T18: a joined tab is a remote tab, which its session cuts at the \
     ceiling, where a tab running its session in process is flagged and never cut. \
     only_a_remote_tab_cuts_its_events_at_their_ceiling pins both tabs in either mode";
@@ -257,6 +260,12 @@ const QUEUED_PROMPTS_CONTROLLED: &[&str] = &[
 ];
 
 #[cfg(unix)]
+const SPACED: &[&str] = &[
+    "event_loop::attach::tests::a_tab_stays_where_it_is_when_its_host_refuses_the_folder",
+    "event_loop::attach::tests::an_attached_tab_names_no_space",
+];
+
+#[cfg(unix)]
 const UNCUT: &[&str] = &["event_loop::tests::a_tab_is_flagged_but_never_cut_past_its_ceiling"];
 
 #[cfg(unix)]
@@ -278,6 +287,7 @@ const IN_PLACE_ONLY: &[(&[&str], &str)] = &[
     (DRAFTED, DRAFT),
     (QUEUED_PROMPTS_CONTROLLED, QUEUED_PROMPTS),
     (PUBLISHED, PUBLICATION),
+    (SPACED, SPACE),
     (UNCUT, CEILING),
 ];
 

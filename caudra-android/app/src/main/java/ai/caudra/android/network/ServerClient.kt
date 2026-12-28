@@ -80,6 +80,7 @@ class ServerClient internal constructor(private val store: ServerStore, private 
     private val records get() = store.read()
     private val clocks = mutableMapOf<String, MutableStateFlow<Map<String, AppClock>>>()
     private val computers = mutableMapOf<String, MutableStateFlow<Map<String, Long>>>()
+    private val spaces = mutableMapOf<String, MutableStateFlow<Long?>>()
     @Volatile private var generation = Generation()
 
     @Synchronized fun servers(): List<Server> = records.map { it.server }
@@ -96,6 +97,15 @@ class ServerClient internal constructor(private val store: ServerStore, private 
     /** By machine, a number that moves whenever its computers, or Caudra in them, may have changed. */
     @Synchronized internal fun computerClocks(server: Server): StateFlow<Map<String, Long>> =
         computers.getOrPut(server.id) { MutableStateFlow(emptyMap()) }
+
+    /** The revision of the hub's spaces, 0 on an open stream that named none, and null without a stream. */
+    @Synchronized internal fun spacesRevision(server: Server): StateFlow<Long?> =
+        spaces.getOrPut(server.id) { MutableStateFlow(null) }
+
+    private fun updateSpaces(epoch: Generation, server: Server, revision: Long?) = synchronized(this) {
+        epoch.checkActive()
+        spaces.getOrPut(server.id) { MutableStateFlow(null) }.value = revision
+    }
 
     private fun updateComputers(epoch: Generation, server: Server, data: String) {
         val (node, clock) = try {
@@ -138,6 +148,7 @@ class ServerClient internal constructor(private val store: ServerStore, private 
         replace(server.id, null)
         clocks.remove(server.id)
         computers.remove(server.id)
+        spaces.remove(server.id)
         onForgot(server)
     }
 
@@ -155,6 +166,7 @@ class ServerClient internal constructor(private val store: ServerStore, private 
         generation = Generation(active)
         clocks.values.forEach { it.value = emptyMap() }
         computers.values.forEach { it.value = emptyMap() }
+        spaces.values.forEach { it.value = null }
         val sockets = old.sockets.toList()
         Dispatchers.IO.asExecutor().execute {
             old.http.dispatcher.cancelAll()
@@ -241,13 +253,13 @@ class ServerClient internal constructor(private val store: ServerStore, private 
 
     private suspend fun <T> authorized(
         epoch: Generation, server: Server, method: String, path: String, body: JSONObject? = null,
-        expectedOrigin: String? = null, binary: RequestBody? = null, readSeconds: Long? = null, read: (Response) -> T,
+        expectedOrigin: String? = null, binary: RequestBody? = null, readSeconds: Long? = null, ifMatch: Long? = null, read: (Response) -> T,
     ): T = withContext(Dispatchers.IO) {
         val pair = credentials(server)
         val route = pick(epoch, pair, expectedOrigin)
         val payload = binary ?: body?.payload() ?: if (method in listOf("POST", "PUT", "PATCH")) "".toRequestBody() else null
         val request = requestAt(route.origin, path).header("Authorization", "Bearer ${pair.token}")
-            .method(method, payload).build()
+            .apply { if (ifMatch != null) header("If-Match", "\"$ifMatch\"") }.method(method, payload).build()
         val http = readSeconds?.let { route.client.newBuilder().readTimeout(it, TimeUnit.SECONDS).build() } ?: route.client
         try {
             http.send(request, read)
@@ -284,16 +296,17 @@ class ServerClient internal constructor(private val store: ServerStore, private 
             response.text()
         }
 
-    /** `readSeconds` is how long the server may stay silent, for a call it answers late. */
+    /** `readSeconds` is how long the server may stay silent, for a call it answers late, and `ifMatch` the revision a change was made from. */
     suspend fun request(
         server: Server, method: String, path: String, body: JSONObject? = null, expectedOrigin: String? = null, readSeconds: Long? = null,
-    ): String = request(generation, server, method, path, body, expectedOrigin, readSeconds)
+        ifMatch: Long? = null,
+    ): String = request(generation, server, method, path, body, expectedOrigin, readSeconds, ifMatch)
 
     private suspend fun request(
         epoch: Generation, server: Server, method: String, path: String, body: JSONObject? = null, expectedOrigin: String? = null,
-        readSeconds: Long? = null,
+        readSeconds: Long? = null, ifMatch: Long? = null,
     ): String {
-        return authorized(epoch, server, method, path, body, expectedOrigin, readSeconds = readSeconds) { response ->
+        return authorized(epoch, server, method, path, body, expectedOrigin, readSeconds = readSeconds, ifMatch = ifMatch) { response ->
             val text = response.text()
             val route = response.request.url.encodedPath
             if (method == "POST" && (route == "/api/acp/ticket" || nodeTicket.matches(route))) {
@@ -396,13 +409,19 @@ class ServerClient internal constructor(private val store: ServerStore, private 
         try {
             while (isActive && epoch.active) {
                 val renew = try {
+                    updateSpaces(epoch, server, null)
                     authorized(epoch, server, "GET", "/api/events") { response ->
+                        updateSpaces(epoch, server, 0)
                         readEvents(response.body!!.source()) { name, data ->
                             epoch.checkActive()
                             ensureActive()
                             when (name) {
                                 "apps", "apps_changed" -> updateApps(epoch, server, name, data)
                                 "computers" -> updateComputers(epoch, server, data)
+                                "spaces" -> {
+                                    updateSpaces(epoch, server, json(data).optLong("revision"))
+                                    states.accept(name, data)
+                                }
                                 else -> states.accept(name, data)
                             }
                             backoff = 1000L

@@ -1,0 +1,20 @@
+{
+  "output": {
+    "Plain": {
+      "text": "The space \"General\" blocks the tool shell",
+      "state": {
+        "refusal": {
+          "refusal": "blocked",
+          "part": "tool",
+          "item": "shell",
+          "by": {
+            "space": {
+              "id": "spc_00000000000000000000000002",
+              "name": "General"
+            }
+          }
+        }
+      }
+    }
+  }
+}

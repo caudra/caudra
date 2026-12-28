@@ -157,6 +157,8 @@ pub const MAX_EXPIRED_PER_SWEEP: usize = 256;
 pub const MAX_COMMISSION_PAGE: usize = 200;
 /// Why a commission past its deadline failed.
 pub const DEADLINE_EXCEEDED: &str = "deadline_exceeded";
+pub const REQUEST_EXPIRED: &str = "The request expired before its assignee took it";
+pub const REQUEST_UNDELIVERED: &str = "The request could not be delivered to its assignee";
 
 const AWAITING_ACCEPTANCE: &str = "Awaiting acceptance";
 const ATTEMPT_CANCELLED: &str = "cancelled";
@@ -196,6 +198,18 @@ const REPORT_WINDOW_MS: u64 = 60_000;
 const NOTE_COLUMNS: &str = "seq, kind, author, body, message_id, interrupt, created_ms";
 /// Delivery statuses of mail the hub or the recipient still holds unread.
 const UNREAD_STATUSES: &str = "('pending', 'queued', 'held', 'unknown')";
+/// The requests that never reached their assignee, as it refused their mail or
+/// the hub gave up on it, each with ?2 or ?3. One past its deadline ?1 fails
+/// for that. Why the mail was lost stays with the assignee, whose space the
+/// requester may not know.
+const LOST_REQUESTS: &str = "SELECT c.commission_id,
+         CASE o.outcome WHEN 'expired' THEN ?2 ELSE ?3 END
+     FROM commissions c JOIN group_work w ON w.id = c.work_id
+     JOIN messages m ON m.seq = w.seq
+     JOIN mail_outcomes o ON o.sender_route = m.sender_route AND o.message_id = m.message_id
+     WHERE o.outcome IN ('expired', 'dead_lettered', 'rejected') AND c.state = 'requested'
+         AND (c.deadline_ms IS NULL OR c.deadline_ms > ?1)
+     GROUP BY c.commission_id";
 /// Delivery statuses of mail the recipient's conversation took in.
 const READ_STATUSES: &str = "('delivered', 'consumed')";
 const HOLDER_QUERY: &str = "SELECT c.commission_id, w.owner_route FROM commissions c
@@ -1287,7 +1301,8 @@ impl Commissions<'_> {
     }
 
     /// Fails unfinished commissions whose deadline passed by `now_ms`, up
-    /// to [`MAX_EXPIRED_PER_SWEEP`], answering them.
+    /// to [`MAX_EXPIRED_PER_SWEEP`], and those whose request the hub gave up
+    /// on, answering them.
     pub fn expire(&mut self, now_ms: u64) -> Result<Vec<Commission>, CommissionError> {
         let now = sql_ms(now_ms)?;
         let transaction = self.immediate()?;
@@ -1306,14 +1321,23 @@ impl Commissions<'_> {
             )?;
             ids.collect::<Result<Vec<_>, _>>()?
         };
-        let mut expired = Vec::with_capacity(overdue.len());
-        for id in overdue {
+        let lost = {
+            let mut statement = transaction.prepare(LOST_REQUESTS)?;
+            let requests = statement
+                .query_map(params![now, REQUEST_EXPIRED, REQUEST_UNDELIVERED], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })?;
+            requests.collect::<Result<Vec<(String, String)>, _>>()?
+        };
+        let overdue = (overdue.into_iter()).map(|id| (id, DEADLINE_EXCEEDED.to_owned()));
+        let mut expired = Vec::new();
+        for (id, reason) in overdue.chain(lost) {
             let id = parse_id(&id)?;
             let mut commission =
                 commission_on(&transaction, &id)?.ok_or(CommissionError::Unknown(id))?;
-            fail_item(&transaction, &commission, DEADLINE_EXCEEDED, now)?;
+            fail_item(&transaction, &commission, &reason, now)?;
             commission.state = CommissionState::Failed;
-            commission.reason = Some(DEADLINE_EXCEEDED.to_owned());
+            commission.reason = Some(reason);
             store(&transaction, &mut commission, now_ms, true)?;
             expired.push(commission);
         }
@@ -1994,6 +2018,7 @@ fn live_row(row: &Row<'_>) -> Result<Option<CommissionLive>, SessionError> {
 mod tests {
     use std::slice;
 
+    use serde_json::Value;
     use tempfile::{TempDir, tempdir};
     use test_case::test_case;
 
@@ -2003,17 +2028,22 @@ mod tests {
         GUIDANCE_UNREAD, INTERRUPT_UNREAD, KeptRequest, LONG_GUIDANCE, MAX_GUIDANCE,
         MAX_GUIDANCE_BYTES, MAX_GUIDANCE_PER_MINUTE, MAX_OWNER_GUIDANCE_PER_MINUTE, MAX_REPORTS,
         MAX_REPORTS_PER_MINUTE, MAX_SHOWN_NOTES, MAX_UNREAD_GUIDANCE, NO_HELD_MAIL, NewCommission,
-        NewGuidance, NewReport, NoteKind, Placement, REPORT_WINDOW_MS, Replay, ReportKind,
-        Requested, request_digest,
+        NewGuidance, NewReport, NoteKind, Placement, REPORT_WINDOW_MS, REQUEST_EXPIRED,
+        REQUEST_UNDELIVERED, Replay, ReportKind, Requested, request_digest,
     };
     use crate::StateDir;
-    use crate::id::{AgentId, CommissionId};
+    use crate::agents::{AgentRegistry, NewAgent};
+    use crate::id::{AgentId, CommissionId, SpaceId};
+    use crate::mail::{AgentPin, MailQueue, NewMail, OutcomeKind};
     use crate::mail_events::{EventKind, MailEvents};
     use crate::messages::{
         Commission, LEASE_MS, MessageAudience, MessageLog, MessageLogError, MessageRecipient,
         MessageSender, NewMessage, PENDING, Retention, WorkRefusal, Worker,
     };
+    use crate::spaces::{self, Access, GENERAL, ItemKind, scoped};
 
+    const PRIVATE_NAME: &str = "Private";
+    const USER: &str = "user";
     const NOW_MS: u64 = 1_800_000_000_000;
     const LAPSED_MS: u64 = NOW_MS + LEASE_MS + 1;
     const KEY: &str = "review-42";
@@ -2049,6 +2079,8 @@ mod tests {
     const ANSWER: &str = "{\"receipt\":\"first\"}";
     const OTHER_ANSWER: &str = "{\"receipt\":\"second\"}";
     const KEPT: &str = "the first commission must still be kept";
+    const ALIAS: &str = "peer_builder";
+    const PROBLEM: &str = "The space is paused";
 
     #[derive(Debug, Clone, Copy)]
     enum Stage {
@@ -2126,6 +2158,7 @@ mod tests {
                     session: ASSIGNEE_ADDRESS.into(),
                     name: None,
                     handle: None,
+                    space: None,
                 },
                 request: NewMessage {
                     message_id: key.into(),
@@ -2144,6 +2177,7 @@ mod tests {
                         token: None,
                         node_label: None,
                         hold: false,
+                        space: None,
                     },
                     text: text.into(),
                     reply_to: None,
@@ -2226,6 +2260,44 @@ mod tests {
 
         fn current(&mut self, id: &CommissionId) -> Commission {
             self.commissions().commission(id).unwrap().unwrap()
+        }
+
+        /// Queues the mail `message_id` for the assignee, which [`PROBLEM`]
+        /// keeps from it until it ends as `outcome`.
+        fn lose_mail(&self, message_id: &str, outcome: OutcomeKind) {
+            let mut queue = MailQueue::open(&self.state).unwrap();
+            queue
+                .insert_pin(&AgentPin {
+                    agent: self.assignee,
+                    alias: ALIAS.into(),
+                    node: NODE.into(),
+                    origin_hub: NODE.into(),
+                    generated: false,
+                    created_ms: NOW_MS,
+                    seen_ms: NOW_MS,
+                })
+                .unwrap();
+            let row = queue
+                .enqueue(&NewMail {
+                    agent: self.assignee,
+                    sender_route: ROUTE.into(),
+                    message_id: message_id.into(),
+                    delivery: TEXT.into(),
+                    created_ms: NOW_MS,
+                    expires_ms: LAPSED_MS,
+                    chain: None,
+                })
+                .unwrap();
+            let lost = match outcome {
+                OutcomeKind::Expired => {
+                    queue.note_problem(row, PROBLEM).unwrap();
+                    queue.expire(LAPSED_MS).unwrap() == 1
+                }
+                OutcomeKind::DeadLettered => queue.dead_letter(row, PROBLEM, LAPSED_MS).unwrap(),
+                OutcomeKind::Rejected => queue.reject(row, PROBLEM, LAPSED_MS).unwrap(),
+                OutcomeKind::Settled => false,
+            };
+            assert!(lost);
         }
 
         fn act(
@@ -2527,6 +2599,94 @@ mod tests {
             })
             .collect();
         assert_eq!(revisions, [1, 2]);
+    }
+
+    #[derive(Clone, Copy)]
+    enum Requester {
+        Session,
+        Agent,
+        SharedAgent,
+    }
+
+    #[test_case(true, Requester::Session, [true, true]; "a_session_of_this_space")]
+    #[test_case(true, Requester::Agent, [true, true]; "an_agent_of_this_space")]
+    #[test_case(false, Requester::Session, [false, false]; "a_session_of_another_space")]
+    #[test_case(false, Requester::Agent, [false, false]; "an_agent_of_another_space")]
+    #[test_case(false, Requester::SharedAgent, [true, false]; "a_shared_agent_of_another_space")]
+    fn an_event_names_the_requester_where_it_is_known(
+        neighbours: bool,
+        requester: Requester,
+        [named, located]: [bool; 2],
+    ) {
+        let mut fixture = Fixture::new();
+        let mut registry = AgentRegistry::open(&fixture.state).unwrap();
+        let private = registry.spaces().made(PRIVATE_NAME);
+        let home = if neighbours { GENERAL } else { private };
+        let mut register = |id: AgentId, space: SpaceId, persistent: bool| {
+            let agent = NewAgent {
+                id,
+                node: NODE.into(),
+                origin_hub: NODE.into(),
+                generated: false,
+                created_ms: NOW_MS,
+            };
+            registry.register(&agent).unwrap();
+            let (id, db) = (id.to_string(), fixture.log.database.connection());
+            db.execute(
+                "INSERT INTO agent_aliases (alias, generation, agent_id, requires_agent_id, bound_ms)
+                 VALUES (?1, 1, ?2, 0, 0)",
+                [scoped(space, &id.to_lowercase()), id.clone()],
+            )
+            .unwrap();
+            if persistent {
+                db.execute(
+                    "UPDATE agents SET persistent = 1 WHERE agent_id = ?1",
+                    [&id],
+                )
+                .unwrap();
+                spaces::place(db, ItemKind::Agent, &id, space, USER).unwrap();
+            }
+        };
+        register(fixture.assignee, GENERAL, false);
+        register(
+            fixture.requester,
+            home,
+            !matches!(requester, Requester::Session),
+        );
+        if matches!(requester, Requester::SharedAgent) {
+            registry
+                .spaces()
+                .share(
+                    ItemKind::Agent,
+                    &fixture.requester.to_string(),
+                    GENERAL,
+                    Some(Access::Use),
+                    USER,
+                )
+                .unwrap();
+        }
+        let (commission, _) = fixture.reach(Stage::Accepted);
+        let author = Some(fixture.requester);
+        fixture
+            .commissions()
+            .guide(&commission.id, None, &guidance(author, false), NOW_MS)
+            .unwrap();
+
+        let events = MailEvents::open(&fixture.state).unwrap();
+        let (_, shown) = events.after_in(GENERAL, 0, usize::MAX).unwrap();
+        assert_eq!(shown.len(), events.after(0, usize::MAX).unwrap().len());
+        for logged in shown {
+            let body: Value = serde_json::from_str(&logged.event.body).unwrap();
+            if logged.event.kind == EventKind::CommissionNote {
+                assert_eq!(body.get("author").is_some(), named);
+                continue;
+            }
+            assert_eq!(body.get("requester").is_some(), named);
+            assert_eq!(body.get("requester_route").is_some(), located);
+        }
+        if !neighbours {
+            assert_eq!(events.after_in(private, 0, usize::MAX).unwrap().1, []);
+        }
     }
 
     #[test]
@@ -2975,6 +3135,7 @@ mod tests {
                 session: ASSIGNEE_ADDRESS.into(),
                 name: None,
                 handle: None,
+                space: None,
             };
             self.log
                 .record(&message, slice::from_ref(&recipient))
@@ -3243,6 +3404,40 @@ mod tests {
             owed.iter().map(|owed| owed.id).collect::<Vec<_>>(),
             [expiring.id]
         );
+    }
+
+    #[test_case(OutcomeKind::Expired, REQUEST_EXPIRED; "expired")]
+    #[test_case(OutcomeKind::DeadLettered, REQUEST_UNDELIVERED; "dead_lettered")]
+    #[test_case(OutcomeKind::Rejected, REQUEST_UNDELIVERED; "refused")]
+    fn a_commission_whose_request_is_lost_fails_once_with_the_reason(
+        outcome: OutcomeKind,
+        lost: &str,
+    ) {
+        let mut fixture = Fixture::new();
+        let requested = fixture.request(false);
+        fixture.lose_mail(KEY, outcome);
+
+        let failed = fixture.commissions().expire(LAPSED_MS).unwrap();
+
+        assert_eq!(failed.len(), 1);
+        assert_eq!(
+            (failed[0].id, failed[0].state, failed[0].reason.clone()),
+            (requested.id, CommissionState::Failed, Some(lost.into()))
+        );
+        let owed = fixture.commissions().due_outcomes(PAGE).unwrap();
+        assert_eq!(owed.len(), 1);
+        assert!(fixture.commissions().expire(LAPSED_MS).unwrap().is_empty());
+    }
+
+    #[test_case(Stage::Requested, OTHER_KEY; "mail_that_is_no_request")]
+    #[test_case(Stage::Accepted, KEY; "the_request_of_an_accepted_commission")]
+    fn other_lost_mail_fails_no_commission(stage: Stage, message_id: &str) {
+        let mut fixture = Fixture::new();
+        let (commission, _) = fixture.reach(stage);
+        fixture.lose_mail(message_id, OutcomeKind::Expired);
+
+        assert!(fixture.commissions().expire(LAPSED_MS).unwrap().is_empty());
+        assert_eq!(fixture.current(&commission.id).state, commission.state);
     }
 
     #[test_case(true, COMMISSION_RETENTION_MS, 0; "finished_within_retention_stays")]

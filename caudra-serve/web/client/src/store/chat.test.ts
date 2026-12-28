@@ -29,6 +29,7 @@ import type { LinkedNode } from "@/nodes/api"
 import { sessionOn, targetKey, type SocketTarget } from "@/nodes/routing"
 import { heldPath, sessionPath, takeOverPath, type ListedSession } from "@/sessions/api"
 import { startSession } from "@/sessions/start"
+import type { SpaceId } from "@/spaces/api"
 import { terminalsPath } from "@/terminal/api"
 import { CLOSE_UNANSWERED, NOT_CONNECTED, openFailure, SESSION_IN_USE, TOO_BIG_TO_SHOW } from "@/store/chat"
 import { BEFORE_PROMPT_WAIT_MS } from "@/store/chat-runtime"
@@ -42,6 +43,7 @@ import type { SideView } from "@/chat/side-view"
 import { NoticeRow } from "#web/chat/timeline-row"
 import { STOP_FAILED_KIND } from "@/acp/controls"
 import { MESSAGE_ID } from "@/test/ids"
+import { CLIENT, RELEASE } from "@/test/spaces"
 
 const HELD_PATH = heldPath()
 const TERMINALS_PATH = terminalsPath()
@@ -388,6 +390,16 @@ test("new sessions open on the server's defaults or the chosen model and mode, a
   expect(first!.sessionId).toBe(SECOND_SESSION)
   expect(first!._meta).toEqual({ promptId: expect.any(String), caudra: { messageId } })
   expect(steer!._meta).toEqual({ promptId: expect.any(String), caudra: { delivery: STEER_DELIVERY, messageId } })
+})
+
+test("a new session asks for the space it is given, else for the picked one, and leaves it to the server where that is null", async () => {
+  const agent = new ScriptedAgent()
+  const { store } = start(agent)
+  store.setState({ space: RELEASE, projectTree: [] })
+  for (const space of [CLIENT, undefined, null]) await store.getState().newSession(DIR, undefined, SELF_NODE, "tab", undefined, space)
+
+  const asked = (space: SpaceId) => ({ cwd: DIR, mcpServers: [], _meta: { caudra: { space } } })
+  expect(agent.requests("session/new")).toEqual([asked(CLIENT), asked(RELEASE), { cwd: DIR, mcpServers: [] }])
 })
 
 test.each([SELF_NODE, LINKED])("the first prompt on %s waits for the session socket to confirm effort, not the next render", async node => {

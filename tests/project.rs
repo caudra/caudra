@@ -67,11 +67,15 @@ fn project_show_bind_unbind_from_a_subdirectory() {
     assert_eq!(initial["decided_by"], DecidedBy::Auto.as_str());
     let bound = project(&["bind", NAME, "--marker"]);
     assert_eq!(bound["project"], initial["project"]["id"]);
+    assert_eq!(
+        bound["root"],
+        root.canonicalize().unwrap().to_str().unwrap()
+    );
     assert!(root.join(MARKER_PATH).is_file());
     let shown = project(&["show"]);
     assert_eq!(shown["decided_by"], DecidedBy::Operator.as_str());
     assert_eq!(shown["confirmed"], true);
-    project(&["unbind"]);
+    assert_eq!(project(&["unbind"])["root"], bound["root"]);
     let refused = project(&["show"]);
     assert_eq!(refused["state"], BindingState::Refused.as_str());
     assert!(refused["project"].is_null());

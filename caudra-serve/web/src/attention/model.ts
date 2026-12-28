@@ -8,6 +8,7 @@ export const PRIORITIES: Priority[] = ["waiting", "failure", "risk"]
 export const HEADINGS = { waiting: "Waiting for you", failure: "Needs fixing", risk: "At risk" }
 export const NEEDS_YOU = "Needs you"
 const REVIEWS: Record<ReviewKind, [string, string]> = {
+  budget: ["spent budget", "spent budgets"],
   held: ["message held", "messages held"], commission: ["commission to approve", "commissions to approve"],
   commission_failed: ["failed commission", "failed commissions"], work_review: ["paused task", "paused tasks"],
 }

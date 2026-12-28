@@ -26,6 +26,7 @@ import type { NodeId } from "@/lib/node"
 import type { MediaItem } from "@/media/model"
 import type { Task, TaskRun, TranscriptPage } from "@/orchestration/model"
 import type { ProcessKind } from "@/events/stream"
+import type { Refusal } from "@/spaces/refusal"
 
 export type RequestId = string | number | null
 export type Role = "user" | "agent" | "thought"
@@ -153,6 +154,7 @@ export interface NoticeItem extends DecisionHost {
   /** What the harness showed the model, with the first line as its title. */
   observation?: boolean
   signInRefused?: SignInRefusal
+  limitRefused?: Refusal
 }
 
 export type TimelineEventItem = DecisionHost & (
@@ -393,6 +395,7 @@ export type ChatEvent =
       stopReason: StopReason | string | null
       error: string | null
       signInRefused?: SignInRefusal
+      limitRefused?: Refusal
     }
   | { type: "ask"; ask: Ask }
   | { type: "ask-settled"; requestId: RequestId; answer?: string }

@@ -1,9 +1,11 @@
 //! One turn of a session that runs inside a computer. The guest runs the agent and its tools, and
 //! asks for every model request over the turn's channel. The hub picks the account, checks the
-//! computer's funding again before each request, and pays for it.
+//! computer's funding again before each request, and pays for it. It also sends the limits of the
+//! computer's space, and stops the turn once other limits hold.
 
 use std::time::Duration;
 
+use caudra_agent::computer::limits::GuestLevel;
 use caudra_agent::computer::{Access, Approval, TurnEnd, TurnEvent};
 use caudra_link::control::{read_json, write_json};
 use caudra_link::{LinkError, Result};
@@ -45,22 +47,42 @@ pub(super) struct TurnStart {
     /// The computer's own MCP servers the owner picked.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub servers: Vec<String>,
+    /// The limits the guest holds its calls to. A guest from before there were any refuses them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub limits: Vec<GuestLevel>,
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 enum GuestFrame {
-    Progress { event: TurnEvent },
-    Model { request: Box<ModelRequest> },
-    Finished { end: TurnEnd, dropped: u64 },
-    Refused { reason: Refused },
+    Progress {
+        event: TurnEvent,
+    },
+    Model {
+        request: Box<ModelRequest>,
+    },
+    /// A call waits for [`HubFrame::Checked`], as each does in a turn with limits.
+    Check,
+    Finished {
+        end: TurnEnd,
+        dropped: u64,
+    },
+    Refused {
+        reason: Refused,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 enum HubFrame {
-    Model { event: ModelEvent },
-    Answer { approval: Approval },
+    Model {
+        event: ModelEvent,
+    },
+    Answer {
+        approval: Approval,
+    },
+    /// The limits the turn began with still hold.
+    Checked,
     Cancel,
 }
 
@@ -103,6 +125,7 @@ pub(in crate::link::computer) mod guest {
 
     use caudra_agent::AgentError;
     use caudra_agent::cancel::CancelToken;
+    use caudra_agent::computer::limits::Check;
     use caudra_agent::computer::servers::{SessionServers, TurnServers, UnknownServer};
     use caudra_agent::computer::{GuestTurn, MAX_TURNS, Start, TurnError, TurnOutcome, run_turn};
     use caudra_agent::tools::ToolRegistry;
@@ -242,6 +265,7 @@ pub(in crate::link::computer) mod guest {
         asked: Sender<Asked>,
         events: Sender<super::TurnEvent>,
         approvals: Receiver<super::Approval>,
+        checks: Sender<Check>,
     }
 
     impl Run {
@@ -280,6 +304,8 @@ pub(in crate::link::computer) mod guest {
                     access: self.start.access,
                     mcp: servers.as_ref().map(TurnServers::picked),
                     approvals: self.approvals,
+                    limits: self.start.limits,
+                    checks: self.checks,
                     cwd,
                     state_dir: self.state,
                     binding: self.binding,
@@ -321,6 +347,8 @@ pub(in crate::link::computer) mod guest {
         let (events, progress) = flume::bounded(PROGRESS_QUEUE);
         let (asked, requests) = flume::bounded(1);
         let (approved, approvals) = flume::bounded(ANSWER_QUEUE);
+        let (checks, unasked) = flume::unbounded();
+        let (asking, waiting) = flume::unbounded::<Check>();
         let (trigger, cancel) = CancelToken::new();
         let run = Run {
             home,
@@ -333,6 +361,7 @@ pub(in crate::link::computer) mod guest {
             asked,
             events,
             approvals,
+            checks,
         };
         let mut turn = spawn_blocking(move || run.finish());
         let answering = Mutex::new(None::<Sender<ModelEvent>>);
@@ -348,6 +377,10 @@ pub(in crate::link::computer) mod guest {
                     Ok((request, events)) = requests.recv_async() => {
                         answer(Some(events));
                         GuestFrame::Model { request: Box::new(request) }
+                    }
+                    Ok(check) = unasked.recv_async() => {
+                        let _ = asking.send(check);
+                        GuestFrame::Check
                     }
                     ended = &mut turn => {
                         let ended = ended.map_err(|_| denied())?;
@@ -371,6 +404,11 @@ pub(in crate::link::computer) mod guest {
                     HubFrame::Cancel => drop(trigger.take()),
                     HubFrame::Answer { approval } => {
                         let _ = approved.try_send(approval);
+                    }
+                    HubFrame::Checked => {
+                        if let Ok(check) = waiting.try_recv() {
+                            let _ = check.try_send(());
+                        }
                     }
                     HubFrame::Model { event } => {
                         let events = answering
@@ -408,13 +446,17 @@ pub(super) mod hub {
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
 
+    use caudra_agent::computer::limits::{for_guest, same_limits};
+    use caudra_config::limits::Refusal as SpaceRefusal;
+    use caudra_config::spaces::SpaceContext;
     use caudra_link::{Channel, CloseCode, LinkError, NodeId, Result};
     use caudra_providers::computer::meter::{Route, Scope, dispatch};
     use caudra_providers::computer::{
         Event as ModelEvent, Failure, Refusal, Request as ModelRequest,
     };
-    use caudra_storage::id::{CallId, RequestId};
+    use caudra_storage::id::{CallId, ComputerId, RequestId};
     use caudra_storage::now_epoch;
+    use caudra_storage::spaces::{ALL_SPACES, ItemKind};
     use caudra_storage::usage_ledger::LedgerPurpose;
     use caudra_storage::usage_ledger::inference::{Limits, Machine};
     use flume::{Receiver, Sender};
@@ -426,7 +468,7 @@ pub(super) mod hub {
         Approval, GuestFrame, HubFrame, MAX_GUEST_FRAME, MAX_HUB_FRAME, MAX_PROMPT_FRAME, Refused,
         TurnEnd, TurnEvent, TurnStart, receive, send,
     };
-    use crate::link::computer::sessions::{EXCHANGE, Request, denied, open};
+    use crate::link::computer::sessions::{EXCHANGE, HOLDS_LIMITS, Request, denied, open, prepare};
     use crate::link::registry::computers::ComputerPermit;
     use crate::link::{LinkHub, blocking, now_ms};
 
@@ -437,6 +479,9 @@ pub(super) mod hub {
     const EVENTS: usize = 64;
     /// How long the guest has to save a turn the hub stopped.
     const STOPPING: Duration = Duration::from_secs(30);
+    /// How often a turn's limits are compared with the ones that hold.
+    const RECHECK: Duration = Duration::from_secs(1);
+    pub(in crate::link::computer::sessions) const LIMITS_CHANGED: &str = "The limits of this computer's space changed, so the turn stopped. Send a prompt to go on under the new ones.";
 
     /// What pays for one turn: the funding the owner reviewed, as it stood when the turn began.
     pub(in crate::link) struct Payer {
@@ -449,8 +494,25 @@ pub(super) mod hub {
 
     pub(in crate::link::computer::sessions) struct Turn {
         pub payer: Arc<Payer>,
+        /// Says what the computer's space allows while the turn runs.
+        pub space: SpaceContext,
         pub start: TurnStart,
         pub prompt: String,
+    }
+
+    impl Turn {
+        /// `then`, while the limits the turn began with hold. The guest knows no others, so the
+        /// turn stops once they changed.
+        async fn while_limits_hold(&self, then: Step) -> Result<Step> {
+            let space = self.space.clone();
+            let limits = blocking(move || space.current().and_then(|held| for_guest(&held)));
+            let changed = match limits.await? {
+                Ok(limits) if same_limits(&self.start.limits, &limits) => return Ok(then),
+                Ok(_) => LIMITS_CHANGED.to_owned(),
+                Err(refusal) => refusal.to_string(),
+            };
+            Ok(Step::Stop(Some(Ended::Limited(changed))))
+        }
     }
 
     pub(in crate::link) enum Ended {
@@ -463,6 +525,18 @@ pub(super) mod hub {
         Refused(Refused),
         /// The owner changed what the computer may spend while the turn ran.
         FundingChanged,
+        /// Why the computer's space did not let the turn go on.
+        Limited(String),
+        /// The guest is from before turns had limits.
+        Outdated,
+    }
+
+    /// What the hub does next in a turn.
+    enum Step {
+        Wait,
+        Send(HubFrame),
+        /// Stops the turn. It ends as given, or else as the guest says.
+        Stop(Option<Ended>),
     }
 
     struct Answering {
@@ -534,34 +608,52 @@ pub(super) mod hub {
             ))
         }
 
+        /// A context for the limits of the space `computer` is in, which follows the computer when
+        /// it moves to another one.
+        pub(in crate::link::computer::sessions) fn computer_space(
+            &self,
+            computer: ComputerId,
+        ) -> std::result::Result<SpaceContext, SpaceRefusal> {
+            SpaceContext::enter(&self.store, None, ALL_SPACES)?
+                .through(ItemKind::Computer, &computer.to_string())
+        }
+
+        /// Sends `request` to its provider, unless the computer's space refuses it.
         async fn answer(
             self: &Arc<Self>,
             permit: &Arc<ComputerPermit>,
-            payer: &Arc<Payer>,
+            turn: &Turn,
             request: ModelRequest,
-        ) -> Result<Answering> {
+        ) -> Result<std::result::Result<Answering, SpaceRefusal>> {
             let (events, received) = flume::bounded(EVENTS);
             let (cancel, cancelled) = flume::bounded(1);
             let hub = Arc::clone(self);
             let permit = Arc::clone(permit);
-            let payer = Arc::clone(payer);
-            match blocking(move || hub.computer_route(&permit, &payer)).await? {
-                Ok((route, scope)) => {
+            let payer = Arc::clone(&turn.payer);
+            let space = turn.space.clone();
+            let routed = blocking(move || match hub.computer_route(&permit, &payer) {
+                Ok((route, scope)) => route.check(&space).map(|()| Ok((route, scope))),
+                Err(failure) => Ok(Err(failure)),
+            });
+            match routed.await? {
+                Ok(Ok((route, scope))) => {
                     tokio::spawn(dispatch(route, scope, request, events, cancelled));
                 }
-                Err(failure) => {
+                Ok(Err(failure)) => {
                     let _ = events.try_send(ModelEvent::Failed { failure });
                 }
+                Err(refusal) => return Ok(Err(refusal)),
             }
-            Ok(Answering {
+            Ok(Ok(Answering {
                 events: received,
                 cancel,
-            })
+            }))
         }
 
         /// Runs one turn on `permit`'s computer. `cancel` stops it, and so does any change to the
-        /// computer's funding. A turn whose computer goes away leaves a request already sent to
-        /// its provider running, so the ledger settles on what the provider reports.
+        /// computer's funding or to the limits of its space. A turn whose computer goes away leaves
+        /// a request already sent to its provider running, so the ledger settles on what the
+        /// provider reports.
         pub(in crate::link::computer::sessions) async fn computer_turn(
             self: &Arc<Self>,
             permit: &Arc<ComputerPermit>,
@@ -571,10 +663,17 @@ pub(super) mod hub {
             cancel: &CancellationToken,
         ) -> Result<Ended> {
             let binding = permit.check(now_ms())?;
+            let link = &permit.connection()?.link;
+            if !turn.start.limits.is_empty() {
+                let holds = timeout(EXCHANGE, prepare(link, binding, HOLDS_LIMITS.to_owned()));
+                if !holds.await.map_err(|_| LinkError::Timeout)?? {
+                    return Ok(Ended::Outdated);
+                }
+            }
             let mut channel = timeout(
                 EXCHANGE,
                 open(
-                    &permit.connection()?.link,
+                    link,
                     binding,
                     &Request::Turn {
                         start: turn.start.clone(),
@@ -630,8 +729,9 @@ pub(super) mod hub {
             let steps = async {
                 let mut answering = None::<Answering>;
                 let mut stopping = None::<Instant>;
-                let mut unfunded = false;
+                let mut stopped = None::<Ended>;
                 let mut failed = None::<Failure>;
+                let mut recheck = Instant::now();
                 loop {
                     let answer = async {
                         match &answering {
@@ -645,24 +745,23 @@ pub(super) mod hub {
                             None => pending().await,
                         }
                     };
-                    tokio::select! {
+                    let step = tokio::select! {
                         biased;
                         () = stop => return Err(LinkError::Timeout),
-                        changed = async {
+                        ended = async {
                             tokio::select! {
-                                () = cancel.cancelled() => false,
-                                _ = funding.changed() => true,
+                                () = cancel.cancelled() => None,
+                                _ = funding.changed() => Some(Ended::FundingChanged),
                             }
-                        }, if stopping.is_none() => {
-                            unfunded = changed;
-                            stopping = Some(Instant::now() + STOPPING);
-                            if let Some(answering) = &answering {
-                                let _ = answering.cancel.try_send(());
-                            }
-                            replies.send_async(HubFrame::Cancel).await.map_err(|_| denied())?;
+                        }, if stopping.is_none() => Step::Stop(ended),
+                        () = sleep_until(recheck) => {
+                            let step = turn.while_limits_hold(Step::Wait).await?;
+                            recheck = Instant::now() + RECHECK;
+                            step
                         }
                         Ok(approval) = approvals.recv_async() => {
-                            replies.send_async(HubFrame::Answer { approval }).await.map_err(|_| denied())?;
+                            let answer = Step::Send(HubFrame::Answer { approval });
+                            turn.while_limits_hold(answer).await?
                         }
                         event = answer => {
                             let event = event.unwrap_or(ModelEvent::Failed {
@@ -675,30 +774,57 @@ pub(super) mod hub {
                                     _ => None,
                                 };
                             }
-                            replies.send_async(HubFrame::Model { event }).await.map_err(|_| denied())?;
+                            Step::Send(HubFrame::Model { event })
                         }
                         frame = frames.recv_async() => match frame.map_err(|_| denied())?? {
-                            GuestFrame::Progress { event } => progress(event),
+                            GuestFrame::Progress { event } => {
+                                progress(event);
+                                Step::Wait
+                            }
+                            GuestFrame::Check => {
+                                let checked = Step::Send(HubFrame::Checked);
+                                turn.while_limits_hold(checked).await?
+                            }
                             GuestFrame::Model { request } if answering.is_none() => {
                                 if stopping.is_some() {
                                     let event = ModelEvent::Failed { failure: Failure::Cancelled };
-                                    replies.send_async(HubFrame::Model { event }).await.map_err(|_| denied())?;
+                                    Step::Send(HubFrame::Model { event })
                                 } else {
-                                    answering = Some(self.answer(permit, &turn.payer, *request).await?);
+                                    match self.answer(permit, turn, *request).await? {
+                                        Ok(answer) => {
+                                            answering = Some(answer);
+                                            Step::Wait
+                                        }
+                                        Err(refusal) => {
+                                            Step::Stop(Some(Ended::Limited(refusal.to_string())))
+                                        }
+                                    }
                                 }
                             }
                             GuestFrame::Model { .. } => {
                                 return Err(LinkError::Closed(CloseCode::PolicyDenied));
                             }
-                            GuestFrame::Finished { .. } | GuestFrame::Refused { .. } if unfunded => {
-                                return Ok(Ended::FundingChanged);
-                            }
                             GuestFrame::Finished { end, dropped } => {
-                                return Ok(Ended::Finished { end, dropped, failure: failed });
+                                let cut_short = stopped.filter(|_| end == TurnEnd::Cancelled);
+                                let ended = Ended::Finished { end, dropped, failure: failed };
+                                return Ok(cut_short.unwrap_or(ended));
                             }
                             GuestFrame::Refused { reason } => return Ok(Ended::Refused(reason)),
                         }
-                    }
+                    };
+                    let frame = match step {
+                        Step::Send(frame) => frame,
+                        Step::Stop(ended) if stopping.is_none() => {
+                            stopped = ended;
+                            stopping = Some(Instant::now() + STOPPING);
+                            if let Some(answering) = &answering {
+                                let _ = answering.cancel.try_send(());
+                            }
+                            HubFrame::Cancel
+                        }
+                        Step::Wait | Step::Stop(_) => continue,
+                    };
+                    replies.send_async(frame).await.map_err(|_| denied())?;
                 }
             };
             tokio::select! {

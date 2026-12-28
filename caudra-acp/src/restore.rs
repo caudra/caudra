@@ -19,6 +19,7 @@ use caudra_agent::{
 };
 use caudra_config::ModelPolicy;
 use caudra_providers::model::Model;
+use caudra_providers::provider::available_default;
 use caudra_providers::{
     ContentBlock, HistoryItem, HistoryItemKind, Message, Role, TokenUsage, settle_session,
 };
@@ -1030,18 +1031,28 @@ pub(crate) fn observe_stored(
 
 /// The model the session was recorded on, unless policy now forbids it or it
 /// no longer resolves; then the server's own model carries the session on.
-pub(crate) fn stored_model(policy: &ModelPolicy, recorded: &str, fallback: &Model) -> Model {
+pub(crate) fn stored_model(policy: &ModelPolicy, recorded: &str, default: &Model) -> Model {
     if policy.allows(recorded)
         && let Ok(model) = Model::from_spec(recorded)
     {
         return model;
     }
+    let fallback = allowed_default(policy, default);
     warn!(
         recorded,
         fallback = %fallback.spec(),
         "stored session model is unavailable; loading on the default model"
     );
-    fallback.clone()
+    fallback
+}
+
+/// The server's `default` model, unless `policy` forbids it and allows
+/// another one a provider account serves.
+pub(crate) fn allowed_default(policy: &ModelPolicy, default: &Model) -> Model {
+    if policy.allows(&default.spec()) {
+        return default.clone();
+    }
+    available_default(policy).unwrap_or_else(|| default.clone())
 }
 
 /// Priced against the model the session recorded, not the one selected now

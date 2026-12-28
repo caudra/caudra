@@ -49,6 +49,14 @@ const = "RECEIPT_VERSION"
 kind = "record"
 
 [[tracked]]
+name = "spaces-export"
+path = "src/cmd/space.rs"
+const = "FILE_VERSION"
+# v1 is the TOML `caudra space export` writes and `caudra space import` reads: each
+# space's path, mode, and limits.
+kind = "record"
+
+[[tracked]]
 name = "link-node-key"
 path = "caudra-link/src/identity.rs"
 const = "IDENTITY_VERSION"
@@ -894,6 +902,16 @@ reason = "The caudra.db schema version whose step records host-side computer bin
 path = "caudra-storage/src/sessions/database.rs"
 const = "NODE_RESTART_VERSION"
 reason = "The caudra.db schema version whose step records managed node restarts, tracked as SCHEMA_VERSION"
+
+[[exempt]]
+path = "caudra-storage/src/sessions/database.rs"
+const = "COMPUTER_HISTORY_VERSION"
+reason = "The caudra.db schema version whose step keeps computers' session history, tracked as SCHEMA_VERSION"
+
+[[exempt]]
+path = "caudra-storage/src/sessions/database.rs"
+const = "SPACES_VERSION"
+reason = "The caudra.db schema version whose step adds spaces, what belongs to them and what they spent, tracked as SCHEMA_VERSION"
 
 [[exempt]]
 path = "caudra-storage/src/sessions/database.rs"

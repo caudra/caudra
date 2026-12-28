@@ -17,6 +17,7 @@ For `/api` requests other than sockets, send the server secret or a device token
 | The [webhook](/docs/messaging/programs/#webhooks-and-machine-senders) and [event stream](/docs/messaging/programs/#stream-events-to-a-program) routes under `/mail/` | An ingress token only, never the secret or a device token. A request may come without an `Origin` header |
 | `POST /api/login-code` and `POST /api/shutdown` | The secret only. A signed-in browser gets `403 Forbidden` |
 | `POST /api/restart` | The secret or a device token, so a signed-in browser can restart the server |
+| Routes under `/api/spaces` | A device token only. The secret gets `403 Forbidden`, because only you may see and change every [space](/docs/spaces/). A change sends the `ETag` of the last read as `If-Match`. It gets `428` without one, and `412` once something else has changed the spaces |
 
 The server checks the origin of browser requests that change data or open a socket:
 
@@ -170,7 +171,7 @@ These routes list and change the sessions, projects, worktrees, and terminals of
 |---|---|
 | `POST /api/acp/ticket` | Returns a one-time ticket for the chat socket as `{"ticket": "…"}` |
 | `GET /api/acp?node=self` | Opens the chat socket, as [Chat](/docs/serve/chat/) describes. It takes the ticket instead of a bearer token |
-| `GET /api/n/self/sessions/search?q=…&project=…&archived=…` | Searches stored sessions, as [Session search](#session-search) describes |
+| `GET /api/n/self/sessions/search?q=…&project=…&space=…&archived=…` | Searches stored sessions, as [Session search](#session-search) describes |
 | `GET /api/n/self/sessions/held` | Lists the sessions another process holds open, as [Sessions another process holds](#sessions-another-process-holds) describes |
 | `POST /api/n/self/sessions/<id>/take-over` | Opens a session that a TUI holds in the server, as [Take over a session from a TUI](#take-over-a-session-from-a-tui) describes |
 | `GET /api/n/self/sessions/projects` | Lists the directory of every session on this machine that the sidebar can list, the most recently used first, as a list of absolute paths |
@@ -261,9 +262,9 @@ The project and worktree routes answer with these shapes:
 
 | Object | Fields |
 |---|---|
-| Project | `id`, `root`, `name`, `worktrees`, which is `null` outside git, and `sessions`, the sessions in none of its checkouts |
+| Project | `id`, `root`, `name`, `worktrees`, which is `null` outside git, `sessions`, the sessions in none of its checkouts, and once you have a second [space](/docs/spaces/), `spaces`, the ID of its own space and then those it is shared with |
 | Worktree | `id`, `root`, `branch`, which is `null` on a detached `HEAD`, `main` for the main checkout, `sessions`, and `origin`, the `session` that added a linked worktree with that session's `title` and `cwd`, or `null` |
-| Session | `id`, `title`, `cwd`, and `updated_at` in seconds |
+| Session | `id`, `title`, `cwd`, `updated_at` in seconds, and [`space`](#space-of-a-listed-session) |
 
 An ID stands for one path in the list and works only while the list holds that path. Creating or removing a worktree may take as long as git needs, so its request stays open until it answers, for up to 12 minutes.
 
@@ -286,12 +287,16 @@ Each error is one line of text that says why, with a newline in a file name or s
 
 ### Session lists of a row
 
-A row's session list answers `{"sessions": […], "nextCursor": "…"}`, 100 sessions at a time. Each session has its `id`, `cwd`, `title`, `name`, its first prompt, and `pinned`, `pinOrder`, and `archivedAt`, as [Pin, archive, and rename](#pin-archive-and-rename) describes.
+A row's session list answers `{"sessions": […], "nextCursor": "…"}`, 100 sessions at a time. Each session has its `id`, `cwd`, `title`, `name`, its first prompt, its [`space`](#space-of-a-listed-session), and `pinned`, `pinOrder`, and `archivedAt`, as [Pin, archive, and rename](#pin-archive-and-rename) describes.
 
 - Pinned sessions come first, lowest `pinOrder` first, then the others, newest first.
 - Archived sessions are left out, and `archived=true` lists only them.
 - Pass `nextCursor` back as `cursor` for the next page. The page is the last when `nextCursor` is `null`.
 - A cursor that no page returned, and an `archived` other than `true` or `false`, get `400 Bad Request`.
+
+### Space of a listed session
+
+`space` is the ID of the [space](/docs/spaces/) a session works in. It is absent for `General` and until you use spaces, and `null` if no space is decided yet. The project list, the session lists of its rows, and the search all carry it.
 
 ### Where a saved session works
 
@@ -308,13 +313,14 @@ A row's session list answers `{"sessions": […], "nextCursor": "…"}`, 100 ses
 |---|---|
 | `q` | The words to search for. A request without them gets `400 Bad Request` |
 | `project` | Optional. The absolute path of a directory. Keeps the sessions of the project that directory is in, with its linked worktrees. Without it, every project is searched |
+| `space` | Optional. The ID of a [space](/docs/spaces/). Keeps the sessions of that space and of the spaces inside it. Without it, every space is searched. A value that is no space ID gets `400 Bad Request` |
 | `archived` | `true` searches archived sessions alone. Without it, archived sessions never match. Any value other than `true` or `false` gets `400 Bad Request` |
 
 Only sessions the sidebar can list match. The reply is an object with `matches` and `indexing`:
 
 | Field | Value |
 |---|---|
-| `matches` | Up to 50 sessions, best match first, each once, as `id`, `title`, `cwd`, the directory the sidebar lists the session in, `time` of the match, `snippet`, `pinned`, `pinOrder`, and `archivedAt`. No match is an empty list |
+| `matches` | Up to 50 sessions, best match first, each once, as `id`, `title`, `cwd`, the directory the sidebar lists the session in, [`space`](#space-of-a-listed-session), `time` of the match, `snippet`, `pinned`, `pinOrder`, and `archivedAt`. No match is an empty list |
 | `snippet` | A list of `{"text": "…", "matched": true}` parts, where `matched` marks the searched words, so a page shows it as text rather than markup |
 | `indexing` | `true` when sessions were still left to index, so the reply may miss matches. Send the same search again until `indexing` is `false` |
 

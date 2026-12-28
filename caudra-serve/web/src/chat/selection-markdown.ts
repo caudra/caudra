@@ -35,6 +35,8 @@ export const THOUGHT_TITLE = "data-thought-title"
 
 const ROW = "[data-row-key]"
 const CALL = "section.tool, section.delegation"
+/** A notice, or the card that stands for one when a space ended the turn. */
+const NOTICE = ".chat-notice, [data-ended]"
 const STAMPED = `[${SOURCE_START}]`
 const HEADER = "tool-header"
 /** Where the browser's own copy of the selected text is the one to keep. */
@@ -351,7 +353,7 @@ function rowParts(row: Element, kind: string, range: Range): Unit[] {
     case "thinking":
       return unit(row.querySelector("section.thought"), (thought) => thoughtSection(thought, range))
     case "notice":
-      return unit(row.querySelector(".chat-notice"), (notice) => noticeSection(notice, range))
+      return unit(row.querySelector(NOTICE), (notice) => noticeSection(notice, range))
     case "notice-group": {
       const stack = row.querySelector(".notice-stack")
       if (stack?.getAttribute("data-open") === "false") {

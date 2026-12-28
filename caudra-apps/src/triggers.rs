@@ -85,6 +85,7 @@ pub const NO_FINISHED_HANDLER: &str = "the active revision exports no on_commiss
 pub const PAUSED: &str = "the trigger was paused";
 pub const MISSED_WHILE_PAUSED: &str =
     "the trigger was paused when this and any earlier occurrence since its last were due";
+pub const SPACE_PAUSED: &str = "the app's space is paused";
 /// The most bytes of a commissioned session's last reply its finished event carries.
 pub const MAX_REPLY_BYTES: usize = 16 * 1024;
 
@@ -196,8 +197,8 @@ pub enum Received {
     /// The trigger started its most runs in the window, counting the occurrences waiting to run;
     /// nothing was recorded, so the sender may deliver again later.
     Limited,
-    /// The trigger is paused: recorded as skipped under this occurrence key, so nothing runs it,
-    /// now or when the trigger resumes.
+    /// The trigger or its app is paused: recorded as skipped under this occurrence key, so
+    /// nothing runs it, now or when that resumes.
     Paused(String),
 }
 
@@ -508,8 +509,9 @@ impl Apps {
 
     /// Verifies a delivery to the webhook trigger `trigger` of the app `name` with the secret
     /// the trigger names, which `host` resolves, the way the trigger's scheme signs, and records
-    /// it to run. A delivery signed before is a duplicate, whatever the budget. A delivery to no
-    /// hook is checked against a stand-in key, so it takes as long as one to a hook. Blocks.
+    /// it to run, or as skipped while `paused` says why nothing of the app runs or the trigger
+    /// itself is paused. A delivery signed before is a duplicate, whatever the budget. A delivery
+    /// to no hook is checked against a stand-in key, so it takes as long as one to a hook. Blocks.
     pub fn receive_webhook(
         &self,
         name: &str,
@@ -517,6 +519,7 @@ impl Apps {
         delivery: &Delivery<'_>,
         policy: &TriggerPolicy,
         host: &dyn AppHost,
+        paused: Option<&str>,
     ) -> Result<Received, Unreceived> {
         let unknown = |refusal| {
             webhook::check_miss(delivery);
@@ -552,7 +555,7 @@ impl Apps {
                     scheduled_for: delivery.received_at,
                     status: OccurrenceStatus::Pending,
                     event: Some(&event),
-                    detail: None,
+                    detail: paused,
                 },
                 &policy.budget(delivery.received_at),
                 PAUSED,
@@ -612,20 +615,23 @@ impl Apps {
     }
 
     /// Records, once, the occurrence that runs `on_commission_finished` for `session`'s first
-    /// turn ending at `now_ms` with `outcome` and `reply`. Whether `session` was a commission
-    /// whose end was not recorded yet. Its run counts against the budget of the trigger that
-    /// commissioned the session. Blocks.
+    /// turn ending at `now_ms` with `outcome` and `reply`, or as skipped while `paused` says why
+    /// nothing of the app runs or the trigger that commissioned the session is paused. Whether
+    /// `session` was a commission whose end was not recorded yet. Its run counts against the
+    /// budget of that trigger. Blocks.
     pub fn commission_finished(
         &self,
         session: &str,
         outcome: CommissionOutcome,
         reply: Option<&Reply>,
+        paused: Option<&str>,
         now_ms: u64,
     ) -> Result<bool, InvokeError> {
         let end = CommissionEnd {
             session,
             definition: &commission_definition(),
             at: now_ms,
+            detail: paused,
             paused: PAUSED,
         };
         Ok(self.database().finish_app_commission(&end, |trigger| {
@@ -643,6 +649,7 @@ impl Apps {
             abandoned += usize::from(self.commission_finished(
                 &session,
                 CommissionOutcome::Cancelled,
+                None,
                 None,
                 now_ms,
             )?);
@@ -709,6 +716,23 @@ impl Apps {
         });
         self.finish(begun.run, begun.revision, begun.state_version, execution)
             .map(Fired::Ran)
+    }
+
+    /// Settles an occurrence `holder` leased as skipped for `reason`, without a run. Blocks.
+    pub fn skip(
+        &self,
+        occurrence: &ClaimedOccurrence,
+        holder: &str,
+        reason: &'static str,
+    ) -> Result<Fired, InvokeError> {
+        let status = OccurrenceStatus::Skipped;
+        let held = self
+            .database()
+            .settle_app_occurrence(occurrence.id, holder, status, reason)?;
+        Ok(match held {
+            true => Fired::Settled { status, reason },
+            false => Fired::LeaseLost,
+        })
     }
 
     /// Pauses the app's `trigger`, or every trigger of its active revision. A paused schedule
@@ -803,22 +827,7 @@ impl Apps {
         preflight: &Preflight,
         active: Option<Active>,
     ) -> Result<Opening, InvokeError> {
-        let settle = |status, detail: &str| -> Result<bool, InvokeError> {
-            Ok(self
-                .database()
-                .settle_app_occurrence(occurrence.id, holder, status, detail)?)
-        };
-        let skip = |reason| {
-            settle(OccurrenceStatus::Skipped, reason).map(|held| {
-                Opening::Settled(match held {
-                    true => Fired::Settled {
-                        status: OccurrenceStatus::Skipped,
-                        reason,
-                    },
-                    false => Fired::LeaseLost,
-                })
-            })
-        };
+        let skip = |reason| self.skip(occurrence, holder, reason).map(Opening::Settled);
         let Some(active) = active else {
             return skip(NOT_PUBLISHED);
         };
@@ -854,12 +863,16 @@ impl Apps {
             Ok(version) => version,
             Err(error) => {
                 let reason = error.to_string();
-                return Ok(Opening::Settled(
-                    match settle(OccurrenceStatus::Failed, &reason)? {
-                        true => Fired::Failed(reason),
-                        false => Fired::LeaseLost,
-                    },
-                ));
+                let held = self.database().settle_app_occurrence(
+                    occurrence.id,
+                    holder,
+                    OccurrenceStatus::Failed,
+                    &reason,
+                )?;
+                return Ok(Opening::Settled(match held {
+                    true => Fired::Failed(reason),
+                    false => Fired::LeaseLost,
+                }));
             }
         };
         let mut event: Value = occurrence

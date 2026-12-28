@@ -44,7 +44,7 @@ use crate::code::names::HISTORY_MODULE;
 use crate::code::output::{CodeCallStatus, CodeOutcome, CodeOutput};
 use crate::decisions::{DecisionFeature, DecisionNote, NoteOutcome};
 use crate::subagent_history::{SubagentHistoryStore, SubagentTaskMode};
-use crate::tools::native::memory::SHARED_RULE_OWNER;
+use crate::tools::native::memory::local_rules;
 use crate::tools::{
     FILE_GLOB_TOOL_NAME, FILE_GREP_TOOL_NAME, FILE_INDEX_TOOL_NAME, FILE_READ_TOOL_NAME,
     MEMORY_TOOL_NAME, SOURCE_CODE_CONTEXT_TOOL_NAME, SOURCE_CODE_REFS_TOOL_NAME,
@@ -186,7 +186,7 @@ pub fn learner_host(mut host: TaskHostContext, root: &Path) -> TaskHostContext {
     host.permissions = Arc::new(
         host.permissions
             .fork_at(root)
-            .withholding_plugin_rules(SHARED_RULE_OWNER),
+            .with_memory_rules(local_rules(root)),
     );
     host.task_environment = host.task_environment.at(root);
     host.config.history_project_only = true;
@@ -419,6 +419,7 @@ fn request(job: &Job, prompt: Option<String>, task: TaskIdentity, call_id: Strin
             job: Some(job.purpose),
             ..TaskModel::default()
         },
+        limits: None,
         output_schema: Some(Value::clone(job.schema)),
         call_id,
     }
@@ -658,10 +659,9 @@ mod tests {
     use crate::code::output::CodeCall;
     use crate::history::HistoryProject;
     use crate::learning::targets::canonical_root;
-    use crate::permissions::PermissionManager;
-    use crate::permissions::PluginRuleStore;
+    use crate::permissions::{PermissionManager, RuleOrigin};
     use crate::prompt::CHECKOUT_SLOT;
-    use crate::tools::native::memory::{GLOBAL_WITHHELD, MemoryTool, RULE_OWNER};
+    use crate::tools::native::memory::{GLOBAL_WITHHELD, MemoryTool};
     use crate::tools::registry::{Tool, ToolRegistry};
     use crate::tools::test_support::stub_ctx;
     use crate::tools::{
@@ -681,7 +681,6 @@ mod tests {
     const SUBDIR: &str = "docs";
     const LINKED: &str = "linked";
     const CWD_SLOT: &str = "{cwd}";
-    const LOCAL_SCOPE: &str = "/state/notes/**";
     const SHARED_SCOPE: &str = "/state/global/work/**";
 
     fn host_of(base: &ToolContext) -> TaskHostContext {
@@ -957,38 +956,28 @@ mod tests {
 
     #[test]
     fn a_learner_holds_no_rule_for_a_shared_collection_folder() {
-        let store = Arc::new(PluginRuleStore::default());
-        for (owner, scope) in [(RULE_OWNER, LOCAL_SCOPE), (SHARED_RULE_OWNER, SHARED_SCOPE)] {
-            let rule = PermissionRule {
-                tool: ToolKey::native(FILE_WRITE_TOOL_NAME),
-                scope: Some(scope.to_owned()),
-                effect: Effect::Allow,
-            };
-            store.replace(owner, vec![rule]);
-        }
         let mut session = stub_ctx(&AgentMode::Build);
         session.permissions = Arc::new(PermissionManager::new_nonpersistent(
             PermissionsConfig::default(),
             PathBuf::from(PROJECT),
-            store,
+            Arc::default(),
         ));
-        let memory_scopes = |permissions: &PermissionManager| -> Vec<String> {
-            let mut scopes: Vec<String> = permissions
-                .active_policy()
-                .into_iter()
-                .filter_map(|active| active.rule.scope)
-                .filter(|scope| [LOCAL_SCOPE, SHARED_SCOPE].contains(&scope.as_str()))
-                .collect();
-            scopes.sort_unstable();
-            scopes
+        let shared = PermissionRule {
+            tool: ToolKey::native(FILE_WRITE_TOOL_NAME),
+            scope: Some(SHARED_SCOPE.to_owned()),
+            effect: Effect::Allow,
         };
+        session.permissions.grant_memory(vec![shared]);
 
         let host = host_of(&session);
 
-        assert_eq!(
-            memory_scopes(&session.permissions),
-            [SHARED_SCOPE, LOCAL_SCOPE]
-        );
-        assert_eq!(memory_scopes(&host.permissions), [LOCAL_SCOPE]);
+        let held: Vec<PermissionRule> = host
+            .permissions
+            .active_policy()
+            .into_iter()
+            .filter(|active| active.origin == RuleOrigin::Plugin)
+            .map(|active| active.rule)
+            .collect();
+        assert_eq!(held, local_rules(&host.permissions.project_cwd()));
     }
 }

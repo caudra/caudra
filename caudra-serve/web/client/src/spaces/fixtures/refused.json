@@ -1,0 +1,5 @@
+{
+  "error": "\"loud\" is not an effort level.",
+  "kind": "invalid",
+  "field": "limits.effort"
+}

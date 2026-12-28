@@ -24,6 +24,8 @@ export function approvalOp({ op, label, value, clipped }: TabApproval) {
       return `Scroll up${label ? ` in${element}` : ""}`
     case "scroll_down":
       return `Scroll down${label ? ` in${element}` : ""}`
+    case "drag":
+      return `Drag across${element || " the page"}`
     case "wait":
       return "Wait for the page"
     case "reveal":

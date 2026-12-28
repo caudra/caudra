@@ -8,6 +8,7 @@ use caudra_config::images::{
     IMAGE_BACKENDS, ImageBackendPreset, ImageCredential, ImageEndpoint as ConfiguredEndpoint,
     ImageSpec, ImageWire,
 };
+use caudra_config::limits::{Blocked, EffectiveLimits, LimitPart, ModelUse, Refusal};
 use caudra_config::providers::ProvidersConfig;
 use caudra_models::ImageModel;
 use caudra_storage::StateDir;
@@ -21,11 +22,13 @@ use super::{ImageEndpoint, image_entry, image_pricing, price_summary, responses}
 use crate::AgentError;
 use crate::endpoint_models::{image_models, lists_image_models};
 use crate::model::Billing;
-use crate::provider_accounts::{api_key_provider_account, oauth_provider_account};
+use crate::provider_accounts::{api_key_provider_account, no_account, oauth_provider_account};
 
 pub const NO_IMAGE_BACKEND: &str = "no image backend is signed in; sign in to a ChatGPT subscription with `caudra auth login openai`, save a key with `caudra auth login --image`, or set an API key such as OPENAI_API_KEY, GEMINI_API_KEY, OPENROUTER_API_KEY, BFL_API_KEY or FAL_KEY";
 const UNKNOWN_BACKEND: &str = "is not an image backend; use one of chatgpt, openai, google, openrouter, xai, bfl, fal, or an [images.<name>] endpoint in providers.toml";
 const KEYLESS_PROVIDER_ACCOUNT: &str = "";
+/// What limits call the account behind a key one image backend has for itself.
+const IMAGE_KEY_ACCOUNT: &str = "images";
 
 /// A built-in backend or a configured endpoint.
 #[derive(Debug, Clone)]
@@ -129,33 +132,49 @@ impl ImageBackend {
     /// Whether a credential is at hand, without refreshing or sending
     /// anything.
     pub fn ready(&self, dir: &StateDir) -> bool {
+        self.ready_within(dir, None)
+    }
+
+    /// [`Self::ready`] with a credential that `limits` allow.
+    fn ready_within(&self, dir: &StateDir, limits: Option<&EffectiveLimits>) -> bool {
+        let own_key = || limits.is_none_or(|limits| check_own_key(limits, self.name()).is_ok());
         match self {
             Self::Preset(preset) => match preset.credential {
                 ImageCredential::Subscription { provider } => {
-                    oauth_provider_account(provider).is_some()
+                    oauth_provider_account(provider, limits).is_some()
                 }
                 ImageCredential::ProviderKey { provider } => {
-                    api_key_provider_account(provider).is_some()
-                        || stored_key(dir, preset.name).is_some()
+                    api_key_provider_account(provider, limits).is_some()
+                        || (stored_key(dir, preset.name).is_some() && own_key())
                 }
                 ImageCredential::OwnKey { env } => {
-                    stored_key(dir, preset.name).is_some() || env_key(env).is_some()
+                    (stored_key(dir, preset.name).is_some() || env_key(env).is_some()) && own_key()
                 }
             },
             Self::Custom(endpoint) => {
-                stored_key(dir, &endpoint.name).is_some()
-                    || !endpoint.expects_key()
+                match stored_key(dir, &endpoint.name).is_some()
                     || endpoint.configured_key().is_ok_and(|key| key.is_some())
+                {
+                    true => own_key(),
+                    false => !endpoint.expects_key(),
+                }
             }
         }
     }
 }
 
-/// Signs `backend` in, refreshing a subscription's token when it is due.
-/// Blocking: call it off the executor.
+/// Whether `limits` allow the key that `backend` alone uses.
+fn check_own_key(limits: &EffectiveLimits, backend: &str) -> Result<(), Blocked> {
+    let account = format!("{backend}:{IMAGE_KEY_ACCOUNT}");
+    limits.check(LimitPart::ProviderAccount, &account)
+}
+
+/// Signs `backend` in with an account `limits` allow, refreshing a
+/// subscription's token when it is due. Blocking: call it off the executor.
 pub fn resolve_backend(
     dir: &StateDir,
     backend: &ImageBackend,
+    limits: &EffectiveLimits,
 ) -> Result<ImageEndpoint, AgentError> {
     let wire = backend.wire();
     let endpoint = |base_url: &str, key: Option<String>, provider_account: String| ImageEndpoint {
@@ -176,7 +195,7 @@ pub fn resolve_backend(
     match backend {
         ImageBackend::Preset(preset) => match preset.credential {
             ImageCredential::Subscription { provider } => {
-                let (headers, provider_account) = responses::subscription_auth(provider)?;
+                let (headers, provider_account) = responses::subscription_auth(provider, limits)?;
                 Ok(ImageEndpoint {
                     headers,
                     billing: Billing::Subscription,
@@ -184,14 +203,23 @@ pub fn resolve_backend(
                 })
             }
             ImageCredential::ProviderKey { provider } => {
-                if let Some(key) = stored_key(dir, preset.name) {
-                    return Ok(endpoint(
-                        preset.base_url,
-                        Some(key),
-                        KEYLESS_PROVIDER_ACCOUNT.into(),
-                    ));
-                }
-                let provider_account = api_key_provider_account(provider).ok_or_else(missing)?;
+                let own_key = stored_key(dir, preset.name)
+                    .map(|key| check_own_key(limits, preset.name).map(|()| key));
+                let unusable = match own_key {
+                    Some(Ok(key)) => {
+                        return Ok(endpoint(
+                            preset.base_url,
+                            Some(key),
+                            KEYLESS_PROVIDER_ACCOUNT.into(),
+                        ));
+                    }
+                    Some(Err(blocked)) => Refusal::from(blocked).into(),
+                    None => missing(),
+                };
+                let provider_account = api_key_provider_account(provider, Some(limits))
+                    .ok_or_else(|| {
+                        no_account(limits, api_key_provider_account(provider, None), unusable)
+                    })?;
                 let key = provider_account.optional_api_key().ok_or_else(missing)?;
                 Ok(endpoint(
                     preset.base_url,
@@ -199,10 +227,17 @@ pub fn resolve_backend(
                     provider_account.id.name.to_string(),
                 ))
             }
-            ImageCredential::OwnKey { env } => stored_key(dir, preset.name)
-                .or_else(|| env_key(env))
-                .map(|key| endpoint(preset.base_url, Some(key), KEYLESS_PROVIDER_ACCOUNT.into()))
-                .ok_or_else(missing),
+            ImageCredential::OwnKey { env } => {
+                let key = stored_key(dir, preset.name)
+                    .or_else(|| env_key(env))
+                    .ok_or_else(missing)?;
+                check_own_key(limits, preset.name).map_err(Refusal::from)?;
+                Ok(endpoint(
+                    preset.base_url,
+                    Some(key),
+                    KEYLESS_PROVIDER_ACCOUNT.into(),
+                ))
+            }
         },
         ImageBackend::Custom(configured) => {
             let key = match stored_key(dir, &configured.name) {
@@ -213,8 +248,10 @@ pub fn resolve_backend(
                         message: format!("image backend `{}`: {error}", configured.name),
                     })?,
             };
-            if key.is_none() && configured.expects_key() {
-                return Err(missing());
+            match key {
+                Some(_) => check_own_key(limits, &configured.name).map_err(Refusal::from)?,
+                None if configured.expects_key() => return Err(missing()),
+                None => {}
             }
             Ok(endpoint(
                 configured.base_url.as_str(),
@@ -281,34 +318,48 @@ fn picked(dir: &StateDir) -> Option<ImageSpec> {
 }
 
 /// The model the next image call runs: the one picked in `/model`, else
-/// `configured`, else the default of the first backend that is signed in.
+/// `configured`, unless `limits` block it, else the first allowed one of a
+/// backend that is signed in. Without an allowed one it is the model that
+/// would run without limits, which the call is then refused.
 pub fn select(
     dir: &StateDir,
     configured: Option<&ImageSpec>,
     providers: &ProvidersConfig,
+    limits: &EffectiveLimits,
 ) -> Result<ImageSelection, AgentError> {
+    let allowed =
+        |spec: &ImageSpec| limits.allows(LimitPart::Model(ModelUse::Image), &spec.to_string());
     let explicit = picked(dir)
         .map(|spec| (spec, SelectionSource::Picked))
         .or_else(|| configured.map(|spec| (spec.clone(), SelectionSource::Configured)));
-    if let Some((spec, source)) = explicit {
-        let backend = ImageBackend::find(&spec.backend, providers)?;
-        return Ok(ImageSelection {
+    let explicit = match explicit {
+        Some((spec, source)) => Some(ImageSelection {
+            backend: ImageBackend::find(&spec.backend, providers)?,
             spec,
-            backend,
             source,
-        });
+        }),
+        None => None,
+    };
+    if let Some(selection) = explicit.as_ref().filter(|choice| allowed(&choice.spec)) {
+        return Ok(selection.clone());
     }
-    ImageBackend::all(providers)
-        .into_iter()
-        .filter(|backend| backend.ready(dir))
-        .find_map(|backend| {
-            let model = backend.models().into_iter().next()?;
-            Some(ImageSelection {
+    let backends = ImageBackend::all(providers);
+    let offered = |limits| {
+        let ready = backends
+            .iter()
+            .filter(move |backend| backend.ready_within(dir, limits));
+        ready.flat_map(|backend| {
+            backend.models().into_iter().map(|model| ImageSelection {
                 spec: ImageSpec::new(backend.name(), model),
-                backend,
+                backend: backend.clone(),
                 source: SelectionSource::Automatic,
             })
         })
+    };
+    offered(Some(limits))
+        .find(|choice| allowed(&choice.spec))
+        .or(explicit)
+        .or_else(|| offered(None).next())
         .ok_or_else(|| AgentError::Config {
             message: NO_IMAGE_BACKEND.into(),
         })
@@ -393,7 +444,8 @@ pub struct DiscoveredImages {
 }
 
 /// Asks every signed-in backend that has a list for its image models.
-/// [`select`] never takes one of these unasked.
+/// [`select`] never takes one of these unasked. No limits apply: the user
+/// asks, never an agent.
 pub async fn discover(dir: &StateDir, providers: &ProvidersConfig) -> DiscoveredImages {
     let known = choices(dir, providers);
     discover_from(dir, ImageBackend::all(providers), &known).await
@@ -408,7 +460,7 @@ async fn discover_from(
         .into_iter()
         .filter(|backend| lists_image_models(backend.wire()) && backend.ready(dir))
         .map(|backend| async move {
-            let listed = match resolve_backend(dir, &backend) {
+            let listed = match resolve_backend(dir, &backend, &EffectiveLimits::default()) {
                 Ok(endpoint) => image_models(&endpoint, matches!(backend, ImageBackend::Custom(_)))
                     .await
                     .map_err(|error| error.to_string()),
@@ -464,11 +516,15 @@ pub fn backend_status(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use caudra_config::images::{ImageSpec, ImageWire};
+    use caudra_config::limits::{EffectiveLimits, Level, LevelOwner};
     use caudra_config::providers::ProvidersConfig;
     use caudra_storage::StateDir;
     use caudra_storage::auth::save_image_credentials;
     use caudra_storage::images::persist_selected_image_model;
+    use serde_json::{Value, json};
     use tempfile::TempDir;
     use test_case::test_case;
 
@@ -476,6 +532,7 @@ mod tests {
         ImageBackend, SelectionSource, UNKNOWN_BACKEND, auth_headers, choices, discover_from,
         resolve_backend, select,
     };
+    use crate::AgentError;
     use crate::providers::test_support::serve;
 
     const KEY: &str = "test-image-key";
@@ -483,6 +540,15 @@ mod tests {
     const STATUS_OK: u16 = 200;
     const STATUS_UNAVAILABLE: u16 = 503;
     const CONFIGURED: &str = "openai/gpt-image-2.5-flare";
+    const LOCAL: &str = "[images.local]\nwire = \"openai\"\nbase_url = \"http://127.0.0.1:8080/v1/\"\nmodels = [\"sd-turbo\"]\n";
+    const DECLARED: &str = "local/sd-turbo";
+    const DISCOVERED: &str = "local/flux-new";
+
+    fn held_to(limits: Value) -> EffectiveLimits {
+        let limits = serde_json::from_value(limits).unwrap();
+        let level = Level::new(LevelOwner::Task("test".into()), limits).unwrap();
+        EffectiveLimits::new(vec![Arc::new(level)])
+    }
 
     fn state() -> (TempDir, StateDir) {
         let tmp = TempDir::new().unwrap();
@@ -517,7 +583,13 @@ mod tests {
         let (_tmp, dir) = state();
         persist_selected_image_model(&dir, picked).unwrap();
         let configured: Option<ImageSpec> = configured.map(|spec| spec.parse().unwrap());
-        let selection = select(&dir, configured.as_ref(), &ProvidersConfig::default()).unwrap();
+        let selection = select(
+            &dir,
+            configured.as_ref(),
+            &ProvidersConfig::default(),
+            &EffectiveLimits::default(),
+        )
+        .unwrap();
         assert_eq!(selection.spec.to_string(), expected);
         assert_eq!(selection.source, source);
     }
@@ -526,8 +598,46 @@ mod tests {
     fn an_unknown_backend_is_named() {
         let (_tmp, dir) = state();
         let configured: ImageSpec = "midjourney/v8".parse().unwrap();
-        let error = select(&dir, Some(&configured), &ProvidersConfig::default()).unwrap_err();
+        let error = select(
+            &dir,
+            Some(&configured),
+            &ProvidersConfig::default(),
+            &EffectiveLimits::default(),
+        )
+        .unwrap_err();
         assert!(error.to_string().contains(UNKNOWN_BACKEND), "{error}");
+    }
+
+    #[test_case(PICKED, "local/*", DECLARED, SelectionSource::Automatic; "another_is_allowed")]
+    #[test_case(DISCOVERED, DECLARED, DECLARED, SelectionSource::Automatic; "only_its_backend_lists_it")]
+    #[test_case(PICKED, "nobody/*", PICKED, SelectionSource::Picked; "none_is_allowed")]
+    fn a_blocked_choice_gives_way_to_an_allowed_model(
+        picked: &str,
+        allowed: &str,
+        expected: &str,
+        source: SelectionSource,
+    ) {
+        let (_tmp, dir) = state();
+        persist_selected_image_model(&dir, Some(picked)).unwrap();
+        let limits = held_to(json!({"models": {"images": {"only": [allowed]}}}));
+        let selection = select(&dir, None, &providers(LOCAL), &limits).unwrap();
+        assert_eq!(selection.spec.to_string(), expected);
+        assert_eq!(selection.source, source);
+    }
+
+    #[test_case("bfl"; "of_a_backend_that_only_draws")]
+    #[test_case("openai"; "of_a_chat_provider")]
+    fn a_space_blocks_the_key_an_image_backend_has_for_itself(name: &str) {
+        let (_tmp, dir) = state();
+        save_image_credentials(&dir, name, KEY).unwrap();
+        let backend = ImageBackend::find(name, &ProvidersConfig::default()).unwrap();
+        let limits = held_to(json!({"provider_accounts": {"except": [format!("{name}:*")]}}));
+        assert!(backend.ready(&dir));
+        assert!(!backend.ready_within(&dir, Some(&limits)));
+        assert!(matches!(
+            resolve_backend(&dir, &backend, &limits),
+            Err(AgentError::Refused(_))
+        ));
     }
 
     #[test]
@@ -536,7 +646,7 @@ mod tests {
         save_image_credentials(&dir, "bfl", KEY).unwrap();
         let backend = ImageBackend::find("bfl", &ProvidersConfig::default()).unwrap();
         assert!(backend.ready(&dir));
-        let endpoint = resolve_backend(&dir, &backend).unwrap();
+        let endpoint = resolve_backend(&dir, &backend, &EffectiveLimits::default()).unwrap();
         assert_eq!(endpoint.headers, auth_headers(ImageWire::Bfl, KEY));
         assert_eq!(endpoint.base_url, "https://api.bfl.ai/v1");
     }
@@ -574,7 +684,6 @@ mod tests {
 
     #[test]
     fn a_picked_model_only_its_backend_lists_stays_a_choice() {
-        const DISCOVERED: &str = "local/flux-new";
         let (_tmp, dir) = state();
         let providers = providers(
             "[images.local]\nwire = \"openai\"\nbase_url = \"http://127.0.0.1:9/v1\"\nmodels = [\"sd-turbo\"]\n",
@@ -594,12 +703,9 @@ mod tests {
     #[test]
     fn a_keyless_custom_endpoint_sends_no_credential() {
         let (_tmp, dir) = state();
-        let providers = providers(
-            "[images.local]\nwire = \"openai\"\nbase_url = \"http://127.0.0.1:8080/v1/\"\nmodels = [\"sd-turbo\"]\n",
-        );
-        let backend = ImageBackend::find("local", &providers).unwrap();
+        let backend = ImageBackend::find("local", &providers(LOCAL)).unwrap();
         assert_eq!(backend.models(), ["sd-turbo"]);
-        let endpoint = resolve_backend(&dir, &backend).unwrap();
+        let endpoint = resolve_backend(&dir, &backend, &EffectiveLimits::default()).unwrap();
         assert!(endpoint.headers.is_empty());
         assert_eq!(endpoint.base_url, "http://127.0.0.1:8080/v1");
     }
@@ -612,7 +718,7 @@ mod tests {
         );
         let backend = ImageBackend::find("together", &providers).unwrap();
         assert!(!backend.ready(&dir));
-        let error = resolve_backend(&dir, &backend).unwrap_err();
+        let error = resolve_backend(&dir, &backend, &EffectiveLimits::default()).unwrap_err();
         assert!(
             error.to_string().contains("CAUDRA_TEST_UNSET_IMAGE_KEY"),
             "{error}"
@@ -628,7 +734,7 @@ mod tests {
         ));
         let backend = ImageBackend::find("together", &providers).unwrap();
         assert!(!backend.ready(&dir));
-        let error = resolve_backend(&dir, &backend).unwrap_err();
+        let error = resolve_backend(&dir, &backend, &EffectiveLimits::default()).unwrap_err();
         assert!(error.to_string().contains(&path), "{error}");
     }
 }

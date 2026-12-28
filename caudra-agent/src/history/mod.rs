@@ -98,6 +98,7 @@ pub(crate) mod tests {
 
     use caudra_providers::HistoryItem;
     use caudra_storage::id::{Id, IdKind, Item, Message, SessionId};
+    use caudra_storage::spaces::GENERAL;
     use serde_json::json;
     use test_case::test_case;
 
@@ -128,6 +129,7 @@ pub(crate) mod tests {
     pub(crate) fn seed(root: &Path, cwd: &str, items: &[(u64, String)]) -> SessionId {
         let mut session = StoredSession::new(MODEL, cwd);
         session.set_title(TITLE.to_owned());
+        session.set_space(Some(GENERAL));
         session.replace_messages(
             items
                 .iter()

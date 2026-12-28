@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use arc_swap::ArcSwapOption;
+use caudra_config::spaces::SpaceContext;
 use caudra_config::{AgentConfig, CompactionBuffer, ProfileToolPolicy};
 use caudra_providers::calibration;
 use caudra_providers::provider::Provider;
@@ -346,11 +347,11 @@ pub struct ContextMemoryInventory {
 }
 
 impl ContextMemoryInventory {
-    /// The notes of the project memory `cwd` works in and of the global
-    /// collections it sees, as they stand on disk.
-    pub fn at(cwd: &Path) -> Self {
-        memory::inventory(cwd).map_or_else(Self::default, |found| Self {
-            directory: Some(found.directory),
+    /// The notes an agent of `space` sees at `cwd`, the project's and those of
+    /// shared collections, as they stand on disk.
+    pub fn at(cwd: &Path, space: &SpaceContext) -> Self {
+        memory::inventory(cwd, space).map_or_else(Self::default, |found| Self {
+            directory: found.directory,
             files: found
                 .notes
                 .into_iter()
@@ -524,10 +525,13 @@ pub struct BuiltinToolsInput<'a> {
     pub model: &'a Model,
     pub session_plan: bool,
     pub audience: ToolAudience,
+    pub space: &'a SpaceContext,
+    pub cwd: &'a Path,
 }
 
 impl BuiltinToolsInput<'_> {
     pub fn inventory(&self, profile: &ProfileToolPolicy) -> ContextBuiltinInventory {
+        let space = self.space.shown();
         let tools = self
             .registry
             .iter()
@@ -543,6 +547,7 @@ impl BuiltinToolsInput<'_> {
                         filter: self.filter,
                         audience: self.audience,
                         permissions: None,
+                        space: Some(&space),
                     },
                     self.session_plan,
                 );
@@ -571,36 +576,12 @@ impl BuiltinToolsInput<'_> {
 }
 
 impl ContextInventory {
-    pub fn collect(
-        cwd: &Path,
-        registry: &ToolRegistry,
-        profiles: &PromptProfileCatalog,
-        task_profiles: &TaskProfileBindings,
-        active_profile: Option<&str>,
-        builtins: Option<&BuiltinToolsInput<'_>>,
-        mcp: Option<&McpSession>,
-    ) -> Self {
-        Self {
-            memory: ContextMemoryInventory::at(cwd),
-            ..Self::configured(
-                registry,
-                profiles,
-                task_profiles,
-                active_profile,
-                builtins,
-                mcp,
-            )
-        }
-    }
-
-    /// [`Self::collect`] without the project's memory, the one part read
-    /// from disk.
+    /// Everything but the project's memory, the one part read from disk.
     pub fn configured(
-        registry: &ToolRegistry,
         profiles: &PromptProfileCatalog,
         task_profiles: &TaskProfileBindings,
         active_profile: Option<&str>,
-        builtins: Option<&BuiltinToolsInput<'_>>,
+        builtins: &BuiltinToolsInput<'_>,
         mcp: Option<&McpSession>,
     ) -> Self {
         let available = task_profiles
@@ -616,8 +597,8 @@ impl ContextInventory {
             description: None,
             source: ContextProfileSource::Builtin,
             active: active_profile == Some(BUILTIN_PROFILE_NAME),
-            available_for_tasks: true,
-            task_unavailable_reason: None,
+            available_for_tasks: !disabled.contains_key(BUILTIN_PROFILE_NAME),
+            task_unavailable_reason: disabled.get(BUILTIN_PROFILE_NAME).cloned(),
         }];
         profile_entries.extend(profiles.profiles().map(|profile| ContextProfile {
             name: profile.name().to_owned(),
@@ -628,7 +609,7 @@ impl ContextInventory {
             task_unavailable_reason: disabled.get(profile.name()).cloned(),
         }));
 
-        let skills = skill::inventory(registry)
+        let skills = skill::allowed(builtins.registry, builtins.space, builtins.cwd)
             .into_iter()
             .map(|entry| ContextSkill {
                 name: entry.name,
@@ -651,18 +632,14 @@ impl ContextInventory {
                 skills,
                 ..ContextSkillInventory::default()
             },
-            builtins: builtins
-                .map(|builtins| {
-                    builtins.inventory(
-                        &profiles
-                            .resolve(active_profile)
-                            .ok()
-                            .flatten()
-                            .map(|profile| profile.tools().clone())
-                            .unwrap_or_default(),
-                    )
-                })
-                .unwrap_or_default(),
+            builtins: builtins.inventory(
+                &profiles
+                    .resolve(active_profile)
+                    .ok()
+                    .flatten()
+                    .map(|profile| profile.tools().clone())
+                    .unwrap_or_default(),
+            ),
             mcp,
         }
     }
@@ -1204,6 +1181,7 @@ mod tests {
     use std::sync::Arc;
     use std::thread;
 
+    use caudra_config::limits::EffectiveLimits;
     use caudra_providers::{
         DOCUMENT_TOKENS_PER_PAGE, DocumentSource, ImageMediaType, ImageSource, MessageKind,
         ReasoningSource, ReasoningTransport, ResponsesReasoning, Role,
@@ -1245,7 +1223,6 @@ mod tests {
     const PDF_PAGES: usize = 3;
     const SMALL_CALL_COUNT: usize = 192;
     const LOAD_CALL_ID: &str = "load-call";
-    const MISSING_INVENTORY_DIR: &str = "/nonexistent/caudra-context-inventory";
     const SKILL_NAME: &str = "deploy";
     const CROWDED_ROWS: u32 = 60;
     const CROWDED_ROW_TOKENS: u32 = 20;
@@ -1385,14 +1362,22 @@ mod tests {
             &caudra_providers::ThinkingConfig::default(),
             &caudra_config::ModelPolicy::default(),
             caudra_providers::Timeouts::default(),
+            &EffectiveLimits::default(),
         );
-        let inventory = ContextInventory::collect(
-            Path::new(MISSING_INVENTORY_DIR),
-            &ToolRegistry::new(),
+        let inventory = ContextInventory::configured(
             &profiles,
             &task_profiles,
             active_profile,
-            None,
+            &BuiltinToolsInput {
+                registry: &ToolRegistry::new(),
+                filter: &ToolFilter::All,
+                config: &AgentConfig::default(),
+                model: &model,
+                session_plan: false,
+                audience: ToolAudience::MAIN,
+                space: &SpaceContext::detached(),
+                cwd: Path::new(""),
+            },
             None,
         );
         let active = inventory
@@ -1488,6 +1473,8 @@ mod tests {
             model: &model,
             session_plan: false,
             audience: ToolAudience::MAIN,
+            space: &SpaceContext::detached(),
+            cwd: Path::new(""),
         }
         .inventory(&ProfileToolPolicy::default());
 

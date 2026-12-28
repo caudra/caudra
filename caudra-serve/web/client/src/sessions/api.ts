@@ -9,6 +9,7 @@ import {
   type SessionPlacement,
   type SessionChange,
 } from "@/sessions/meta"
+import type { SpaceId } from "@/spaces/api"
 import type { Fetch, TokenStorage } from "@/store/shell"
 import { nodePrefix, SELF_NODE, type NodeId } from "@/lib/node"
 
@@ -26,6 +27,8 @@ export interface ListedSession extends Partial<SessionArrangement> {
   lastReply?: string | null
   /** The node that listed it, the server's own when absent. */
   node?: NodeId
+  /** The space it works in, as its status tells it. Absent also where the list names no spaces. */
+  space?: SpaceId | null
 }
 
 export function listedSession(info: SessionInfo): ListedSession {
@@ -45,6 +48,7 @@ export function listedSession(info: SessionInfo): ListedSession {
     lastPrompt: typeof fields.lastPrompt === "string" ? fields.lastPrompt : null,
     ...(typeof fields.lastReply === "string" ? { lastReply: fields.lastReply } : {}),
     ...(typeof fields.model === "string" ? { model: fields.model } : {}),
+    ...(typeof fields.space === "string" || fields.space === null ? { space: fields.space } : {}),
     ...(info.updatedAt ? { updatedAt: info.updatedAt } : {}),
     ...(typeof fields.pinned === "boolean"
       ? {
@@ -124,6 +128,8 @@ export interface SessionMatch extends Partial<SessionArrangement> {
   snippet: Segment[]
   /** The node that found it, the server's own when absent. */
   node?: NodeId
+  /** The space it works in, as {@link ListedSession} has it. */
+  space?: SpaceId | null
 }
 
 /** What a search found, and whether the server's message index was still
@@ -146,7 +152,8 @@ export interface SessionsApi {
   /** A page of the sessions a project's or a worktree's row groups, newest
    * first, from where `cursor` says the last one ended. */
   grouped: (path: string, cursor?: string, archived?: boolean) => Promise<SessionPage>
-  search: (words: string, project: string | null, archived?: boolean) => Promise<SessionSearch>
+  /** The sessions that hold `words`. `project` keeps those of one project, `space` those of a space and of the spaces in it. */
+  search: (words: string, project: string | null, archived?: boolean, space?: SpaceId | null) => Promise<SessionSearch>
   patch: (id: string, patch: SessionPatch) => Promise<SessionPlacement>
   /** Asks the terminal holding a session to let go of it as `when` says,
    * and waits until the server may load it. */
@@ -175,12 +182,13 @@ export function sessionsApi(fetch: Fetch, storage: TokenStorage, node: NodeId): 
       const page = await get<SessionPage>(`${path}${query.size ? `?${query}` : ""}`)
       return { ...page, sessions: placed(page.sessions) }
     },
-    search: async (words, project, archived = false) => {
+    search: async (words, project, archived = false, space = null) => {
       const query = new URLSearchParams({ q: words })
       if (project !== null) {
         query.set("project", project)
       }
       if (archived) query.set("archived", "true")
+      if (space !== null) query.set("space", space)
       const answer = await get<SessionSearch>(`${searchPath(node)}?${query}`)
       return { ...answer, matches: placed(answer.matches) }
     },

@@ -16,6 +16,7 @@ pub use presets::{Preset, presets, unknown_preset, update_access};
 
 pub const VERSION: u8 = 1;
 pub const MAX_RULES: usize = 128;
+pub const MAX_DENIED_HOSTS: usize = 256;
 const MAX_POLICY_BYTES: usize = 64 * 1024;
 const DNS: u16 = 53;
 const ENCRYPTED_DNS: u16 = 853;
@@ -29,6 +30,9 @@ pub struct Policy {
     pub mode: Mode,
     #[serde(default)]
     pub rules: Vec<Rule>,
+    /// Hosts nothing reaches, each with everything below it, whatever the rules allow.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub denied_hosts: Vec<String>,
 }
 
 /// Ordered by how much a computer reaches.
@@ -92,6 +96,7 @@ pub enum Reason {
     Offline,
     ProtectedAddress,
     ManagedDns,
+    DeniedHost,
     Internet,
     Rule,
     NoMatchingRule,
@@ -113,6 +118,10 @@ pub enum FirewallError {
     UnexpectedRules,
     #[error("Use at most {MAX_RULES} firewall rules.")]
     TooManyRules,
+    #[error("Deny at most {MAX_DENIED_HOSTS} hosts.")]
+    TooManyDeniedHosts,
+    #[error("{0:?} is not a public hostname such as example.com.")]
+    Hostname(String),
     #[error("The firewall policy exceeds {MAX_POLICY_BYTES} bytes.")]
     TooLarge,
     #[error("Enter a hostname or IP address without a URL, wildcard or port.")]
@@ -127,6 +136,13 @@ pub enum FirewallError {
     ManagedDns(u16),
     #[error("The runtime rejected the firewall policy: {0}")]
     Runtime(String),
+}
+
+/// A policy's rules and denied hosts as they work, each once.
+struct Effective<'a> {
+    entries: Vec<Entry<'a>>,
+    denied: Vec<Target>,
+    warnings: Vec<Warning>,
 }
 
 struct Entry<'a> {
@@ -146,6 +162,7 @@ impl Policy {
             version: VERSION,
             mode: Mode::Offline,
             rules: Vec::new(),
+            denied_hosts: Vec::new(),
         }
     }
 
@@ -158,9 +175,17 @@ impl Policy {
 
     pub fn restricted(rules: Vec<Rule>) -> Self {
         Self {
-            version: VERSION,
             mode: Mode::Restricted,
             rules,
+            ..Self::offline()
+        }
+    }
+
+    /// This policy with `hosts` as the ones nothing reaches.
+    pub fn denying(self, hosts: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        Self {
+            denied_hosts: hosts.into_iter().map(Into::into).collect(),
+            ..self
         }
     }
 
@@ -172,7 +197,11 @@ impl Policy {
     }
 
     pub fn to_json(&self) -> Result<String, FirewallError> {
-        Ok(serde_json::to_string(&self.normalize()?.policy)?)
+        let json = serde_json::to_string(&self.normalize()?.policy)?;
+        if json.len() > MAX_POLICY_BYTES {
+            return Err(FirewallError::TooLarge);
+        }
+        Ok(json)
     }
 
     /// The SHA-256 of the normalized policy's JSON, in lowercase hex, which names its rules on
@@ -186,7 +215,7 @@ impl Policy {
             }))
     }
 
-    fn effective(&self) -> Result<(Vec<Entry<'_>>, Vec<Warning>), FirewallError> {
+    fn effective(&self) -> Result<Effective<'_>, FirewallError> {
         if self.version != VERSION {
             return Err(FirewallError::Version(self.version));
         }
@@ -215,38 +244,70 @@ impl Policy {
                 entries.push(entry);
             }
         }
-        Ok((entries, warnings))
-    }
-
-    pub fn normalize(&self) -> Result<Review, FirewallError> {
-        let (entries, warnings) = self.effective()?;
-        Ok(Review {
-            policy: Self {
-                version: VERSION,
-                mode: self.mode,
-                rules: entries.iter().map(Entry::normalized).collect(),
-            },
+        Ok(Effective {
+            entries,
+            denied: self.denied()?,
             warnings,
         })
     }
 
-    /// Whether `next` lets a computer reach anything this policy does not: a wider mode, or a
-    /// rule none of this policy's rules covers.
+    /// The denied hosts in order, without those another one covers.
+    fn denied(&self) -> Result<Vec<Target>, FirewallError> {
+        if self.denied_hosts.len() > MAX_DENIED_HOSTS {
+            return Err(FirewallError::TooManyDeniedHosts);
+        }
+        let mut denied: Vec<Target> = Vec::new();
+        for host in &self.denied_hosts {
+            let Ok(target @ Target::Name(_)) = Target::parse(host) else {
+                return Err(FirewallError::Hostname(host.clone()));
+            };
+            if !denied.iter().any(|held| held.covers(&target, true)) {
+                denied.retain(|held| !target.covers(held, true));
+                denied.push(target);
+            }
+        }
+        denied.sort_by_cached_key(Target::to_string);
+        Ok(denied)
+    }
+
+    pub fn normalize(&self) -> Result<Review, FirewallError> {
+        let effective = self.effective()?;
+        Ok(Review {
+            policy: Self {
+                version: VERSION,
+                mode: self.mode,
+                rules: effective.entries.iter().map(Entry::normalized).collect(),
+                denied_hosts: effective.denied.iter().map(Target::to_string).collect(),
+            },
+            warnings: effective.warnings,
+        })
+    }
+
+    /// Whether `next` lets a computer reach anything this policy does not: a wider mode, a rule
+    /// none of this policy's rules covers, or a host it no longer denies.
     pub fn widens(&self, next: &Self) -> Result<bool, FirewallError> {
-        let (before, _) = self.effective()?;
-        let (after, _) = next.effective()?;
+        let before = self.effective()?;
+        let after = next.effective()?;
         let reach = |policy: &Self, entries: &[Entry<'_>]| match policy.mode {
             Mode::Restricted if entries.is_empty() => Mode::Offline,
             mode => mode,
         };
-        let (from, to) = (reach(self, &before), reach(next, &after));
+        let (from, to) = (reach(self, &before.entries), reach(next, &after.entries));
+        if to == Mode::Offline {
+            return Ok(false);
+        }
+        let still_denied = |host| after.denied.iter().any(|held| held.covers(host, true));
+        if !before.denied.iter().all(still_denied) {
+            return Ok(true);
+        }
         if from != to {
             return Ok(to > from);
         }
         Ok(to == Mode::Restricted
             && after
+                .entries
                 .iter()
-                .any(|entry| !before.iter().any(|held| held.covers(entry))))
+                .any(|entry| !before.entries.iter().any(|held| held.covers(entry))))
     }
 
     pub fn check(
@@ -291,7 +352,9 @@ impl Policy {
         port: u16,
         host_addresses: &[IpAddr],
     ) -> Result<Decision, FirewallError> {
-        let (entries, _) = self.effective()?;
+        let Effective {
+            entries, denied, ..
+        } = self.effective()?;
         if port == 0 {
             return Err(FirewallError::Ports);
         }
@@ -307,6 +370,8 @@ impl Policy {
             Reason::ProtectedAddress
         } else if protocol.managed_port(port, port).is_some() {
             Reason::ManagedDns
+        } else if denied.iter().any(|host| host.covers(&target, true)) {
+            Reason::DeniedHost
         } else if self.mode == Mode::Internet {
             Reason::Internet
         } else if let Some(entry) = entries.iter().find(|entry| {

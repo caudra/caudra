@@ -1,5 +1,7 @@
 package ai.caudra.android.chat
 
+import ai.caudra.android.spaces.SpaceBlock
+import ai.caudra.android.spaces.spaceBlock
 import java.net.URLEncoder
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
@@ -63,6 +65,8 @@ private const val CLIENT_TITLE = "Caudra Android"
 private const val CLIENT_VERSION = "0"
 private const val NATIVE_QUESTIONS_CAPABILITY = "caudra/nativeQuestions"
 private const val UNSUPPORTED_METHOD = "This client does not handle that request"
+private const val LIMIT_REFUSED = "limitRefused"
+private const val CONFIRM_PROJECT = "confirmProject"
 private const val SPACE_ESCAPE = "%20"
 private const val UTF_8 = "UTF-8"
 
@@ -134,14 +138,25 @@ internal sealed interface Inbound {
 
 internal class ConnectionLost(message: String) : Exception(message)
 
-internal class RpcError(val code: Int, message: String) : Exception(message) {
+/** `limited` is a turn that a limit ended after it took its prompt, and `refusal` what a space blocked in it. */
+internal class RpcError(val code: Int, message: String, val limited: Boolean = false, val refusal: SpaceBlock? = null) : Exception(message) {
     companion object {
         fun of(error: JSONObject): RpcError {
             val message = error.text("message").orEmpty()
             val data = error.opt("data")
-            val reason = (data as? String) ?: (data as? JSONObject)?.text("details")
-            val shown = if (reason == null || reason == message) message else "$message: $reason"
-            return RpcError(error.optInt("code"), shown)
+            val fields = data as? JSONObject
+            val kind = fields?.text("kind")
+            val reason = (data as? String) ?: fields?.text("details")
+            val shown = fields?.takeIf { kind == CONFIRM_PROJECT }?.let(::guessedFolder)
+                ?: if (reason == null || reason == message) message else "$message: $reason"
+            return RpcError(error.optInt("code"), shown, kind == LIMIT_REFUSED, spaceBlock(fields?.optJSONObject("refusal")))
+        }
+
+        private fun guessedFolder(data: JSONObject): String? {
+            val project = data.optJSONObject("project")?.text("name") ?: return null
+            val space = data.optJSONObject("space")?.text("path") ?: return null
+            return "This folder looks like the project \"$project\" in \"$space\". " +
+                "Open it in the web UI or in a terminal and say whether it belongs to that project."
         }
     }
 }

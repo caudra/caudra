@@ -6,14 +6,20 @@
 
 use std::sync::{Arc, Weak};
 
-use caudra_agent::peers::hub::{Budgets, WakeHost, WakeRequest, WakeSender};
+use caudra_agent::peers::hub::{
+    AdmissionRefusal, AdmissionRequest, Budgets, MailStore, WakeAdmission, WakeHost, WakeRequest,
+    WakeSender,
+};
 use caudra_agent::peers::mail::MailFuture;
 use caudra_link::LinkError;
 use caudra_storage::StateDir;
 use caudra_storage::agents::{
     AgentDefinition, AgentError, AgentRegistry, ConversationBinding, Lifecycle, Revision,
 };
-use caudra_storage::id::{AgentId, SessionId};
+use caudra_storage::id::{AgentId, SessionId, SpaceId};
+use caudra_storage::mail::MailQueue;
+use caudra_storage::sessions::SessionDatabase;
+use caudra_storage::spaces::{GENERAL, SpaceError, split_scoped};
 use futures_lite::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use serde_json::{Value, json};
 use tokio::runtime::Handle;
@@ -57,8 +63,47 @@ pub(crate) struct AgentWaker {
     runtime: Handle,
 }
 
+/// Keeps the mail for the agents of a machine waiting while the machine may
+/// hold no session, and says why, so that mail for its other sessions is
+/// refused. Whatever else mail has to pass is up to `budgets`.
+struct Admission {
+    links: Weak<LinkHub>,
+    budgets: Budgets,
+}
+
+impl WakeAdmission for Admission {
+    fn admit(
+        &self,
+        store: &mut dyn MailStore,
+        request: &AdmissionRequest<'_>,
+    ) -> Result<(), AdmissionRefusal> {
+        self.budgets.admit(store, request)
+    }
+
+    fn check_home(
+        &self,
+        store: &mut dyn MailStore,
+        agent: &AgentId,
+    ) -> Result<(), AdmissionRefusal> {
+        let home = store.agent(agent).map_err(AdmissionRefusal::Store)?;
+        match home.and_then(|home| self.blocked(&home.node)) {
+            Some(blocked) => Err(AdmissionRefusal::Limit(blocked)),
+            None => self.budgets.check_home(store, agent),
+        }
+    }
+
+    fn blocked(&self, node: &str) -> Option<String> {
+        self.links.upgrade()?.blocked(node)
+    }
+
+    fn finished(&self, agent: &AgentId, put_off: bool) {
+        self.budgets.finished(agent, put_off);
+    }
+}
+
 /// What the registry says a wake opens, once it rechecked the request.
 struct Wake {
+    space: SpaceId,
     node: String,
     definition: AgentDefinition,
     alias: Option<String>,
@@ -72,12 +117,19 @@ impl LinkHub {
         let Some(router) = self.mail_router() else {
             return;
         };
+        if let Err(error) = self.budgets.spaces() {
+            tracing::error!(%error, "the spaces did not open, so agents' mail waits until they do");
+        }
         let waker = AgentWaker {
             links: Arc::downgrade(self),
             own,
             runtime,
         };
-        router.set_wake_host(Arc::new(waker), Some(Arc::new(Budgets::default())));
+        let admission = Admission {
+            links: Arc::downgrade(self),
+            budgets: Budgets::new(self.store.clone()),
+        };
+        router.set_wake_host(Arc::new(waker), Some(Arc::new(admission)));
     }
 
     /// The node that opens an agent pinned to `node` in `cwd`, `new` when
@@ -105,11 +157,14 @@ impl LinkHub {
                     .map_err(|refusal| refused(refusal.to_string()))?;
                 linked
                     .agent_host(cwd, new)
-                    .map(|attached| attached.node(&self.auth))
+                    .map(|attached| attached.node(&self.auth, self.gate(linked)))
                     .map_err(|refusal| deferred(refusal.to_string()))
             });
         match placed {
-            Some(Ok(node)) => return Ok(Arc::new(node)),
+            Some(Ok(node)) => {
+                node.gate.ready().await.map_err(deferred)?;
+                return Ok(Arc::new(node));
+            }
             Some(Err(refusal)) => return Err(refusal),
             None => {}
         }
@@ -205,7 +260,7 @@ async fn wake(links: Arc<LinkHub>, own: Arc<dyn Node>, asked: Asked) -> WakeRequ
         let store = links.store.clone();
         let current = wake.conversation.clone();
         let bound = registry(move || bind(&store, &agent, current.as_ref())).await?;
-        let request = json!({
+        let mut request = json!({
             "agentId": agent.to_string(),
             "conversationId": bound.session.to_string(),
             "generation": bound.generation,
@@ -219,7 +274,21 @@ async fn wake(links: Arc<LinkHub>, own: Arc<dyn Node>, asked: Asked) -> WakeRequ
                 "permissionCeiling": wake.definition.permission_ceiling,
             },
         });
-        open(host.as_ref(), asked.controller, request).await
+        if wake.space != GENERAL {
+            request["space"] = json!(wake.space);
+        }
+        if !wake.definition.limits.is_empty() {
+            request["revision"]["limits"] = json!(wake.definition.limits);
+        }
+        open(host.as_ref(), asked.controller, request).await?;
+        if wake.node == links.acceptor.identity().node_id().to_string() {
+            let store = links.store.clone();
+            let settled = blocking(move || settle(&store, &wake.node, &bound, wake.space)).await;
+            if let Ok(Err(error)) = settled {
+                tracing::warn!(%agent, %error, "an agent may be in another space than its conversation");
+            }
+        }
+        Ok(())
     };
     match woken.await {
         Ok(()) => WakeRequest::Started,
@@ -275,8 +344,9 @@ fn recheck(
     let alias = registry
         .alias_of(agent)
         .map_err(unavailable)?
-        .map(|binding| binding.alias);
+        .map(|binding| split_scoped(&binding.alias).1.to_owned());
     Ok(Wake {
+        space: registry.home(agent).map_err(unavailable)?,
         node: found.node,
         definition: current.definition,
         alias,
@@ -305,6 +375,24 @@ fn bind(
             AgentError::StaleGeneration { .. } => deferred(CONVERSATION_MOVED),
             error => unavailable(error),
         })
+}
+
+/// Moves the agent of the conversation `opened`, on the hub's own `node`, to
+/// where that is: `space`, or the space it moved to since. An owner can move an
+/// agent alone until it holds its conversation, as it does from here on. A
+/// linked node tells the hub the spaces of its conversations.
+pub(super) fn settle(
+    store: &StateDir,
+    node: &str,
+    opened: &ConversationBinding,
+    space: SpaceId,
+) -> Result<(), SpaceError> {
+    MailQueue::open(store)?.hold(&opened.agent, opened.session)?;
+    let database = SessionDatabase::open_state(store)?;
+    database.spaces().atomically(|spaces| {
+        let space = spaces.session_space(opened.session)?.unwrap_or(space);
+        spaces.follow_sessions(node, &[(opened.session, space)].into())
+    })
 }
 
 /// Asks `node`'s host, as the agent host held by `controller`, to open the
@@ -348,7 +436,7 @@ async fn call(
     to_host
         .write_all(format!("{request}\n").as_bytes())
         .await
-        .map_err(|_| deferred(HOST_SILENT))?;
+        .map_err(|_| unanswered(HOST_SILENT))?;
     let longest = u64::try_from(SOCKET_LIMITS.max_frame_bytes).map_or(u64::MAX, |bytes| bytes + 1);
     let mut line = Vec::new();
     loop {
@@ -357,9 +445,9 @@ async fn call(
             .take(longest)
             .read_until(LINE_END, &mut line)
             .await
-            .map_err(|_| deferred(HOST_SILENT))?;
+            .map_err(|_| unanswered(HOST_SILENT))?;
         if read == 0 || line.last() != Some(&LINE_END) {
-            return Err(deferred(HOST_SILENT));
+            return Err(unanswered(HOST_SILENT));
         }
         let Ok(frame) = serde_json::from_slice::<Value>(&line) else {
             continue;
@@ -367,10 +455,14 @@ async fn call(
         if frame.get("method").is_some() || frame["id"] != id {
             continue;
         }
-        return match frame["error"]["message"].as_str() {
-            Some(message) => Err(refused(format!("{HOST_REFUSED}: {message}"))),
-            None => Ok(()),
+        let error = &frame["error"];
+        let Some(message) = error["message"].as_str() else {
+            return Ok(());
         };
+        return Err(refused(match error["data"].as_str() {
+            Some(why) => format!("{HOST_REFUSED}: {message}: {why}"),
+            None => format!("{HOST_REFUSED}: {message}"),
+        }));
     }
 }
 
@@ -392,6 +484,13 @@ fn deferred(reason: impl Into<String>) -> WakeRequest {
     }
 }
 
+/// The host may have opened the agent before it went silent.
+fn unanswered(reason: impl Into<String>) -> WakeRequest {
+    WakeRequest::Unanswered {
+        reason: reason.into(),
+    }
+}
+
 fn refused(reason: impl Into<String>) -> WakeRequest {
     WakeRequest::Refused {
         reason: reason.into(),
@@ -405,9 +504,51 @@ fn unavailable(error: AgentError) -> WakeRequest {
 
 #[cfg(test)]
 mod tests {
+    use futures_lite::future::block_on;
+    use futures_lite::io::{AsyncWriteExt, BufReader};
+    use serde_json::{Value, json};
     use test_case::test_case;
 
-    use super::{MAX_CONTROLLER_BYTES, controller};
+    use super::{
+        AGENT_OPEN, HOST_REFUSED, HOST_SILENT, MAX_CONTROLLER_BYTES, OPEN_ID, PIPE_CAPACITY,
+        WakeRequest, call, controller, refused,
+    };
+
+    const INVALID: &str = "Invalid params";
+    const NO_MODEL: &str = "The space allows no model";
+    const CUT_SHORT: &str = r#"{"id":2,"res"#;
+
+    /// What a wake makes of a host that writes `answer` and ends.
+    fn answered(answer: &str) -> Result<(), WakeRequest> {
+        let (_requests, mut to_host) = piper::pipe(PIPE_CAPACITY);
+        let (from_host, mut host) = piper::pipe(PIPE_CAPACITY);
+        block_on(async {
+            host.write_all(answer.as_bytes()).await.unwrap();
+            drop(host);
+            let mut from_host = BufReader::new(from_host);
+            call(&mut to_host, &mut from_host, OPEN_ID, AGENT_OPEN, json!({})).await
+        })
+    }
+
+    #[test_case(Value::Null, INVALID; "alone")]
+    #[test_case(json!({"model": null}), INVALID; "beside_an_object")]
+    #[test_case(json!(NO_MODEL), &format!("{INVALID}: {NO_MODEL}"); "with_its_reason")]
+    fn a_refused_wake_says_what_the_host_answered(data: Value, said: &str) {
+        let error = json!({"message": INVALID, "data": data});
+        let answer = format!("{}\n", json!({"id": OPEN_ID, "error": error}));
+
+        let refusal = refused(format!("{HOST_REFUSED}: {said}"));
+        assert_eq!(answered(&answer), Err(refusal));
+    }
+
+    #[test_case(""; "before_it_answered")]
+    #[test_case(CUT_SHORT; "within_its_answer")]
+    fn a_host_that_went_silent_may_have_opened_the_agent(answer: &str) {
+        let unanswered = WakeRequest::Unanswered {
+            reason: HOST_SILENT.into(),
+        };
+        assert_eq!(answered(answer), Err(unanswered));
+    }
 
     #[test_case("deployer", "mail:deployer"; "short_route")]
     #[test_case(&"é".repeat(200), &format!("mail:{}", "é".repeat(125)); "cut_on_a_char_boundary")]

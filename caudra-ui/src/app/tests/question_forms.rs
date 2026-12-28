@@ -556,6 +556,7 @@ fn mcp_toggle_dispatches_action() {
                     url: None,
                     config_source: McpConfigSource::Runtime,
                     environment_names: vec![],
+                    project_env_names: vec![],
                     header_names: vec![],
                 },
                 kind: None,
@@ -803,6 +804,7 @@ fn pane_status_secret_form_waits_for_a_secret() {
                 name: QUESTION_HEADER.into(),
                 placeholder: None,
                 replaces: false,
+                space: None,
             },
             ..Default::default()
         }],

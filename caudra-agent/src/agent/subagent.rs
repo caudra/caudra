@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use caudra_config::decisions::FeatureMode;
+use caudra_config::limits::LimitPart;
 use caudra_config::{CODE_TOOL_NAME, ModelPolicy, ProfileToolPolicy};
 use caudra_decision::{Answer, DecisionResponse, ScoreAnswer};
 use serde_json::{Value as JsonValue, json};
@@ -26,11 +27,11 @@ use caudra_providers::{
     CacheKey, HistoryItem, Message, ThinkingConfig, TokenUsage, add_cost, expand_message,
 };
 use caudra_storage::{
-    StateDir,
     background::JobOwner,
     decision_log::DecisionEffect,
     id::SessionId,
     sessions::{RuntimeRetry, SessionDatabase},
+    spaces::limits::Limits,
     thinking::StoredThinking,
     tool_outputs::ToolOutputStore,
 };
@@ -51,8 +52,7 @@ use crate::decisions::{
     DecisionFeature, DecisionReceipt, DecisionState, Decisions, NoteDraft, NoteOutcome,
     redacted_excerpt,
 };
-use crate::memory::collections::{Collections, SharedStore};
-use crate::memory::store::MemoryStore;
+use crate::memory::collections::Collections;
 use crate::permissions::PassiveDecisionRevision;
 use crate::prompt::profile::SystemPromptProfile;
 use crate::prompt::{HostContract, PromptId};
@@ -579,8 +579,7 @@ pub struct Subagent {
     report_ready: Option<Arc<AtomicBool>>,
     terminal_report: Option<Arc<AtomicBool>>,
     /// Recalled from on every prompt, with no memory view in its prompt.
-    memory_store: Option<Arc<MemoryStore>>,
-    recall_collections: Vec<SharedStore>,
+    collections: Collections,
     /// The launching context's, so a run held to a number of calls holds
     /// its launched agent to them too.
     call_allowance: CallAllowance,
@@ -996,8 +995,7 @@ impl Subagent {
                 event_tx: self.sub_event_tx.clone(),
                 tools: self.tools.clone(),
                 tools_fixed: false,
-                memory_store: self.memory_store.clone(),
-                recall_collections: self.recall_collections.clone(),
+                collections: self.collections.clone(),
             },
         )
         .with_answers(Arc::clone(&self.answer_rx))
@@ -1175,6 +1173,8 @@ pub struct TaskOptions {
     pub profile: Option<String>,
     pub mode: Option<SubagentTaskMode>,
     pub model: TaskModel,
+    /// What this task is held to beyond the limits its caller works under.
+    pub limits: Option<Box<Limits>>,
     /// The prompt the task will be sent, read only by subagent routing, which
     /// sees a redacted excerpt of it.
     pub routing_prompt: Option<String>,
@@ -1216,6 +1216,7 @@ pub async fn open_task(ctx: &ToolContext, opts: TaskOptions) -> Result<Subagent,
         mode: opts.mode,
         model: chosen_model,
         thinking: opts.model.thinking,
+        limits: opts.limits,
     };
     let (task_id, history_lease) = match opts.task_id {
         TaskIdentity::Continue(_) => {
@@ -1259,13 +1260,24 @@ pub async fn open_task(ctx: &ToolContext, opts: TaskOptions) -> Result<Subagent,
     if spec.mode == SubagentTaskMode::Build && !matches!(ctx.mode, AgentMode::Build) {
         return Err(BUILD_FROM_READ_ONLY.into());
     }
+    let held = spec
+        .limits
+        .clone()
+        .map(|limits| ctx.held_to(&opts.name, *limits))
+        .transpose()
+        .map_err(|refusal| refusal.to_string())?;
+    let ctx = held.as_ref().unwrap_or(ctx);
 
+    ctx.space
+        .check_listed(LimitPart::Profile, &spec.profile_name)
+        .map_err(|refusal| refusal.to_string())?;
     let bindings = ctx.prompt_profiles.bind_for_tasks(
         &ctx.model,
         &ctx.chat_model,
         &ctx.opts.thinking,
         &ctx.model_policy,
         ctx.timeouts,
+        ctx.space.shown().limits(),
     );
     let catalog_profile = ctx
         .prompt_profiles
@@ -1282,12 +1294,17 @@ pub async fn open_task(ctx: &ToolContext, opts: TaskOptions) -> Result<Subagent,
             .map_err(|error| error.to_string())?
     };
 
-    let vars = ctx.task_environment.clone().set(
-        "{task_system_prompt_profiles}",
-        bindings.task_tool_summary(BUILTIN_TASK_PROFILE_DESCRIPTION),
-    );
-    let cwd = vars.apply("{cwd}").into_owned();
-    let instructions = smol::unblock(move || crate::agent::load_instruction_text(&cwd)).await;
+    let vars = ctx
+        .task_environment
+        .clone()
+        .within(ctx.space.shown().space())
+        .set(
+            "{task_system_prompt_profiles}",
+            bindings.task_tool_summary(BUILTIN_TASK_PROFILE_DESCRIPTION),
+        );
+    let (cwd, space) = (vars.apply("{cwd}").into_owned(), ctx.space.clone());
+    let instructions =
+        smol::unblock(move || crate::agent::load_instruction_text(&cwd, &space)).await;
     let mut routed = match spec.model {
         Some(_) => None,
         None => {
@@ -1391,11 +1408,13 @@ pub async fn open_task(ctx: &ToolContext, opts: TaskOptions) -> Result<Subagent,
             .map(|entry| entry.name())
             .chain(opts.local_tools.keys().map(String::as_str)),
     )?;
+    let space = ctx.space.shown();
     let prompt_filter = ctx.registry.profile_filter(
         &DescriptionContext {
             filter: &base_filter,
             audience,
             permissions: Some(&ctx.permissions),
+            space: Some(&space),
         },
         &profile_tool_policy,
         ctx.has_session_plan(),
@@ -1429,6 +1448,7 @@ pub async fn open_task(ctx: &ToolContext, opts: TaskOptions) -> Result<Subagent,
             filter: &base_filter,
             audience,
             permissions: Some(&ctx.permissions),
+            space: Some(&space),
         },
         model.supports_tool_examples(),
         &profile_tool_policy,
@@ -1446,6 +1466,7 @@ pub async fn open_task(ctx: &ToolContext, opts: TaskOptions) -> Result<Subagent,
         &opts.local_tools,
         &base_filter,
         &profile_tool_policy,
+        Some(&space),
     );
     let profile_name: Arc<str> = Arc::from(spec.profile_name.as_str());
     // The child's own model, which a profile's `subagent_model` can move away
@@ -2025,7 +2046,8 @@ async fn resolve_provider(
 /// comes back much later.
 async fn spent_refusal(ctx: &ToolContext, model: &Model) -> Option<String> {
     let (model, policy) = (model.clone(), Arc::clone(&ctx.model_policy));
-    smol::unblock(move || provider_stall::refusal(&model, &policy)).await
+    let space = ctx.space.clone();
+    smol::unblock(move || provider_stall::refusal(&model, &policy, &space)).await
 }
 
 /// The UI names a task's model from `SubagentInfo`; a dispatching caller with
@@ -2109,11 +2131,7 @@ fn build(
         .insert(resolved.task_id.clone(), child_trigger);
 
     info!(name = %name, model = %resolved.model.id, "subagent session opened");
-    let memory_store = recall_store(ctx, &tool_filter);
-    let recall_collections = memory_store
-        .as_ref()
-        .map(|_| recall_collections(ctx))
-        .unwrap_or_default();
+    let collections = recall_collections(ctx, &tool_filter);
     let context_publisher = ctx
         .context_publisher
         .as_ref()
@@ -2198,16 +2216,15 @@ fn build(
         usage_rx,
         start: Instant::now(),
         closed: false,
-        memory_store,
-        recall_collections,
+        collections,
         call_allowance: ctx.call_allowance.clone(),
     })
 }
 
-/// The notes a child recalls from: the ones its memory tool would read,
-/// opened only while recall is on and the child may use that tool. Never a
+/// The memory a child recalls from: what its memory tool would read, opened
+/// only while recall is on and the child may use that tool. Never a
 /// learner's.
-fn recall_store(ctx: &ToolContext, tool_filter: &ToolFilter) -> Option<Arc<MemoryStore>> {
+fn recall_collections(ctx: &ToolContext, tool_filter: &ToolFilter) -> Collections {
     let recalls = !ctx.config.no_memory_recall
         && tool_filter.matches(MEMORY_TOOL_NAME)
         && ctx
@@ -2215,26 +2232,11 @@ fn recall_store(ctx: &ToolContext, tool_filter: &ToolFilter) -> Option<Arc<Memor
             .decisions()
             .is_some_and(|decisions| decisions.enabled(&DecisionFeature::MemoryRecall));
     if !recalls {
-        return None;
+        return Collections::default();
     }
-    memory::open_store(&ctx.permissions.project_cwd())
+    memory::collections(ctx, &ctx.permissions.project_cwd())
         .inspect_err(|error| warn!(%error, "subagent memory recall unavailable"))
-        .ok()
-}
-
-/// The shared collections a child pools with its project's notes: those
-/// its parent sees from the same folder, when the run may read them at all.
-fn recall_collections(ctx: &ToolContext) -> Vec<SharedStore> {
-    if ctx.config.no_global_memory {
-        return Vec::new();
-    }
-    let Ok(state) = StateDir::resolve() else {
-        return Vec::new();
-    };
-    Collections::open(&state, &ctx.permissions.project_cwd(), None)
-        .for_decisions()
-        .cloned()
-        .collect()
+        .unwrap_or_default()
 }
 
 fn expand_history(messages: &[Message]) -> Vec<HistoryItem> {
@@ -2249,7 +2251,6 @@ fn expand_history(messages: &[Message]) -> Vec<HistoryItem> {
 mod tests {
     use caudra_config::decisions::{DecisionEndpoint, DecisionProtocol};
     use std::env;
-    use std::fs;
     use std::path::Path;
     use std::sync::atomic::AtomicUsize;
 
@@ -2262,13 +2263,14 @@ mod tests {
     use caudra_storage::StateDir;
     use caudra_storage::auth::ProviderCredentials;
     use caudra_storage::decision_log::{DecisionLabel, DecisionLog};
-    use caudra_storage::memory_collections::Collection;
     use caudra_storage::now_epoch;
+    use caudra_storage::project_registry::DecidedBy;
     use caudra_storage::provider_accounts::{
         AccountIdentity, ProviderAccountId, ProviderAccountName, StoredProviderAccount,
         StoredProviderAccountHealth, StoredSecret, save_provider_account,
         save_provider_account_health,
     };
+    use caudra_storage::spaces::{Access, ItemKind};
     use serde_json::json;
 
     use super::*;
@@ -2282,17 +2284,20 @@ mod tests {
         ContextUsage, ContextWindow,
     };
     use crate::decisions::NoteAnchor;
-    use crate::memory::store::collection_dir;
-    use crate::memory::visibility;
+    use crate::memory::collections::LOCAL;
+    use crate::memory::collections::tests::everywhere_in;
+    use crate::memory::relevance::tests::{NoteEngine, note_decisions};
     use crate::permissions::{PermissionManager, PermissionMode, PermissionRequest};
     use crate::prompt::EFFICIENT_TOOLS_LABEL;
+    use crate::scratch::local_dir;
+    use crate::spaces::tests::Fixture as Spaces;
     use crate::speed::now_ms;
     use crate::subagent_history::{DeferredTask, testing};
     use crate::tools::BATCH_TOOL_NAME;
     use crate::tools::DEADLINE_EXCEEDED;
     use crate::tools::native::plan::{NAME as PLAN_TOOL, PlanTool, WRITE_DENIED};
     use crate::tools::registry::Tool;
-    use crate::tools::test_support::NamedMock;
+    use crate::tools::test_support::{NamedMock, stub_ctx, stub_ctx_in};
     use crate::tools::{FILE_GREP_TOOL_NAME, TASK_TOOL_NAME};
     use crate::tools::{ToolEffect, audited_local_tool};
     use crate::{AgentEvent, CancelToken, EventSender, ToolDoneEvent, TurnCompleteEvent};
@@ -2305,6 +2310,7 @@ mod tests {
     use test_case::test_case;
 
     const RUN_ID: u64 = 7;
+    const TEAM: &str = "team";
     const ROUTING_BASE_URL: &str = "http://127.0.0.1:1";
     const ROUTING_TASK: &str = "Rename a variable";
     const ROUTING_BASELINE: &str = "anthropic/claude-sonnet-4-6";
@@ -2329,6 +2335,8 @@ mod tests {
     const SPENT_PROVIDER: &str = "zai";
     const SPENT_MODEL: &str = "zai/glm-5";
     const SPENT_ACCOUNT: &str = "work";
+    const SPENT_ACCOUNT_ID: &str = "zai:work";
+    const OTHER_ACCOUNT: &str = "home";
     const QUOTA_RESET: Duration = Duration::from_secs(13 * 60 * 60);
 
     fn routing_fast() -> String {
@@ -2838,6 +2846,7 @@ mod tests {
     const PLAN_CONTENT: &str = "# Plan";
     const ENVIRONMENT_MISSING: &str = "a task must be told its environment";
     const HOSTED_TOOL: &str = "execution_environment";
+    const LISTED_TOOL: &str = "listed_mock";
     const MAIN_ONLY_TOOL: &str = "main_only_mock";
     const PUBLISHER_MISSING: &str = "subagent must inherit a task-scoped context publisher";
     const LIVE_HISTORY_MISSING: &str = "an open subagent must list its live history";
@@ -2882,6 +2891,7 @@ mod tests {
             profile: Some(crate::prompt::profile::BUILTIN_PROFILE_NAME.into()),
             mode,
             model: Default::default(),
+            limits: None,
             routing_prompt: None,
             local_definitions: Vec::new(),
             local_tools: LocalTools::default(),
@@ -2997,50 +3007,61 @@ mod tests {
         });
     }
 
-    #[test_case(QUOTA_RESET => true ; "quota_comes_back_much_later")]
-    #[test_case(Duration::from_secs(1) => false ; "a_rate_limit_is_soon_over")]
-    fn no_task_starts_on_a_spent_model(left: Duration) -> bool {
+    /// Stores an account whose quota comes back after `left`.
+    fn store_account(state: &StateDir, name: &str, left: Duration) {
+        let id = ProviderAccountId::new(SPENT_PROVIDER, ProviderAccountName::new(name).unwrap());
+        save_provider_account(
+            state,
+            &id,
+            &StoredProviderAccount {
+                secret: StoredSecret::ApiKey(ProviderCredentials {
+                    api_key: name.into(),
+                    host: None,
+                    origin: None,
+                }),
+                identity: AccountIdentity::default(),
+                created_at: 0,
+            },
+        )
+        .unwrap();
+        let now_ms = now_ms();
+        save_provider_account_health(
+            state,
+            &StoredProviderAccountHealth {
+                provider: SPENT_PROVIDER.into(),
+                provider_account: name.into(),
+                windows: Vec::new(),
+                blocked_until: Some(now_ms + left.as_millis() as u64),
+                blocked_reason: None,
+                observed_at: now_ms,
+            },
+        )
+        .unwrap();
+    }
+
+    /// A task with `limits` has a second account, which has quota.
+    #[test_case(QUOTA_RESET, None => true ; "quota_comes_back_much_later")]
+    #[test_case(Duration::from_secs(1), None => false ; "a_rate_limit_is_soon_over")]
+    #[test_case(QUOTA_RESET, Some(json!({"provider_accounts": {"only": [SPENT_ACCOUNT_ID]}})) => true ; "the_account_with_quota_is_blocked")]
+    #[test_case(QUOTA_RESET, Some(json!({"provider_accounts": {"except": [SPENT_ACCOUNT_ID]}})) => false ; "the_spent_account_is_blocked")]
+    #[test_case(QUOTA_RESET, Some(json!({"provider_accounts": {"only": [SPENT_ACCOUNT_ID]}, "models": {"chat": {"except": [SPENT_MODEL]}}})) => false ; "the_model_is_blocked")]
+    fn no_task_starts_on_a_spent_model(left: Duration, limits: Option<JsonValue>) -> bool {
         let home = TempDir::new().unwrap();
         unsafe { env::set_var(STATE_HOME_ENV, home.path()) };
         smol::block_on(async {
             let state = StateDir::resolve().unwrap();
-            let id = ProviderAccountId::new(
-                SPENT_PROVIDER,
-                ProviderAccountName::new(SPENT_ACCOUNT).unwrap(),
-            );
-            save_provider_account(
-                &state,
-                &id,
-                &StoredProviderAccount {
-                    secret: StoredSecret::ApiKey(ProviderCredentials {
-                        api_key: SPENT_ACCOUNT.into(),
-                        host: None,
-                        origin: None,
-                    }),
-                    identity: AccountIdentity::default(),
-                    created_at: 0,
-                },
-            )
-            .unwrap();
-            let now_ms = now_ms();
-            save_provider_account_health(
-                &state,
-                &StoredProviderAccountHealth {
-                    provider: SPENT_PROVIDER.into(),
-                    provider_account: SPENT_ACCOUNT.into(),
-                    windows: Vec::new(),
-                    blocked_until: Some(now_ms + left.as_millis() as u64),
-                    blocked_reason: None,
-                    observed_at: now_ms,
-                },
-            )
-            .unwrap();
+            store_account(&state, SPENT_ACCOUNT, left);
+            if limits.is_some() {
+                store_account(&state, OTHER_ACCOUNT, Duration::ZERO);
+            }
             let mut ctx = crate::tools::test_support::stub_ctx(&AgentMode::Build);
             let model = Arc::new(Model::from_spec(SPENT_MODEL).unwrap());
             ctx.model = Arc::clone(&model);
             ctx.chat_model = model;
+            let mut options = task_options(None);
+            options.limits = limits.map(|limits| serde_json::from_value(limits).unwrap());
 
-            match open_task(&ctx, task_options(None)).await {
+            match open_task(&ctx, options).await {
                 Ok(mut task) => {
                     task.close();
                     false
@@ -3074,6 +3095,49 @@ mod tests {
             let mut continued = open_task(&ctx, options).await.unwrap();
             assert_eq!(continued.id(), COLLIDING_SUBAGENT_ID);
             continued.close();
+        });
+    }
+
+    #[test_case(false; "started")]
+    #[test_case(true; "continued")]
+    fn a_task_is_held_to_the_limits_it_was_given(continued: bool) {
+        smol::block_on(async {
+            let ctx = crate::tools::test_support::stub_ctx(&AgentMode::Build);
+            ctx.registry
+                .register_audited(
+                    Arc::new(NamedMock::new(LISTED_TOOL, ToolAudience::all())),
+                    NamedMock::source(),
+                    ToolEffect::ReadOnly,
+                )
+                .unwrap();
+            let limits = json!({
+                "tools": {"except": [LISTED_TOOL]},
+                "models": {"chat": {"except": [PLAN_MODEL_SPEC]}},
+            });
+            let mut options = task_options(None);
+            options.limits = Some(serde_json::from_value(limits).unwrap());
+            let mut child = open_task(&ctx, options).await.unwrap();
+            if continued {
+                child.close();
+                let mut options = task_options(None);
+                options.task_id = TaskIdentity::Continue(COLLIDING_SUBAGENT_ID.into());
+                child = open_task(&ctx, options).await.unwrap();
+            }
+
+            let params = &child.params;
+            assert!(!params.tool_filter.matches(LISTED_TOOL));
+            assert!(!params.model_policy.allows(PLAN_MODEL_SPEC));
+            let refusal = params.space.check(LimitPart::Tool, LISTED_TOOL);
+            assert!(refusal.is_err());
+            assert_eq!(
+                params.permissions.check_space(LimitPart::Tool, LISTED_TOOL),
+                refusal
+            );
+            assert!(ctx.model_policy.allows(PLAN_MODEL_SPEC));
+            ctx.permissions
+                .check_space(LimitPart::Tool, LISTED_TOOL)
+                .unwrap();
+            child.close();
         });
     }
 
@@ -3179,6 +3243,7 @@ mod tests {
                     profile: Some(crate::prompt::profile::BUILTIN_PROFILE_NAME.into()),
                     mode: Some(mode),
                     model: Default::default(),
+                    limits: None,
                     routing_prompt: None,
                     local_definitions: Vec::new(),
                     local_tools: LocalTools::default(),
@@ -3275,6 +3340,22 @@ mod tests {
             assert!(!subagent.system.contains(TASK_CWD));
             subagent.close();
         });
+    }
+
+    /// A restart hands over the environment from before the session's first
+    /// turn, which names General's directory.
+    #[test]
+    fn a_task_is_told_the_scratch_directory_of_its_space() {
+        let spaces = Spaces::new(DecidedBy::Operator);
+        let mut ctx = stub_ctx_in(&spaces.cwd, Vec::new());
+        ctx.space = spaces.context(spaces.home);
+        let opened = open_task(&ctx, task_options(Some(SubagentTaskMode::Build)));
+        let mut subagent = smol::block_on(opened).unwrap();
+
+        let environment = subagent.environment.as_deref().expect(ENVIRONMENT_MISSING);
+        let scratch = local_dir(spaces.home).unwrap();
+        assert!(environment.contains(&*scratch.to_string_lossy()));
+        subagent.close();
     }
 
     /// The mode is the one thing a subagent must not be able to talk itself out
@@ -3600,6 +3681,7 @@ mod tests {
                     profile: Some(crate::prompt::profile::BUILTIN_PROFILE_NAME.into()),
                     mode: Some(SubagentTaskMode::Plan),
                     model: Default::default(),
+                    limits: None,
                     routing_prompt: None,
                     local_definitions: Vec::new(),
                     local_tools: LocalTools::default(),
@@ -4808,34 +4890,41 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_run_without_global_memory_recalls_no_collection() {
-        let mut ctx = crate::tools::test_support::stub_ctx(&AgentMode::Build);
-        ctx.config.no_global_memory = true;
-
-        assert!(recall_collections(&ctx).is_empty());
+    /// What a child started from `ctx` recalls from while recall is on.
+    fn recalled(ctx: &ToolContext) -> Vec<String> {
+        let log = TempDir::new().unwrap();
+        ctx.permissions.set_decisions(Some(note_decisions(
+            log.path(),
+            |features| features.memory_recall = FeatureMode::Advise,
+            NoteEngine::scoring(&[]),
+        )));
+        recall_collections(ctx, &ToolFilter::All)
+            .names()
+            .map(str::to_owned)
+            .collect()
     }
 
     #[test]
-    fn a_child_recalls_from_the_collections_its_parent_sees() {
-        let ctx = crate::tools::test_support::stub_ctx(&AgentMode::Build);
-        let state = StateDir::resolve().unwrap();
-        let fallback = Collection::fallback();
-        fs::create_dir_all(collection_dir(&state, &fallback)).unwrap();
+    fn a_run_without_global_memory_recalls_no_collection() {
+        let mut ctx = stub_ctx(&AgentMode::Build);
+        ctx.config.no_global_memory = true;
 
-        let recalled: Vec<String> = recall_collections(&ctx)
-            .iter()
-            .map(|shared| shared.collection.scope())
-            .collect();
+        assert_eq!(recalled(&ctx), [LOCAL]);
+    }
 
-        let visible: Vec<String> = visibility::visible(&state, &ctx.permissions.project_cwd())
-            .into_iter()
-            .map(|meta| meta.scope)
-            .collect();
-        assert!(recalled.contains(&fallback.scope()), "{recalled:?}");
-        assert!(
-            recalled.iter().all(|scope| visible.contains(scope)),
-            "{recalled:?} {visible:?}"
-        );
+    #[test]
+    fn child_recall_follows_the_space() {
+        let spaces = Spaces::new(DecidedBy::Operator);
+        everywhere_in(&spaces.state, TEAM, spaces.home);
+        let recalled_in = |space| {
+            let mut ctx = stub_ctx_in(&spaces.cwd, Vec::new());
+            ctx.space = spaces.context(space);
+            recalled(&ctx)
+        };
+
+        assert_eq!(recalled_in(spaces.home), [LOCAL, TEAM]);
+        assert!(recalled_in(spaces.other).is_empty());
+        spaces.share(ItemKind::Memory, TEAM, Some(Access::Read));
+        assert_eq!(recalled_in(spaces.other), [TEAM]);
     }
 }

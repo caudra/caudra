@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 
+use caudra_config::spaces::SpaceContext;
 use caudra_config::{InboundPolicy, MessagingConfig};
 use caudra_providers::{HistoryItem, PeerAudience, expand_message};
 use caudra_storage::id::{AgentId, SessionId};
@@ -76,15 +77,17 @@ impl Receiver {
         )
         .unwrap();
         let session = host
-            .register_agent(
+            .register_in(
                 self.descriptor(inbound),
                 &MessagingConfig::default(),
                 None,
-                &PeerAgent {
+                Some(&PeerAgent {
                     id: self.agent,
                     alias: None,
                     inbound: None,
-                },
+                }),
+                None,
+                SpaceContext::detached(),
             )
             .unwrap();
         smol::block_on(session.restore_admitted()).unwrap();
@@ -118,6 +121,7 @@ impl Receiver {
                 hook: None,
                 node: None,
                 ingress_token: None,
+                viewer: None,
                 external_hold: false,
             },
             cause: None,

@@ -4,7 +4,10 @@
 
 use std::sync::Arc;
 
+use caudra_config::InboundPolicy;
 use caudra_storage::agents::Lifecycle;
+use caudra_storage::id::SpaceId;
+use caudra_storage::spaces::{ItemKind, split_scoped};
 
 use super::super::PeerInfo;
 use super::super::mail::{HubStatus, MailFrame, RegisteredAgent, fit_list, fit_peers};
@@ -27,13 +30,59 @@ pub(super) struct Registered {
     node: String,
 }
 
-impl Registered {
-    pub(super) fn live(&self) -> bool {
-        self.agent.live
-    }
-}
-
 impl<S: MailStore> RouterState<S> {
+    pub(super) fn directory(&mut self, viewer: SpaceId) -> (Vec<PeerInfo>, Vec<Registered>) {
+        // The rows come first: a tree read before them would take an agent
+        // created in between for one of General.
+        let mut registered = self.registered(None);
+        let Ok(tree) = self.tree() else {
+            return Default::default();
+        };
+        let shared = |id| {
+            tree.access(viewer, ItemKind::Agent, &format!("{id}"))
+                .is_some()
+        };
+        let peers = self
+            .listed()
+            .into_iter()
+            .filter_map(|mut peer| {
+                if peer.space() != viewer {
+                    let agent = peer.agent.filter(|agent| shared(*agent))?;
+                    self.spoken_for(&peer.target).ok()??;
+                    peer.handle = Some(format!("{}#{agent}", peer.handle?));
+                    peer.name.clear();
+                    peer.cwd.clear();
+                    peer.busy = false;
+                    peer.blocked = false;
+                    peer.inbound = InboundPolicy::Auto;
+                    peer.groups.clear();
+                    peer.topics.clear();
+                    peer.broadcasts = false;
+                    peer.status = None;
+                }
+                Some(peer)
+            })
+            .collect();
+        registered.retain_mut(|row| {
+            let agent = &mut row.agent;
+            if agent.live || !shared(agent.agent) {
+                return false;
+            }
+            let (home, name) = split_scoped(&agent.alias);
+            if viewer == home {
+                agent.alias = name.to_owned();
+            } else {
+                agent.alias = format!("{name}#{}", agent.agent);
+                agent.cwd.clear();
+                agent.node.clear();
+                agent.reason = None;
+                agent.wakeable = false;
+            }
+            true
+        });
+        (peers, registered)
+    }
+
     /// The persistent agents pinned to `node`, or to every machine, by alias.
     /// Whether their machine could open them is left to [`reached`].
     pub(super) fn registered(&mut self, node: Option<&str>) -> Vec<Registered> {
@@ -57,15 +106,16 @@ impl<S: MailStore> RouterState<S> {
                     .get(&subscriber.alias)
                     .is_some_and(|owner| owner.listed);
                 let reason = if agent.lifecycle == Lifecycle::Paused {
-                    Some(AGENT_PAUSED)
+                    Some(AGENT_PAUSED.to_owned())
                 } else if !revision.definition.enabled {
-                    Some(AGENT_DISABLED)
+                    Some(AGENT_DISABLED.to_owned())
                 } else if self.paused {
-                    Some(HUB_PAUSED)
+                    Some(HUB_PAUSED.to_owned())
                 } else if self.wakes.host().is_none() {
-                    Some(NO_WAKER)
+                    Some(NO_WAKER.to_owned())
                 } else {
-                    None
+                    let held = self.check_home(&agent.id).err();
+                    held.map(|refusal| refusal.reason().to_owned())
                 };
                 Some(Registered {
                     agent: RegisteredAgent {
@@ -75,7 +125,7 @@ impl<S: MailStore> RouterState<S> {
                         cwd: revision.definition.cwd,
                         live,
                         wakeable: reason.is_none(),
-                        reason: reason.map(str::to_owned),
+                        reason,
                     },
                     node: agent.node,
                 })
@@ -133,13 +183,23 @@ impl<S: MailStore> MailRouter<S> {
     /// The hub, whether its owner paused mail, and the persistent agents
     /// pinned to `node`, or to every machine.
     pub fn status(&self, node: Option<&str>) -> HubStatus {
+        self.status_in(node, None)
+    }
+
+    pub(super) fn status_in(&self, node: Option<&str>, viewer: Option<SpaceId>) -> HubStatus {
         let (registered, host, paused) = {
             let mut state = lock(&self.0.state);
-            (
-                state.registered(node),
-                state.wakes.host().cloned(),
-                state.paused,
-            )
+            let mut registered = state.registered(node);
+            let tree = state.tree().unwrap_or_default();
+            registered.retain_mut(|entry| {
+                let (home, alias) = split_scoped(&entry.agent.alias);
+                entry.agent.alias = match viewer {
+                    Some(_) => alias.to_owned(),
+                    None => tree.name(&entry.agent.alias),
+                };
+                viewer.is_none_or(|space| space == home)
+            });
+            (registered, state.wakes.host().cloned(), state.paused)
         };
         HubStatus {
             hub: self.0.hub.clone(),

@@ -25,11 +25,13 @@ use caudra_agent::{AgentConfig, AgentInput, AgentMode, StoredSession};
 use caudra_config::InboundPolicy;
 use caudra_config::decisions::DecisionsConfig;
 use caudra_config::mcp::DEFAULT_TIMEOUT_MS;
+use caudra_config::spaces::SpaceContext;
 use caudra_link::Channel;
 use caudra_providers::{ContentBlock, Message, Role, ThinkingConfig};
 use caudra_storage::StateDir;
 use caudra_storage::id::SessionId;
 use caudra_storage::sessions::{PermissionMode, SessionLease};
+use caudra_storage::spaces::GENERAL;
 use serde_json::{Value, json};
 use smol::{Timer, future};
 use test_case::test_case;
@@ -110,7 +112,7 @@ fn a_natively_opened_session_runs_a_turn_both_its_clients_hear() {
         let (cwd, script) = client.project(PROJECT);
         let attachment = smol::block_on(
             host.host
-                .open_native(Open::New { cwd: cwd.clone() }, TabParams::default()),
+                .open_native(in_general(&cwd), TabParams::default()),
         )
         .unwrap();
         let id = attachment.events.snapshot.session_id.unwrap();
@@ -348,6 +350,14 @@ fn listed(host: &Host, id: SessionId) -> bool {
         .any(|open| open.id == id)
 }
 
+/// Opens a new session of General in `cwd`.
+pub(super) fn in_general(cwd: impl Into<PathBuf>) -> Open {
+    Open::New {
+        cwd: cwd.into(),
+        space: GENERAL,
+    }
+}
+
 /// What the host opens for a native client that opens `opened` for a tab asking `tab`.
 pub(super) fn open_tab(host: &Host, opened: Open, tab: TabParams) -> NativeAttachment {
     smol::block_on(host.host.open_native(opened, tab)).unwrap()
@@ -472,7 +482,7 @@ fn a_tab_prompt_slot_change_reaches_the_next_prompt_the_session_builds() {
             prompt_slots: Some(Arc::clone(&slots) as Arc<dyn PromptSlotSource>),
             ..TabParams::default()
         };
-        let attachment = open_tab(&host, Open::New { cwd }, tab);
+        let attachment = open_tab(&host, in_general(cwd), tab);
         let mut heard = attachment.events.snapshot.sequence;
         let mut turn = |mode| {
             queue(&attachment, PROMPT, mode);
@@ -513,7 +523,7 @@ fn a_tab_decision_engine_screens_the_session() {
             ..TabParams::default()
         };
 
-        let attachment = open_tab(&host, Open::New { cwd }, tab);
+        let attachment = open_tab(&host, in_general(cwd), tab);
         let installed = attachment.reads.permissions.decisions();
         host.shutdown();
 
@@ -530,7 +540,7 @@ fn shared_servers() -> McpConfig {
         timeout: DEFAULT_TIMEOUT_MS,
         transport: RawTransport::Stdio(RawStdioFields {
             command: Vec::new(),
-            environment: HashMap::new(),
+            ..RawStdioFields::default()
         }),
     };
     McpConfig {
@@ -558,7 +568,7 @@ fn a_tab_session_runs_on_shared_mcp_servers_it_never_stops() {
         let host = Host::start();
         let client = host.connect();
         let (cwd, _script) = client.project(PROJECT);
-        let mcp = start_with_config(shared_servers()).unwrap();
+        let mcp = start_with_config(shared_servers(), &SpaceContext::detached()).unwrap();
         let hold = Arc::new(());
         let held = Arc::downgrade(&hold);
         let elsewhere: SharedMcpStart = Arc::new(|_: PathBuf| {
@@ -578,7 +588,7 @@ fn a_tab_session_runs_on_shared_mcp_servers_it_never_stops() {
             ..TabParams::default()
         };
 
-        let attachment = open_tab(&host, Open::New { cwd }, tab);
+        let attachment = open_tab(&host, in_general(cwd), tab);
         let served = attachment.reads.mcp.current().map(|served| {
             served
                 .reader()
@@ -638,7 +648,7 @@ fn a_tab_session_registers_with_the_tabs_peer_host() {
             ..TabParams::default()
         };
 
-        let attachment = open_tab(&host, Open::New { cwd: cwd.clone() }, tab);
+        let attachment = open_tab(&host, in_general(&cwd), tab);
         let id = attachment.events.snapshot.session_id.unwrap();
         let while_running = peers.register(peer(id, cwd.clone()));
         host.shutdown();
@@ -679,7 +689,7 @@ fn a_link_follows_its_sessions_peer_registration_as_it_changes() {
             peer_host: Some(Arc::clone(&peers)),
             ..TabParams::default()
         };
-        let attachment = open_tab(&host, Open::New { cwd }, tab);
+        let attachment = open_tab(&host, in_general(cwd), tab);
         let (running, mut hub, _serving) = joined_across_a_link(&host, &attachment, None);
 
         let shown = next_peer_inbound(&mut hub);
@@ -735,7 +745,7 @@ fn a_link_s_peer_directory_leaves_out_private_sessions(named: bool) {
             peer_host: Some(Arc::clone(&peers)),
             ..TabParams::default()
         };
-        let attachment = open_tab(&host, Open::New { cwd: cwd.clone() }, tab);
+        let attachment = open_tab(&host, in_general(&cwd), tab);
         let private = SessionId::generate();
         let _private_lease =
             SessionLease::acquire_private(&StateDir::resolve().unwrap(), private, true).unwrap();
@@ -773,7 +783,7 @@ fn a_tab_session_tells_its_clients_who_answered_a_permission() {
         let host = Host::start();
         let mut client = host.connect();
         let (cwd, script) = client.project(PROJECT);
-        let attachment = open_tab(&host, Open::New { cwd: cwd.clone() }, TabParams::default());
+        let attachment = open_tab(&host, in_general(&cwd), TabParams::default());
         let sid = json!(attachment.events.snapshot.session_id.unwrap().to_string());
         client.reopen(methods::SESSION_RESUME, &sid, &cwd);
         script.reply(Reply::Tool { id: GUARDED_CALL });

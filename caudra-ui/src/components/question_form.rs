@@ -23,7 +23,7 @@ use caudra_agent::agent::aside::{SuggestForm, SuggestQuestion, Suggestion};
 use caudra_agent::mcp::elicitation::{REQUIRED, describe_answer, validate_answer};
 use caudra_agent::permissions::AutopilotNote;
 use caudra_agent::secrets::{SecretScope, SecretValue};
-use caudra_agent::tools::native::secret::{SecretReply, kept_note, replaces_note};
+use caudra_agent::tools::native::secret::{SecretReply, kept_note, remember_label, replaces_note};
 use caudra_agent::types::{
     AnswerKind, AskedQuestion, QuestionDelivery, QuestionEvent, QuestionReply, QuestionSource,
 };
@@ -66,7 +66,6 @@ const DECLINE_ROW: usize = 1;
 /// The secret card's rows under its field: keep for this session, keep for
 /// every session, and decline.
 const SAVE: &str = "Save";
-const REMEMBER: &str = "Remember for all sessions";
 const SAVE_ROW: usize = 0;
 const REMEMBER_ROW: usize = 1;
 const SECRET_DECLINE_ROW: usize = 2;
@@ -108,7 +107,7 @@ const TIP_DEFER: &str = "Let the agent carry on now and answer this later";
 const TIP_NEXT_DEFERRED: &str = "Show the next question waiting for an answer";
 const TIP_PUT_ASIDE: &str = "Hide the form and keep what you picked for later";
 const TIP_SAVE_SECRET: &str = "Hand the secret to this session's shell commands";
-const TIP_SECRET_ROWS: &str = "Go to Save, Remember for all sessions and Decline";
+const TIP_SECRET_ROWS: &str = "Go to Save, Remember and Decline";
 const TIP_SECRET_ROW: &str = "Save, remember or decline, whichever row is highlighted";
 const TIP_SECRET_FIELD: &str = "Go back to the secret's field";
 const TIP_DECLINE_SECRET: &str = "Tell the agent you will not provide this secret";
@@ -1707,6 +1706,7 @@ impl QuestionForm {
             name,
             placeholder,
             replaces,
+            space,
         } = &self.question().answer
         else {
             return Body::default();
@@ -1741,7 +1741,7 @@ impl QuestionForm {
         body.lines.push(Line::default());
         for (row, label) in [
             (SAVE_ROW, SAVE),
-            (REMEMBER_ROW, REMEMBER),
+            (REMEMBER_ROW, &remember_label(space.as_deref())),
             (SECRET_DECLINE_ROW, DECLINE),
         ] {
             let line = self.option_line(!editing && row == self.cursor, false, label);
@@ -4343,7 +4343,7 @@ mod tests {
     const CANARY: &str = "secret-canary-4711";
     const LEAKED: &str = "the secret's value must never leave the card except as its reply";
 
-    fn secret_question(replaces: bool) -> AskedQuestion {
+    fn secret_question(replaces: bool, space: Option<&str>) -> AskedQuestion {
         AskedQuestion {
             question: SECRET_REASON.into(),
             header: SECRET_LABEL.into(),
@@ -4351,13 +4351,14 @@ mod tests {
                 name: SECRET_NAME.into(),
                 placeholder: None,
                 replaces,
+                space: space.map(str::to_owned),
             },
             ..AskedQuestion::default()
         }
     }
 
     fn secret_card() -> QuestionForm {
-        opened(vec![secret_question(false)])
+        opened(vec![secret_question(false, None)])
     }
 
     fn secret_rows() -> QuestionForm {
@@ -4396,9 +4397,22 @@ mod tests {
             .join("\n")
     }
 
+    #[test_case(None ; "one_space")]
+    #[test_case(Some("Client") ; "several")]
+    fn a_secret_card_names_the_space_that_remembers(space: Option<&str>) {
+        let form = opened(vec![secret_question(false, space)]);
+
+        let row = body_text(&form)
+            .lines()
+            .find(|line| line.contains(&remember_label(None)))
+            .map(str::to_owned);
+
+        assert!(row.is_some_and(|row| row.ends_with(&remember_label(space))));
+    }
+
     #[test]
     fn a_secret_card_warns_when_it_replaces_a_live_secret() {
-        let form = opened(vec![secret_question(true)]);
+        let form = opened(vec![secret_question(true, None)]);
 
         let text = body_text(&form);
 

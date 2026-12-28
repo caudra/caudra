@@ -10,6 +10,7 @@
       "firstPrompt": "rotate the deploy keys before the deploy",
       "lastPrompt": "check the keys",
       "lastReply": "The deploy keys are rotated.",
+      "space": "spc_01kd0000000000000000000001",
       "pinned": true,
       "pinOrder": 4,
       "archivedAt": null

@@ -65,7 +65,8 @@ pub use user_agent::{InvalidUserAgent, SharedWebToolUserAgent, WebToolUserAgent}
 pub use workcell_pdf_text::OpenError as PdfOpenError;
 // Re-exported so a host configuring outbound egress needs only this crate.
 pub use workcell_net::{
-    OperatorConfiguredPolicy, PrivateAllowlist, PrivateHost, PrivateNetwork, ProxyConfiguration,
-    ProxyConfigurationError, ProxyEndpoint, ProxyRoute, SharedAllowlist, UrlPolicy,
+    HopCheck, OperatorConfiguredPolicy, PrivateAllowlist, PrivateHost, PrivateNetwork,
+    ProxyConfiguration, ProxyConfigurationError, ProxyEndpoint, ProxyRoute, SharedAllowlist,
+    UrlPolicy,
 };
 pub use workcell_tool_contract::{ToolAnnotations, ToolSpec};

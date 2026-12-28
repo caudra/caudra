@@ -16,8 +16,9 @@ use super::runner::{
     ErrorCode, ScriptCall, ScriptError, ScriptErrorKind, ScriptInvocation, ScriptName,
 };
 use super::types::{NamedType, Param, Side, TS_INDENT, TS_MEMBER_INDENT, Type, doc_comment};
+use crate::mcp::error::McpError;
 use crate::mcp::output::{McpInteraction, McpOutput};
-use crate::tools::registry::BoxFuture;
+use crate::tools::registry::{BoxFuture, ToolError};
 use crate::tools::{ToolContext, ToolFailure};
 
 /// The interface a module's namespace is typed as, inside the namespace's own declarations.
@@ -469,6 +470,8 @@ pub struct HostCallPlan {
 pub struct CallFailure {
     pub(super) failure: ToolFailure,
     pub(super) error: String,
+    /// An MCP server may have worded `error`, so a refusal it quotes is not the space's.
+    pub(super) from_server: bool,
     pub(super) output: Option<Box<McpOutput>>,
     pub(super) interactions: Vec<McpInteraction>,
 }
@@ -478,6 +481,7 @@ impl CallFailure {
         Self {
             failure,
             error,
+            from_server: false,
             output: None,
             interactions: Vec::new(),
         }
@@ -494,6 +498,21 @@ impl CallFailure {
         Self {
             interactions,
             ..self
+        }
+    }
+}
+
+impl From<ToolError> for CallFailure {
+    fn from(error: ToolError) -> Self {
+        Self::new(error.failure, error.message)
+    }
+}
+
+impl From<McpError> for CallFailure {
+    fn from(error: McpError) -> Self {
+        Self {
+            from_server: !matches!(error, McpError::Limited(_)),
+            ..Self::new(error.failure(), error.to_string())
         }
     }
 }

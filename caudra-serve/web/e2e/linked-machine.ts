@@ -4,11 +4,15 @@ import { once } from "node:events"
 import { appendFile, mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
+
+import { SPACES_PATH, type NewSpace, type SpacePatch } from "../client/src/spaces/api"
+
 const exec = promisify(execFile)
 const LINK_COMMAND = /^caudra link '([^']+)'$/
 const LINKED = /^Linked to hub /m
 const NODE_CONFIG = `version = 7\n[provider]\ndefault_model = "scripted/scripted"\nallowed_models = ["scripted/*"]\n[models]\nrefresh = false\n[telemetry]\nenabled = false\n[ui]\ndefault_mode = "build"\n[link]\nauto_local = false\n`
 const NODE_LOG = "node.log"
+const DEVICE_TOKEN = "caudra-device-token"
 const LINK_TIMEOUT = 30_000
 const STOP_TIMEOUT = 5_000
 interface Runtime { binary: string; env: NodeJS.ProcessEnv; project: string }
@@ -85,4 +89,17 @@ export async function signIn(page: Page, hub: Runtime) {
   const { stdout } = await exec(hub.binary, ["serve"], { env: hub.env, cwd: hub.project })
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
   await expect(page.getByTestId("new-session-flow")).toBeVisible()
+}
+
+/** Asks the spaces API as the signed-in browser does. A write names the revision the spaces are at. */
+export async function asOwner<Answer>(page: Page, method: "GET" | "POST" | "PATCH" | "DELETE", path: string, body?: NewSpace | SpacePatch): Promise<Answer> {
+  const { ok, answer } = await page.evaluate(async ({ token, spaces, method, path, body }) => {
+    const headers: Record<string, string> = { Authorization: `Bearer ${localStorage.getItem(token)}` }
+    if (method !== "GET") headers["If-Match"] = `"${(await (await fetch(spaces, { headers })).json()).revision}"`
+    if (body) headers["Content-Type"] = "application/json"
+    const response = await fetch(path, { method, headers, body: body && JSON.stringify(body) })
+    return { ok: response.ok, answer: await response.text() }
+  }, { token: DEVICE_TOKEN, spaces: SPACES_PATH, method, path, body })
+  expect(ok, `${method} ${path}: ${answer}`).toBe(true)
+  return JSON.parse(answer || "null")
 }

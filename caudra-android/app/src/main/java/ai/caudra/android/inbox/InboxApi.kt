@@ -17,7 +17,7 @@ internal enum class Queue(val title: String, val path: String) {
 }
 
 internal enum class Kind(val title: String) {
-    APPROVAL("Waiting for you"), COMMISSION("Commissions to approve"), COMMISSION_FAILED("Failed commissions"),
+    APPROVAL("Waiting for you"), BUDGET("Spent budgets"), COMMISSION("Commissions to approve"), COMMISSION_FAILED("Failed commissions"),
     WORK_REVIEW("Paused group work"), HELD("Held for review"), QUEUE_PROBLEM("Not delivered yet"),
     EXPIRED("Expired"), DEAD_LETTERED("Undeliverable"), HISTORY("All commissions"), OTHER("Other"),
 }
@@ -32,6 +32,11 @@ internal data class Approval(val node: String, val session: String, val blocker:
     fun onHub(ownNode: String?) = if (node == ownNode && nodeId.matches(node)) copy(node = "self") else this
 }
 
+/** The spent budget of `space`. `later` is the answer that lets its work wait until the budget starts over. */
+internal data class SpentBudget(val space: String, val later: String) {
+    val path get() = "$INBOX/budget/${encode(space)}/later"
+}
+
 internal data class Entry(
     val kind: Kind,
     val title: String,
@@ -41,6 +46,7 @@ internal data class Entry(
     val target: Target?,
     val info: List<Fact> = emptyList(),
     val approval: Approval? = null,
+    val budget: SpentBudget? = null,
 )
 
 internal data class Page(
@@ -72,8 +78,22 @@ private fun JSONObject.commission(kind: Kind) = Entry(
     text("id")?.let { Target.Commission(it, kind == Kind.COMMISSION_FAILED) },
 )
 
+private fun JSONObject.spentBudget(): Entry {
+    val budget = optJSONObject("budget")
+    val space = budget?.text("space")
+    val later = when (budget?.text("per")) {
+        "day" -> "Continue tomorrow"
+        "week" -> "Continue next week"
+        "month" -> "Continue next month"
+        else -> null
+    }
+    return Entry(Kind.BUDGET, budget?.text("name") ?: "Unknown space", null, text("reason"), null, null,
+        budget = if (space != null && later != null) SpentBudget(space, later) else null)
+}
+
 private fun JSONObject.entry(): Entry {
     val kind = Kind.entries.find { it.name.lowercase() == text("kind") } ?: Kind.OTHER
+    if (kind == Kind.BUDGET) return spentBudget()
     if (kind == Kind.COMMISSION || kind == Kind.COMMISSION_FAILED) {
         optJSONObject("commission")?.let { return it.commission(kind) }
     }
@@ -173,6 +193,10 @@ internal class InboxApi(private val client: ServerClient, private val server: Se
         val request = review.decision(action, reason, interrupt)
         val reply = client.request(server, "POST", request.path, request.body)
         return review.confirm(action, reply)
+    }
+
+    suspend fun putOff(budget: SpentBudget) {
+        client.request(server, "POST", budget.path)
     }
 }
 

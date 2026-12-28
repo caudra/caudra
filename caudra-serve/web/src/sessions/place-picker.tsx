@@ -70,8 +70,8 @@ export default function PlacePicker({ place, pinned, pick, close, focus, existin
         {machines.every(machine => !machine.rows.length) && <p role="status" className="px-3 py-2 text-sm text-muted-foreground">{query.trim() ? "No matching places." : "Choose a folder to start in."}</p>}
         {machines.map(({ node, label, rows, refusal }) => (
           <section aria-label={label} key={node} data-node={node} className="not-first:border-t">
-            {remotes.length > 0 && <div className="flex items-center gap-2 px-3 py-2 text-xs font-medium text-muted-foreground">
-              <MachineMark node={node} /> <span className="truncate">{label}</span>{refusal && <span>{refusal}</span>}
+            {remotes.length > 0 && <div className="flex flex-wrap items-center gap-x-2 gap-y-1 px-3 py-2 text-xs font-medium text-muted-foreground">
+              <span className="flex max-w-full items-center gap-2"><MachineMark node={node} /> <span className="truncate">{label}</span></span>{refusal && <span>{refusal}</span>}
             </div>}
             {rows.map(({ label, cwd, git }) => {
               const selected = node === place?.node && cwd === place.cwd

@@ -1,11 +1,15 @@
-import { toolOutputSchema, type BatchEntry, type CodeCall, type ToolOutput } from "@/acp/structured"
+import { z } from "zod"
+
+import { toolOutputSchema, type BatchEntry, type CodeCall, type DeferredOutput, type ToolOutput } from "@/acp/structured"
 import { brief } from "@/chat/budget"
 import { childCallId, childPath } from "@/chat/child-calls"
 import { answerSummary, decisionAnswer, type DecisionAnswer } from "@/chat/tools/decision-answers"
 import { clockOf, exitLabel, foundNothing, isFailure, outputProblem, PROBLEM_LABELS, provenanceParts, STATE_LABELS, verbFor, type HeaderParts, type LeftBehind, type Tone } from "@/chat/tools/model"
 import { kindOf, type OutputKind, type OutputOf } from "@/chat/tools/output"
 import { toolEntry } from "@/chat/tools/registry"
-import type { Decision, Execution, Provenance, ToolItem } from "@/chat/types"
+import type { Decision, Execution, Provenance, ToolCallState, ToolItem } from "@/chat/types"
+import { isBySpace, type SpaceRefusal } from "@/spaces/model"
+import { refusalSchema, type Refusal } from "@/spaces/refusal"
 
 type Outcome = OutputOf<"Code">["outcome"]
 
@@ -13,6 +17,7 @@ export const SNIPPET_LANGUAGE = "typescript"
 export const PRINTED = "Printed"
 export const RETURNED = "Returned"
 const REFUSED = "Refused"
+const refusedStateSchema = z.object({ refusal: refusalSchema })
 
 const parsedByValue = new WeakMap<object, ToolOutput | null>()
 const callsByEntry = new WeakMap<BatchEntry | CodeCall, NestedCall>()
@@ -244,6 +249,37 @@ export function nestedCallOf(root: ToolItem, id: string): NestedCall | null {
     calls = innerCalls(found)
   }
   return found
+}
+
+/** What a space refused, with the error the call got for it, unless its output is not loaded. */
+export interface CallRefusal {
+  refusal: SpaceRefusal
+  text?: string
+}
+
+/** Every refusal in `output` and in the outputs of the calls it ran. A plugin writes its own state, so that names none. */
+function refusalsIn(output: ToolOutput | DeferredOutput | null): { refusal: Refusal; text?: string }[] {
+  if (output === null) return []
+  if ("deferred" in output) return (output.refusals ?? []).map(({ refusal }) => ({ refusal }))
+  if ("Batch" in output) return output.Batch.entries.flatMap((entry) => refusalsIn(parsedOutput(entry.output)))
+  if ("Code" in output) {
+    return (output.Code.calls ?? []).flatMap(({ refusal, error, hosted }) => [
+      ...(refusal === undefined ? [] : [{ refusal, text: error }]),
+      ...refusalsIn(parsedOutput(hosted?.output)),
+    ])
+  }
+  if (!("Plain" in output) || output.Plain.lua_provenance !== undefined) return []
+  const state = refusedStateSchema.safeParse(output.Plain.state)
+  return state.success ? [{ refusal: state.data.refusal, text: output.Plain.text }] : []
+}
+
+/** What the limits of spaces refused of `call` and of the calls it ran, each distinct refusal once and with its last error. */
+export function refusalsOf({ structured }: Pick<ToolCallState, "structured">): CallRefusal[] {
+  const distinct = new Map<string, CallRefusal>()
+  for (const { refusal, text } of refusalsIn(structured?.output ?? null)) {
+    if (isBySpace(refusal)) distinct.set(JSON.stringify(refusal), { refusal, text })
+  }
+  return [...distinct.values()]
 }
 
 function toneOf(execution: Execution, warned: boolean): Tone {

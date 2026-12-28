@@ -3,10 +3,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use caudra_config::config_file::load_global_config;
+use caudra_config::limits::{ModelUse, Refusal as SpaceRefusal};
 use caudra_config::providers::ProvidersConfig;
+use caudra_config::spaces::SpaceContext;
 use caudra_config::{ModelPolicy, global_config_path};
 use caudra_storage::StateDir;
 use caudra_storage::id::{CallId, NodeId, RequestId};
+use caudra_storage::spaces::ItemKind;
 use caudra_storage::usage_ledger::inference::{
     Admission, Amounts, Attempt, InferenceError, Limits, Machine, Outcome, Reservation, Usage,
 };
@@ -21,13 +24,15 @@ use url::{Host, Url};
 use super::{Call, Encoder, Event, Failure, Refusal, Request, Selected};
 use crate::model_data::current;
 use crate::provider::{Provider, ProviderKind, built_in_specs};
-use crate::provider_accounts::registry::{local_accounts, pinned_local_account};
+use crate::provider_accounts::registry::{check_account, local_accounts, pinned_local_account};
 use crate::provider_accounts::{RoutedProviderAccount, SelectionMode};
 use crate::providers::anthropic::shared::{LONG_CONTEXT_WINDOW, strip_long_context};
 use crate::providers::anthropic::{Anthropic, bedrock};
 use crate::providers::openai::responses::RESPONSES_PATH;
 use crate::providers::openai_compat::CHAT_COMPLETIONS_PATH;
 use crate::providers::{Timeouts, custom};
+use crate::spending::price;
+use crate::timing::timed;
 use crate::{
     AgentError, Billing, Message, Model, ModelPricing, ProviderEvent, RequestOptions,
     StreamResponse, ThinkingConfig,
@@ -181,15 +186,13 @@ impl Route {
         if pin.is_oauth() || backend == Backend::Local && pin.optional_api_key().is_some() {
             return Err(DENIED);
         }
-        let provider: Arc<dyn Provider> = if slug == ProviderKind::Anthropic.to_string() {
+        let provider: Box<dyn Provider> = if slug == ProviderKind::Anthropic.to_string() {
             if model.entry.is_none() || pin.optional_api_key().is_none() {
                 return Err(UNSUPPORTED);
             }
-            Arc::new(Anthropic::new(&pin, Timeouts::default()).map_err(|_| DENIED)?)
+            Box::new(Anthropic::new(&pin, Timeouts::default()).map_err(|_| DENIED)?)
         } else {
-            custom::create(slug, &pin, Timeouts::default())
-                .map_err(|_| DENIED)?
-                .into()
+            custom::create(slug, &pin, Timeouts::default()).map_err(|_| DENIED)?
         };
         model.billing = pin.billing();
         let options = RequestOptions {
@@ -197,7 +200,7 @@ impl Route {
             ..RequestOptions::default()
         };
         let mut route = Self {
-            provider,
+            provider: timed(slug, provider).into(),
             model,
             slug: slug.to_owned(),
             account: account.to_owned(),
@@ -315,6 +318,13 @@ impl Route {
         })
     }
 
+    /// Whether `space` lets a request use the route's model and account now.
+    pub fn check(&self, space: &SpaceContext) -> Result<(), SpaceRefusal> {
+        let view = space.check_request(ModelUse::Chat, &self.model.spec(), price(&self.model))?;
+        check_account(view.limits(), &self.slug, &self.account, None)?;
+        Ok(())
+    }
+
     /// Refuses a request whose cost has no limit, and returns how many bytes it sends.
     fn check_wire(&self, call: &Call) -> Result<u64, Failure> {
         let wire = self
@@ -377,6 +387,10 @@ impl Route {
         scope: &Scope,
         request: Request,
     ) -> Result<(Call, Attempt, u64), Failure> {
+        let computer = scope.machine.computer.to_string();
+        let space = SpaceContext::enter_home(&scope.state, ItemKind::Computer, &computer)
+            .map_err(|_| DENIED)?;
+        self.check(&space).map_err(|_| DENIED)?;
         self.maximum()?;
         let images = request.image_count() as u64;
         self.model.max_output_tokens = Some(self.output_cap);
@@ -386,6 +400,7 @@ impl Route {
             .map_err(|e| Failure::from(&e))?;
         call.options = self.options.clamped(&self.model);
         call.options.purpose = Some(purpose);
+        call.options.space = Some(space);
         let input = self.input_bound(self.check_wire(&call)?, images);
         let reservation = Reservation {
             id: Attempt {
@@ -598,6 +613,8 @@ mod tests {
 
     use caudra_storage::StateDir;
     use caudra_storage::id::{CallId, ComputerId, NodeId, RequestId};
+    use caudra_storage::sessions::SessionDatabase;
+    use caudra_storage::spaces::{ItemKind, Space};
     use caudra_storage::usage_ledger::inference::{
         Amounts, Attempt, Limits, Machine, Outcome, Quota, Receipt,
     };
@@ -921,6 +938,27 @@ mod tests {
         assert_eq!(usage.cost_micros, 144);
         assert_eq!(smol::block_on(fixture.run()).0, Err(DENIED));
         assert_eq!(fixture.fake.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test_case(|home| home.paused = true ; "a_paused_space")]
+    #[test_case(|home| home.limits = serde_json::from_value(json!({
+        "provider_accounts": {"except": [format!("{SLUG}:{ACCOUNT}")]}
+    }))
+    .unwrap() ; "a_blocked_account")]
+    fn a_computer_sends_nothing_its_space_refuses(edit: fn(&mut Space)) {
+        let fixture = Fixture::new(Reply::Success);
+        let database = SessionDatabase::open_state(&fixture.scope.state).unwrap();
+        let spaces = database.spaces();
+        let home = spaces.made(TEXT);
+        let computer = fixture.scope.machine.computer.to_string();
+        spaces
+            .set_home(ItemKind::Computer, &computer, home, ACCOUNT)
+            .unwrap();
+        spaces.changed(home, edit);
+
+        assert_eq!(smol::block_on(fixture.run()).0, Err(DENIED));
+        assert!(fixture.receipt().is_none());
+        assert_eq!(fixture.fake.calls.load(Ordering::SeqCst), 0);
     }
 
     #[test_case(true ; "explicit_cancel_holds_unknown_cost")]

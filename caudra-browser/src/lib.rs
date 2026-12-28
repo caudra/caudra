@@ -20,6 +20,7 @@ pub mod emulation;
 pub mod extensions;
 mod fetch;
 pub mod filters;
+pub mod frames;
 pub mod hold;
 mod identity;
 pub mod ladder;

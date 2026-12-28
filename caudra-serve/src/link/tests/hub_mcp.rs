@@ -20,6 +20,7 @@ use caudra_config::config_version::CONFIG_VERSION_KEY;
 use caudra_config::global_config_dir;
 use caudra_config::mcp::{MCP_FILE, MCP_VERSION};
 use caudra_config::providers::PROVIDERS_FILE;
+use caudra_config::spaces::SpaceContext;
 use caudra_link::control::{
     LeaseGrant, LeaseOutcome, MAX_CONTROL_MESSAGE, REFUSED_NAME_TAKEN, REFUSED_STALE_DEFINITION,
 };
@@ -518,7 +519,8 @@ fn a_server_the_hub_turns_off_for_itself_stays_lent_to_its_node() {
         .map(|server| server.name)
         .collect();
     let page = linked.rig.send(Method::GET, HUB_MCP_PATH, None);
-    let (own, _) = future::block_on(start_with_extra(project.path(), Vec::new()));
+    let space = SpaceContext::detached();
+    let (own, _) = future::block_on(start_with_extra(project.path(), Vec::new(), &space));
 
     assert_eq!(outcomes(&given), [outcome(&linked.id, ASSIGNED, None)]);
     assert_eq!(lent, [OPEN]);
@@ -1268,7 +1270,8 @@ impl LentSession {
                 .map(|server| &server.name)
                 .eq([OPEN])
         );
-        let (session, errors) = future::block_on(start_with_extra(project, Vec::new()));
+        let space = SpaceContext::detached();
+        let (session, errors) = future::block_on(start_with_extra(project, Vec::new(), &space));
         let stop = CancellationToken::new();
         runtime.spawn(reread_lent_mcp(
             leases.mcp_changes(),

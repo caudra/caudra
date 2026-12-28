@@ -1,21 +1,25 @@
 use super::enforce::{AutoEligibility, UnaskedStanding};
 use super::pattern_matching::CompiledPattern;
+use super::structured::is_filesystem_read_kind;
 use super::{
     DECISION_SOURCE_AUTO, DECISION_SOURCE_AUTOPILOT_ONCE, DECISION_SOURCE_RULE,
     DECISION_SOURCE_YOLO, NORMALIZED_COMMAND_ATTRIBUTE, PermissionArgumentConstraint,
     PermissionBroker, PermissionExecutorKind, PermissionLifetime, PermissionManager,
-    PermissionRequest, PermissionResourceAccess, PermissionResourceConstraint,
-    PermissionResourceKind, PermissionResourceSelector, PermissionRuleRecord, PermissionSubject,
-    PolicyRule, ReadRoots, RuleOrigin, SESSION_HISTORY_RESOURCE, SUBTREE_SCOPE_SUFFIX,
-    StructuredPermissionEffect, StructuredPermissionRule, ToolGuard, command_pattern, hex_encode,
-    normalize_configured_selector,
+    PermissionRequest, PermissionResource, PermissionResourceAccess, PermissionResourceConstraint,
+    PermissionResourceKind, PermissionResourceSelector, PermissionRisk, PermissionRuleRecord,
+    PermissionSubject, PolicyRule, ReadRoots, RuleOrigin, SESSION_HISTORY_RESOURCE,
+    SUBTREE_SCOPE_SUFFIX, StructuredPermissionEffect, StructuredPermissionRule, ToolGuard,
+    command_pattern, filesystem_permission_resource, hex_encode, normalize_configured_selector,
+    permission_rule_intersects_request,
 };
 use crate::decisions::{DecisionContext, Decisions};
 use crate::hooks::authorization::{
     ArmStanding, HookRules, arm_identity, arm_intent, arm_tool, is_arming, registrations_of,
 };
 use crate::session::prompt_submit::PromptSubmitHook;
-use crate::tools::{CODE_TOOL_NAME, native};
+use crate::tools::{CODE_TOOL_NAME, PermissionIntent, PermissionScopes, native};
+use caudra_config::limits::Refusal;
+use caudra_config::spaces::SpaceContext;
 use caudra_config::{
     DefaultEffect, Effect, FILE_WRITE_TOOLS, PermissionReviewCandidate, PermissionRule,
     PermissionsConfig, ToolKey,
@@ -35,16 +39,19 @@ use futures_lite::future::{self, Boxed};
 use serde_json::Value;
 use sha2::Digest;
 use sha2::Sha256;
+use std::cell::LazyCell;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, OpenOptions};
 use std::io::Read;
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::slice;
 use std::sync::MutexGuard;
 use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, Weak};
 use thiserror::Error;
 use tracing::warn;
+use url::Url;
 
 const MAX_LOCAL_POLICY_BYTES: u64 = 4 * 1024 * 1024;
 /// Tools that read files to send them elsewhere, which the file tools' denials hold but whose
@@ -101,13 +108,15 @@ pub(super) const PROJECT_READ_TOOLS: &[&str] = &[
     "view_image",
 ];
 
+const FILE_READ_TOOL: &str = "file_read";
+const FILE_WRITE_TOOL: &str = "file_write";
 /// The file tools whose deny rules on a file also hold the tools that read files on their own,
 /// by the names rules give them and by their contracts.
-const FILE_READ_RULE_TOOLS: &[&str] = &["file_read", "read"];
+const FILE_READ_RULE_TOOLS: &[&str] = &[FILE_READ_TOOL, "read"];
 const FILE_READ_RULE_CONTRACTS: &[&str] = &["file.read.v1"];
 /// The file tools whose deny rules on a file also hold the tools that write files on their own.
 const FILE_WRITE_RULE_TOOLS: &[&str] = &[
-    "file_write",
+    FILE_WRITE_TOOL,
     "file_edit",
     "file_apply_patch",
     "write",
@@ -452,20 +461,10 @@ impl PluginRuleStore {
     }
 
     pub fn snapshot(&self) -> Vec<PermissionRule> {
-        self.snapshot_without(&[])
+        self.lock().values().flatten().cloned().collect()
     }
 
-    /// Every rule but those the owners in `withheld` registered.
-    pub(super) fn snapshot_without(&self, withheld: &[&str]) -> Vec<PermissionRule> {
-        self.lock()
-            .iter()
-            .filter(|(owner, _)| !withheld.contains(&owner.as_ref()))
-            .flat_map(|(_, rules)| rules)
-            .cloned()
-            .collect()
-    }
-
-    fn source_snapshot(&self, withheld: &[&str]) -> Vec<ActivePolicyRule> {
+    fn source_snapshot(&self) -> Vec<ActivePolicyRule> {
         let _revision = self
             .edit_revision
             .read()
@@ -477,7 +476,6 @@ impl PluginRuleStore {
             .unwrap_or_else(|error| error.into_inner());
         rules
             .iter()
-            .filter(|(plugin, _)| !withheld.contains(&plugin.as_ref()))
             .flat_map(|(plugin, rules)| {
                 let source = sources.get(plugin).cloned();
                 rules.iter().cloned().map(move |rule| ActivePolicyRule {
@@ -624,7 +622,7 @@ impl VerifiedLocalSourceLocator {
 }
 
 #[derive(Debug, Error)]
-#[error("structured permission policy unavailable: {0}")]
+#[error("{0}")]
 pub struct PermissionPolicyError(pub(super) String);
 
 pub(super) type SharedPolicies = HashMap<PathBuf, Weak<SharedPermissionState>>;
@@ -911,6 +909,32 @@ fn file_contract_access(subject: &PermissionSubject) -> Option<PermissionResourc
     }
 }
 
+/// The deny `rule` of a file tool as it speaks to the files and folders of `request`, a call of
+/// another tool that [holds such denials](holds_file_denials).
+fn configured_file_denial(
+    rule: &PermissionRule,
+    request: &PermissionRequest,
+    project: &Path,
+) -> Result<Option<StructuredPermissionRule>, PermissionPolicyError> {
+    let (Effect::Deny, Some(scope), Some(access)) = (
+        &rule.effect,
+        rule.scope.as_deref(),
+        file_rule_access(&rule.tool),
+    ) else {
+        return Ok(None);
+    };
+    let projected = StructuredPermissionRule {
+        subject: request.subject.clone(),
+        executor: request.executor.clone(),
+        resources: configured_constraints(Some(scope), None, request, project)?,
+        arguments: PermissionArgumentConstraint::Unconstrained,
+        lifetime: PermissionLifetime::Project,
+        effect: StructuredPermissionEffect::Deny,
+        family: None,
+    };
+    Ok(file_denial(projected, access, request))
+}
+
 /// The file tool's deny `rule` as it speaks to `request`: to its files and folders with `access`
 /// only, or `None` when it names none of them.
 fn file_denial(
@@ -919,13 +943,11 @@ fn file_denial(
     request: &PermissionRequest,
 ) -> Option<StructuredPermissionRule> {
     rule.resources.retain(|constraint| {
-        matches!(
-            constraint.kind,
-            PermissionResourceKind::File | PermissionResourceKind::Directory
-        ) && constraint
-            .access
-            .as_ref()
-            .is_none_or(|held| *held == access)
+        is_filesystem_read_kind(&constraint.kind)
+            && constraint
+                .access
+                .as_ref()
+                .is_none_or(|held| *held == access)
     });
     if rule.resources.is_empty() {
         return None;
@@ -938,6 +960,60 @@ fn file_denial(
     rule.arguments = PermissionArgumentConstraint::Unconstrained;
     rule.family = None;
     Some(rule)
+}
+
+/// Refuses `request` from a folder `project` when it asks for a website or makes a call that the
+/// limits of `space`, or of the agent's task, block. A file a limit keeps from a file tool is kept
+/// from every tool that asks for it.
+pub(crate) fn check_limits(
+    space: &SpaceContext,
+    request: &PermissionRequest,
+    project: &Path,
+) -> Result<(), PermissionPolicyError> {
+    let refused = |refusal: Refusal| PermissionPolicyError(space.refuse(refusal).to_string());
+    let view = space.current().map_err(refused)?;
+    let websites = request
+        .resources
+        .iter()
+        .filter(|resource| resource.kind == PermissionResourceKind::Url)
+        .filter_map(|resource| Url::parse(&resource.value).ok());
+    for url in websites {
+        let allowed = view.limits().check_url(&url);
+        allowed.map_err(|blocked| refused(blocked.into()))?;
+    }
+    let files = LazyCell::new(|| on_files(request));
+    for (owner, call, denial) in view.limits().blocked_calls() {
+        let named = compile_configured_rule(denial, request, project)?
+            .is_some_and(|denial| permission_rule_intersects_request(&denial, request));
+        if named
+            || configured_file_denial(denial, &files, project)?
+                .is_some_and(|denial| permission_rule_intersects_request(&denial, &files))
+        {
+            return Err(refused(Refusal::BlockedCall {
+                call: call.clone(),
+                by: owner.clone(),
+            }));
+        }
+    }
+    Ok(())
+}
+
+/// The files and folders of `request` as the file tools would ask for them, looking through a
+/// folder being a way to read it.
+fn on_files(request: &PermissionRequest) -> PermissionRequest {
+    let mut files = request.clone();
+    files
+        .resources
+        .retain(|resource| is_filesystem_read_kind(&resource.kind));
+    for resource in &mut files.resources {
+        if matches!(
+            resource.access,
+            Some(PermissionResourceAccess::List | PermissionResourceAccess::Search)
+        ) {
+            resource.access = Some(PermissionResourceAccess::Read);
+        }
+    }
+    files
 }
 
 /// One constraint per resource kind the request carries, because a configured
@@ -1071,6 +1147,20 @@ impl HookRules for PermissionManager {
                 future::pending::<()>().await;
             }
         }))
+    }
+
+    fn check_repository(&self, repository: &Path) -> Result<(), PermissionPolicyError> {
+        self.check_walls(&[filesystem_permission_resource(
+            PermissionResourceKind::File,
+            repository,
+            PermissionResourceAccess::Read,
+            &self.project_cwd(),
+        )])
+    }
+
+    fn space_paused(&self) -> bool {
+        self.space()
+            .is_some_and(|space| matches!(space.check_running(), Err(Refusal::Paused { .. })))
     }
 
     fn decisions(&self) -> Option<Decisions> {
@@ -1229,7 +1319,8 @@ impl PermissionManager {
     }
 
     /// The policy the picker shows but cannot revoke: `permissions.toml`, the
-    /// builtin project allows, and rules registered by trusted plugins.
+    /// builtin project allows, rules registered by trusted plugins, and those
+    /// for the folders of the memory the session sees.
     pub fn active_policy(&self) -> Vec<ActivePolicyRule> {
         let _context = self
             .context_revision
@@ -1262,9 +1353,15 @@ impl PermissionManager {
             rule,
             verified_local_source_locator: None,
         }));
+        entries.extend(self.plugin_rules.source_snapshot());
         entries.extend(
-            self.plugin_rules
-                .source_snapshot(&self.withheld_plugin_rules),
+            self.memory_rules()
+                .into_iter()
+                .map(|rule| ActivePolicyRule {
+                    origin: RuleOrigin::Plugin,
+                    rule,
+                    verified_local_source_locator: None,
+                }),
         );
         entries
     }
@@ -1297,8 +1394,8 @@ impl PermissionManager {
         Ok(())
     }
 
-    /// The configured, builtin, and plugin policy compiled against this
-    /// request, so one evaluator weighs it alongside the stored rules.
+    /// The configured, builtin, plugin, and memory policy compiled against
+    /// this request, so one evaluator weighs it alongside the stored rules.
     pub(super) fn configured_structured_rules(
         &self,
         request: &PermissionRequest,
@@ -1307,9 +1404,8 @@ impl PermissionManager {
         let project = self.project_cwd();
         let config = self.active_config_rules();
         let builtin = self.project().builtin_rules.clone();
-        let plugin = self
-            .plugin_rules
-            .snapshot_without(&self.withheld_plugin_rules);
+        let plugin = self.plugin_rules.snapshot();
+        let memory = self.memory_rules();
         let tagged = |origin| move |rule| (origin, rule);
         config
             .iter()
@@ -1320,7 +1416,7 @@ impl PermissionManager {
                     .filter(|_| include_builtin_allows)
                     .map(tagged(RuleOrigin::Builtin)),
             )
-            .chain(plugin.iter().map(tagged(RuleOrigin::Plugin)))
+            .chain(plugin.iter().chain(&memory).map(tagged(RuleOrigin::Plugin)))
             .map(|(origin, rule)| {
                 compile_configured_rule(rule, request, &project)
                     .map(|rule| rule.map(|rule| PolicyRule { origin, rule }))
@@ -1367,6 +1463,39 @@ impl PermissionManager {
         Ok(rules)
     }
 
+    /// Refuses `file` when the walls or the limits around the agent keep the file tools off it,
+    /// for a call that reads or writes a file it does not ask for.
+    pub(crate) fn check_file(&self, file: PermissionResource) -> Result<(), PermissionPolicyError> {
+        self.check_walls(slice::from_ref(&file))?;
+        let tool = match file.access {
+            Some(PermissionResourceAccess::Write) => FILE_WRITE_TOOL,
+            _ => FILE_READ_TOOL,
+        };
+        let intent = PermissionIntent::new(
+            PermissionScopes::single(file.value.clone()),
+            vec![file],
+            PermissionRisk::Low,
+        );
+        self.check_limits(&PermissionRequest::from_intent(
+            String::new(),
+            ToolKey::native(tool),
+            &intent,
+            Value::Null,
+            &self.project_cwd(),
+        ))
+    }
+
+    /// [`check_limits`] for a call of this agent.
+    pub(super) fn check_limits(
+        &self,
+        request: &PermissionRequest,
+    ) -> Result<(), PermissionPolicyError> {
+        match self.space() {
+            Some(space) => check_limits(&space, request, &self.project_cwd()),
+            None => Ok(()),
+        }
+    }
+
     /// The deny rules the file tools hold on files, as they speak to `request`: a configured or
     /// plugin deny of `file_read` reaches its file reads, one of `file_write`, `file_edit` or
     /// `file_apply_patch` its file writes, and so do the stored denials of those tools among
@@ -1383,31 +1512,15 @@ impl PermissionManager {
             .map(|rule| (RuleOrigin::Config, rule))
             .chain(
                 self.plugin_rules
-                    .snapshot_without(&self.withheld_plugin_rules)
+                    .snapshot()
                     .into_iter()
                     .map(|rule| (RuleOrigin::Plugin, rule)),
             );
         let mut denials = Vec::new();
         for (origin, rule) in configured {
-            let (Effect::Deny, Some(scope), Some(access)) = (
-                &rule.effect,
-                rule.scope.as_deref(),
-                file_rule_access(&rule.tool),
-            ) else {
-                continue;
-            };
-            let constraints = configured_constraints(Some(scope), None, request, &project)?;
-            let projected = StructuredPermissionRule {
-                subject: request.subject.clone(),
-                executor: request.executor.clone(),
-                resources: constraints,
-                arguments: PermissionArgumentConstraint::Unconstrained,
-                lifetime: PermissionLifetime::Project,
-                effect: StructuredPermissionEffect::Deny,
-                family: None,
-            };
             denials.extend(
-                file_denial(projected, access, request).map(|rule| PolicyRule { origin, rule }),
+                configured_file_denial(&rule, request, &project)?
+                    .map(|rule| PolicyRule { origin, rule }),
             );
         }
         denials.extend(rules.iter().filter_map(|policy| {
@@ -1631,22 +1744,23 @@ mod tests {
         SHELL_WORKDIR, allow_rule, allowed_by_default, allows_without_prompt, answer_enforcement,
         conversation_grant, coverage_of, coverage_with, covered_flags, decisions,
         denied_by_default, denied_by_rule, deny_rule, enforce_opaque_command_without_prompt,
-        enforce_without_prompt, legacy_request, make_config, mgr_with, pending_tool_enforcement,
-        persistent_manager, plugin_edit_rule, shell_intent, shell_policy_rule, shell_request,
-        stored_policy, workcell_shell_subject,
+        enforce_shell_without_prompt, enforce_without_prompt, legacy_request, make_config,
+        mgr_with, pending_tool_enforcement, persistent_manager, plugin_edit_rule, shell_intent,
+        shell_policy_rule, shell_request, stored_policy, workcell_shell_subject,
     };
     use crate::permissions::{
-        PermissionAnswer, PermissionExecutorKind, PermissionLifetime, PermissionManager,
-        PermissionRequest, PermissionResource, PermissionResourceAccess, PermissionResourceKind,
-        PermissionRisk, PermissionRuleRecord, PermissionSubject, PluginRuleStore, ReadRoots,
-        RuleOrigin, StructuredPermissionDecision, StructuredPermissionEffect, hex_encode,
-        permission_rule_intersects_request,
+        NORMALIZED_COMMAND_ATTRIBUTE, PermissionAnswer, PermissionExecutorKind, PermissionLifetime,
+        PermissionManager, PermissionMode, PermissionRequest, PermissionResource,
+        PermissionResourceAccess, PermissionResourceKind, PermissionRisk, PermissionRuleRecord,
+        PermissionSubject, PluginRuleStore, ReadRoots, RuleOrigin, StructuredPermissionDecision,
+        StructuredPermissionEffect, hex_encode, permission_rule_intersects_request,
     };
     use crate::permissions::{
         PermissionArgumentConstraint, PermissionResourceConstraint, PermissionResourceSelector,
         PolicyRule, StructuredPermissionRule, filesystem_permission_resource,
     };
     use crate::tools::registry::{PermissionIntent, PermissionScopes};
+    use caudra_config::spaces::SpaceContext;
     use caudra_config::{DefaultEffect, Effect, PermissionRule, PermissionsConfig, ToolKey};
     use caudra_storage::StateDir;
     #[cfg(unix)]
@@ -1655,13 +1769,14 @@ mod tests {
     use std::path::{MAIN_SEPARATOR_STR, Path, PathBuf};
     use std::sync::Arc;
 
-    use serde_json::Value;
+    use serde_json::{Value, json};
 
     use crate::hooks::authorization::{ArmStanding, HookRules};
     use crate::permissions::DECISION_SOURCE_RULE;
 
     const HOOK_REGISTRATION: &str = "hook:x@first";
     const ANY_SCOPE: &str = "*";
+    const LEVEL: &str = "scout";
     const OTHER_CODE_SCOPE: &str = "history:other";
     const LOCAL_SOURCE_FILE: &str = "permissions.toml";
     const LOCAL_SOURCE_DIR: &str = "loaded";
@@ -2464,16 +2579,27 @@ mod tests {
         tool: &str,
         access: PermissionResourceAccess,
     ) -> PermissionRequest {
-        let cwd = manager.project_cwd();
-        let resource = filesystem_permission_resource(
+        path_request(
+            manager,
+            tool,
             PermissionResourceKind::File,
-            Path::new(OUTSIDE_DOCUMENT),
+            OUTSIDE_DOCUMENT,
             access,
-            &cwd,
-        );
+        )
+    }
+
+    fn path_request(
+        manager: &PermissionManager,
+        tool: &str,
+        kind: PermissionResourceKind,
+        path: &str,
+        access: PermissionResourceAccess,
+    ) -> PermissionRequest {
+        let cwd = manager.project_cwd();
+        let resource = filesystem_permission_resource(kind, Path::new(path), access, &cwd);
         let intent = PermissionIntent::new(
             PermissionScopes {
-                scopes: vec![OUTSIDE_DOCUMENT.to_owned()],
+                scopes: vec![path.to_owned()],
                 ..PermissionScopes::default()
             },
             vec![resource],
@@ -2486,6 +2612,21 @@ mod tests {
             serde_json::Value::Null,
             &cwd,
         )
+    }
+
+    /// Holds the agent to `limits`.
+    fn limit(manager: &PermissionManager, limits: Value) {
+        let limits = serde_json::from_value(limits).unwrap();
+        let space = SpaceContext::detached().with_limits(LEVEL, limits);
+        manager.enter(&space.unwrap());
+    }
+
+    /// Blocks the calls of `tool` that `scope` covers.
+    fn block_calls(manager: &PermissionManager, tool: &str, scope: &str) {
+        limit(
+            manager,
+            json!({"blocked": [{"tool": tool, "scope": scope}]}),
+        );
     }
 
     fn file_rule(tool: &str, effect: Effect) -> PermissionRule {
@@ -2515,6 +2656,178 @@ mod tests {
         );
         let request = file_request(&manager, tool, access);
         assert_eq!(denied_by_rule(&manager, &request), denied);
+    }
+
+    /// Commands of one call of `tool`.
+    fn command_request(tool: &str, command: &str) -> PermissionRequest {
+        PermissionRequest::from_intent(
+            String::new(),
+            ToolKey::native(tool),
+            &shell_intent(&[command]),
+            Value::Null,
+            Path::new(SHELL_WORKDIR),
+        )
+    }
+
+    #[test_case("shell", "git push *", "shell", "git push origin main", true; "a_command")]
+    #[test_case("shell", "git push *", "shell", "git status", false; "no_other_command")]
+    #[test_case("shell", "rm *", "computer", "rm -rf build", true; "a_command_in_a_computer")]
+    #[test_case("computer", "rm *", "shell", "rm -rf build", false; "no_command_outside_a_computer")]
+    #[test_case("*", "rm *", "computer", "rm -rf build", true; "a_command_of_any_tool")]
+    fn a_space_blocks_commands(
+        blocked: &str,
+        scope: &str,
+        tool: &str,
+        command: &str,
+        refused: bool,
+    ) {
+        let manager = mgr_with(make_config(Vec::new()), PathBuf::from(SHELL_WORKDIR));
+        block_calls(&manager, blocked, scope);
+        let checked = manager.check_limits(&command_request(tool, command));
+        assert_eq!(checked.is_err(), refused);
+    }
+
+    #[test]
+    fn a_space_blocks_a_program_named_by_its_path() {
+        let manager = mgr_with(make_config(Vec::new()), PathBuf::from(SHELL_WORKDIR));
+        block_calls(&manager, "shell", "rm *");
+        let mut request = command_request("shell", "/bin/rm -rf build");
+        request.resources[0]
+            .attributes
+            .insert(NORMALIZED_COMMAND_ATTRIBUTE.into(), "rm -rf build".into());
+        assert!(manager.check_limits(&request).is_err());
+    }
+
+    #[test_case("file_write", "drawing", PermissionResourceAccess::Write, true; "a_write_by_another_tool")]
+    #[test_case("file_write", "drawing", PermissionResourceAccess::Read, false; "no_read_with_a_write")]
+    #[test_case("file_read", "docs", PermissionResourceAccess::Read, true; "a_read_by_another_tool")]
+    #[test_case("file_read", "file_read", PermissionResourceAccess::Read, true; "a_read")]
+    #[test_case("file_read", "view_image", PermissionResourceAccess::Read, true; "a_look_at_an_image")]
+    #[test_case("file_write", "file_edit", PermissionResourceAccess::Write, true; "a_change_by_another_file_tool")]
+    fn a_space_blocks_files(
+        blocked: &str,
+        tool: &str,
+        access: PermissionResourceAccess,
+        refused: bool,
+    ) {
+        let manager = mgr_with(make_config(Vec::new()), PathBuf::from(SHELL_WORKDIR));
+        block_calls(&manager, blocked, OUTSIDE_DOCUMENT);
+        let request = file_request(&manager, tool, access);
+        assert_eq!(manager.check_limits(&request).is_err(), refused);
+    }
+
+    #[test_case("/elsewhere", true; "the_folder")]
+    #[test_case("/elsewhere/deep", true; "a_folder_in_it")]
+    #[test_case("/", false; "a_folder_above_it")]
+    fn a_space_that_blocks_reading_a_folder_blocks_a_search_in_it(folder: &str, refused: bool) {
+        let manager = mgr_with(make_config(Vec::new()), PathBuf::from(SHELL_WORKDIR));
+        block_calls(&manager, "file_read", "/elsewhere/**");
+        let request = path_request(
+            &manager,
+            "file_grep",
+            PermissionResourceKind::Directory,
+            folder,
+            PermissionResourceAccess::Search,
+        );
+        assert_eq!(manager.check_limits(&request).is_err(), refused);
+    }
+
+    #[test_case("file_read", PermissionResourceAccess::Read, true; "a_read")]
+    #[test_case("file_read", PermissionResourceAccess::Write, false; "no_write_with_a_read")]
+    #[test_case("file_edit", PermissionResourceAccess::Write, true; "a_write")]
+    fn a_space_blocks_a_file_nobody_asks_for(
+        blocked: &str,
+        access: PermissionResourceAccess,
+        refused: bool,
+    ) {
+        let manager = mgr_with(make_config(Vec::new()), PathBuf::from(SHELL_WORKDIR));
+        block_calls(&manager, blocked, OUTSIDE_DOCUMENT);
+        let file = filesystem_permission_resource(
+            PermissionResourceKind::File,
+            Path::new(OUTSIDE_DOCUMENT),
+            access,
+            &manager.project_cwd(),
+        );
+        assert_eq!(manager.check_file(file).is_err(), refused);
+    }
+
+    #[test_case("https://docs.example.com/guide", false; "a_page_of_the_website")]
+    #[test_case("https://example.org/", true; "another_website")]
+    fn a_space_holds_calls_to_its_websites(url: &str, refused: bool) {
+        let manager = mgr_with(make_config(Vec::new()), PathBuf::from(SHELL_WORKDIR));
+        limit(&manager, json!({"websites": {"only": ["example.com"]}}));
+        let resource = PermissionResource {
+            kind: PermissionResourceKind::Url,
+            value: url.to_owned(),
+            access: Some(PermissionResourceAccess::Read),
+            protected: false,
+            requires_prompt: false,
+            attributes: BTreeMap::new(),
+        };
+        let intent = PermissionIntent::new(
+            PermissionScopes::single(url.to_owned()),
+            vec![resource],
+            PermissionRisk::Medium,
+        );
+        let request = PermissionRequest::from_intent(
+            String::new(),
+            ToolKey::native("webfetch"),
+            &intent,
+            Value::Null,
+            &manager.project_cwd(),
+        );
+        assert_eq!(manager.check_limits(&request).is_err(), refused);
+    }
+
+    #[test]
+    fn a_blocked_call_is_refused_in_yolo_and_names_who_blocks_it() {
+        smol::block_on(async {
+            let manager = mgr_with(
+                make_config(vec![shell_policy_rule(ANY_SCOPE, Effect::Allow)]),
+                PathBuf::from(SHELL_WORKDIR),
+            );
+            manager.set_session_mode(Some(PermissionMode::Yolo));
+            block_calls(&manager, "shell", "git push *");
+
+            enforce_shell_without_prompt(&manager, &["git status"], false)
+                .await
+                .unwrap();
+            let refusal = enforce_shell_without_prompt(&manager, &["git push origin"], false)
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                refusal.contains(r#"The task "scout" blocks shell git push *"#),
+                "{refusal}"
+            );
+        });
+    }
+
+    #[test]
+    fn a_held_manager_follows_its_session_and_adds_its_own_limits() {
+        smol::block_on(async {
+            let session = mgr_with(
+                make_config(vec![shell_policy_rule(ANY_SCOPE, Effect::Allow)]),
+                PathBuf::from(SHELL_WORKDIR),
+            );
+            let limits = json!({"blocked": [{"tool": "shell", "scope": "git push *"}]});
+            let space = SpaceContext::detached()
+                .with_limits(LEVEL, serde_json::from_value(limits).unwrap())
+                .unwrap();
+            let held = session.held_to(&space);
+            session.set_session_mode(Some(PermissionMode::Yolo));
+
+            assert_eq!(held.mode(), PermissionMode::Yolo);
+            let push = &["git push origin"];
+            enforce_shell_without_prompt(&session, push, false)
+                .await
+                .unwrap();
+            assert!(
+                enforce_shell_without_prompt(&held, push, false)
+                    .await
+                    .is_err()
+            );
+        });
     }
 
     #[test]

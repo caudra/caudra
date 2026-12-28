@@ -12,6 +12,7 @@
 //! is saved before every model request, which is refused when the save fails, and again before
 //! [`run_turn`] returns.
 
+pub mod limits;
 pub mod servers;
 
 use std::fs;
@@ -20,6 +21,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use caudra_config::limits::Refusal;
+use caudra_config::spaces::SpaceContext;
 use caudra_config::{CacheWarmingMode, ModelPolicy, ProfileToolPolicy, ResumeInterrupted};
 use caudra_providers::model::Model;
 use caudra_providers::provider::{BoxFuture, Provider};
@@ -32,6 +35,7 @@ use caudra_storage::computer_history::{self, Binding, HistoryError, Retention};
 use caudra_storage::id::{SessionId, SessionRef};
 use caudra_storage::now_epoch;
 use caudra_storage::sessions::{SessionCursor, SessionDatabase, SessionError, SessionLease};
+use caudra_storage::spaces::GENERAL;
 use flume::{Receiver, Sender, TrySendError};
 use futures_lite::future;
 use http::StatusCode;
@@ -40,20 +44,24 @@ use serde_json::Value;
 use thiserror::Error;
 use tracing::warn;
 
+use self::limits::{Check, GuestLevel, HubGuard};
 use crate::agent::{
     Agent, AgentParams, AgentRunParams, History, HistorySnapshot, ProjectedCallIds, SessionCallIds,
     SharedHistory, build_system_prompt, environment_block,
 };
 use crate::cancel::{CancelMap, CancelToken};
 use crate::mcp::{McpHandle, McpSession};
+use crate::memory::collections::Collections;
 use crate::permissions::{PermissionAnswer, PermissionManager, PermissionRequest};
 use crate::prompt::ResolvedSlots;
 use crate::prompt::profile::{BUILTIN_PROFILE_NAME, PromptProfileCatalog};
 use crate::session::persist::SessionRecord;
 use crate::tools::native::mcp_code;
 use crate::tools::{
-    DescriptionContext, FileReadTracker, PathLocks, SHELL_TOOL_NAME, ToolAudience, ToolFilter,
-    ToolRegistry,
+    DescriptionContext, FILE_APPLY_PATCH_TOOL_NAME, FILE_EDIT_TOOL_NAME, FILE_GLOB_TOOL_NAME,
+    FILE_GREP_TOOL_NAME, FILE_INDEX_TOOL_NAME, FILE_READ_TOOL_NAME, FILE_WRITE_TOOL_NAME,
+    FileReadTracker, PathLocks, SHELL_TOOL_NAME, SOURCE_CODE_CONTEXT_TOOL_NAME,
+    SOURCE_CODE_REFS_TOOL_NAME, ToolAudience, ToolFilter, ToolRegistry,
 };
 use crate::types::ToolDoneEvent;
 use crate::{
@@ -62,6 +70,20 @@ use crate::{
     load_stored_session_with_cursor, record_tool_call, template,
 };
 
+/// The tools that work on a computer's own files and processes. None reaches the web, another
+/// computer, or the hub.
+pub const COMPUTER_TOOL_NAMES: &[&str] = &[
+    FILE_READ_TOOL_NAME,
+    FILE_GLOB_TOOL_NAME,
+    FILE_GREP_TOOL_NAME,
+    FILE_WRITE_TOOL_NAME,
+    FILE_EDIT_TOOL_NAME,
+    FILE_APPLY_PATCH_TOOL_NAME,
+    FILE_INDEX_TOOL_NAME,
+    SHELL_TOOL_NAME,
+    SOURCE_CODE_CONTEXT_TOOL_NAME,
+    SOURCE_CODE_REFS_TOOL_NAME,
+];
 /// Turns past this many model requests end as [`TurnEnd::MaxTurns`], whatever the caller asks.
 pub const MAX_TURNS: u32 = 64;
 pub const MAX_PROMPT_BYTES: usize = 256 * 1024;
@@ -172,6 +194,10 @@ pub struct GuestTurn {
     pub mcp: Option<PickedServers>,
     /// The owner's answers under [`Access::Ask`].
     pub approvals: Receiver<Approval>,
+    /// The limits of the computer's space. While there are any, each call waits until its
+    /// [`Check`] is answered.
+    pub limits: Vec<GuestLevel>,
+    pub checks: Sender<Check>,
     /// An absolute, canonical directory the turn works in, which a resumed session must match.
     pub cwd: PathBuf,
     /// The guest's own state directory. An ephemeral one is refused.
@@ -262,6 +288,8 @@ pub enum TurnError {
     Session(#[from] SessionError),
     #[error(transparent)]
     Projection(#[from] HistoryProjectionError),
+    #[error(transparent)]
+    Space(#[from] Refusal),
 }
 
 /// The session as the guest stores it, saved from what the agent last committed.
@@ -294,6 +322,8 @@ pub async fn run_turn(turn: GuestTurn) -> Result<TurnOutcome, TurnError> {
         access,
         mcp,
         approvals,
+        limits,
+        checks,
         cwd,
         state_dir,
         binding,
@@ -317,6 +347,11 @@ pub async fn run_turn(turn: GuestTurn) -> Result<TurnOutcome, TurnError> {
     }
     let _lease = SessionLease::acquire_within(&state_dir, session_id, LEASE_WAIT)?;
     let mut db = SessionDatabase::open(&state_dir)?;
+    let limited = !limits.is_empty();
+    let space = SpaceContext::enter(&state_dir, Some(session_id), GENERAL)?;
+    let space = limits
+        .into_iter()
+        .try_fold(space, |space, level| level.hold(&space))?;
     let (mut session, cursor) = match start {
         Start::New => {
             if db.session_title(session_id)?.is_some() {
@@ -362,7 +397,7 @@ pub async fn run_turn(turn: GuestTurn) -> Result<TurnOutcome, TurnError> {
         record: Arc::clone(&record),
     });
     let (picked, mcp) = match mcp {
-        Some(PickedServers { names, handle }) => (names, Some(McpSession::new(handle))),
+        Some(PickedServers { names, handle }) => (names, Some(McpSession::new(handle, &space))),
         None => (Vec::new(), None),
     };
     let registry = match &mcp {
@@ -377,6 +412,13 @@ pub async fn run_turn(turn: GuestTurn) -> Result<TurnOutcome, TurnError> {
         Access::Ask => ToolFilter::All,
     };
     let permissions = Arc::new(PermissionManager::asking_for_changes(cwd.clone(), &picked));
+    permissions.enter(&space);
+    if limited {
+        permissions.set_tool_guard(Arc::new(HubGuard {
+            checks,
+            cancel: cancel.clone(),
+        }));
+    }
     let vars = template::env_vars_at(&cwd);
     let tools = registry.definitions(
         &vars,
@@ -384,6 +426,7 @@ pub async fn run_turn(turn: GuestTurn) -> Result<TurnOutcome, TurnError> {
             filter: &filter,
             audience: ToolAudience::MAIN,
             permissions: None,
+            space: Some(&space.shown()),
         },
         model.supports_tool_examples(),
     );
@@ -425,6 +468,7 @@ pub async fn run_turn(turn: GuestTurn) -> Result<TurnOutcome, TurnError> {
         tool_filter: filter,
         profile_tool_policy: Arc::new(ProfileToolPolicy::default()),
         model_policy: Arc::new(ModelPolicy::default()),
+        space,
     };
     let (agent_tx, agent_rx) = flume::unbounded();
     let mut agent = Agent::new(
@@ -440,8 +484,7 @@ pub async fn run_turn(turn: GuestTurn) -> Result<TurnOutcome, TurnError> {
             event_tx: EventSender::new(agent_tx, RUN_ID),
             tools,
             tools_fixed: false,
-            memory_store: None,
-            recall_collections: Vec::new(),
+            collections: Collections::default(),
         },
     )
     .with_mcp(mcp)
@@ -908,6 +951,8 @@ mod tests {
                 access: Access::ReadOnly,
                 mcp: None,
                 approvals: flume::bounded(0).1,
+                limits: Vec::new(),
+                checks: flume::bounded(0).0,
                 cwd: self.cwd.clone(),
                 state_dir: self.state_dir.clone(),
                 binding: self.binding.clone(),

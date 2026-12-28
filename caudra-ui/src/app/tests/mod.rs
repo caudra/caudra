@@ -33,7 +33,9 @@ use crate::components::docs_modal::fixture as docs_fixture;
 
 use crate::components::document_view::COPIED_SELECTION;
 
-use crate::components::env_modal::{EDIT_KEY as ENV_EDIT_KEY, PATTERN_KEY as ENV_PATTERN_KEY};
+use crate::components::env_modal::{
+    EDIT_KEY as ENV_EDIT_KEY, MOVE_KEY as ENV_MOVE_KEY, PATTERN_KEY as ENV_PATTERN_KEY,
+};
 
 use crate::components::file_walk::UNREADABLE_DIR_MSG;
 
@@ -120,6 +122,8 @@ use caudra_agent::permissions::{
     PermissionResourceSelector, PermissionRuleRecord, RuleOrigin,
 };
 
+use caudra_agent::restart::held_notice;
+
 use caudra_agent::secrets::scope::{ForeignEntry, remember};
 
 use caudra_agent::secrets::{SecretScope, SecretValue, SecretVaults};
@@ -170,6 +174,8 @@ use caudra_agent::{
 
 use caudra_config::decisions::{DecisionEndpoint, DecisionProtocol, DecisionsConfig};
 
+use caudra_config::limits::{LevelOwner, Refusal};
+
 use caudra_config::{
     Effect, FeatureFlags, InboundPolicy, PermissionReviewCandidate, PermissionReviewKind,
     PermissionRule, PermissionSource, PermissionsConfig, ToolKey, UiConfig,
@@ -217,6 +223,8 @@ use caudra_storage::sessions::{
     StoredPeerControls, StoredPromptAdmission, StoredQueuedDraft, StoredQueuedPrompt,
     StoredSubagent, StoredSubagentOutcome, StoredTokenUsage, UnrecordedCall,
 };
+
+use caudra_storage::spaces::GENERAL;
 
 use caudra_storage::state::{self as stored_state, SCOPE_GLOBAL, StateKey};
 
@@ -679,6 +687,16 @@ pub(crate) fn mouse_event(kind: MouseEventKind, column: u16, row: u16) -> Msg {
 
 pub(crate) fn agent_msg(event: AgentEvent) -> Msg {
     agent_msg_with_run_id(event, 1)
+}
+
+/// What a turn that a pause stopped ends with when it goes on by itself.
+pub(crate) fn paused_notice() -> String {
+    held_notice(&Refusal::Paused {
+        by: LevelOwner::Space {
+            id: GENERAL,
+            name: "General".into(),
+        },
+    })
 }
 
 /// Reports `run_id` started on a queued prompt, as the session reports a run it starts before
@@ -1901,7 +1919,11 @@ pub(crate) fn status_hit(
 /// how many columns it has, so tests read the control's own glyphs instead of
 /// asserting on one of the two spellings.
 fn thinking_chip(app: &mut App) -> String {
-    let hit = status_hit(app, StatusBarHitTarget::Thinking);
+    status_glyphs(app, StatusBarHitTarget::Thinking)
+}
+
+fn status_glyphs(app: &mut App, target: StatusBarHitTarget) -> String {
+    let hit = status_hit(app, target);
     let backend = ratatui::backend::TestBackend::new(80, 24);
     let mut terminal = ratatui::Terminal::new(backend).unwrap();
     terminal.draw(|frame| app.view(frame)).unwrap();
@@ -2311,6 +2333,7 @@ fn awaiting_mcp_picker() -> McpPicker {
                     url: None,
                     config_source: McpConfigSource::Project,
                     environment_names: vec!["PROJECT_TOKEN".into()],
+                    project_env_names: vec![],
                     header_names: vec![],
                 },
                 kind: None,
@@ -3041,6 +3064,10 @@ fn open_storage_modal(app: &mut App) {
 fn open_computers_modal(app: &mut App) {
     let state = app.storage.clone();
     app.computers_modal.open(&state, no_machines);
+}
+
+fn open_spaces_modal(app: &mut App) {
+    app.execute_command(cmd("/space"), 0);
 }
 
 fn open_system_prompt_modal(app: &mut App) {

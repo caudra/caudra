@@ -590,6 +590,29 @@ test("a node that turns its link off ends the same whichever the page hears firs
   expect(linkTurnedOff("closed before the listing")).toEqual(linkTurnedOff("listed before the close"))
 })
 
+const BLOCKED_LISTING = { nodeListing: listing(linkedNode(undefined, { spaces: { confirmed: null, blocked: "Update Caudra on this machine." } })) }
+const CLOSED_REFUSED = message({ type: "SocketClosed", key: LINKED_KEY, channel: 1, code: LINK_REFUSED_CLOSE })
+const REFUSED_ORDERS = {
+  "closed before the listing": [CLOSED_REFUSED, effects.ignore("AbortDirectories"), world(BLOCKED_LISTING)],
+  "listed before the close": [world(BLOCKED_LISTING), effects.none(), CLOSED_REFUSED, effects.ignore("AbortDirectories")],
+}
+
+test.each(Object.keys(REFUSED_ORDERS) as (keyof typeof REFUSED_ORDERS)[])("a chat on a machine that does not apply the spaces, %s, connects again on its own once the machine does", (order) => {
+  chatStory(
+    given({}, LINKED_LISTING),
+    ...linkedReady(),
+    ...REFUSED_ORDERS[order],
+    model((current) => expect(current.nodeChats[LINKED_KEY]).toMatchObject({ connection: "idle", ended: null })),
+    world({ statuses: {} }),
+    effects.none(),
+    world(LINKED_LISTING),
+    opens(LINKED_KEY),
+    staysPut(SESSION),
+    effects.ignore("RefreshProjects"),
+    effects.expectExact([expect.objectContaining({ type: "Load", key: LINKED_KEY, channel: 2, sessionId: SESSION })])
+  )
+})
+
 test("a node that turned its link off connects again once the hub lists it anew", () => {
   chatStory(
     given({}, LINKED_LISTING),

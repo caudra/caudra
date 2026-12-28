@@ -52,8 +52,10 @@ import { AttentionProvider } from "#web/attention/provider"
 import { OverviewSheet } from "#web/attention/overview"
 import { InboxPanel } from "#web/inbox/inbox-panel"
 import { MESSAGING_PATH } from "#web/messaging/search"
+import { SPACES_PAGE } from "#web/spaces/search"
 import { WatchSheet } from "#web/watch/watch-sheet"
-import { useLeaveFleet, usePanel } from "#web/router"
+import { usePanelToggle } from "#web/media/new-artifacts"
+import { useLeaveFleet } from "#web/router"
 import { SELF_NODE } from "@/lib/node"
 import type { ListedSession } from "@/sessions/api"
 import { openChildOf, StoreContext, useApp } from "@/store"
@@ -273,6 +275,10 @@ export function Shortcuts({ children }: { children: ReactNode }) {
         setSheet(null)
         void router.navigate({ to: MESSAGING_PATH, search: { view } })
       },
+      openBudget: (space) => {
+        setSheet(null)
+        void router.navigate({ to: SPACES_PAGE, search: { space, edit: "budget" } })
+      },
       openWebhooks: () => setSheet("webhooks"),
       openInbox: () => setSheet("inbox"),
       openIssues: () => setSheet("issues"),
@@ -280,7 +286,7 @@ export function Shortcuts({ children }: { children: ReactNode }) {
     }
   }, [store, router])
   const leave = useLeaveFleet()
-  const { panel, setPanel } = usePanel()
+  const { toggle: togglePanel } = usePanelToggle()
   const docs = useDocsNavigation()
   const { toggleSidebar } = useSidebar()
   const online = useApp((state) => state.connection === "online")
@@ -350,7 +356,7 @@ export function Shortcuts({ children }: { children: ReactNode }) {
       keys: SHELL_KEYS.panel,
       label: "Toggle right panel",
       when: shellContext,
-      run: () => setPanel(panel === "chat" ? "files" : "chat"),
+      run: togglePanel,
     },
     {
       id: "help",
@@ -472,7 +478,7 @@ export function Shortcuts({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (!signedIn) setSheet(null)
   }, [signedIn])
-  const reviewKind = sheet === "held" || sheet === "commission" || sheet === "commission_failed" || sheet === "work_review" ? sheet : undefined
+  const reviewKind = sheet === "budget" || sheet === "held" || sheet === "commission" || sheet === "commission_failed" || sheet === "work_review" ? sheet : undefined
   return (
     <ShellContext.Provider value={shell}>
       <AttentionProvider show={group => { setFilter(group ?? null); setSheet("attention") }} close={() => setSheet(null)} review={setSheet}>

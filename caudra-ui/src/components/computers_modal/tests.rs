@@ -8,6 +8,7 @@ use caudra_storage::computer_history::{
 use caudra_storage::computers::{ComputerNode, ComputerRecord, ComputerStore};
 use caudra_storage::id::{ComputerId, ItemId, MessageId, NodeId, SessionId};
 use caudra_storage::sessions::SessionDatabase;
+use caudra_storage::spaces::GENERAL;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -95,19 +96,22 @@ impl Kept {
     fn computer(&mut self, name: &str) -> ComputerId {
         let id = ComputerId::generate();
         self.store
-            .insert(&ComputerRecord {
-                id,
-                name: name.to_owned(),
-                backend: String::new(),
-                image_ref: String::new(),
-                image_digest: None,
-                project: None,
-                created_by: String::new(),
-                created_ms: 0,
-                used_ms: 0,
-                desktop_port: None,
-                settings: String::new(),
-            })
+            .insert(
+                &ComputerRecord {
+                    id,
+                    name: name.to_owned(),
+                    backend: String::new(),
+                    image_ref: String::new(),
+                    image_digest: None,
+                    project: None,
+                    created_by: String::new(),
+                    created_ms: 0,
+                    used_ms: 0,
+                    desktop_port: None,
+                    settings: String::new(),
+                },
+                GENERAL,
+            )
             .unwrap();
         id
     }

@@ -1,6 +1,7 @@
 package ai.caudra.android.chat
 
 import ai.caudra.android.files.sha256
+import java.io.File
 import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.Response
@@ -34,6 +35,8 @@ class ToolBodyTest {
         .apply { meta?.let { put("_meta", JSONObject().put("caudra", it)) } }
 
     private fun body(json: String) = toolBody(JSONObject(json))
+
+    private fun output(name: String) = JSONObject(File("../../caudra-serve/web/src/chat/fixtures/structured/$name.json").readText()).getJSONObject("output")
 
     @Test fun storedImagesOpenEvenWhenTheToolNormallyCollapses() {
         val hash = "a3".repeat(32)
@@ -85,6 +88,33 @@ class ToolBodyTest {
         assertEquals("Yg==", ((contentBody(blocks) as ToolBody.Media).image as ToolImage.Inline).data)
         assertNull((body(output.replace("image/jpeg", "image/svg+xml")) as ToolBody.Media).image)
         assertNull((body(output.replace("base64", "url")) as ToolBody.Media).image)
+    }
+
+    @Test fun aDeferredOutputOffersWhatWasBlockedInItOnce() {
+        val by = """"by":{"space":{"id":"spc_1","name":"Release"}}"""
+        val deferred = output("deferred-refused")
+        val listed = deferred.getJSONArray("refusals")
+            .put(JSONObject("""{"path":[3],"refusal":{"refusal":"later",$by}}"""))
+            .put(JSONObject("""{"path":[],"refusal":{"refusal":"blocked","part":"tool","item":"batch",$by}}"""))
+        transcript.apply(update("completed", JSONObject().put("output", deferred)))
+        assertEquals(5, listed.length())
+        assertEquals(listOf("shell", "sheet:set", "batch"), call().refusals.map { it.item })
+        assertTrue(call().opensByDefault())
+    }
+
+    @Test fun aNestedCallKeepsItsRefusal() {
+        val entry = JSONObject().put("tool", "shell").put("status", "Error").put("output", output("refused"))
+        val batch = JSONObject().put("Batch", JSONObject().put("entries", JSONArray().put(entry)))
+        val batched = (toolBody(batch) as ToolBody.Calls).calls.single()
+        assertEquals("shell", batched.refusal?.item)
+        assertEquals("The space \"General\" blocks the tool shell", (batched.body as ToolBody.Text).text.text)
+
+        val code = output("code-refused")
+        val called = (toolBody(code) as ToolBody.Snippet).calls.single()
+        assertEquals("sheet:set", called.refusal?.item)
+        assertEquals("The space \"General\" blocks the tool sheet:set", called.error)
+        val live = JSONObject().put("type", "code_progress").put("index", 0).put("call", code.getJSONObject("Code").getJSONArray("calls").getJSONObject(0))
+        assertEquals(called, (null.progress(live, emptyList()) as ToolBody.Snippet).calls.single())
     }
 
     @Test fun storedBytesMustMatchTheTranscriptHashNotTheResponseHeader() {

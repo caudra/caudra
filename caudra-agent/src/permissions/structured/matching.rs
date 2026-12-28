@@ -101,7 +101,7 @@ pub(super) fn operation_matches(
     }
 }
 
-pub(super) fn is_filesystem_read_kind(kind: &PermissionResourceKind) -> bool {
+pub(in crate::permissions) fn is_filesystem_read_kind(kind: &PermissionResourceKind) -> bool {
     matches!(
         kind,
         PermissionResourceKind::File | PermissionResourceKind::Directory

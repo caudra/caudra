@@ -144,7 +144,8 @@ export function useNodeEnv(node: NodeId, onChanged?: () => void) {
     },
     saveSecret: (name: string, value: string, scope: SecretScope, replace: boolean) => run((at) => client.saveSecret(node, at, name, value, scope, replace), savedSecret(name)),
     deleteSecret: (name: string, scope: SecretScope) => act((at) => client.deleteSecret(node, at, name, scope), deletedSecret(name)),
-    moveSecret: (name: string, session: string, replace: boolean) => run((at) => client.moveSecret(node, at, name, session, replace), movedSecret(name)),
+    /** Lets every session use the secret, or those of `space` where the sessions are divided. */
+    moveSecret: (name: string, session: string, replace: boolean, space: string | null) => run((at) => client.moveSecret(node, at, name, session, replace), movedSecret(name, space)),
     renewSecret: (name: string, session: string) => act(() => client.renewSecret(node, name, session), renewedSecret(name)),
   }
 }

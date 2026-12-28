@@ -2,6 +2,8 @@ package ai.caudra.android.chat
 
 import ai.caudra.android.apps.byteSize
 import ai.caudra.android.apps.visibleText
+import ai.caudra.android.spaces.SpaceBlock
+import ai.caudra.android.spaces.spaceBlock
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -50,6 +52,7 @@ internal data class Field(val label: String, val value: String)
 internal data class NestedCall(
     val name: String, val summary: String, val tone: ToolTone, val script: String?, val body: ToolBody?, val error: String?,
     val scriptPreview: Boolean = false, val index: Int = 0, val durationMs: Long? = null, val annotation: String? = null,
+    val refusal: SpaceBlock? = null,
 )
 
 internal data class Verbs(val plain: String, val present: String, val past: String)
@@ -230,6 +233,15 @@ private fun fallback(value: Any?): ToolBody? = when (value) {
     is JSONArray -> ToolBody.Fields(null, (0 until minOf(value.length(), MAX_ITEMS)).map { Field("${it + 1}", compact(value.opt(it))) }, null, false)
     else -> null
 }
+
+/** What a space blocked, which Caudra puts beside the text of an output. A Lua tool writes that place itself, so its output is not asked. */
+private fun outputRefusal(output: JSONObject?): SpaceBlock? =
+    spaceBlock(output?.optJSONObject("Plain")?.takeIf { it.isNull("lua_provenance") }?.optJSONObject("state")?.optJSONObject("refusal"))
+
+/** Everything spaces blocked in a call, each thing once. A deferred output lists it, also for the calls inside it. */
+internal fun outputRefusals(output: JSONObject): List<SpaceBlock> =
+    if (output.opt("deferred") == true) output.firstObjects("refusals").mapNotNull { spaceBlock(it.optJSONObject("refusal")) }.distinct()
+    else listOfNotNull(outputRefusal(output))
 
 internal fun previewBody(preview: JSONObject): ToolBody? {
     if (preview.has("deferred")) return null
@@ -497,6 +509,7 @@ private fun batchCall(entry: JSONObject, depth: Int, index: Int): NestedCall {
         scriptPreview = script != source,
         body = body,
         error = null,
+        refusal = outputRefusal(entry.optJSONObject("output")),
     )
 }
 
@@ -514,6 +527,7 @@ private fun codeCall(call: JSONObject, depth: Int, index: Int): NestedCall {
         script = null,
         body = body,
         error = (call.text("error") ?: call.text("failure"))?.let(::oneLine),
+        refusal = spaceBlock(call.optJSONObject("refusal")),
     )
 }
 

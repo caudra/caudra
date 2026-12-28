@@ -5,6 +5,8 @@ description: "Run an app's handlers on a schedule or from a webhook, and start s
 
 A trigger runs one of an [app's](/docs/apps/) handlers without a chat, on a schedule or when a web service sends a webhook. Triggers run only while [`caudra serve`](/docs/serve/) runs, never in a session alone. The [Apps page](/docs/apps/page/#pause-triggers) pauses and resumes each trigger.
 
+Triggers do not run while the app's space is [paused](/docs/spaces/#pause-a-space). What comes due or arrives then is recorded as skipped, as when you pause the trigger itself. A handler that was already running can no longer open or message a session, or notify you. If `caudra serve` is stopped during the pause and starts after you resume the space, a schedule catches up on its [missed occurrences](#missed-occurrences) as after any other stop.
+
 ```mermaid
 flowchart LR
   A[Schedule] --> C[Handler]
@@ -71,7 +73,7 @@ Schedules pause while `caudra serve` is stopped. By default, the latest missed o
 Each app trigger starts at most 60 runs per rolling hour by default. Change `trigger_runs_per_hour` under `[apps]` to adjust the limit.
 
 - Caudra records further occurrences of a schedule as `limited` and does not run them.
-- For [webhooks](#webhook-responses), waiting deliveries also reserve slots. A paused trigger counts skipped deliveries separately against the same hourly limit.
+- For [webhooks](#webhook-responses), waiting deliveries also reserve slots. Deliveries skipped during a pause count separately against the same hourly limit.
 
 ### Interrupted runs
 
@@ -88,7 +90,7 @@ A service delivers a webhook with `POST /apps/webhooks/<app>/<trigger>` on the s
 
 - The route needs no device credential, because the trigger's secret signs each delivery.
 - The service must reach the server, through [Caudra Connect](/docs/connect/) or a host that `allowed_hosts` in [`[serve]`](/docs/serve/#ports-and-addresses) lists.
-- Caudra looks up the secret's value in `[agent.shell_env] set` of your global config, then in the environment `caudra serve` started in.
+- Caudra looks up the secret's value in `[agent.shell_env] set` of your global config and in the [secrets of the app's space](/docs/secrets/#secrets-and-spaces), then in the environment `caudra serve` started in.
 
 ### Signing schemes
 
@@ -135,7 +137,7 @@ The webhook endpoint returns `202 Accepted` with an `occurrence` key for every r
 | --- | --- |
 | `202 Accepted` with `{"occurrence": "<key>"}` | Caudra accepted a new delivery for processing. |
 | `202 Accepted` with `"duplicate": true` | Caudra already recorded the delivery and does not run it again, even at the hourly limit. With `github`, byte-identical bodies count as one delivery. |
-| `202 Accepted` with `"paused": true` | The trigger is [paused](/docs/apps/page/#pause-triggers). Caudra skips the delivery. |
+| `202 Accepted` with `"paused": true` | The [trigger](/docs/apps/page/#pause-triggers) or the app's [space](/docs/spaces/#pause-a-space) is paused. Caudra skips the delivery. |
 | `413 Payload Too Large` | The body is over 256 KiB. |
 | `429 Too Many Requests` with `Retry-After: 60` | The trigger reached its [hourly limit](#runs-per-hour), even while paused, or this webhook exceeded 120 deliveries in a minute. Caudra records nothing. Retry later. |
 | `503 Service Unavailable` with `Retry-After: 60` | The server is already checking 8 deliveries. |
@@ -222,11 +224,12 @@ export async function on_commission_finished(event: CommissionFinishedEvent, ctx
 | `trigger` | The trigger whose handler commissioned the session |
 | `session` | The session's id |
 | `outcome` | `completed`, `failed`, or `cancelled`. A turn you stop ends `cancelled`. So does a turn that `caudra serve` stopped before it ended, when the server next starts. |
-| `reply` | The model's last reply as `{ text, truncated, untrusted: true }`, or `null` for no reply. Treat `text` as untrusted data. `truncated` is `true` if the reply exceeded 16 KiB. |
+| `reply` | The model's last reply as `{ text, truncated, untrusted: true }`, or `null` for no reply. It is also `null` if you moved the app or the session to another [space](/docs/spaces/). Treat `text` as untrusted data. `truncated` is `true` if the reply exceeded 16 KiB. |
 
 - `commission_finished` is a reserved name that no trigger may take.
 - The handler runs with the app's grants, under `caudra serve` only.
 - Each run counts against the commissioning trigger's [hourly limit](#runs-per-hour). Caudra drops excess events as `limited` and [skips events while paused](/docs/apps/page/#pause-triggers).
+- A first turn that a [spent budget](/docs/spaces/limits/#set-a-budget) stops counts as `failed`, even if the session goes on with it later. If a [paused space](/docs/spaces/#pause-a-space) stops it, Caudra skips the event.
 - The handler cannot commission another session. Open sessions from a schedule or webhook trigger.
 - Publishing a revision that adds the handler asks you.
 

@@ -4,6 +4,7 @@ import { scopeKey } from "@/center/model"
 import { nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
 import { shared } from "@/lib/share"
 import { blockersOf, covers, goneTabs, groupHolds, groupProject, ownedBy, placed, projectGroup, projectsApi, worktreeGroup, type AddOptions, type Blocker, type CloneRequest, type Folders, type FreshWorktree, type Project, type SessionGroup, type Worktree } from "@/projects/api"
+import { askedSpace } from "@/spaces/scope"
 import { linkedMachines, remoteMachines, type AppState } from "@/store"
 import type { Fetch, TokenStorage } from "@/store/shell"
 
@@ -167,9 +168,10 @@ export function createProjectsSlice(
       set({ refusals, refusalBlockers })
     }
 
-    async function chatIn(group: SessionGroup) {
+    /** Picking `group` lets go of the picked space, so `space`, which the chat asks for, is worked out before. */
+    async function chatIn(group: SessionGroup, space = askedSpace(get(), nodeOf(group), group.root)) {
       get().pickProject(group)
-      await get().newSession(group.root, undefined, nodeOf(group))
+      await get().newSession(group.root, undefined, nodeOf(group), undefined, undefined, space)
     }
 
     return {
@@ -243,6 +245,8 @@ export function createProjectsSlice(
       createWorktree: async (projectId, branch, node = SELF_NODE, options) => {
         const row = refusalRow(projectId, node)
         dismissRefusal(row)
+        const project = projectsOf(get(), node)?.find(({ id }) => id === projectId)
+        const space = project ? askedSpace(get(), node, project.root) : null
         let created: Worktree
         try {
           created = await projectsApi(fetch, storage, node).createWorktree(projectId, branch.trim(), options?.base, options?.upstream)
@@ -250,7 +254,7 @@ export function createProjectsSlice(
           return refuse(row, error)
         }
         await refreshProjectsOf(node)
-        await chatIn(worktreeGroup(created))
+        await chatIn(worktreeGroup(created), space)
         return true
       },
       removeWorktree: async (worktree) => {

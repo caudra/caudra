@@ -5,9 +5,9 @@
 //! time anyone saved a note, so the view stays put and what other sessions
 //! wrote since arrives as a standing reminder. The view is taken again only
 //! where the prompt is cold anyway: at runtime start, on a change of
-//! directory, and when a new compaction summary heads the conversation. A
-//! shared collection that leaves the session takes it again at once, and
-//! the prompt with it, so its name and notes stop reaching the model.
+//! directory, and when a new compaction summary heads the conversation.
+//! Memory that leaves the session takes it again at once, and the prompt
+//! with it, so its name and notes stop reaching the model.
 
 use std::collections::HashMap;
 use std::fmt::Write;
@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use caudra_config::MemoryConfig;
+use caudra_config::spaces::SpaceContext;
 use caudra_providers::{HistoryItem, ItemId};
 use caudra_storage::StateDir;
 use caudra_storage::memory_collections::Collection;
@@ -96,10 +97,10 @@ impl MemoryBaseline {
     }
 
     /// Takes the view again, of the collections opened again, when `key`
-    /// moved or a shared collection left the session, say one made
-    /// sensitive or no longer used on this machine, so the prompt stops
-    /// carrying its name and notes. Otherwise reconciles the notes. Whether
-    /// the view was taken again.
+    /// moved or the session may do something else with a collection, say
+    /// none after its space lost it, so the prompt stops carrying its name
+    /// and notes. Otherwise reconciles the notes. Whether the view was taken
+    /// again.
     fn renew(&mut self, key: Option<ItemId>) -> bool {
         if key != self.key || self.collections.revisit() {
             *self = Self::adopt(mem::take(&mut self.collections).reopened(), key, self.index);
@@ -114,12 +115,12 @@ impl MemoryBaseline {
     }
 
     fn notice(&self, session: Option<&str>, announced: Option<&str>) -> Option<String> {
-        let store = self.collections.local()?;
-        let mut foreign: Vec<(Option<&Collection>, EntryMeta)> =
-            foreign_entries(store, self.through, session)?
-                .into_iter()
-                .map(|meta| (None, meta))
-                .collect();
+        self.view.as_ref()?;
+        let mut foreign: Vec<(Option<&Collection>, EntryMeta)> = Vec::new();
+        if let Some(store) = self.collections.local() {
+            let entries = foreign_entries(store, self.through, session)?;
+            foreign.extend(entries.into_iter().map(|meta| (None, meta)));
+        }
         for shared in self.collections.shared() {
             let Some(through) = self.shared_through.get(&shared.collection) else {
                 continue;
@@ -142,23 +143,25 @@ impl MemoryBaseline {
         Some(MEMORY_UPDATED_PROMPT.replace(ENTRIES_SLOT, &rows(&foreign)))
     }
 
-    /// Opens a runtime's memory and takes its view, off the executor. A
-    /// runtime with a state directory also sees the shared collections
-    /// visible at `cwd`.
+    /// Opens the memory a runtime of `space` sees at `cwd` and takes its
+    /// view, off the executor. A runtime without a state directory has none.
     pub async fn open(
         state: Option<StateDir>,
         cwd: PathBuf,
         config: &MemoryConfig,
         history: &History,
+        space: &SpaceContext,
     ) -> Self {
         let key = compaction_key(history.active_items());
         let config = config.clone();
+        let space = space.clone();
         smol::unblock(move || {
-            let local = open_store(state.as_ref(), &cwd);
-            let collections = match &state {
-                Some(state) => Collections::open(state, &cwd, local),
-                None => Collections::local_only(local),
-            };
+            let collections = state
+                .map(|state| {
+                    let local = open_store(&state, &cwd);
+                    Collections::open(&state, &cwd, local, &space)
+                })
+                .unwrap_or_default();
             Self::adopt(collections, key, config.index)
         })
         .await
@@ -203,11 +206,11 @@ pub struct Refreshed {
     pub retaken: bool,
 }
 
-/// A runtime's memory: the project's at `cwd`, under the runtime's own state
-/// directory so a test runtime never opens the user's. `None`, logged when it
-/// cannot be opened, and for a runtime without a state directory.
-pub fn open_store(state: Option<&StateDir>, cwd: &Path) -> Option<Arc<MemoryStore>> {
-    MemoryStore::for_cwd(state?, cwd)
+/// The memory of the project at `cwd`, under the runtime's own state
+/// directory so a test runtime never opens the user's. `None`, logged, when
+/// it cannot be opened.
+pub fn open_store(state: &StateDir, cwd: &Path) -> Option<Arc<MemoryStore>> {
+    MemoryStore::for_cwd(state, cwd)
         .inspect_err(|error| warn!(%error, "project memory unavailable"))
         .ok()
 }
@@ -294,12 +297,15 @@ mod tests {
     };
     use caudra_storage::memory_index::IndexRow;
     use caudra_storage::memory_journal::MemoryJournal;
+    use caudra_storage::project_registry::DecidedBy;
+    use caudra_storage::spaces::{Access, GENERAL, ItemKind};
 
     use super::*;
     use crate::memory::collections::tests::{
-        PRIVATE, PRIVATE_NAME, PRIVATE_TEXT, SHARED_NAME, adversarial,
+        PRIVATE, PRIVATE_NAME, PRIVATE_TEXT, SHARED_NAME, adversarial, everywhere_in,
     };
     use crate::memory::store::{Source, collection_dir};
+    use crate::spaces::tests::Fixture as Spaces;
 
     const SCOPE: &str = "projects/test";
     const OWN: &str = "own-session";
@@ -318,6 +324,8 @@ mod tests {
     const INDEXED_NOTE: &str = "note-0.md";
     const TEAM: &str = "team";
     const TEAM_DESCRIPTION: &str = "What the team agreed";
+    const PROJECT_NOTE: &str = "project.md";
+    const TEAM_ROW: &str = "- team (shared, 1 note)";
 
     struct Fixture {
         state: TempDir,
@@ -344,7 +352,7 @@ mod tests {
         }
 
         fn local(&self) -> Collections {
-            Collections::local_only(Some(Arc::clone(&self.store)))
+            Collections::local_only(Arc::clone(&self.store))
         }
 
         /// The project's store beside the shared collections it sees.
@@ -353,6 +361,7 @@ mod tests {
                 &self.state_dir(),
                 Path::new(SCOPE),
                 Some(Arc::clone(&self.store)),
+                &SpaceContext::detached(),
             )
         }
 
@@ -544,7 +553,7 @@ mod tests {
         };
         let row = journal
             .collections()
-            .create(&collection, &draft, CreatedBy::Operator, None)
+            .create(&collection, &draft, CreatedBy::Operator, GENERAL)
             .unwrap();
         fs::create_dir_all(collection_dir(&state, &collection)).unwrap();
         let team = MemoryStore::global(&state, &collection).unwrap();
@@ -576,5 +585,39 @@ mod tests {
         baseline.drift(compacted(), Some(OWN), None);
         assert!(!sees_team(&baseline));
         assert!(!baseline.view().unwrap().contains(LATER_GLOBAL));
+    }
+
+    #[test_case(ItemKind::Memory, None, SHARED_NAME ; "a_collection")]
+    #[test_case(ItemKind::Project, None, PROJECT_NOTE ; "the_project")]
+    #[test_case(ItemKind::Memory, Some(Access::Read), TEAM_ROW ; "use_to_read")]
+    fn lost_access_reaches_the_next_turn(kind: ItemKind, left: Option<Access>, lost: &str) {
+        let spaces = Spaces::new(DecidedBy::Operator);
+        let write = |store: &MemoryStore, name| {
+            store.write(name, BODY, &EntryOrigin::External).unwrap();
+        };
+        write(
+            &everywhere_in(&spaces.state, TEAM, spaces.home),
+            SHARED_NAME,
+        );
+        let local = open_store(&spaces.state, &spaces.cwd);
+        write(local.as_ref().unwrap(), PROJECT_NOTE);
+        let project = &*spaces.project.to_string();
+        for (kind, item) in [(ItemKind::Memory, TEAM), (ItemKind::Project, project)] {
+            spaces.share(kind, item, Some(Access::Use));
+        }
+        let borrower = spaces.context(spaces.other);
+        let collections = Collections::open(&spaces.state, &spaces.cwd, local, &borrower);
+        let mut baseline = MemoryBaseline::adopt(collections, None, false);
+        assert!(baseline.view().unwrap().contains(lost));
+
+        let item = if kind == ItemKind::Memory {
+            TEAM
+        } else {
+            project
+        };
+        spaces.share(kind, item, left);
+        baseline.drift(None, Some(OWN), None);
+
+        assert!(!baseline.view().unwrap().contains(lost));
     }
 }

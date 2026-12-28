@@ -197,6 +197,7 @@ A checkout inherits trust that you granted at the same place in another checkout
 
 - It covers project permission config, project MCP servers, and the experimental [project `init.lua`](/docs/plugins/#project-trust) with its Lua modules.
 - Caudra compares each kind separately, so an edit in one checkout needs fresh trust there and leaves the other checkouts trusted.
+- Git copies no ignored files into a new worktree. MCP servers that read variables from `.caudra/.env` start without them there until you copy the file.
 - Grants stay on the exact path where you made them.
 - Revoking trust in any checkout also revokes it at the same place in every other checkout.
 

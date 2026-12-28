@@ -861,8 +861,16 @@ impl App {
             }
             name => {
                 if let Some(custom) = self.btw_palette.find_custom_command(name) {
-                    let question = aside_question(&submission, custom.render(&command.args));
-                    self.continue_btw(line, question, Some(unsent));
+                    match self.render_command(custom, &command.args) {
+                        Ok(text) => {
+                            let question = aside_question(&submission, text);
+                            self.continue_btw(line, question, Some(unsent));
+                        }
+                        Err(refusal) => {
+                            self.flash(refusal.to_string());
+                            self.restore_btw_draft(unsent);
+                        }
+                    }
                 } else if self.command_palette.resolve(name).is_some() {
                     self.flash(format!("{name}{NOT_IN_BTW}"));
                     self.restore_btw_draft(unsent);
@@ -1630,7 +1638,12 @@ impl App {
                 model,
                 rebased,
             } if live => self.aside_opened(step.thread_id, mark, model, rebased),
-            AsideStepKind::Event(event) => self.take_aside_event(live, *event),
+            AsideStepKind::Event(event) => {
+                if let AgentEvent::ToolDone(done) = &*event {
+                    self.record_tool_call(done);
+                }
+                self.take_aside_event(live, *event);
+            }
             AsideStepKind::Spent {
                 usage,
                 cost,

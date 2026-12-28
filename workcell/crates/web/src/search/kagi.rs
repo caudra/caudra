@@ -133,6 +133,7 @@ impl WebsearchProvider for KagiProvider {
                 max_body_bytes: MAX_RESPONSE_BYTES,
                 cancellation,
                 private: Arc::default(),
+                hop_check: None,
             },
         )
         .await

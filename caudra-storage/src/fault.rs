@@ -1,6 +1,6 @@
-//! Points in the memory sync where a debug build's test runs its own work:
-//! another writer racing the step, a step failing there, or a process dying
-//! there. Release builds pass every point by.
+//! Points in the memory sync, the mail hub and the spaces where a debug build's
+//! test runs its own work: another writer racing the step, a step failing
+//! there, or a process dying there. Release builds pass every point by.
 
 #[cfg(debug_assertions)]
 use std::cell::RefCell;
@@ -25,6 +25,8 @@ pub enum Fault {
     MovePublished,
     /// A reconcile read the notes it is about to record in the journal.
     ReconcileRead,
+    /// A step read the spaces and has not used them yet.
+    SpacesRead,
 }
 
 #[cfg(debug_assertions)]

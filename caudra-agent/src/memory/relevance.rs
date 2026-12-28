@@ -4,7 +4,6 @@
 //! without an answer it behaves as it does with the engine off.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::iter;
 use std::sync::Arc;
 
 use caudra_providers::{Message, Role};
@@ -14,7 +13,7 @@ use caudra_storage::memory_journal::{Entry, heading};
 use serde_json::{Value, json};
 use tracing::warn;
 
-use super::collections::{LOCAL, SharedStore};
+use super::collections::{Collections, LOCAL};
 use super::index::{self, MAX_RECALL_ROWS};
 use super::search::{
     self, Candidate, Document, Hit, MAX_HITS, name_words, related_tagged, significant_words,
@@ -362,8 +361,7 @@ impl RecallQuery {
 /// conversation already named or read.
 pub struct Recall {
     judge: Judge,
-    store: Arc<MemoryStore>,
-    collections: Vec<SharedStore>,
+    collections: Collections,
     known: Known,
     query: RecallQuery,
     rows: NoteSink,
@@ -454,12 +452,9 @@ impl Recalled {
 impl Recall {
     /// `rows` places the recall's row, and says the wait is on while the
     /// engine judges a pool.
-    /// `collections` are the shared ones the decision engine may read, in
-    /// visibility order; their notes pool with the project's.
     pub fn new(
         judge: Judge,
-        store: Arc<MemoryStore>,
-        collections: Vec<SharedStore>,
+        collections: Collections,
         history: &[Message],
         query: RecallQuery,
         rows: NoteSink,
@@ -467,7 +462,6 @@ impl Recall {
         let known = Known::new(history);
         Self {
             judge,
-            store,
             collections,
             known,
             query,
@@ -489,15 +483,14 @@ impl Recall {
     pub async fn run(self) -> Option<Recalled> {
         let Self {
             judge,
-            store,
             collections,
             known,
             query,
             rows,
             indexed,
         } = self;
-        let (Pool { notes, places }, store, collections) =
-            gather(&judge, store, collections, known, &query, &rows, indexed).await;
+        let (Pool { notes, places }, collections) =
+            gather(&judge, collections, known, &query, &rows, indexed).await;
         if notes.is_empty() {
             rows.skipped(
                 &judge.decisions,
@@ -537,34 +530,39 @@ impl Recall {
             .iter()
             .map(|index| (places[*index].clone(), notes[*index].hit.name.clone()))
             .collect();
-        smol::unblock(move || count_recalls(&store, &collections, &named)).await;
+        smol::unblock(move || count_recalls(&collections, &named)).await;
         Some(Recalled { reminder, advice })
     }
 }
 
 /// The pool a recall judges, off the executor, with the notes of the index
-/// rows that fit `query` first when `indexed`.
+/// rows that fit `query` first when `indexed`. Of `collections`, it reads
+/// those the session still sees.
 async fn gather(
     judge: &Judge,
-    store: Arc<MemoryStore>,
-    collections: Vec<SharedStore>,
+    mut collections: Collections,
     known: Known,
     query: &RecallQuery,
     rows: &NoteSink,
     indexed: bool,
-) -> (Pool, Arc<MemoryStore>, Vec<SharedStore>) {
+) -> (Pool, Collections) {
     let words = query.words();
-    let (topics, store) = match indexed {
-        true => smol::unblock(move || (current_topics(&store), store)).await,
-        false => (Vec::new(), store),
-    };
+    let (topics, collections) = smol::unblock(move || {
+        collections.revisit();
+        let topics = match collections.local() {
+            Some(store) if indexed => current_topics(store),
+            _ => Vec::new(),
+        };
+        (topics, collections)
+    })
+    .await;
     let named = match topics.is_empty() {
         true => Vec::new(),
         false => topic_notes(judge, query, &words, &topics, rows).await,
     };
     smol::unblock(move || {
-        let pool = recall_pool(&store, &collections, &words, &named, &known);
-        (pool, store, collections)
+        let pool = recall_pool(&collections, &words, &named, &known);
+        (pool, collections)
     })
     .await
 }
@@ -579,8 +577,8 @@ pub(crate) async fn gathered_pool(
     rows: &NoteSink,
     indexed: bool,
 ) -> Vec<Candidate> {
-    let known = Known::default();
-    gather(judge, store, Vec::new(), known, query, rows, indexed)
+    let (collections, known) = (Collections::local_only(store), Known::default());
+    gather(judge, collections, known, query, rows, indexed)
         .await
         .0
         .notes
@@ -700,13 +698,8 @@ fn topic_candidate(row: &IndexRow) -> Value {
 }
 
 /// Counts one recall of each note a reminder named, in the store it lives in.
-fn count_recalls(store: &MemoryStore, collections: &[SharedStore], named: &[(Place, String)]) {
-    let sources = iter::once((None, store)).chain(
-        collections
-            .iter()
-            .map(|shared| (Some(&shared.collection), shared.store.as_ref())),
-    );
-    for (place, store) in sources {
+fn count_recalls(collections: &Collections, named: &[(Place, String)]) {
+    for (place, store) in collections.tagged() {
         let names: Vec<&str> = named
             .iter()
             .filter(|(named_place, _)| named_place.as_ref() == place)
@@ -838,15 +831,13 @@ pub async fn duplicate_advice(
 /// Each note's cue words, by name.
 type Cues = HashMap<String, Vec<String>>;
 
-/// The project's notes `named` by its topic index, then the notes of the
-/// project and of `collections` sharing the most of a query's `words`, under
-/// one limit, leaving out those the conversation already has. A name the
-/// project holds hides a collection's note of that name, and an earlier
-/// collection's hides a later one's. Only `collections` are read, so a
-/// collection the project cannot see never reaches the pool.
+/// The project's notes `named` by its topic index, then the notes of
+/// `collections` sharing the most of a query's `words`, under one limit,
+/// leaving out those the conversation already has. A name the project holds
+/// hides a shared collection's note of that name, and an earlier
+/// collection's hides a later one's.
 fn recall_pool(
-    store: &MemoryStore,
-    collections: &[SharedStore],
+    collections: &Collections,
     words: &BTreeSet<String>,
     named: &[String],
     known: &Known,
@@ -854,12 +845,11 @@ fn recall_pool(
     if words.is_empty() && named.is_empty() {
         return Pool::default();
     }
-    let sources = iter::once((None, store)).chain(
+    let shelves = shelves(
         collections
-            .iter()
-            .map(|shared| (Some(shared.collection.clone()), shared.store.as_ref())),
+            .tagged()
+            .map(|(collection, store)| (collection.cloned(), store.as_ref())),
     );
-    let shelves = shelves(sources);
     let mut names: HashSet<&str> = HashSet::new();
     let documents: Vec<(&Place, Document<'_>)> = documents(&shelves)
         .filter(|(_, document)| names.insert(document.name))
@@ -896,8 +886,9 @@ fn recall_pool(
 /// The pool a recall of `query` judges in a conversation that has read no
 /// notes yet.
 #[cfg(test)]
-pub(crate) fn fresh_recall_pool(store: &MemoryStore, query: &RecallQuery) -> Vec<Candidate> {
-    recall_pool(store, &[], &query.words(), &[], &Known::default()).notes
+pub(crate) fn fresh_recall_pool(store: &Arc<MemoryStore>, query: &RecallQuery) -> Vec<Candidate> {
+    let collections = Collections::local_only(Arc::clone(store));
+    recall_pool(&collections, &query.words(), &[], &Known::default()).notes
 }
 
 /// The keyword matches of `query` across `sources`, best first, each with
@@ -1113,9 +1104,14 @@ pub(crate) mod tests {
     use super::*;
     use crate::decisions::{DecisionNote, ENGINE_UNREACHABLE, NoteAnchor};
     use caudra_storage::memory_collections::DEFAULT_COLLECTION;
+    use caudra_storage::project_registry::DecidedBy;
+    use caudra_storage::spaces::{Access, ItemKind};
 
-    use crate::memory::collections::tests::{PRIVATE_NAME, PRIVATE_TEXT, SHARED_NAME, adversarial};
+    use crate::memory::collections::tests::{
+        PRIVATE_NAME, PRIVATE_TEXT, SHARED_NAME, adversarial, everywhere_in, open_with,
+    };
     use crate::memory::store::Source;
+    use crate::spaces::tests::Fixture;
     use crate::tools::native::tests::tempdir;
     use crate::types::TodoPriority;
     use crate::{AgentEvent, Envelope, EventSender};
@@ -1546,8 +1542,7 @@ pub(crate) mod tests {
             let store = store_of(&state, &notes);
             let recall = Recall::new(
                 recall_judge(&state, NoteEngine::scoring(&scores)),
-                Arc::clone(&store),
-                Vec::new(),
+                Collections::local_only(Arc::clone(&store)),
                 &[],
                 query(REQUEST),
                 sink,
@@ -1632,7 +1627,8 @@ pub(crate) mod tests {
         request: &str,
     ) -> (Option<Recalled>, Vec<DecisionNote>) {
         let (sink, events) = row_sink();
-        let recalled = Recall::new(judge, store, Vec::new(), history, query(request), sink)
+        let collections = Collections::local_only(store);
+        let recalled = Recall::new(judge, collections, history, query(request), sink)
             .run()
             .await;
         (recalled, placed(&events))
@@ -1819,8 +1815,7 @@ pub(crate) mod tests {
             let (sink, events) = row_sink();
             let recall = Recall::new(
                 recall_judge(&state, engine),
-                store_of(&state, &release_notes(1)),
-                Vec::new(),
+                Collections::local_only(store_of(&state, &release_notes(1))),
                 &[],
                 query(QUIET_REQUEST),
                 sink,
@@ -1944,13 +1939,13 @@ pub(crate) mod tests {
     #[test]
     fn a_duplicate_pool_reaches_every_visible_collection() {
         let state = tempdir();
-        let visible = adversarial(&StateDir::from_path(state.path().into()));
+        let directory = StateDir::from_path(state.path().into());
+        adversarial(&directory);
         let store = note_store(state.path(), &[(RELEASE, RELEASE_NOTE)]);
-        let sources = iter::once((None, store.as_ref())).chain(
-            visible
-                .for_decisions()
-                .map(|shared| (Some(shared.collection.clone()), shared.store.as_ref())),
-        );
+        let visible = open_with(&directory, store);
+        let sources = visible
+            .tagged()
+            .map(|(collection, store)| (collection.cloned(), store.as_ref()));
 
         let pool = duplicate_pool(sources, &None, RELEASE, RELEASE_NOTE);
 
@@ -1970,7 +1965,9 @@ pub(crate) mod tests {
     fn recall_pools_only_collections_the_project_sees() {
         smol::block_on(async {
             let state = tempdir();
-            let collections = adversarial(&StateDir::from_path(state.path().into()));
+            let directory = StateDir::from_path(state.path().into());
+            adversarial(&directory);
+            let collections = open_with(&directory, store_of(&state, &release_notes(1)));
             let engine = RecordingEngine::default();
             let asked = Arc::clone(&engine.asked);
             let judge = note_judge(
@@ -1980,17 +1977,10 @@ pub(crate) mod tests {
             );
             let (sink, _events) = row_sink();
 
-            let recalled = Recall::new(
-                judge,
-                store_of(&state, &release_notes(1)),
-                collections.for_decisions().cloned().collect(),
-                &[],
-                query(REQUEST),
-                sink,
-            )
-            .run()
-            .await
-            .unwrap();
+            let recalled = Recall::new(judge, collections.clone(), &[], query(REQUEST), sink)
+                .run()
+                .await
+                .unwrap();
 
             let asked = asked.lock().unwrap().join("\n");
             for leaked in [PRIVATE_NAME, PRIVATE_TEXT] {
@@ -2049,7 +2039,8 @@ pub(crate) mod tests {
             );
             let (sink, events) = row_sink();
 
-            let reminder = Recall::new(judge, store, Vec::new(), &[], query(SHIP_REQUEST), sink)
+            let collections = Collections::local_only(store);
+            let reminder = Recall::new(judge, collections, &[], query(SHIP_REQUEST), sink)
                 .indexed(indexed)
                 .run()
                 .await
@@ -2067,15 +2058,38 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_recall_leaves_out_what_the_space_lost_since() {
+        const TEAM: &str = "team";
+        let fixture = Fixture::new(DecidedBy::Operator);
+        everywhere_in(&fixture.state, TEAM, fixture.home)
+            .write(SHARED_NAME, RELEASE_NOTE, &EntryOrigin::External)
+            .unwrap();
+        fixture.share(ItemKind::Memory, TEAM, Some(Access::Read));
+        let space = fixture.context(fixture.other);
+        let bound = Collections::open(&fixture.state, &fixture.cwd, None, &space);
+        let judged = tempdir();
+        let judge = recall_judge(&judged, NoteEngine::scoring(&[]));
+        let pooled = || {
+            let (sink, _events) = row_sink();
+            let (known, query) = (Known::default(), query(REQUEST));
+            let gathered = gather(&judge, bound.clone(), known, &query, &sink, false);
+            smol::block_on(gathered).0.notes.len()
+        };
+
+        assert_eq!(pooled(), 1);
+        fixture.share(ItemKind::Memory, TEAM, None);
+        assert_eq!(pooled(), 0);
+    }
+
+    #[test]
     fn a_project_note_hides_a_collection_note_of_the_same_name() {
         let state = tempdir();
-        let visible = adversarial(&StateDir::from_path(state.path().into()));
+        let directory = StateDir::from_path(state.path().into());
+        adversarial(&directory);
         let store = note_store(state.path(), &[(SHARED_NAME, RELEASE_NOTE)]);
-        let collections: Vec<SharedStore> = visible.for_decisions().cloned().collect();
 
         let pool = recall_pool(
-            &store,
-            &collections,
+            &open_with(&directory, store),
             &query(REQUEST).words(),
             &[],
             &Known::default(),

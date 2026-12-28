@@ -743,8 +743,12 @@ mod tests {
             let mut candidates = scored(&[0.5; SPLIT]);
             candidates[0][REPLY] = json!(PENDING);
             let mut pending = Box::pin(fixture.rerank(&candidates, Some(&manager), &cancel));
-            assert!(future::poll_once(&mut pending).await.is_none());
-            fixture.started.recv_async().await.unwrap();
+            let started = async { fixture.started.recv_async().await.is_ok() };
+            let answered = async {
+                (&mut pending).await;
+                false
+            };
+            assert!(future::or(started, answered).await);
             if cancelled {
                 trigger.cancel();
             } else {

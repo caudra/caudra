@@ -20,7 +20,7 @@ use super::guest::root_script;
 use super::network::FIREWALL;
 use super::nodes::NodeUpdate;
 use super::{
-    BusyRun, Computer, ComputerState, Computers, NetworkDevice, NodeWork, OperationLock,
+    BusyRun, Computer, ComputerState, Computers, NO_ROOM, NetworkDevice, NodeWork, OperationLock,
     RegistryError, gone, runtime, until_cancelled,
 };
 #[cfg(debug_assertions)]
@@ -89,6 +89,14 @@ pub struct UpdateTarget {
     pub running: bool,
     /// The linked computers chosen that get this template's update.
     pub linked: Vec<String>,
+    /// Whether the update may not open package mirrors its firewall blocks, because whoever asked
+    /// for it may not reach every website.
+    #[serde(skip)]
+    pub keeps_firewall: bool,
+    /// Whether the result may not name other computers, because whoever asked for the update may
+    /// not hear of every one.
+    #[serde(skip)]
+    pub hides_others: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -337,6 +345,8 @@ impl Computers {
                         template: upgraded.lifecycle.kind == ComputerKind::Draft,
                         running: upgraded.state.is_some_and(|state| state.is_up()),
                         linked: Vec::new(),
+                        keeps_firewall: false,
+                        hides_others: false,
                     });
                     plan.targets.len() - 1
                 }
@@ -394,6 +404,11 @@ impl Computers {
         match self.update_checked(target, report, cancel).await {
             Ok(result) => result,
             Err(RegistryError::Cancelled(_)) => UpdateResult::Cancelled,
+            Err(RegistryError::TooManyRunning { .. }) if target.hides_others => {
+                UpdateResult::Failed {
+                    error: NO_ROOM.to_owned(),
+                }
+            }
             Err(error) => UpdateResult::Failed {
                 error: error.to_string(),
             },
@@ -815,12 +830,16 @@ impl Computers {
             _ => return Err(check.failure()),
         }
         let mirror_revision = if let Some(saved) = firewall
-            && Policy::parse(&saved.policy)?.mode != Mode::Internet
+            && let policy = Policy::parse(&saved.policy)?
+            && policy.mode != Mode::Internet
         {
             let os_id = check.lines.back().map(String::as_str);
             let Some(mirrors) = update_access(os_id, update_hosts) else {
                 return Ok(Upgrade::Skipped(MIRRORS_BLOCKED));
             };
+            if target.keeps_firewall && Policy::restricted(policy.rules).widens(&mirrors)? {
+                return Ok(Upgrade::Skipped(MIRRORS_BLOCKED));
+            }
             self.open_mirrors(target.id, boot, saved, &mirrors).await?
         } else {
             None

@@ -1,11 +1,17 @@
 import { expect, test } from "bun:test"
+import { readFileSync } from "node:fs"
 
-import type { BatchEntry, CodeCall } from "@/acp/structured"
+import { structuredToolSchema, type BatchEntry, type CodeCall, type StructuredTool, type ToolOutput } from "@/acp/structured"
 import { toolKey } from "@/chat/draft"
 import { ABANDONED_FINISHED, PROVENANCE_LABELS, STATE_LABELS } from "@/chat/tools/model"
+import type { OutputOf } from "@/chat/tools/output"
 import type { Decision, Execution } from "@/chat/types"
+import { GENERAL } from "@/spaces/api"
+import refusals from "@/spaces/fixtures/refusals.json"
+import { isBySpace, type SpaceRefusal } from "@/spaces/model"
+import { refusalSchema } from "@/spaces/refusal"
 
-import { batchCalls, rowRunner, nestedHeader, nestedOpened, parsedOutput, snippetCalls, snippetEnding, snippetSource, snippetUnobserved } from "./nested"
+import { batchCalls, refusalsOf, rowRunner, nestedHeader, nestedOpened, parsedOutput, snippetCalls, snippetEnding, snippetSource, snippetUnobserved } from "./nested"
 
 const BATCH = "batch-1"
 const SNIPPET = "code-1"
@@ -112,4 +118,45 @@ test.each([
   [null, ""],
 ])("a snippet's source from input %p is %p", (input, source) => {
   expect(snippetSource(input)).toBe(source)
+})
+
+const outputIn = (file: string) => structuredToolSchema.parse(JSON.parse(readFileSync(new URL(`../../../../src/chat/fixtures/structured/${file}`, import.meta.url), "utf8"))).output
+const REFUSED = outputIn("refused.json") as { Plain: OutputOf<"Plain"> }
+const SNIPPET_REFUSED = outputIn("code-refused.json") as { Code: OutputOf<"Code"> }
+const SHEET_CALL = SNIPPET_REFUSED.Code.calls![0]!
+const blocks = (item: string): SpaceRefusal => ({ refusal: "blocked", part: "tool", item, by: { space: { id: GENERAL, name: "General" } } })
+const SHELL_BLOCKED = { refusal: blocks("shell"), text: 'The space "General" blocks the tool shell' }
+const SHEET_BLOCKED = { refusal: blocks("sheet:set"), text: 'The space "General" blocks the tool sheet:set' }
+const batchOf = (...outputs: ToolOutput[]): ToolOutput => ({ Batch: { text: "", entries: outputs.map((output) => ({ ...SHELL, status: "Error", output: output as BatchEntry["output"] })) } })
+const HOSTED_CALL = { ...SHEET_CALL, refusal: undefined, hosted: { tool: "shell", effect: "mutating", output: REFUSED } } as CodeCall
+const snippetOf = (...calls: CodeCall[]): ToolOutput => ({ Code: { code: "", calls, outcome: { status: "completed" } } })
+
+test.each<[string, StructuredTool["output"], ReturnType<typeof refusalsOf>]>([
+  ["a call", REFUSED, [SHELL_BLOCKED]],
+  ["a snippet", SNIPPET_REFUSED, [SHEET_BLOCKED]],
+  ["a snippet that went on to try the same again", snippetOf({ ...SHEET_CALL, error: "An older error" }, HOSTED_CALL, SHEET_CALL), [SHEET_BLOCKED, SHELL_BLOCKED]],
+  ["a snippet whose tool carries the refusal in its output too", snippetOf({ ...HOSTED_CALL, ...SHELL_BLOCKED, error: SHELL_BLOCKED.text }), [SHELL_BLOCKED]],
+  ["a batch", batchOf(PLAIN, REFUSED, REFUSED, SNIPPET_REFUSED), [SHELL_BLOCKED, SHEET_BLOCKED]],
+  ["a call whose output is not loaded", outputIn("deferred-refused.json"), [{ refusal: SHELL_BLOCKED.refusal }, { refusal: SHEET_BLOCKED.refusal }]],
+])("what a space refused of %s is told once each, with its last error", (_, output, told) => {
+  expect(refusalsOf({ structured: { output } })).toEqual(told)
+})
+
+const lua_provenance = { plugin: "deploy", contract: "1", error_restore_allowed: true }
+
+test.each<[string, StructuredTool | undefined]>([
+  ["a call without an output", undefined],
+  ["words that only read like a refusal", { output: { Plain: { text: SHELL_BLOCKED.text } } }],
+  ["another state", { output: { Plain: { text: SHELL_BLOCKED.text, state: { refusal: SHELL_BLOCKED.text } } } }],
+  ["the state a plugin wrote", { output: { Plain: { ...REFUSED.Plain, lua_provenance } } }],
+  ["the state a plugin wrote in a batch", { output: batchOf({ Plain: { ...REFUSED.Plain, lua_provenance } }) }],
+])("%s tells of nothing a space refused", (_, structured) => {
+  expect(refusalsOf({ structured })).toEqual([])
+})
+
+test("only what a space refused is told, and nothing that a task, an agent or no limit at all refused", () => {
+  const all = refusals.map((refusal) => refusalSchema.parse(refusal))
+  const told = refusalsOf({ structured: { output: batchOf(...all.map((refusal) => ({ Plain: { text: "", state: { refusal } } }))) } })
+  expect(told.map(({ refusal }) => refusal)).toEqual(all.filter(isBySpace))
+  expect(new Set(told.map(({ refusal }) => refusal.refusal))).toEqual(new Set(["blocked", "blocked_call", "paused", "unpriced"]))
 })

@@ -5,12 +5,15 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use rusqlite::{Error as SqliteError, ErrorCode, OptionalExtension, params};
+use rusqlite::{Error as SqliteError, ErrorCode, OptionalExtension, TransactionBehavior, params};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
+use crate::scope::Scope;
 use crate::sessions::{SessionDatabase, SessionError, from_i64, to_i64};
+use crate::spaces::{self, ItemKind};
 
+const SPACE_ACTOR: &str = "browser";
 const CREATED_FIELD: &str = "browser_profiles.created_ms";
 const FILTER_LISTS_FIELD: &str = "browser_profiles.filter_lists";
 const EXTENSIONS_FIELD: &str = "browser_profiles.extensions";
@@ -125,18 +128,20 @@ impl SessionDatabase {
         Ok(updated > 0)
     }
 
-    /// Removes profile `name` unless a project uses it.
+    /// Removes profile `name`, with its home and shares, unless a project uses it.
     pub fn delete_browser_profile(&self, name: &str) -> Result<ProfileRemoval, SessionError> {
-        match self
-            .connection()
-            .prepare_cached(DELETE)?
-            .execute(params![name])
-        {
-            Ok(0) => Ok(ProfileRemoval::Missing),
-            Ok(_) => Ok(ProfileRemoval::Removed),
-            Err(error) if is_constraint(&error) => Ok(ProfileRemoval::InUse),
-            Err(error) => Err(error.into()),
-        }
+        let transaction = Scope::open(self.connection(), TransactionBehavior::Immediate)?;
+        let removal = match transaction.prepare_cached(DELETE)?.execute(params![name]) {
+            Ok(0) => ProfileRemoval::Missing,
+            Ok(_) => {
+                spaces::forget(&transaction, ItemKind::BrowserProfile, name, SPACE_ACTOR)?;
+                ProfileRemoval::Removed
+            }
+            Err(error) if is_constraint(&error) => ProfileRemoval::InUse,
+            Err(error) => return Err(error.into()),
+        };
+        transaction.commit()?;
+        Ok(removal)
     }
 
     /// The named profile of each project that has one.
@@ -213,6 +218,7 @@ mod tests {
     use super::{BrowserProfile, ProfileRemoval};
     use crate::StateDir;
     use crate::sessions::SessionDatabase;
+    use crate::spaces::{Access, ItemKind};
 
     const WORK: &str = "work";
     const QA: &str = "qa";
@@ -227,6 +233,7 @@ mod tests {
     const LIST_URL: &str = "https://lists.example/ads.txt";
     const EXTENSION: &str = "/home/user/extensions/ublock";
     const UNKNOWN: &str = "a project must not be given a profile that does not exist";
+    const ACTOR: &str = "test";
 
     fn database() -> (TempDir, SessionDatabase) {
         let state = TempDir::new().unwrap();
@@ -399,5 +406,29 @@ mod tests {
             None,
             "{UNKNOWN}"
         );
+    }
+
+    #[test]
+    fn profile_recreation_drops_shares() {
+        let (_state, database) = database();
+        let spaces = database.spaces();
+        let [home, shared] = ["Release", "Client"].map(|name| spaces.made(name));
+        let make = || database.create_browser_profile(WORK, CREATED, &[], &[]);
+        let kind = ItemKind::BrowserProfile;
+        make().unwrap();
+        spaces.set_home(kind, WORK, home, ACTOR).unwrap();
+        spaces
+            .share(kind, WORK, shared, Some(Access::Use), ACTOR)
+            .unwrap();
+        let access = || {
+            let tree = spaces.tree().unwrap();
+            [home, shared].map(|space| tree.access(space, kind, WORK))
+        };
+        assert_eq!(access(), [Some(Access::Home), Some(Access::Use)]);
+
+        database.delete_browser_profile(WORK).unwrap();
+        make().unwrap();
+
+        assert_eq!(access(), [None, None]);
     }
 }

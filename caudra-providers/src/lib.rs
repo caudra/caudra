@@ -27,11 +27,13 @@ pub mod auth_events {
 }
 
 pub mod retry;
+pub mod spending;
 pub mod timing;
 pub mod tokens;
 pub mod transcript_pages;
 pub(crate) mod types;
 
+pub use caudra_storage::format_integer;
 pub use caudra_storage::sessions::add_cost;
 pub use error::{AgentError, UserFailure};
 pub use history::{

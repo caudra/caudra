@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 use async_lock::{Mutex as AsyncMutex, MutexGuardArc};
 #[cfg(test)]
 use async_lock::{MutexGuard as AsyncMutexGuard, Semaphore};
+use caudra_config::limits::LimitPart;
 use caudra_providers::{
     ContentBlock, HistoryItem, Message, Role, TaskEventOrigin, project_messages,
 };
@@ -49,6 +50,7 @@ use self::transcript::{
 
 #[cfg(debug_assertions)]
 use crate::AgentMode;
+use crate::tools::TASK_TOOL_NAME;
 #[cfg(debug_assertions)]
 use crate::tools::native::plan::PlanTarget;
 use crate::{
@@ -1827,6 +1829,7 @@ impl BackgroundTasks {
             mode: None,
             profile: None,
             model: Default::default(),
+            limits: None,
             output_schema: None,
             call_id: id.into(),
         };
@@ -2334,7 +2337,7 @@ impl BackgroundTasks {
             };
             let invocation = record.invocation_id.clone();
             let task_id = record.task_id.clone();
-            match self.recover(record, reply).await {
+            match self.conclude(record, Ok(reply)).await {
                 Ok(()) => {
                     info!(
                         %session,
@@ -2356,7 +2359,39 @@ impl BackgroundTasks {
         recovered
     }
 
-    async fn recover(&self, mut record: TaskRecord, reply: String) -> Result<(), String> {
+    /// Ends `job`, which `error` kept from restarting, with `error` as its report. The main chat
+    /// was told that a report arrives and may wait for it. A task that went on since keeps its
+    /// record.
+    pub async fn report_unresumed(&self, job: &InterruptedJob, error: String) {
+        let reported = async {
+            let admission = Admission {
+                scope: self.main_scope(),
+                cancel: CancelToken::none(),
+                deadline: Deadline::None,
+            };
+            admission.check()?;
+            let latest = self.prior_record(&job.task_id, None, &admission).await?;
+            let Some(mut record) = latest.filter(|latest| {
+                latest.invocation_id == job.invocation_id && latest.state == INTERRUPTED_STATE
+            }) else {
+                return Ok(());
+            };
+            record.background = true;
+            record.receipt_accepted = true;
+            self.conclude(record, Err(error)).await
+        };
+        if let Err(error) = reported.await {
+            warn!(session = %self.0.session, task_id = %job.task_id, %error, "a task that did not resume goes unreported");
+        }
+    }
+
+    /// Ends `record`, which a load found cut off, with the reply it had finished with or with why
+    /// it does not go on, and delivers that once.
+    async fn conclude(
+        &self,
+        mut record: TaskRecord,
+        verdict: Result<String, String>,
+    ) -> Result<(), String> {
         let dir = self.0.dir.clone();
         let session = self.0.session;
         let invocation = record.invocation_id.clone();
@@ -2371,26 +2406,43 @@ impl BackgroundTasks {
         })
         .await
         .map_err(|error| error.to_string())?;
+        let (state, output, error, transcript) = match verdict {
+            Ok(reply) => (
+                "succeeded",
+                Value::String(reply),
+                None,
+                TranscriptWrite::Remove,
+            ),
+            Err(error) => (
+                FAILED_STATE,
+                Value::Null,
+                Some(error),
+                TranscriptWrite::Keep,
+            ),
+        };
+        let recovered = error.is_none();
         let outcome = TaskOutcome {
             task_id: Some(record.task_id.clone()),
             mode: None,
             model: None,
             thinking: None,
-            success: true,
+            success: recovered,
             cancelled: false,
-            output: Value::String(reply),
-            error: None,
+            output,
+            error,
             tokens_used: 0,
             duration_ms: 0,
             undelivered_guidance: Vec::new(),
         };
         let mut value = serde_json::to_value(outcome).map_err(|error| error.to_string())?;
-        value[RECOVERED_FIELD] = json!(true);
+        if recovered {
+            value[RECOVERED_FIELD] = json!(true);
+        }
         let output = serde_json::to_string_pretty(&value).map_err(|error| error.to_string())?;
         {
             let _gate = self.0.gate.lock().await;
             let terminal = outcome_text(&value);
-            record.state = "succeeded".into();
+            record.state = state.into();
             record.generation = self.generation();
             record.outcome = Some(value);
             record.events.push(TaskEvent {
@@ -2405,7 +2457,7 @@ impl BackgroundTasks {
             });
             self.stage_terminal(Terminal {
                 record,
-                transcript: TranscriptWrite::Remove.into(),
+                transcript: transcript.into(),
                 messages: None,
                 output: Some(TerminalOutput {
                     text: output,
@@ -2829,6 +2881,34 @@ impl BackgroundTasks {
             self.lock().cancels.remove(invocation_id);
         }
         self.status_invocation_async(task_id, invocation_id).await
+    }
+
+    /// The task and the invocation of every running shell nobody stopped yet.
+    pub(crate) fn running_shells(&self) -> Vec<(String, String)> {
+        let state = self.lock();
+        state
+            .records
+            .values()
+            .filter(|record| {
+                record.kind() == JobKind::Shell
+                    && record.active()
+                    && state.cancels.contains_key(&record.invocation_id)
+            })
+            .map(|record| (record.task_id.clone(), record.invocation_id.clone()))
+            .collect()
+    }
+
+    /// Cancels every running shell. Each still reports how it ended.
+    pub(crate) async fn cancel_shells(&self) {
+        let generation = self.generation();
+        for (task_id, invocation_id) in self.running_shells() {
+            if let Err(error) = self
+                .cancel_invocation(&task_id, &invocation_id, generation)
+                .await
+            {
+                warn!(%error, task_id, "a running shell was not cancelled");
+            }
+        }
     }
 
     /// Queues `message` for a running agent task to read at its next step,
@@ -3333,7 +3413,7 @@ impl BackgroundTasks {
     /// Picks a task the previous process left interrupted back up in the
     /// background, from the transcript it saved, with `prompt` as its next
     /// turn. A foreground task resumes in the background too: whoever waited
-    /// on it is gone.
+    /// on it is gone. A space that blocks tasks by now gets none back.
     pub async fn resume_interrupted(
         &self,
         ctx: &ToolContext,
@@ -3341,16 +3421,21 @@ impl BackgroundTasks {
         request_id: String,
         prompt: String,
     ) -> Result<TaskCard, String> {
-        let restarted = self
-            .continue_task(
-                ctx,
-                Continuation::Restart(job),
-                &job.task_id,
-                &job.label,
-                request_id,
-                prompt,
-            )
-            .await;
+        let allowed = ctx.space.check_listed(LimitPart::Tool, TASK_TOOL_NAME);
+        let restarted = match allowed {
+            Ok(()) => {
+                self.continue_task(
+                    ctx,
+                    Continuation::Restart(job),
+                    &job.task_id,
+                    &job.label,
+                    request_id,
+                    prompt,
+                )
+                .await
+            }
+            Err(refusal) => Err(refusal.to_string()),
+        };
         #[cfg(debug_assertions)]
         self.0
             .restarts
@@ -3404,6 +3489,7 @@ impl BackgroundTasks {
             mode: None,
             profile: None,
             model: Default::default(),
+            limits: None,
             output_schema: None,
             call_id: request_id.clone(),
         };
@@ -3452,6 +3538,9 @@ impl BackgroundTasks {
         }
         if let Some(thinking) = &request.model.thinking {
             contract["task_thinking"] = json!(thinking.to_string());
+        }
+        if let Some(limits) = &request.limits {
+            contract["limits"] = json!(limits);
         }
         match continuation {
             Some(Continuation::Human(expected)) => {
@@ -7231,6 +7320,7 @@ mod tests {
             mode: None,
             profile: None,
             model: Default::default(),
+            limits: None,
             output_schema: None,
             call_id: call_id.into(),
         }
@@ -7778,13 +7868,12 @@ mod tests {
             assert_eq!(retry.invocation_id, first.invocation_id);
             let mut changed = request(TASK);
             changed.prompt = Some(NEXT_CALL.into());
-            assert!(
-                fixture
-                    .tasks
-                    .execute(&fixture.ctx, changed, true)
-                    .await
-                    .is_err()
-            );
+            let mut limited = request(TASK);
+            limited.limits = Some(Default::default());
+            for other in [changed, limited] {
+                let retried = fixture.tasks.execute(&fixture.ctx, other, true).await;
+                assert!(matches!(retried, Err(error) if error == RETRY_MISMATCH));
+            }
             assert_eq!(fixture.ctx.subagent_history.active_count(), 1);
             fixture.tasks.shutdown().await.unwrap();
         });

@@ -13,6 +13,7 @@ import { countText } from "#web/attention/model"
 import { ActivityMark, activityLabel } from "#web/sessions/activity-mark"
 import { EXIT_FULL_SCREEN, FULL_SCREEN } from "@/navigation/full-screen"
 import { useActivityBesidesOpen } from "@/sessions/use-organized"
+import type { SpaceId } from "@/spaces/api"
 import { useApp } from "@/store"
 
 const TOGGLE_SIDEBAR = "Toggle Sidebar"
@@ -36,6 +37,8 @@ export interface Shell {
   openPush: () => void
   /** The Messaging page, on its overview or `view`. */
   openMessaging: (view?: MessagingView) => void
+  /** The editor of the budget of `space`, on the Spaces page. */
+  openBudget: (space: SpaceId) => void
   openWebhooks: () => void
   openInbox: () => void
   openIssues: () => void

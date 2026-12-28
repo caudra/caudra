@@ -218,6 +218,7 @@ mod tests {
                     filter: &ToolFilter::All,
                     audience: ToolAudience::MAIN,
                     permissions: None,
+                    space: None,
                 },
                 false,
             );
@@ -272,6 +273,7 @@ mod tests {
                 filter: &filter,
                 audience,
                 permissions: None,
+                space: None,
             },
             mode.is_planning() || bound,
         );

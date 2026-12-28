@@ -1,8 +1,8 @@
 use microsandbox::sandbox::NetworkPolicy;
 
 use super::{
-    DNS, ENCRYPTED_DNS, FirewallError, Mode, Policy, Protocol, Target, UDP_NAME_SERVICES,
-    address::EXCLUSIONS,
+    DNS, ENCRYPTED_DNS, Effective, FirewallError, Mode, Policy, Protocol, Target,
+    UDP_NAME_SERVICES, address::EXCLUSIONS,
 };
 
 const DESKTOP_SOURCE: &str = "127.0.0.1/32";
@@ -10,7 +10,9 @@ const ALL_ADDRESSES: [&str; 2] = ["0.0.0.0/0", "::/0"];
 
 impl Policy {
     pub fn compile(&self, desktop_port: Option<u16>) -> Result<NetworkPolicy, FirewallError> {
-        let (entries, _) = self.effective()?;
+        let Effective {
+            entries, denied, ..
+        } = self.effective()?;
         let mut policy = NetworkPolicy::builder().default_deny();
         if let Some(port) = desktop_port {
             if port == 0 {
@@ -34,6 +36,8 @@ impl Policy {
             for net in EXCLUSIONS {
                 policy = policy.egress(|r| r.deny().cidr(net.to_string()));
             }
+            policy =
+                policy.egress(|r| r.deny_domain_suffixes(denied.iter().map(Target::to_string)));
         }
         if self.mode == Mode::Internet
             || entries

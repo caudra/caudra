@@ -17,6 +17,7 @@ import { pageFeed } from "./use-browser"
 import { BROWSER_MENU, BrowserMenu, type MenuAction } from "./menu"
 import type { ViewerKind } from "@/browser/schema"
 import { attachmentsWaiting } from "@/sessions/send-to"
+import { CLIENT, TEST_SPACES } from "@/test/spaces"
 import { ADD_TO_SESSION, CHOOSE_SESSION, MAX_MENU_SESSIONS, useSessionPickerDialog } from "#web/sessions/send-to-session"
 import { useSendTo } from "#web/sessions/use-send-to"
 import { drawnWith } from "#web/test/drawn"
@@ -192,13 +193,18 @@ test.each<[string, ProjectSession, Project[] | null]>([
   expect(store.getState().center.tabs[ID]).toEqual({ ...TAB, target: open.id })
 })
 
-test("New session starts a chat in the project and adds to it from then on", async () => {
-  const { store, newSession } = await mount()
+test.each([
+  ["the project", PROJECT, PROJECT.name, undefined],
+  ["the project and names its space", { ...PROJECT, spaces: [CLIENT] }, `Client · ${PROJECT.name}`, CLIENT],
+])("New session starts a chat in %s, and the tab adds to it from then on", async (_, project, place, space) => {
+  const { store, newSession } = await mount(OPEN, [project])
+  act(() => store.setState({ spaces: TEST_SPACES }))
   act(() => store.getState().setBrowserTarget(ID, OTHER.id))
 
-  await choose(`New session in ${PROJECT.name}`)
+  await choose(`New session in ${place}`)
   expect(newSession.mock.calls).toEqual([[ROOT, undefined, SELF_NODE, "tab"]])
   expect(store.getState().center.tabs[ID]).toEqual({ ...TAB, target: STARTED })
+  expect(store.getState().targetSessions[STARTED]!.space).toBe(space)
 })
 
 test("the browser menu switches the view", async () => {

@@ -3,6 +3,7 @@ use bytes::Bytes;
 use caudra_storage::auth::{McpServerName, validate_name};
 use caudra_storage::id::{ComputerId, NodeId};
 use caudra_storage::log::HIDDEN_URL;
+use caudra_storage::present;
 use caudra_storage::thinking::{ReasoningOption, ReasoningOptions};
 use caudra_terminal_host::status::{PaneMode, RequestDelay, SessionStall};
 use futures::{
@@ -55,9 +56,15 @@ pub const LIBRARY_FEATURE: &str = "library";
 /// Offered by a process that opens or takes a `projects` channel, which a
 /// process that predates it would close the link over.
 pub const PROJECTS_FEATURE: &str = "projects";
+/// Offered by a process that takes the frames about spaces and what they spent
+/// on a `projects` channel, which a process that predates them cannot read.
+pub const SPACES_FEATURE: &str = "spaces";
 /// Offered by a process that opens or takes a `firewall` channel, which a
 /// process that predates it would close the link over.
 pub const FIREWALL_FEATURE: &str = "firewall";
+/// Offered by a process that reads for whom a mail command runs, which a hub
+/// that predates it would close the mail channel over.
+pub const MAIL_ACTOR_FEATURE: &str = "mail_actor";
 /// The most [`Message::PunchRequest`]s a hub answers over one link.
 pub const MAX_PUNCH_ROUNDS: u32 = 3;
 /// The bytes of a [`PunchKey`].
@@ -463,6 +470,14 @@ pub struct InventorySession {
     /// The holder's tenure of the session, which a Move names as its
     /// expected epoch.
     pub epoch: Counter,
+    /// The space the session works in, `null` while nobody decided it. Absent
+    /// for General, and from a node that has no spaces or is too old to tell.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub space: Option<Option<String>>,
 }
 
 /// A subagent a session runs, as a status tells it.

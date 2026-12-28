@@ -13,6 +13,8 @@ A structured answer is a JSON object that matches a schema you supply. Use one t
 
 Snippets and apps make the same bare request with [`models.structured`](/docs/code/#structured-model-calls) and [`ctx.models`](/docs/apps/#models).
 
+Every request keeps to the [limits](/docs/spaces/limits/) of its space and counts in the budget of that space. `--bare` and `caudra batch` work in the space that [a session in the same folder](/docs/spaces/#which-space-a-session-works-in) would work in.
+
 ## Schemas
 
 `--json-schema` takes a file or the JSON Schema itself. The provider constrains the answer to the schema while the model writes it, and Caudra checks the answer again when it arrives. [Provider support](#provider-support) lists the providers that take one.
@@ -51,6 +53,7 @@ caudra -p --bare -m anthropic/claude-opus-5-6 --effort high \
 | `--prompt`, `--image` | The user message. Piped stdin is appended to `--prompt`. |
 | `--system-prompt`, `--append-system-prompt` | The system prompt. With both, Caudra joins them with a blank line. With neither, the request has none. |
 | `-m`, `--account` | The [model and provider account](/docs/cli/#shared-flags-detail) |
+| `--space` | The [space](/docs/spaces/#which-space-a-session-works-in) to work in, instead of the one of the folder |
 | `--json-schema` | The [schema](#schemas) of the answer |
 | `--effort`, `--thinking` | How much the model [thinks](#effort-and-thinking) |
 | `--output-format` | `text` (default) or `json` |
@@ -114,6 +117,8 @@ Each model has its own levels, and `/thinking` in the TUI lists them for the sel
 
 Without either flag, `always_thinking` applies, and thinking is off when that is not set. A model that always thinks then uses its lowest level.
 
+A space can lower the effort you ask for. See [Limit models and effort](/docs/spaces/limits/#limit-models-and-effort).
+
 ## Provider support
 
 Caudra sends a schema, `temperature`, and `seed` to the providers below. When it cannot send one, it fails before the request and names the model and the setting.
@@ -156,7 +161,9 @@ The provider's `protocol` decides which fields Caudra sends:
 | `anthropic` | `output_config.format` | only with thinking off | no |
 | `google` | `generationConfig.responseJsonSchema` | yes | yes |
 
-Not every server enforces a schema, and some ignore it without an error. Caudra checks every answer, so one that does not match is reported as a schema failure. Some servers take a schema only [without tools](#answers-from-the-full-agent).
+Caudra sends no `seed` with `openai-responses`, because OpenAI's Responses API has no such field. If your server also has Chat Completions, set `protocol = "openai"` to send one.
+
+Not every server enforces a schema, and some ignore it without an error. Caudra checks every answer, so one that does not match is reported as a schema failure.
 
 ## Answers from the full agent
 
@@ -168,7 +175,7 @@ caudra -p --json-schema schema.json --output-format json \
 ```
 
 - The JSON result has `structured_output` beside the [other fields](/docs/headless/#output-formats). It is `null` when the final answer does not match, and the run then ends with `is_error: true` and exit code `1`.
-- Some servers and models refuse a schema in a request that also offers tools. The run then fails with the server's message. Use [`--bare`](#bare-mode) or [`caudra batch`](#caudra-batch) with them.
+- Google refuses a schema together with tools on Gemini models before Gemini 3. Use [`--bare`](#bare-mode) or [`caudra batch`](#caudra-batch) with them.
 - Subagents and compaction summaries do not get the schema.
 - The run saves a session unless you pass `--ephemeral`.
 
@@ -189,6 +196,8 @@ caudra batch items.jsonl -o answers.jsonl -m openai/gpt-6.3-astra \
 | `--concurrency <N>` | Requests running at once for each model. Default `4`, at most `64`. |
 | `--include-reasoning` | Adds `reasoning` to every answer |
 | `--account <PROVIDER:NAME>` | Pins a provider account, or lets Caudra choose with `PROVIDER:auto` |
+
+To work in another space than the one of the folder, put `--space` before the subcommand: `caudra --space Acme batch items.jsonl -o answers.jsonl`.
 
 Caudra checks every row before it sends the first request. A bad row stops the command with its line number and the reason, such as an unknown field, a repeated `id`, or an effort level the model does not have.
 
@@ -246,6 +255,7 @@ Run the same command again to send the rows that have no answer yet.
 | A second `Ctrl+C` | Caudra quits immediately with exit code `130`. |
 | A killed process | The answers to the requests under way are lost. The next run sends them again, so you can pay twice for up to `--concurrency` rows per model. |
 | A refused or missing sign-in | Caudra stops sending and prints how to sign in. No row is marked as failed. |
+| A paused space, a spent [budget](/docs/spaces/limits/#set-a-budget), or a model the space no longer allows | Caudra stops sending and prints the reason. No row is marked as failed. |
 
 ### Quotas
 

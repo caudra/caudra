@@ -22,9 +22,10 @@ use crate::autopilot::StoredAutopilot;
 use crate::background::TaskRecord;
 use crate::goal_log::StoredGoalCursor;
 use crate::id::OutputId;
-use crate::id::{ItemId, MessageId, SessionId};
+use crate::id::{ItemId, MessageId, SessionId, SpaceId};
 use crate::media::MediaHash;
 use crate::permission_state::PermissionRuleRecord;
+use crate::spaces::limits::Limits;
 use crate::thinking::StoredThinking;
 use crate::tool_calls::ToolCallRecord;
 use crate::tool_ledger::{Latency, ToolOutcome};
@@ -56,7 +57,7 @@ pub use crate::media::StoredImage;
 pub(crate) use database::{
     AFTER_SEPARATOR, MAX_DECOMPRESSED_PAYLOAD_BYTES, MAX_SQLITE_VALUE_BYTES, ProviderKeys,
     WriteTiming, compress_payload, decompress_payload, deserialize_json, from_i64, from_i64_usize,
-    id_from_row, insert_usage, merge_tool_bucket, payload_decoder, to_i64,
+    id_from_row, insert_usage, merge_tool_bucket, payload_decoder, query_uses, to_i64,
 };
 #[cfg(test)]
 pub(crate) use database::{
@@ -316,6 +317,16 @@ pub struct StoredToolUsage {
     pub duration_ms: u64,
     pub tokens: u64,
     pub latency: Latency,
+}
+
+/// Something a limit can name that a session used, or was refused by the
+/// space `blocked_by`. `kind` is the part of the limits that names `item`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct ItemUse {
+    pub kind: String,
+    pub item: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_by: Option<SpaceId>,
 }
 
 impl StoredTokenUsage {
@@ -859,6 +870,11 @@ pub struct Session<M, U, T> {
     pub model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     workspace_binding: Option<Box<StoredWorkspaceBinding>>,
+    /// The space the session works in, once one was decided. Only moving the
+    /// session changes a stored one, which a save never writes over, and
+    /// another machine decides for itself.
+    #[serde(skip)]
+    space: Option<SpaceId>,
     messages: Arc<Vec<M>>,
     pub token_usage: U,
     #[serde(default = "HashMap::new")]
@@ -892,6 +908,8 @@ pub struct Session<M, U, T> {
     /// is rewritten whole on every save anyway.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     tool_usage: Vec<StoredToolUsage>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    uses: BTreeSet<ItemUse>,
     #[serde(flatten)]
     pub meta: SessionMeta,
     pub created_at: u64,
@@ -1028,6 +1046,7 @@ impl<M: Clone, U: Clone, T: Clone> Clone for Session<M, U, T> {
             cwd: self.cwd.clone(),
             model: self.model.clone(),
             workspace_binding: self.workspace_binding.clone(),
+            space: self.space,
             messages: Arc::clone(&self.messages),
             token_usage: self.token_usage.clone(),
             tool_outputs: self.tool_outputs.clone(),
@@ -1040,6 +1059,7 @@ impl<M: Clone, U: Clone, T: Clone> Clone for Session<M, U, T> {
             usage_by_model: self.usage_by_model.clone(),
             usage_by_purpose: self.usage_by_purpose.clone(),
             tool_usage: self.tool_usage.clone(),
+            uses: self.uses.clone(),
             meta: self.meta.clone(),
             created_at: self.created_at,
             updated_at: self.updated_at,
@@ -1276,6 +1296,14 @@ pub struct SessionLocation {
     pub write_version: i64,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct UsedBySession {
+    /// Every tool that answered a call, with its source.
+    pub tools: Vec<(String, String)>,
+    /// Every model, under the name its spend is filed by.
+    pub models: Vec<String>,
+}
+
 /// One row of a paged listing of local sessions: the pinned ones first in
 /// their order, then the rest newest first.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1286,6 +1314,8 @@ pub struct SessionListing {
     pub model: String,
     pub updated_at: u64,
     pub arrangement: SessionArrangement,
+    /// The space it works in, `None` while nobody decided it.
+    pub space: Option<SpaceId>,
 }
 
 impl SessionListing {
@@ -1440,6 +1470,9 @@ pub struct StoredSubagentTaskSpec {
     /// The reasoning level the caller chose, as asked rather than as snapped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking: Option<StoredThinking>,
+    /// What the caller held this task to beyond its own limits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits: Option<Box<Limits>>,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1465,6 +1498,7 @@ impl Default for StoredSubagentTaskSpec {
             mode: StoredMode::default(),
             model: None,
             thinking: None,
+            limits: None,
         }
     }
 }
@@ -1822,6 +1856,7 @@ where
             cwd: cwd.into(),
             model: model.into(),
             workspace_binding: Some(Box::new(StoredWorkspaceBinding::local_from_cwd(cwd))),
+            space: None,
             messages: Arc::default(),
             token_usage: U::default(),
             tool_outputs: HashMap::new(),
@@ -1834,6 +1869,7 @@ where
             usage_by_model: HashMap::new(),
             usage_by_purpose: HashMap::new(),
             tool_usage: Vec::new(),
+            uses: BTreeSet::new(),
             meta: SessionMeta {
                 activity: Some(SessionActivity::new()),
                 ..SessionMeta::default()
@@ -1980,6 +2016,20 @@ where
 
     pub fn workspace_binding(&self) -> Option<&StoredWorkspaceBinding> {
         self.workspace_binding.as_deref()
+    }
+
+    /// The space the session works in, `None` while none was decided.
+    pub fn space(&self) -> Option<SpaceId> {
+        self.space
+    }
+
+    /// Has the session work in `space`, which its next save stores unless one
+    /// is stored already.
+    pub fn set_space(&mut self, space: Option<SpaceId>) {
+        if self.space != space {
+            self.space = space;
+            self.touch();
+        }
     }
 
     pub fn set_persisted_write_version(&mut self, version: Option<i64>) {
@@ -2428,6 +2478,18 @@ where
         self.touch();
     }
 
+    pub fn uses(&self) -> &BTreeSet<ItemUse> {
+        &self.uses
+    }
+
+    /// A use the session has already is no change, so repeating one never
+    /// causes a save.
+    pub fn add_use(&mut self, used: ItemUse) {
+        if self.uses.insert(used) {
+            self.touch();
+        }
+    }
+
     /// After `messages` is truncated (rewind), state keyed by tool_use_id can
     /// point at calls that no longer exist. On restore that shows up as ghost
     /// subagent tabs and leaked tool outputs, so this drops everything not
@@ -2521,7 +2583,7 @@ where
     pub fn latest(cwd: &str, dir: &StateDir) -> Result<Option<Self>, SessionError> {
         let database = SessionDatabase::open(dir)?;
         database
-            .latest_id(cwd)?
+            .latest_id(cwd, None)?
             .map(|id| database.load(id))
             .transpose()
     }
@@ -2601,6 +2663,7 @@ mod tests {
     };
     use crate::StateDir;
     use crate::id::{ItemId, MessageId, SessionId};
+    use crate::spaces::GENERAL;
     use crate::tool_outputs::{ToolOutputError, ToolOutputStore};
     use serde_json::Value;
     use std::collections::BTreeMap;
@@ -4069,6 +4132,27 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(latest.title, "latest");
+    }
+
+    #[test]
+    fn the_latest_of_a_space_counts_one_without_a_space_as_generals() {
+        let (_temp, state_dir) = state_dir();
+        let [other, empty] = ["Client", "Empty"].map(|name| {
+            let database = SessionDatabase::open(&state_dir).unwrap();
+            database.spaces().made(name)
+        });
+        let [unplaced, placed] = [(None, 1000), (Some(other), 2000)].map(|(space, time)| {
+            let mut session = TestSession::new("m", "/project");
+            session.set_space(space);
+            save_with_time(&mut session, &state_dir, time);
+            session.id
+        });
+        let database = SessionDatabase::open(&state_dir).unwrap();
+
+        let latest = [None, Some(GENERAL), Some(other), Some(empty)]
+            .map(|space| database.latest_id("/project", space).unwrap());
+
+        assert_eq!(latest, [Some(placed), Some(unplaced), Some(placed), None]);
     }
 
     #[test]

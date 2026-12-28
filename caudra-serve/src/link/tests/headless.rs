@@ -22,6 +22,8 @@ use caudra_agent::worktree::Backend;
 use caudra_browser::agent::{
     AGENT_PATH, AGENT_PROTOCOL_VERSION, AgentCall, AgentReply, AgentRequest,
 };
+#[cfg(unix)]
+use caudra_config::spaces::CallerSpace;
 use caudra_config::{ComputersConfig, LinkService};
 use caudra_link::{
     AddressKind, CloseCode, HubAddress, HubPin, HubTrust, Invitation, Management, NodeIdentity,
@@ -66,9 +68,9 @@ use crate::link::LinkPhase;
 use crate::link::dial::LinkStore;
 use crate::link::headless::{
     ALREADY_PAIRED_LINE, HeadlessNode, LinkedProcess, NO_PAIRED_HUB_LINE, NODE_READY_LINE,
-    NODE_RUNNING, NodeError, NodeParts, NodePolicy, host_label, hub_lines, hub_status,
-    linked_labels, manage_hub, own_node_id, pair_hub, pair_unless_paired, remove_hub, reset_key,
-    reset_key_preview,
+    NODE_RUNNING, NodeError, NodeParts, NodePolicy, has_linked_machine, host_label, hub_lines,
+    hub_status, linked_labels, manage_hub, own_node_id, pair_hub, pair_unless_paired, remove_hub,
+    reset_key, reset_key_preview,
 };
 use crate::link::node_controls::NODE_PAGE_PATH;
 use crate::link::now_ms;
@@ -1070,6 +1072,34 @@ fn the_label_of_each_paired_machine_is_read_from_the_servers_state() {
     assert_eq!(labels, [(id, RENAMED.to_owned())].into());
 }
 
+#[test]
+fn a_machine_counts_as_linked_without_a_name_until_it_is_revoked() {
+    let root = private_dir();
+    let state = state_dir(&root);
+    let serve = root.path().canonicalize().unwrap().join(SERVE_DIRECTORY);
+    fs::create_dir(&serve).unwrap();
+    let registry = NodeRegistry::open(&serve).unwrap();
+    let linked = || has_linked_machine(&state).unwrap();
+    assert!(!linked());
+
+    let unnamed = NodeIdentity::generate().unwrap().public().clone();
+    let node = registry.trust(&unnamed, now_ms(), &Grant::default());
+    assert!(linked());
+
+    assert!(registry.revoke(&node.unwrap().id, now_ms()).unwrap());
+    assert!(!linked());
+}
+
+/// With `umask 002`, `~/.local` is a folder its group can change. A server
+/// below it runs, but links no machine.
+#[cfg(unix)]
+#[test]
+fn a_server_below_a_group_writable_folder_has_no_linked_machine() {
+    let server = TestServer::start_claimed_in_group_writable();
+
+    assert!(!has_linked_machine(&server.state_dir).unwrap());
+}
+
 /// A pin under the invitation's hub id, of a key other than the one the
 /// invitation pins, is no pairing with that hub.
 #[test]
@@ -1366,6 +1396,7 @@ fn a_node_answers_agent_browser_calls_on_the_socket_its_record_names() {
         version: AGENT_PROTOCOL_VERSION,
         directory: state.path().join(NO_PROJECT),
         session: None,
+        space: CallerSpace::default(),
         request: AgentRequest::Status,
     };
 
@@ -1409,6 +1440,7 @@ fn a_tui_reaches_the_browsers_of_the_node_beside_it_until_the_node_stops() {
             version: AGENT_PROTOCOL_VERSION,
             directory: state.path().join(NO_PROJECT),
             session: None,
+            space: CallerSpace::default(),
             request: AgentRequest::Status,
         }))
     };
@@ -1592,6 +1624,7 @@ fn a_settings_reload_keeps_the_reach_of_a_linked_tui_until_it_stops() {
                     version: AGENT_PROTOCOL_VERSION,
                     directory: state.path().join(NO_PROJECT),
                     session: None,
+                    space: CallerSpace::default(),
                     request: AgentRequest::Status,
                 },
             ),

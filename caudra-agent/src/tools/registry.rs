@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use bitflags::bitflags;
+use caudra_config::limits::Refusal;
 use caudra_config::{CODE_HOSTED_TOOLS, ProfileToolPolicy};
 use caudra_providers::DocumentSource;
 use caudra_storage::local_documents::LocalDocumentError;
@@ -26,7 +27,7 @@ use serde_json::{Value, json};
 use crate::mcp::kind::McpCallFacts;
 use crate::permissions::{
     PermissionAuthorityProfile, PermissionExecutorKind, PermissionManager, PermissionPreview,
-    PermissionResource, PermissionRisk, PermissionSubject,
+    PermissionResource, PermissionRisk, PermissionSubject, SpaceBlock,
 };
 use crate::template::Vars;
 use crate::types::Annotation;
@@ -285,6 +286,12 @@ impl From<&str> for ToolError {
     }
 }
 
+impl From<Refusal> for ToolError {
+    fn from(refusal: Refusal) -> Self {
+        Self::new(ToolFailure::Denied, refusal.to_string())
+    }
+}
+
 impl From<LocalDocumentError> for ToolError {
     fn from(error: LocalDocumentError) -> Self {
         let failure = match &error {
@@ -536,6 +543,8 @@ pub struct PermissionIntent {
     /// Where the call runs when that is not this machine, a line the prompt shows under the action.
     pub place: Option<String>,
     pub preview: Option<PermissionPreview>,
+    /// `None` for a call that no limit applies to, and while spaces are not in use.
+    pub space_block: Option<SpaceBlock>,
 }
 
 impl PermissionIntent {
@@ -553,6 +562,7 @@ impl PermissionIntent {
             action: None,
             place: None,
             preview: None,
+            space_block: None,
         }
     }
 
@@ -1460,6 +1470,7 @@ mod tests {
             filter: &filter,
             audience: ToolAudience::MAIN,
             permissions: None,
+            space: None,
         };
         let vars = Vars::new();
         let defs = reg.definitions(&vars, &ctx, false);
@@ -1630,6 +1641,7 @@ mod tests {
                 filter: &filter,
                 audience,
                 permissions: None,
+                space: None,
             };
             reg.definitions(&vars, &ctx, false)
                 .as_array()
@@ -1725,6 +1737,7 @@ mod tests {
             filter: &filter,
             audience: ToolAudience::MAIN,
             permissions: None,
+            space: None,
         };
         let names: Vec<_> = reg
             .definitions(&Vars::new(), &ctx, false)
@@ -1768,6 +1781,7 @@ mod tests {
             filter: &crate::tools::ToolFilter::All,
             audience: ToolAudience::RESEARCH_SUB,
             permissions: None,
+            space: None,
         };
 
         let definitions = reg.definitions(&Vars::new(), &ctx, false);
@@ -1794,6 +1808,7 @@ mod tests {
             filter: &filter,
             audience: ToolAudience::MAIN,
             permissions: None,
+            space: None,
         };
 
         let definitions = reg.definitions(&Vars::new(), &ctx, false);

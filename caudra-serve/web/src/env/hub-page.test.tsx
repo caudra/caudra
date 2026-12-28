@@ -44,6 +44,7 @@ const OWN: EnvReply = {
   pass: [],
   host: [],
   remembered: [],
+  space_secrets: [],
   session_secrets: [],
   lent: [],
 }

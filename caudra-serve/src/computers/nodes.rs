@@ -216,6 +216,7 @@ fn session_refusal(refusal: SessionRefusal) -> ComputerRefusal {
             return changed();
         }
         SessionRefusal::Link(error) => return unavailable(error),
+        SessionRefusal::Space(refusal) => return refusal.into(),
         SessionRefusal::Invalid | SessionRefusal::Incognito => StatusCode::UNPROCESSABLE_ENTITY,
         SessionRefusal::Unfunded
         | SessionRefusal::HubOnly

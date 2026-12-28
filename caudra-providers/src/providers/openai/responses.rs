@@ -1054,7 +1054,7 @@ async fn parse_sse(
     })
 }
 
-fn parse_usage(u: &Value) -> TokenUsage {
+pub(crate) fn parse_usage(u: &Value) -> TokenUsage {
     let input_tokens = u["input_tokens"].as_u64().unwrap_or(0);
     let output_tokens = u["output_tokens"].as_u64().unwrap_or(0);
 
@@ -1513,6 +1513,21 @@ data: {\"error\":{\"message\":\"Our servers are currently overloaded. Please try
             let (err, _) = run_sse(sse).await;
             let err = err.unwrap_err();
             assert_eq!(err.status(), Some(503));
+            assert!(err.is_retryable(), "{EXPECT_TRANSIENT_RETRY}");
+        })
+    }
+
+    #[test]
+    fn a_response_that_failed_on_a_malformed_tool_call_is_retryable() {
+        smol::block_on(async {
+            let sse = "\
+event: response.failed\n\
+data: {\"response\":{\"error\":{\"code\":\"malformed_tool_call\",\"message\":\"The model wrote a tool call that cannot be parsed\"}}}\n\
+\n";
+
+            let (err, _) = run_sse(sse).await;
+            let err = err.unwrap_err();
+            assert_eq!(err.status(), Some(500));
             assert!(err.is_retryable(), "{EXPECT_TRANSIENT_RETRY}");
         })
     }

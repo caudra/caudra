@@ -3,6 +3,7 @@
 //! them with, and `/api/messaging/status`, the setup check as the hub sees
 //! it. Refusals answer `{"reason"}` as the mail endpoints do.
 
+use std::mem;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,13 +13,19 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use caudra_agent::peers::parse_handle;
 use caudra_agent::peers::setup::{HubReach, SetupFacts, SetupReport};
+use caudra_agent::projects::operator;
+use caudra_agent::spaces;
+use caudra_config::limits::Level;
 use caudra_storage::StateDir;
 use caudra_storage::agents::{
     Agent, AgentDefinition, AgentError, AgentRegistry, AliasBinding, ConversationBinding,
     Lifecycle, NewAgent, Resolution, Revision,
 };
-use caudra_storage::id::{AgentId, Node, PeerName, canonical_id, canonical_slug};
-use caudra_storage::sessions::{PermissionMode, StoredInboundPolicy, StoredMode};
+use caudra_storage::id::{AgentId, Node, PeerName, SpaceId, canonical_id, canonical_slug};
+use caudra_storage::project_registry::ProjectRegistryError;
+use caudra_storage::sessions::{PermissionMode, SessionDatabase, StoredInboundPolicy, StoredMode};
+use caudra_storage::spaces::limits::Limits;
+use caudra_storage::spaces::{GENERAL, SpaceError, scoped, split_scoped};
 use http::{Method, StatusCode};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -28,12 +35,13 @@ use crate::client::Client;
 use crate::link::{MAIL_OFF, local_hub, now_ms};
 use crate::mail_ingress::{MailError, MailIngress, service};
 use crate::routes::AppState;
+use crate::workbench::page::encoded;
 use crate::{ServeError, ServeRecord};
 
 pub(crate) const AGENTS_PATH: &str = "/api/agents";
 pub(crate) const AGENT_PATH: &str = "/api/agents/{id}";
-const PAUSE_PATH: &str = "/api/agents/{id}/pause";
-const RESUME_PATH: &str = "/api/agents/{id}/resume";
+pub(crate) const PAUSE_PATH: &str = "/api/agents/{id}/pause";
+pub(crate) const RESUME_PATH: &str = "/api/agents/{id}/resume";
 const RETIRE_PATH: &str = "/api/agents/{id}/retire";
 const RECLAIM_PATH: &str = "/api/agents/{id}/reclaim";
 pub(crate) const MESSAGING_STATUS_PATH: &str = "/api/messaging/status";
@@ -56,21 +64,31 @@ const INVALID_ALIAS: &str = "invalid_alias";
 const INVALID_DEFINITION: &str = "invalid_definition";
 const STALE_GENERATION: &str = "stale_generation";
 const UNKNOWN_NODE: &str = "unknown_node";
+pub(crate) const SPACE_REFUSED: &str = "space_refused";
 pub const NO_AGENT_HUB: &str = "Persistent agents live on the hub, and no Caudra server runs on this machine. Start caudra serve here, or run the command on the hub's machine";
 
 /// A persistent agent as the hub holds it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AgentView {
     pub agent: Agent,
-    /// Its live alias, which a retired agent no longer holds.
+    /// The space it works in, which a server from before spaces leaves out.
+    #[serde(default = "general")]
+    pub space: SpaceId,
+    /// Its live alias within `space`, which a retired agent no longer holds.
     pub alias: Option<AliasBinding>,
     pub revision: Option<Revision>,
     pub conversation: Option<ConversationBinding>,
 }
 
+fn general() -> SpaceId {
+    GENERAL
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreateAgent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space: Option<SpaceId>,
     /// None leaves the agent without an alias until it reclaims one.
     pub alias: Option<String>,
     /// The node the agent runs on; the hub's own when absent.
@@ -84,7 +102,26 @@ pub struct CreateAgent {
 #[serde(deny_unknown_fields)]
 pub struct EditAgent {
     pub revision: u32,
-    pub definition: AgentDefinition,
+    pub definition: EditedDefinition,
+}
+
+/// Limits left out keep those the agent has, because a program from before
+/// limits drops what it cannot read. Empty ones lift them.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EditedDefinition {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    limits: Option<Limits>,
+    #[serde(flatten)]
+    rest: AgentDefinition,
+}
+
+impl From<AgentDefinition> for EditedDefinition {
+    fn from(mut definition: AgentDefinition) -> Self {
+        Self {
+            limits: Some(mem::take(&mut definition.limits)),
+            rest: definition,
+        }
+    }
 }
 
 /// Binds the retired `alias`, whose tombstone names `old`, to the agent the
@@ -203,6 +240,25 @@ async fn create(
     if !pinnable {
         return Err(MailError::bad(UNKNOWN_NODE));
     }
+    let (state, cwd) = (mail.state.clone(), definition.cwd.clone());
+    let space = match request.space {
+        Some(space) => space,
+        None if node == hub => {
+            tokio::task::spawn_blocking(move || spaces::enter(&state, None, None, cwd.as_ref()))
+                .await
+                .map_err(MailError::internal)?
+                .map_err(|_| MailError::bad(INVALID_DEFINITION))?
+                .shown()
+                .space()
+        }
+        None => {
+            let node = node.clone();
+            tokio::task::spawn_blocking(move || space_on(&state, &node, &cwd))
+                .await
+                .map_err(MailError::internal)?
+                .map_err(MailError::internal)?
+        }
+    };
     let agent = NewAgent {
         id: AgentId::generate(),
         node,
@@ -211,11 +267,26 @@ async fn create(
         created_ms: now_ms(),
     };
     let view = registry(&mail, move |registry| {
-        registry.create(&agent, alias.as_deref(), &definition, agent.created_ms)?;
+        registry.create(
+            space,
+            &agent,
+            alias.as_deref(),
+            &definition,
+            agent.created_ms,
+        )?;
         view(registry, &agent.id)
     })
     .await?;
     Ok((StatusCode::CREATED, Json(view)))
+}
+
+/// The space of the project that the folder `cwd` is in on the linked machine
+/// `node`, or General when the machine told the hub of none. Blocks.
+fn space_on(state: &StateDir, node: &str, cwd: &str) -> Result<SpaceId, ProjectRegistryError> {
+    let database = SessionDatabase::open_state(state)?;
+    let registry = database.project_registry();
+    operator::node_keeper(&registry, node, cwd)?
+        .map_or(Ok(GENERAL), |project| registry.home(project))
 }
 
 async fn edit(
@@ -223,9 +294,17 @@ async fn edit(
     Path(id): Path<String>,
     Json(request): Json<EditAgent>,
 ) -> Result<Json<AgentView>, MailError> {
-    let definition = checked(request.definition)?;
+    let EditedDefinition { limits, rest } = request.definition;
+    let keeps_limits = limits.is_none();
+    let mut definition = checked(AgentDefinition {
+        limits: limits.unwrap_or_default(),
+        ..rest
+    })?;
     let view = registry(&service(&state)?, move |registry| {
         let agent = named(registry, &id)?;
+        if keeps_limits && let Some(current) = registry.current(&agent)? {
+            definition.limits = current.definition.limits;
+        }
         registry.update(&agent, request.revision, &definition, now_ms())?;
         view(registry, &agent)
     })
@@ -269,7 +348,9 @@ async fn change_lifecycle(
     .await?;
     if change == LifecycleChange::Resume
         && let Some(alias) = &view.alias
-        && let Some(drain) = mail.router.wake(&alias.alias, &view.agent.id)
+        && let Some(drain) = mail
+            .router
+            .wake(&scoped(view.space, &alias.alias), &view.agent.id)
     {
         tokio::spawn(drain);
     }
@@ -306,14 +387,14 @@ async fn registry<T: Send + 'static>(
     .map_err(refusal)
 }
 
-/// The agent `name` names: its id, or the alias it answers to or last did.
-/// The owner reaches a reclaimed alias's agent by the alias alone, which
-/// senders may not.
+/// The agent `name` names: its id, or the alias it answers to or last did,
+/// after `Space/` for an agent outside General. The owner reaches a reclaimed
+/// alias's agent by the alias alone, which senders may not.
 pub(crate) fn named(registry: &AgentRegistry, name: &str) -> Result<AgentId, AgentError> {
     if let Ok(id) = name.parse::<AgentId>() {
         return Ok(id);
     }
-    let name = &canonical_slug::<PeerName>(name);
+    let name = &registry.spaces().owner_alias(name, true)?;
     match registry.resolve(name, None)? {
         Resolution::Agent { agent, .. } => Ok(agent.id),
         Resolution::Retired { agent } => Ok(agent),
@@ -338,20 +419,24 @@ fn view(registry: &AgentRegistry, id: &AgentId) -> Result<AgentView, AgentError>
         .filter(|agent| agent.persistent)
         .ok_or(AgentError::UnknownAgent(*id))?;
     Ok(AgentView {
-        alias: registry.alias_of(id)?,
+        space: registry.home(id)?,
+        alias: registry.alias_of(id)?.map(|mut binding| {
+            binding.alias = split_scoped(&binding.alias).1.to_owned();
+            binding
+        }),
         revision: registry.current(id)?,
         conversation: registry.conversation(id)?,
         agent,
     })
 }
 
-/// `definition` once its policy names parse as the agent's conversation
-/// reads them, in build mode. Storage bounds the rest.
+/// `definition` once its policy names and its limits parse as the agent's
+/// conversation reads them, in build mode. Storage bounds the rest.
 fn checked(definition: AgentDefinition) -> Result<AgentDefinition, MailError> {
     let mode = parsed::<StoredMode>(&definition.mode)?;
     parsed::<StoredInboundPolicy>(&definition.inbound_policy)?;
     parsed::<PermissionMode>(&definition.permission_ceiling)?;
-    if mode == StoredMode::Plan {
+    if mode == StoredMode::Plan || Level::check(&definition.limits).is_err() {
         return Err(MailError::bad(INVALID_DEFINITION));
     }
     Ok(definition)
@@ -364,11 +449,18 @@ fn parsed<T: DeserializeOwned>(name: &str) -> Result<T, MailError> {
 
 pub(crate) fn refusal(error: AgentError) -> MailError {
     let (status, reason) = match error {
-        AgentError::Session(error) => return MailError::internal(error),
+        AgentError::Session(error) | AgentError::Space(SpaceError::Storage(error)) => {
+            return MailError::internal(error);
+        }
+        AgentError::Space(error) => {
+            return MailError::bad(SPACE_REFUSED).with_detail(error.to_string());
+        }
         AgentError::UnknownAgent(_) => (StatusCode::NOT_FOUND, AGENT_NOT_FOUND),
         AgentError::UnknownAlias(_) => (StatusCode::NOT_FOUND, ALIAS_NOT_FOUND),
         AgentError::InvalidAlias(_) => (StatusCode::BAD_REQUEST, INVALID_ALIAS),
-        AgentError::InvalidDefinition(_) => (StatusCode::BAD_REQUEST, INVALID_DEFINITION),
+        AgentError::InvalidDefinition(_) | AgentError::Limits(_) => {
+            (StatusCode::BAD_REQUEST, INVALID_DEFINITION)
+        }
         AgentError::AgentExists(_) => (StatusCode::CONFLICT, AGENT_EXISTS),
         AgentError::AgentRetired(_) => (StatusCode::CONFLICT, AGENT_RETIRED),
         AgentError::NotPersistent(_) => (StatusCode::CONFLICT, NOT_PERSISTENT),
@@ -392,7 +484,7 @@ pub enum AgentsError {
     NotTheHub,
     #[error("{MAIL_OFF}")]
     MailOff,
-    #[error("{}", describe(.0))]
+    #[error("{0}")]
     Refused(String),
     #[error(transparent)]
     Serve(ServeError),
@@ -403,6 +495,7 @@ impl From<ServeError> for AgentsError {
         #[derive(Deserialize)]
         struct Said {
             reason: String,
+            detail: Option<String>,
         }
         match error {
             ServeError::Refused { status, .. } if status == StatusCode::SERVICE_UNAVAILABLE => {
@@ -410,7 +503,7 @@ impl From<ServeError> for AgentsError {
             }
             ServeError::Refused { pid, status, said } => {
                 match serde_json::from_str::<Said>(&said) {
-                    Ok(said) => Self::Refused(said.reason),
+                    Ok(Said { reason, detail }) => Self::Refused(describe(&reason, detail)),
                     Err(_) => Self::Serve(ServeError::Refused { pid, status, said }),
                 }
             }
@@ -419,13 +512,13 @@ impl From<ServeError> for AgentsError {
     }
 }
 
-fn describe(reason: &str) -> String {
+fn describe(reason: &str, detail: Option<String>) -> String {
     let text = match reason {
         AGENT_NOT_FOUND => "The hub has no persistent agent by that name or id",
         ALIAS_NOT_FOUND => "No agent ever answered to that messaging name",
         INVALID_ALIAS => "That is not a messaging name",
         INVALID_DEFINITION => {
-            "The definition is invalid: the directory must be absolute, the mode build, and every field within its bounds"
+            "The definition is invalid: the directory must be absolute, the mode build, every field within its bounds, and the limits readable and without a budget"
         }
         UNKNOWN_NODE => "That node is neither the hub's own nor paired with it",
         AGENT_EXISTS => "An agent with that id exists already",
@@ -446,7 +539,7 @@ fn describe(reason: &str) -> String {
             "The agent's definition changed since it was read; show it again and retry the edit"
         }
         STALE_GENERATION => "The agent's conversation was bound again meanwhile; retry",
-        other => return format!("The hub refused: {other}"),
+        other => return detail.unwrap_or_else(|| format!("The hub refused: {other}")),
     };
     text.to_owned()
 }
@@ -467,7 +560,7 @@ fn call<T: DeserializeOwned, B: Serialize>(
 }
 
 fn at(template: &str, agent: &str) -> String {
-    template.replace(ID_PLACEHOLDER, agent)
+    template.replace(ID_PLACEHOLDER, &encoded(agent))
 }
 
 /// The hub's persistent agents that are not retired, oldest first.
@@ -522,4 +615,65 @@ pub fn reclaim_alias(
         &at(RECLAIM_PATH, new),
         Some(request),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use caudra_storage::project_registry::{
+        BindingState, DecidedBy, Decision, NodeBinding, ProjectKind,
+    };
+    use caudra_storage::spaces::ItemKind;
+    use test_case::test_case;
+
+    use super::*;
+    use crate::test_server::private_dir;
+
+    const ACTOR: &str = "test";
+    const SPACE: &str = "Release";
+    const NODE: &str = "studio";
+    const OUTER: &str = "/work";
+    const INNER: &str = "/work/app";
+    const WINDOWS_OUTER: &str = "C:\\work";
+    const WINDOWS_INNER: &str = "C:\\work\\app";
+    const WINDOWS_FOLDER: &str = "C:\\work\\app\\src";
+
+    /// The registry lists the folders by their IDs, so either may come last.
+    #[test_case([OUTER, INNER], INNER, INNER; "listed_last")]
+    #[test_case([INNER, OUTER], INNER, INNER; "listed_first")]
+    #[test_case([WINDOWS_OUTER, WINDOWS_INNER], WINDOWS_INNER, WINDOWS_FOLDER; "on_windows")]
+    fn an_agent_works_in_the_space_of_the_nearest_project(
+        folders: [&str; 2],
+        nearest: &str,
+        cwd: &str,
+    ) {
+        let directory = private_dir();
+        let state = StateDir::from_path(directory.path().to_owned());
+        let database = SessionDatabase::open_state(&state).unwrap();
+        let space = database.spaces().made(SPACE);
+        let registry = database.project_registry();
+        for (id, folder) in folders.into_iter().enumerate() {
+            let project = registry.create(folder, ProjectKind::Git, NODE, true);
+            let project = project.unwrap().id;
+            let bound = NodeBinding {
+                node: NODE.into(),
+                local_id: id.to_string(),
+                decision: Decision {
+                    state: BindingState::Bound,
+                    project: Some(project),
+                    decided_by: Some(DecidedBy::Operator),
+                    candidates: Vec::new(),
+                },
+                display_path: folder.into(),
+                updated_ms: 0,
+            };
+            registry.upsert_node_binding(&bound).unwrap();
+            if folder == nearest {
+                (database.spaces())
+                    .set_home(ItemKind::Project, &project.to_string(), space, ACTOR)
+                    .unwrap();
+            }
+        }
+
+        assert_eq!(space_on(&state, NODE, cwd).unwrap(), space);
+    }
 }

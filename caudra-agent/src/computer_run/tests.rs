@@ -20,6 +20,7 @@ use caudra_browser::marks::PNG;
 use caudra_config::decisions::{
     DecisionEndpoint, DecisionFeatures, DecisionProtocol, DecisionsConfig, FeatureMode,
 };
+use caudra_config::spaces::SpaceContext;
 use caudra_decision::{
     Answer, Capabilities, ChoiceAnswer, DecisionEngine, DecisionError, DecisionRequest,
     DecisionResponse, NoulAnswer, QuestionType, Usage,
@@ -587,6 +588,7 @@ fn harness(desk: Desk, sees: bool, answers: &[Value], control: Option<u64>) -> H
         composer: Arc::new(Writer::default()),
         progress: Box::new(|_| {}),
         session: Some(SESSION.to_owned()),
+        space: SpaceContext::detached(),
         clock: Arc::clone(&clock) as Arc<dyn Clock>,
         deadline: None,
     };

@@ -2,6 +2,7 @@
 //! browser opens no port at all.
 
 use std::fs::{self, File};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::Arc;
@@ -9,7 +10,8 @@ use std::time::Duration;
 
 use caudra_config::WebUserAgent;
 use caudra_config::browser::BrowserWebgl;
-use serde_json::{Value, json};
+use caudra_storage::{StorageError, atomic_write_permissions};
+use serde_json::{Map, Value, json};
 use tokio::process::{Child, Command};
 use tokio::time;
 
@@ -43,6 +45,15 @@ const SOFTWARE_WEBGL: &[&str] = &["--enable-unsafe-swiftshader"];
 /// Before version 159, `--disable-gpu` alone still renders WebGL with SwiftShader.
 const NO_WEBGL: &[&str] = &["--disable-gpu", "--disable-software-rasterizer"];
 const FIRST_PAGE: &str = "about:blank";
+/// Where Chromium keeps the settings it reads as it starts, below the profile's directory.
+const SETTINGS_DIR: &str = "Default";
+const SETTINGS_FILE: &str = "Preferences";
+const SETTINGS_MODE: u32 = 0o600;
+const UNREADABLE_EXTENSION: &str = "bad";
+/// "Preload pages" among the network settings of Chromium, and the value that turns it off.
+const NETWORK: &str = "net";
+const PRELOAD_PAGES: &str = "network_prediction_options";
+const PRELOAD_NOTHING: u8 = 2;
 /// How long a browser whose pipe closed gets to exit, so its status can say how it ended.
 const EXIT_WAIT: Duration = Duration::from_secs(2);
 /// What the dynamic loader prints before the library it could not find.
@@ -69,7 +80,7 @@ pub(crate) async fn launch(
     user_agent: &WebUserAgent,
     webgl: BrowserWebgl,
 ) -> Result<Launched, BrowserError> {
-    let failed = |error: std::io::Error| BrowserError::Launch(error.to_string());
+    let failed = |error: io::Error| BrowserError::Launch(error.to_string());
     let flag = identity::launch_flag(user_agent, &executable.path).await;
     let mut command = command(
         executable,
@@ -79,7 +90,9 @@ pub(crate) async fn launch(
         flag.as_deref(),
         webgl,
     )?;
-    fs::create_dir_all(profile).map_err(failed)?;
+    let settings = profile.join(SETTINGS_DIR);
+    fs::create_dir_all(&settings).map_err(failed)?;
+    preload_nothing(&settings.join(SETTINGS_FILE))?;
     command.stderr(File::create(log).map_err(failed)?);
     let (mut child, cdp) = transport::start(command, profile).await?;
     let version = match cdp.call("Browser.getVersion", json!({}), None).await {
@@ -91,6 +104,36 @@ pub(crate) async fn launch(
         cdp,
         user_agent: identity::page_override(user_agent, &version),
     })
+}
+
+/// Turns off "Preload pages" in the settings file `path`, since request interception sees neither
+/// what Chromium loads ahead of a visit nor the connections it opens ahead. A file it cannot read
+/// is set aside under the name Chromium itself would give it, so no settings are lost.
+fn preload_nothing(path: &Path) -> Result<(), BrowserError> {
+    let failed = |error: StorageError| BrowserError::Launch(format!("{}: {error}", path.display()));
+    let mut settings: Map<String, Value> = match fs::read(path) {
+        Ok(saved) => match serde_json::from_slice(&saved) {
+            Ok(settings) => settings,
+            Err(error) => {
+                let aside = path.with_extension(UNREADABLE_EXTENSION);
+                fs::rename(path, &aside).map_err(|error| failed(error.into()))?;
+                tracing::warn!(%error, path = %aside.display(), "the browser's settings are unreadable, so it starts with fresh ones");
+                Map::new()
+            }
+        },
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Map::new(),
+        Err(error) => return Err(failed(error.into())),
+    };
+    let network = settings.entry(NETWORK).or_insert_with(|| json!({}));
+    if !network.is_object() {
+        *network = json!({});
+    }
+    if network[PRELOAD_PAGES] == PRELOAD_NOTHING {
+        return Ok(());
+    }
+    network[PRELOAD_PAGES] = json!(PRELOAD_NOTHING);
+    let settings = serde_json::to_vec(&settings).map_err(|error| failed(error.into()))?;
+    atomic_write_permissions(path, &settings, SETTINGS_MODE).map_err(failed)
 }
 
 /// Why Chromium closed its pipe before it answered: it exited, and its stderr in `log` says why.
@@ -405,6 +448,45 @@ mod tests {
         let mut args = args(&WORKING_SANDBOX, webgl).unwrap();
         args.retain(|arg| all.contains(&arg.as_str()));
         assert_eq!(args, expected);
+    }
+}
+
+#[cfg(test)]
+mod settings_tests {
+    use std::fs;
+
+    use serde_json::{Value, json};
+    use tempfile::TempDir;
+    use test_case::test_case;
+
+    use super::{SETTINGS_FILE, UNREADABLE_EXTENSION, preload_nothing};
+
+    const USED: &str =
+        r#"{"net":{"network_prediction_options":3,"other":1},"homepage":"about:blank"}"#;
+    const NO_NETWORK: &str = r#"{"net":null,"homepage":"about:blank"}"#;
+    const CUT_OFF: &str = r#"{"net":"#;
+
+    #[test_case(None, json!({ "net": { "network_prediction_options": 2 } }), None ; "in_a_new_profile")]
+    #[test_case(Some(USED), json!({ "net": { "network_prediction_options": 2, "other": 1 }, "homepage": "about:blank" }), None ; "beside_the_others")]
+    #[test_case(Some(NO_NETWORK), json!({ "net": { "network_prediction_options": 2 }, "homepage": "about:blank" }), None ; "beside_the_others_without_network_settings")]
+    #[test_case(Some(CUT_OFF), json!({ "net": { "network_prediction_options": 2 } }), Some(CUT_OFF) ; "with_unreadable_ones_set_aside")]
+    fn the_settings_say_to_preload_nothing(
+        saved: Option<&str>,
+        expected: Value,
+        set_aside: Option<&str>,
+    ) {
+        let directory = TempDir::new().unwrap();
+        let path = directory.path().join(SETTINGS_FILE);
+        if let Some(saved) = saved {
+            fs::write(&path, saved).unwrap();
+        }
+
+        preload_nothing(&path).unwrap();
+
+        let settings: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(settings, expected);
+        let aside = fs::read_to_string(path.with_extension(UNREADABLE_EXTENSION));
+        assert_eq!(aside.ok().as_deref(), set_aside);
     }
 }
 
