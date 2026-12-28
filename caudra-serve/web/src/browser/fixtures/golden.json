@@ -1,10 +1,10 @@
 {
-  "protocol": 14,
+  "protocol": 15,
   "frameFormat": 1,
   "server": [
     {
       "type": "hello",
-      "protocol": 14,
+      "protocol": 15,
       "frameFormat": 1,
       "kind": "screencast",
       "devtools": true
@@ -373,7 +373,7 @@
     },
     {
       "type": "hello",
-      "protocol": 14,
+      "protocol": 15,
       "frameFormat": 1,
       "kind": "dom",
       "devtools": false

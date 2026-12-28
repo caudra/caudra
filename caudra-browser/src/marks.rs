@@ -50,6 +50,9 @@ const DIGITS: [[u8; 5]; 10] = [
     [0b111, 0b101, 0b111, 0b101, 0b111],
     [0b111, 0b101, 0b111, 0b001, 0b111],
 ];
+/// The letters of the id of an element in a frame, drawn as [`DIGITS`] are.
+const FRAME_LETTER: [u8; 5] = [0b111, 0b100, 0b110, 0b100, 0b100];
+const ELEMENT_LETTER: [u8; 5] = [0b111, 0b100, 0b110, 0b100, 0b111];
 
 /// An encoded image, PNG or JPEG, within [`MAX_IMAGE_BYTES`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,8 +64,8 @@ pub struct Image {
     pub data: String,
 }
 
-/// Draws a box and its number on viewport PNG `png` for each of `boxes`: an element id `e<N>`
-/// and its box in CSS pixels of a viewport `css_width` wide.
+/// Draws a box and its number on viewport PNG `png` for each of `boxes`: an element id, `e<N>` or
+/// `f<N>e<N>`, and its box in CSS pixels of a viewport `css_width` wide.
 pub fn draw(
     png: &[u8],
     css_width: i64,
@@ -158,15 +161,11 @@ fn outline(image: &mut RgbaImage, [left, top, right, bottom]: [i64; 4], color: R
     fill(image, [right - OUTLINE, top, right, bottom], color);
 }
 
-/// Writes `number` in white on a tab of `color` just above the box at `left`, `top`, or inside
+/// Writes `name`, digits and the letters of a frame's element, in white on a tab of `color` just above the box at `left`, `top`, or inside
 /// its top when the box touches the top of the image.
-fn label(image: &mut RgbaImage, left: i64, top: i64, number: &str, color: Rgba<u8>) {
-    let digits: Vec<usize> = number
-        .chars()
-        .filter_map(|digit| digit.to_digit(10))
-        .map(|digit| digit as usize)
-        .collect();
-    let count = digits.len() as i64;
+fn label(image: &mut RgbaImage, left: i64, top: i64, name: &str, color: Rgba<u8>) {
+    let glyphs: Vec<_> = name.chars().filter_map(glyph).collect();
+    let count = glyphs.len() as i64;
     let width = count * GLYPH_WIDTH * GLYPH_SCALE + (count - 1).max(0) * GLYPH_SCALE;
     let height = GLYPH_HEIGHT * GLYPH_SCALE;
     let outer = [width + 2 * LABEL_PADDING, height + 2 * LABEL_PADDING];
@@ -175,9 +174,9 @@ fn label(image: &mut RgbaImage, left: i64, top: i64, number: &str, color: Rgba<u
         false => top,
     };
     fill(image, [left, top, left + outer[0], top + outer[1]], color);
-    for (place, digit) in digits.into_iter().enumerate() {
+    for (place, glyph) in glyphs.into_iter().enumerate() {
         let origin_x = left + LABEL_PADDING + place as i64 * (GLYPH_WIDTH + 1) * GLYPH_SCALE;
-        for (row, bits) in DIGITS[digit].iter().enumerate() {
+        for (row, bits) in glyph.iter().enumerate() {
             for column in 0..GLYPH_WIDTH {
                 if bits & (1 << (GLYPH_WIDTH - 1 - column)) != 0 {
                     let x = origin_x + column * GLYPH_SCALE;
@@ -189,8 +188,18 @@ fn label(image: &mut RgbaImage, left: i64, top: i64, number: &str, color: Rgba<u
     }
 }
 
+fn glyph(character: char) -> Option<[u8; 5]> {
+    match character {
+        'f' => Some(FRAME_LETTER),
+        'e' => Some(ELEMENT_LETTER),
+        digit => digit.to_digit(10).map(|digit| DIGITS[digit as usize]),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use test_case::test_case;
+
     use super::*;
 
     const GREY: Rgba<u8> = Rgba([200, 200, 200, 255]);
@@ -238,6 +247,26 @@ mod tests {
             "the tab above the box"
         );
         assert!(digit_pixels > 0, "the 7 starts with a full row");
+    }
+
+    /// The width of the tab tells how many characters it holds.
+    #[test_case("e7", 1 ; "of_the_page")]
+    #[test_case("f1e3", 4 ; "of_a_frame")]
+    fn a_tab_names_the_element(id: &str, characters: i64) {
+        let marked = draw(
+            &png(200, 100, GREY),
+            200,
+            &[(id.to_owned(), [40, 40, 100, 30])],
+        )
+        .unwrap();
+        let pixels = decoded(&marked);
+
+        let tab_top = 40 - (GLYPH_HEIGHT * GLYPH_SCALE + 2 * LABEL_PADDING) as u32;
+        let width = (40..200)
+            .take_while(|x| *pixels.get_pixel(*x, tab_top) == PALETTE[0])
+            .count() as i64;
+        let glyphs = characters * (GLYPH_WIDTH + 1) * GLYPH_SCALE - GLYPH_SCALE;
+        assert_eq!(width, glyphs + 2 * LABEL_PADDING);
     }
 
     #[test]
