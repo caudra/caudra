@@ -404,7 +404,7 @@ private fun SessionRowContent(session: Session, open: (Session) -> Unit, arrange
         SilenceIcon(session)
         if (session.pinned) Icon(Icons.Rounded.PushPin, "Pinned", Modifier.size(18.dp), tint = colors.primary)
         Column(horizontalAlignment = Alignment.End) {
-            if (arrange == null) Timestamp(session)
+            if (arrange == null || grouped) Timestamp(session)
             if (menu != null) SessionActions(session, menu, follow, arrange)
         }
     }

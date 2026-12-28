@@ -23,10 +23,12 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.test.TouchInjectionScope
 import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -200,15 +202,16 @@ class NavigationGesturesTest {
 
     @Test fun homeRowsArchiveLeftAndPinRightLikeTheWorkspace() {
         val changes = mutableListOf<Pair<String, SessionChange>>()
-        val lead = Session("1", "self", "Lead session", "", "", "idle", 3L, canArrange = true)
-        val recent = lead.copy(id = "2", title = "Recent session", updated = 2L)
-        val working = lead.copy(id = "3", title = "Working session", status = "working", updated = 1L)
+        val lead = Session("1", "self", "Lead session", "", "", "idle", System.currentTimeMillis(), canArrange = true)
+        val recent = lead.copy(id = "2", title = "Recent session")
+        val working = lead.copy(id = "3", title = "Working session", status = "working")
         ui.setContent { CaudraTheme {
             Home(listOf(lead, recent, working), lead.key, { error("Opened a session") }, {}, change = { row, change -> changes += row.title to change })
         } }
         fun drag(title: String, distance: Float) = ui.onNodeWithText(title).performScrollTo().performTouchInput {
             swipe(center, center + Offset(distance * 120.dp.toPx(), 0f), SWIPE_MILLIS)
         }
+        ui.onAllNodesWithText("Just now").assertCountEquals(3)
         drag(lead.title, 1f)
         drag(recent.title, -1f)
         drag(working.title, -1f)
