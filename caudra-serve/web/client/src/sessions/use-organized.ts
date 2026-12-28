@@ -13,9 +13,11 @@ function active(pill: Attention | null): boolean {
   return needsUser(pill) || pill === "working"
 }
 
-/** The ids of the sessions that wait on the user or work and that `listed` leaves out. */
-function activeOutside(state: AppState, listed: ListedSession[]): string[] {
-  return Object.keys(state.statuses).filter((id) => active(sessionAttention(state, id)) && !listed.some((row) => row.id === id))
+const idsOf = (listed: ListedSession[]): ReadonlySet<string> => new Set(listed.map(({ id }) => id))
+
+/** The ids of the sessions that wait on the user or work and that are not among `listed`. */
+function activeOutside(state: AppState, listed: ReadonlySet<string>): string[] {
+  return Object.keys(state.statuses).filter((id) => !listed.has(id) && active(sessionAttention(state, id)))
 }
 
 /** The rows of `outside` that `known` holds and that are not archived. */
@@ -28,7 +30,8 @@ function knownRows(known: AppState["known"], outside: string[]): ListedSession[]
  * showed them, which are asked for where none did, and again once the list
  * changes. */
 export function useActiveOutside(listed: ListedSession[]): ListedSession[] {
-  const outside = useApp(useShallow((state) => activeOutside(state, listed)))
+  const ids = idsOf(listed)
+  const outside = useApp(useShallow((state) => activeOutside(state, ids)))
   const rows = useApp(useKept((state) => knownRows(state.known, outside)))
   const unknown = useApp((state) => outside.filter((id) => !Object.hasOwn(state.known, id)).join())
   const learn = useApp((state) => state.learnSessions)
@@ -60,7 +63,7 @@ export function useOrganized(): Organized {
  * them once, as a key press does, rather than drawing them. */
 export function organizedIn(state: AppState): Organized {
   const listed = state.listed ?? NOT_LISTED
-  return arrange(listed, knownRows(state.known, activeOutside(state, listed)), (id) => sessionAttention(state, id), state.workingOrder)
+  return arrange(listed, knownRows(state.known, activeOutside(state, idsOf(listed))), (id) => sessionAttention(state, id), state.workingOrder)
 }
 
 /** What the sessions the sidebar lists do together, but the open one,

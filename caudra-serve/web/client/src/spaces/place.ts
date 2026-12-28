@@ -1,3 +1,5 @@
+import { useShallow } from "zustand/react/shallow"
+
 import { nodeOf, type NodeId } from "@/lib/node"
 import { checkoutAt, groupProject, placeLabel } from "@/projects/api"
 import type { ListedSession } from "@/sessions/api"
@@ -6,7 +8,7 @@ import { ALL_SPACES, GENERAL, type SpaceId, type SpacesView } from "@/spaces/api
 import { divided } from "@/spaces/model"
 import { askedSpace, sessionSpace } from "@/spaces/scope"
 import { PICKED_SPACE, placeInSpace, spaceBefore, spaceLabel } from "@/spaces/text"
-import { machineLabel, projectNode, projectsOf, type AppState } from "@/store"
+import { machineLabel, projectNode, projectsOf, useApp, type AppState } from "@/store"
 
 const ITS_SPACE = "its space"
 const SPACE_BEFORE_NAME = /\b(spc_\w+)\//g
@@ -18,7 +20,7 @@ export interface PlaceInSpace {
 }
 
 /** The space a list leaves unnamed: the picked one, else the home of the picked project. A list of every space names
- * them all. Each row asks on every change of the store, so nothing looks for it while there is no other space. */
+ * them all. */
 export function pickedHome(state: Pick<AppState, "group" | "space" | "spaces" | "projectTree" | "nodeProjects">): SpaceId {
   const { group, space, spaces } = state
   if (spaces === null || !divided(spaces)) return GENERAL
@@ -38,9 +40,23 @@ export function openingSpace(state: AppState, node: NodeId, cwd: string): SpaceI
   return askedSpace(state, node, cwd) ?? homeAt(state, node, cwd)
 }
 
-/** Where `session` works, in a list that leaves the space `unnamed` out. */
-export function sessionPlace(state: AppState, session: Pick<ListedSession, "id" | "cwd" | "node" | "space">, unnamed?: SpaceId): PlaceInSpace {
-  return { space: spaceBefore(state.spaces, sessionSpace(state, session), unnamed), place: placeLabel(session.cwd, projectsOf(state, nodeOf(session)) ?? []) }
+type Placed = Pick<ListedSession, "id" | "cwd" | "node" | "space">
+
+function placeIn(state: Pick<AppState, "spaces" | "projectTree" | "nodeProjects">, session: Placed, space: SpaceId | null, unnamed?: SpaceId): PlaceInSpace {
+  return { space: spaceBefore(state.spaces, space, unnamed), place: placeLabel(session.cwd, projectsOf(state, nodeOf(session)) ?? []) }
+}
+
+/** Where `session` works. */
+export function sessionPlace(state: AppState, session: Placed): PlaceInSpace {
+  return placeIn(state, session, sessionSpace(state, session))
+}
+
+/** Where `session` works, in a list that leaves out the space {@link pickedHome} answers. Many rows ask, so each looks
+ * through the spaces and the projects only as it draws, not on every change of the store. */
+export function useListedPlace(session: Placed): PlaceInSpace {
+  const itsSpace = useApp((state) => sessionSpace(state, session))
+  const names = useApp(useShallow(({ group, space, spaces, projectTree, nodeProjects }) => ({ group, space, spaces, projectTree, nodeProjects })))
+  return placeIn(names, session, itsSpace, pickedHome(names))
 }
 
 /** Where a candidate works and on which machine, which is null on a server that links none. */

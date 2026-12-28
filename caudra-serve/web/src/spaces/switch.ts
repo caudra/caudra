@@ -3,8 +3,10 @@ import { useRouter } from "@tanstack/react-router"
 import { usePhoneLayout } from "#web/hooks/use-mobile"
 import { fleetSearch } from "#web/lib/layout"
 import { openList, OVERVIEW, pageAddress, pageNamed, spaceAddress } from "#web/spaces/space-pages"
+import type { ListedSession } from "@/sessions/api"
 import { ALL_SPACES, GENERAL, type SpaceId, type SpacesView, type SpaceView } from "@/spaces/api"
 import { ancestors, divided } from "@/spaces/model"
+import { sessionSpace } from "@/spaces/scope"
 import { spaceLabel } from "@/spaces/text"
 import { useApp, type AppState } from "@/store"
 
@@ -17,6 +19,13 @@ export const pathText = (view: SpacesView, space: SpaceView): string =>
 
 /** What a row calls the space `id`, or null for no space and while there is only General. */
 export const placeText = (view: SpacesView | null, id: SpaceId | null): string | null => (view !== null && id !== null && divided(view) ? (spaceLabel(view, id) ?? null) : null)
+
+/** What a row calls the space of `session`, as {@link placeText} has it. */
+export function usePlaceText(session: Pick<ListedSession, "id" | "space">): string | null {
+  const view = useApp((state) => state.spaces)
+  const space = useApp((state) => sessionSpace(state, session))
+  return placeText(view, space)
+}
 
 /** What a row calls the home of the app `name`, as {@link placeText} has it, or null until it is read what the spaces hold.
  * An app that is not in there is new, and so in General. */

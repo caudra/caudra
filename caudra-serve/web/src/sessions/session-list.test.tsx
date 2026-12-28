@@ -15,7 +15,7 @@ import { LONG_PRESS_MS } from "#web/lib/long-press"
 import { SELF_NODE } from "@/lib/node"
 import { testNodeId } from "@/test/ids"
 import { undoHistory } from "@/lib/undo"
-import { PLACE_SEPARATOR, type Project, type SessionGroup } from "@/projects/api"
+import { PLACE_SEPARATOR, projectGroup, type Project, type SessionGroup } from "@/projects/api"
 import { appRouter } from "#web/router"
 import {
   heldPath,
@@ -47,6 +47,7 @@ import type { ChatTarget } from "@/chat/reveal"
 import type { SessionStatus } from "@/events/stream"
 import { createAppStore, GROUP_KEY, SESSIONS_SETTLE_MS, StoreContext, type AppStore, type TokenStorage } from "@/store"
 import type { SocketTarget } from "@/nodes/routing"
+import { TEST_SPACES } from "@/test/spaces"
 import { SEAT_SESSION, seatSession } from "#web/test/seat"
 import { hold, lift, tap, type At } from "#web/test/touch"
 
@@ -1486,6 +1487,24 @@ test("a working session that changes leaves the sections it is not in as they we
 
   expect(found.at(-1)!.working[0]!.name).toBe("busy again")
   expect(found.at(-1)!.recent).toBe(before.recent)
+})
+
+test.each<[string, SessionGroup | null]>([
+  ["while no row is picked", null],
+  ["while a project is picked", projectGroup(PROJECTS[0]!)],
+])("a status looks up no project and no space again for the rows of other sessions %s", async (_, group) => {
+  const { store } = sessionsStore(heldAnswer, async () => onePage(["asks", "busy", "idle"].map((id) => listedIn(id, APP))))
+  await store.getState().refreshSessions()
+  let looks = 0
+  const watched = <T extends object>(value: T): T => new Proxy(value, { get: (target, key) => { looks += 1; return Reflect.get(target, key) as unknown } })
+  store.setState({ group, projectTree: PROJECTS.map(watched), spaces: watched(TEST_SPACES), statuses: { asks: statusOf("asks", { blocked: "question" }), busy: statusOf("busy", "working") } })
+  mount(store, LISTS)
+  expect(looks).toBeGreaterThan(0)
+  looks = 0
+
+  act(() => store.setState(({ statuses }) => ({ statuses: { ...statuses, elsewhere: statusOf("elsewhere", "idle") } })))
+
+  expect(looks).toBe(0)
 })
 
 test("a known session outside the list that does nothing leaves the active sessions outside it as they were", async () => {

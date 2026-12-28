@@ -13,8 +13,7 @@ import { RailCard } from "#web/sessions/rail-card"
 import { Glyph, middleClickOpens, useRevealedWhileActive, useSessionLabel } from "#web/sessions/session-row"
 import { useOrganized } from "@/sessions/use-organized"
 import { usePageShown } from "#web/spaces/space-pages"
-import { placeText } from "#web/spaces/switch"
-import { sessionSpace } from "@/spaces/scope"
+import { usePlaceText } from "#web/spaces/switch"
 import { shellsLabel, subagentsLabel, useShells, useSubagents } from "#web/status/session-status"
 import { useApp } from "@/store"
 
@@ -51,7 +50,7 @@ function Marker({ session, pill }: { session: ListedSession; pill: Attention | n
   const subagents = useSubagents(session.id)
   const shells = useShells(session.id)
   const mode = useApp((state) => sessionMode(state, session.id))
-  const space = useApp((state) => placeText(state.spaces, sessionSpace(state, session)))
+  const space = usePlaceText(session)
   const label = markerLabel(useSessionLabel(session), pill, subagents, shells, mode, space)
   const [card, setCard] = useHoverCard(session.id)
   const marker = useRef<HTMLButtonElement>(null)
