@@ -51,9 +51,9 @@ use caudra_browser::wire::{
     DomFrameTicketRequest, DomInputError, DomInputKind, DomTarget, DomTouchPoint, DomainCookies,
     Download, DownloadState, FRAME_FORMAT_VERSION, FileChooser, FrameHeader, InstallProgress,
     InstallRequest, KeyEvent, KeyInput, MouseButton, MouseEvent, Owner, Picker, PickerOption,
-    ProfileView, RegionHeader, STREAM_PROTOCOL_VERSION, ServerMessage, SetExtensions,
-    SetFilterLists, Shot, ShotArea, TabApproval, TabHold, TabSummary, TouchEvent, TouchPoint,
-    UploadFile, ViewerKind, encode_frame,
+    ProfileView, RegionHeader, RunningBrowser, RunningProject, STREAM_PROTOCOL_VERSION,
+    ServerMessage, SetExtensions, SetFilterLists, Shot, ShotArea, TabApproval, TabHold, TabSummary,
+    TouchEvent, TouchPoint, UploadFile, ViewerKind, encode_frame,
 };
 use caudra_browser::{BrowserError, NAVIGATED};
 use caudra_config::browser::FilterList;
@@ -99,8 +99,9 @@ use super::sockets::{DEVTOOLS_TICKET_REFUSED, VIEWER_PROTOCOL};
 use super::{
     AGENT_BODY_LIMIT, ALREADY_INSTALLING, ANY_ORIGIN, BrowserState, Browsers, CAPTURE_TICKET_PATH,
     CAPTURES_PATH, CONSENT_REQUIRED, DEVICE_ONLY, DEVTOOLS_CSP, DOWNLOAD_PATH,
-    DOWNLOAD_TICKET_PATH, NO_SUCH_CAPTURE, NO_SUCH_DOWNLOAD, NO_TICKET, NOT_A_PROJECT,
-    PROFILES_NEED_SERVE, SERVED_ELSEWHERE, browser_profiles, delete_browser_profile,
+    DOWNLOAD_TICKET_PATH, NO_RUNNING_BROWSER, NO_SUCH_CAPTURE, NO_SUCH_DOWNLOAD, NO_TICKET,
+    NOT_A_PROJECT, PROFILES_NEED_SERVE, RUNNING_ONE_PATH, RUNNING_PATH, SERVED_ELSEWHERE,
+    browser_profiles, delete_browser_profile,
 };
 #[cfg(unix)]
 use super::{NODE_UNREACHABLE, RUN_BY_NODE};
@@ -175,6 +176,7 @@ const SESSION: &str = "s1";
 const OTHER_SESSION: &str = "s2";
 const OTHER_PROJECT_ID: &str = "p2";
 const WORK_PROFILE: &str = "work";
+const BLANK_PAGE: &str = "about:blank";
 const QA_PROFILE: &str = "qa";
 const PROFILE_NAME_FIELD: &str = "{name}";
 const SHARED: &str = "projects that share a named profile must share its browser";
@@ -410,6 +412,20 @@ impl Fixture {
             Method::PUT,
             &self_path(&PROFILE_EXTENSIONS_PATH.replace(PROFILE_NAME_FIELD, name)),
             Some(json!(SetExtensions { extensions })),
+        )
+    }
+
+    fn running(&self) -> Vec<RunningBrowser> {
+        let reply = self.device(Method::GET, &self_path(RUNNING_PATH), None);
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        serde_json::from_str(&reply.body).unwrap()
+    }
+
+    fn stop_browser(&self, profile: &str) -> Reply {
+        self.device(
+            Method::DELETE,
+            &self_path(&RUNNING_ONE_PATH.replace(PROFILE_NAME_FIELD, profile)),
+            None,
         )
     }
 
@@ -1182,6 +1198,82 @@ fn a_node_refuses_its_browser_but_its_status_while_another_process_runs_it(
     assert!(!stopped.running && stopped.tabs.is_empty(), "{stopped:?}");
     assert_eq!(answered.status, StatusCode::OK, "{}", answered.body);
     error_of(&refused)
+}
+
+#[test]
+fn a_browser_that_does_not_run_is_not_listed_and_cannot_be_stopped() {
+    let fixture = Fixture::without_browser();
+    fixture.create_profile(WORK_PROFILE);
+    let listed = fixture.device(Method::GET, &self_path(RUNNING_PATH), None);
+
+    let stopped = fixture.stop_browser(WORK_PROFILE);
+
+    assert_eq!(listed.status, StatusCode::OK, "{}", listed.body);
+    assert_eq!(body(&listed), json!([]));
+    assert_eq!(
+        (stopped.status, error_of(&stopped).as_str()),
+        (StatusCode::NOT_FOUND, NO_RUNNING_BROWSER)
+    );
+}
+
+#[test]
+fn a_running_browser_is_listed_and_stops_under_a_viewer_and_starts_again() {
+    let Some(fixture) = Fixture::with_real_browser() else {
+        return;
+    };
+    let own = profile::auto_name(&fixture.id);
+    let open = || fixture.agent(&fixture.call(open(BLANK_PAGE.to_owned())));
+    open();
+    let running = fixture.running();
+
+    let stopped = fixture.stop_browser(&own);
+    let after = fixture.running();
+    open();
+    let again = fixture.running();
+
+    let [browser] = &running[..] else {
+        panic!("{running:?}");
+    };
+    assert_eq!(browser.profile, own);
+    assert_eq!(
+        browser
+            .projects
+            .iter()
+            .map(|project| (project.id.as_str(), project.name.is_some(), project.tabs))
+            .collect::<Vec<_>>(),
+        [(fixture.id.as_str(), true, 1)]
+    );
+    assert!(browser.pid.is_some());
+    assert_eq!(browser.memory_bytes.is_some(), cfg!(target_os = "linux"));
+    assert_eq!(stopped.status, StatusCode::NO_CONTENT, "{}", stopped.body);
+    assert_eq!(after, []);
+    assert_eq!(again.len(), 1);
+    assert_ne!(again[0].pid, browser.pid);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stopping_a_browser_tells_its_viewers_that_its_tabs_went() {
+    let Some(found) = found_browser() else {
+        return;
+    };
+    let state = TempDir::new().unwrap();
+    let browsers = Arc::new(
+        Browsers::new(&StateDir::from_path(state.path().to_owned())).configured(
+            Some(found.path),
+            state.path().to_owned(),
+            ALLOW_UNSANDBOXED,
+        ),
+    );
+    let (supervisor, mut view) = browsers.admit(PROJECT_ID, None).await.unwrap();
+    let _viewer = supervisor.hold(PROJECT_ID);
+    supervisor.browser().await.unwrap();
+    view.tabs_changed.mark_unchanged();
+
+    let stopped = browsers.stop_running(&profile::auto_name(PROJECT_ID)).await;
+
+    assert!(stopped);
+    assert!(view.tabs_changed.has_changed().unwrap());
+    assert!(supervisor.current().is_none());
 }
 
 #[test]
@@ -2243,6 +2335,8 @@ fn an_assignment_must_name_its_profile() {
     assert_eq!(status.profile.as_deref(), Some(WORK_PROFILE));
 }
 
+#[test_case(Method::GET, RUNNING_PATH ; "list_running_browsers")]
+#[test_case(Method::DELETE, RUNNING_ONE_PATH ; "stop_a_browser")]
 #[test_case(Method::GET, PROFILES_PATH ; "list_profiles")]
 #[test_case(Method::POST, PROFILES_PATH ; "create_a_profile")]
 #[test_case(Method::DELETE, PROFILE_PATH ; "delete_a_profile")]
@@ -3682,6 +3776,23 @@ fn golden_wire_fixtures_match() {
             filter_lists: vec![FilterList::EasyPrivacy],
             extensions: vec![golden_extension()],
         }],
+        "running": [
+            RunningBrowser {
+                profile: WORK_PROFILE.to_owned(),
+                projects: vec![
+                    RunningProject { id: "p1".to_owned(), name: Some("shop".to_owned()), tabs: 2 },
+                    RunningProject { id: "p2".to_owned(), name: Some("blog".to_owned()), tabs: 0 },
+                ],
+                pid: Some(4242),
+                memory_bytes: Some(327_155_712),
+            },
+            RunningBrowser {
+                profile: profile::auto_name("p3"),
+                projects: vec![RunningProject { id: "p3".to_owned(), name: None, tabs: 0 }],
+                pid: None,
+                memory_bytes: None,
+            },
+        ],
         "createProfile": CreateProfile { name: WORK_PROFILE.to_owned(), space: None },
         "setExtensions": SetExtensions { extensions: vec![PathBuf::from(GOLDEN_EXTENSION)] },
         "setFilterLists": SetFilterLists { filter_lists: vec![FilterList::EasyList, FilterList::Url(Url::parse(LIST_URL).unwrap())] },

@@ -344,6 +344,15 @@ export const profileSchema = z.strictObject({
   extensions: z.array(extensionSchema),
 })
 export const profilesSchema = z.array(profileSchema)
+/** A running browser: `RunningBrowser` in `caudra-browser/src/wire.rs`. A project's name is `null`
+ * once it is not listed any more, and the memory where the system does not tell. */
+export const runningBrowserSchema = z.strictObject({
+  profile: z.string(),
+  projects: z.array(z.strictObject({ id: z.string(), name: z.string().nullable(), tabs: natural })),
+  pid: natural.nullable(),
+  memoryBytes: natural.nullable(),
+})
+export type RunningBrowser = z.infer<typeof runningBrowserSchema>
 export const createProfileSchema = z.strictObject({ name: z.string().min(1), space: z.string().optional() })
 /** Each list is `easylist`, `easyprivacy`, an http(s) URL, or an absolute path on the server. */
 export const setFilterListsSchema = z.strictObject({ filterLists: z.array(z.string().min(1)) })

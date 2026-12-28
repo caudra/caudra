@@ -28,7 +28,7 @@ use caudra_browser::tabs::Files;
 use caudra_browser::viewer::ProjectView;
 use caudra_browser::wire::{
     BrowserStatus, CookieImport, CookieReport, Download, InstallProgress, ProfileView,
-    ServerMessage, TabSummary,
+    RunningBrowser, RunningProject, ServerMessage, TabSummary,
 };
 use caudra_browser::{
     Browser, BrowserError, Flavor, Found, Launch, Profile, Sandbox, Supervisor, TabNames,
@@ -1470,6 +1470,62 @@ impl Browsers {
         supervisor.stop().await;
         self.changes.browsers();
         Ok(())
+    }
+
+    /// Every running browser, by profile name, each project named as `names` does by its id.
+    pub(crate) async fn running_list(
+        &self,
+        names: &HashMap<String, String>,
+    ) -> Result<Vec<RunningBrowser>, StoreError> {
+        let assigned = self
+            .stored(SessionDatabase::browser_project_profiles)
+            .await?;
+        let listed = self.all().0.into_iter().filter_map(|supervisor| {
+            let browser = supervisor.current()?;
+            let profile = supervisor.profile().name.clone();
+            let mut projects = browser.tab_projects();
+            projects.extend(
+                profile
+                    .strip_prefix(profile::AUTO_PREFIX)
+                    .map(str::to_owned),
+            );
+            projects.extend(
+                assigned
+                    .iter()
+                    .filter(|(_, named)| **named == profile)
+                    .map(|(project, _)| project.clone()),
+            );
+            Some(async move {
+                RunningBrowser {
+                    projects: projects
+                        .into_iter()
+                        .map(|id| RunningProject {
+                            name: names.get(&id).cloned(),
+                            tabs: browser.summaries(&id).len(),
+                            id,
+                        })
+                        .collect(),
+                    pid: browser.pid(),
+                    memory_bytes: browser.memory_bytes().await,
+                    profile,
+                }
+            })
+        });
+        Ok(join_all(listed).await)
+    }
+
+    /// Stops profile `name`'s browser with every tab in it, whoever uses them, and says whether
+    /// it ran. Pages that show its tabs close, and the next use starts it again.
+    pub(crate) async fn stop_running(&self, name: &str) -> bool {
+        let guard = self.profile_guards.of(name);
+        let _stopping = guard.write().await;
+        let Some(supervisor) = self.running_profile(name) else {
+            return false;
+        };
+        supervisor.stop().await;
+        self.tabs_changed.send_modify(|generation| *generation += 1);
+        self.changes.browsers();
+        true
     }
 
     /// Whether a project uses named profile `name`.

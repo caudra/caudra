@@ -8,6 +8,7 @@ import {
   FullscreenIcon,
   GlobeIcon,
   HandIcon,
+  LayersIcon,
   LoaderCircleIcon,
   NetworkIcon,
   RotateCwIcon,
@@ -53,6 +54,7 @@ import { CapturesButton, captureActions, useCaptures } from "./captures"
 import { DownloadNotice, DownloadsButton, useDownloadActions } from "./downloads"
 import { HoldBar } from "./hold"
 import { RunBar, RunStepOverlay } from "./run"
+import { RUNNING_BROWSERS, RunningBrowsers } from "./running"
 import { receiveScreenshot, type ReceivedShot } from "./screenshot"
 import { BrowserHome } from "./home"
 import { BrowserSplit } from "./split"
@@ -191,6 +193,7 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
   const { choose, picker: sessionPicker } = useSessionPickerDialog(sendTo)
   const [ports, setPorts] = useState<ListeningPort[] | null>(null)
   const [portsLoading, setPortsLoading] = useState(false)
+  const [listingBrowsers, setListingBrowsers] = useState(false)
   const [devtools, setDevtools] = useQuietState<{ tab: string; url: string } | null>(null)
   const [devtoolsLoading, setDevtoolsLoading] = useState(false)
   const [consoleOpen, setConsoleOpen] = useState(false)
@@ -343,6 +346,7 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
       unavailable: tabBlocked,
       run: () => void findPorts()
     },
+    { label: `${RUNNING_BROWSERS}…`, icon: LayersIcon, unavailable: null, run: () => setListingBrowsers(true) },
     {
       label: devtoolsOpen ? "Close DevTools" : "DevTools",
       icon: SquareTerminalIcon,
@@ -555,6 +559,7 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
       ) : (
         browsing
       )}
+      {listingBrowsers && <RunningBrowsers client={client} close={() => setListingBrowsers(false)} />}
       {ports && (
         <Dialog
           open
