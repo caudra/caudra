@@ -5,6 +5,8 @@ use super::{
     BROADCAST, DELIVERY_COLUMNS, DIRECT, DeliveryRecord, MessageLog, MessageLogError, TOPIC,
     delivery_record, row_u64, sql_ms,
 };
+use crate::id::SpaceId;
+use crate::spaces::{GENERAL, scoped};
 use rusqlite::types::{ToSql, Type};
 use rusqlite::{OptionalExtension, Row, params, params_from_iter};
 use serde::{Deserialize, Serialize};
@@ -45,6 +47,9 @@ pub struct ActivityFilter {
     pub session: Option<String>,
     /// Historical sender or recipient node. A missing attestation does not imply local.
     pub node: Option<String>,
+    /// The space of the sender, of a recipient or of the topic. A party without
+    /// one is in General.
+    pub space: Option<SpaceId>,
     /// Inclusive lower bound on creation time, in milliseconds.
     pub since: Option<u64>,
     pub mailbox: bool,
@@ -114,6 +119,9 @@ impl MessageLog {
         let limit = filter.limit.unwrap_or(DEFAULT_PAGE).clamp(1, MAX_PAGE);
         let take = i64::try_from(limit + 1).map_err(|_| MessageLogError::Invalid("limit"))?;
         let since = filter.since.map(sql_ms).transpose()?;
+        let space = filter
+            .space
+            .map(|space| [GENERAL.to_string(), space.to_string(), scoped(space, "")]);
         let mut values: Vec<&dyn ToSql> = vec![&OWNER_SESSION];
         let mut sql = format!("SELECT {SUMMARY} FROM messages m WHERE 1");
         if filter.mailbox {
@@ -137,6 +145,15 @@ impl MessageLog {
                 UNION ALL SELECT seq FROM deliveries WHERE recipient_node = ?)",
             );
             values.extend([node as &dyn ToSql; 2]);
+        }
+        if let Some([general, space, topics]) = &space {
+            sql.push_str(
+                " AND (coalesce(m.space_id, ?) = ?
+                OR EXISTS (SELECT 1 FROM deliveries d
+                    WHERE d.seq = m.seq AND coalesce(d.space_id, ?) = ?)
+                OR substr(m.topic, 1, instr(m.topic, '/')) = ?)",
+            );
+            values.extend([general as &dyn ToSql, space, general, space, topics]);
         }
         if let Some(kind) = &filter.kind {
             match kind.as_str() {

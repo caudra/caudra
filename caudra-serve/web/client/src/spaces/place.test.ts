@@ -33,7 +33,7 @@ test.each<[string, SpacesView | null, SessionStatus | null, ListedSession | null
 
 test("the picked project is at home in its first space, and in General while there is no other", () => {
   const project: Project = { id: "app", root: "/work/app", name: "app", worktrees: null, sessions: [], spaces: [CLIENT, RELEASE] }
-  const homes = [TEST_SPACES, ONLY_GENERAL, null].map((spaces) => pickedHome({ group: projectGroup(project), spaces, projectTree: [project], nodeProjects: {} }))
+  const homes = [TEST_SPACES, ONLY_GENERAL, null].map((spaces) => pickedHome({ group: projectGroup(project), space: null, spaces, projectTree: [project], nodeProjects: {} }))
   expect(homes).toEqual([CLIENT, GENERAL, GENERAL])
 })
 

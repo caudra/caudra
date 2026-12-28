@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test"
 
+import { RELEASE } from "@/test/spaces"
 import type { MailToken } from "@/webhooks/api"
 import { changeOf, COUNT_INVALID, DEFAULT_SETTINGS, formOf, LABEL_REQUIRED, LABEL_TOO_LONG, limitsText, parseForm, SCOPE_REQUIRED, SIZE_INVALID, type TokenForm } from "#web/webhooks/model"
 
@@ -48,6 +49,12 @@ test("a token's form parses back to its own settings, so saving it unchanged cha
 test("a change carries only what differs, and the scopes whole", () => {
   const parsed = parseForm({ ...formOf(TOKEN), topics: "ci.** deploy.*", ratePerMinute: "5" })
   expect(parsed.ok && changeOf(TOKEN, parsed.token)).toEqual({ scopes: { aliases: ["@ci-watcher"], topics: ["ci.**", "deploy.*"] }, rate_per_minute: 5 })
+})
+
+test("a change of its scopes leaves a token in its space", () => {
+  const token = { ...TOKEN, scopes: { ...TOKEN.scopes, space: RELEASE } }
+  const parsed = parseForm({ ...formOf(token), topics: "deploy.*" })
+  expect(parsed.ok && changeOf(token, parsed.token)).toEqual({ scopes: { aliases: ["@ci-watcher"], topics: ["deploy.*"], space: RELEASE } })
 })
 
 test.each([

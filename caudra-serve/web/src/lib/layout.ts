@@ -86,6 +86,13 @@ export function panelSearch(search: Record<string, unknown>): PanelSearch {
   return result
 }
 
+/** What a fleet page's address keeps of the panel search: the Docs panel beside the page and the place it reads,
+ * which stays when the panel closes, as the workspace's does. */
+export function fleetSearch(search: Record<string, unknown>): PanelSearch {
+  const { panel, doc, section } = panelSearch(search)
+  return { ...(panel === "docs" && { panel }), doc, section }
+}
+
 function isFlag(value: unknown): boolean {
   return value === true || value === 1
 }

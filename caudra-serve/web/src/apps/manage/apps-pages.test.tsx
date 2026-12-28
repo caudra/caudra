@@ -9,10 +9,12 @@ import { APPS_PATH, appPath, type AppSource, type SourceFile } from "@/apps/api"
 import { ACTIVE_REVISION, APP, DAILY, detail, OLDER_REVISION, run, RUN_ID, summary } from "@/apps/fixture"
 import { sourceContext } from "@/apps/source"
 import { HEALTH, UNKNOWN_OUTCOME_ADVICE } from "@/apps/text"
+import { TRY_AGAIN } from "@/spaces/text"
 import { createAppStore, StoreContext } from "@/store"
 import { CiteSelection } from "#web/chat/cite"
 import { TooltipProvider } from "#web/components/ui/tooltip"
 import { ADD_TO_TARGET, listTarget } from "#web/test/send-target"
+import { buttonNamed } from "#web/test/spaces"
 import { toastsFromNow } from "#web/test/toasts"
 import { OPEN_CHAT } from "#web/sessions/use-send-to"
 import { appRouter } from "#web/router"
@@ -29,6 +31,7 @@ const CONTEXT = "+ http https://wider.example.com"
 const APPROVAL = "approval-1"
 const NEWER_REVISION = "9a8b7c6d5e4f3a2b1c0d"
 const NO_CONTENT = 204
+const SERVER_ERROR = 500
 const ENTRY = "app.ts"
 const NOTES = "tests/notes.json"
 const LOGO = "ui/logo.png"
@@ -115,6 +118,7 @@ async function mount(page: ReactNode, address: string, answer: Answer) {
 }
 
 const listing = (apps: unknown[]): Answer => (path) => (path === APPS_PATH ? Response.json({ apps }) : undefined)
+const failing: Answer = (path) => (path === APPS_PATH ? new Response("down", { status: SERVER_ERROR }) : undefined)
 
 /** The detail page's server: the app, its runs, and `more` for anything else. */
 const detailServer = (more: Answer = () => undefined): Answer => (path, method) => {
@@ -135,6 +139,18 @@ async function openTab(name: string) {
 test("with no apps, says how to get one", async () => {
   await mount(<AppsPage />, "/hub/apps", listing([]))
   expect(testId("apps-empty")?.textContent).toContain(NO_APPS)
+})
+
+test("apps that could not be read are read again when asked", async () => {
+  let answer = failing
+  await mount(<AppsPage />, "/hub/apps", (path, method) => answer(path, method))
+  const shown = () => [testId("apps-failed") !== null, document.querySelectorAll('[data-testid="app-row"]').length]
+  expect(shown()).toEqual([true, 0])
+
+  answer = listing([summary()])
+  await act(async () => buttonNamed(TRY_AGAIN)?.click())
+  await settled()
+  expect(shown()).toEqual([false, 1])
 })
 
 test("lists each app with its health, its last run and its paused triggers", async () => {

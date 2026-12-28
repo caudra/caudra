@@ -6,7 +6,6 @@ import { COPY_SKIP } from "#web/chat/selection-markdown"
 import { Notice } from "#web/components/surfaces/notice"
 import { Button } from "#web/components/ui/button"
 import { AllowDialog } from "#web/spaces/allow-dialog"
-import { SPACES_PAGE } from "#web/spaces/search"
 import { useKeptFocus } from "#web/spaces/use-kept-focus"
 import { ServicesContext } from "@/chat/transcript"
 import { SEND_AGAIN } from "@/hub-provider-accounts/text"
@@ -53,7 +52,7 @@ export default function RefusalCard({ refusal, text, ended = false }: { refusal:
             </Button>
           ) : opens && (
             <Button asChild size="sm" variant="outline" className={LINK}>
-              <Link to={SPACES_PAGE} search={{ space: space.id, ...opens }} title={openNamed(label)} aria-describedby={id} data-testid="refusal-open" {...{ [COPY_SKIP]: true }}>
+              <Link to="/spaces/$space/limits" params={{ space: space.id }} search={opens} title={openNamed(label)} aria-describedby={id} data-testid="refusal-open" {...{ [COPY_SKIP]: true }}>
                 <span className="truncate">{openNamed(label)}</span>
               </Link>
             </Button>

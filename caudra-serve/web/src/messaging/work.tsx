@@ -7,6 +7,7 @@ import { splitName } from "@/spaces/names"
 import type { WorkGroup } from "@/store/messaging"
 import { Badge } from "#web/components/ui/badge"
 import { Button } from "#web/components/ui/button"
+import { useHeld } from "#web/spaces/page-scope"
 import { CommissionCard } from "#web/watch/commission-card"
 import { WatchSteering } from "#web/watch/watch-parts"
 import { MembershipEditor, recipients, type Recipient, type Selection, SELECT } from "./memberships"
@@ -23,7 +24,9 @@ function Commission({ commission }: { commission: CommissionView }) {
   </div>
 }
 
+/** The commissions that an agent of the page requests or works on. */
 function Commissions({ data, search, go }: Pick<MessagingProps, "data" | "search" | "go">) {
+  const { space } = useHeld()
   const listing = useApp(state => state.commissionListing)
   const error = useApp(state => state.inboxError)
   const refresh = useApp(state => state.refreshCommissions)
@@ -35,7 +38,8 @@ function Commissions({ data, search, go }: Pick<MessagingProps, "data" | "search
     return follow()
   }, [refresh, follow])
   const machines = new Map(data.agents.map(({ agent }) => [agent.id, agent.node]))
-  const visible = listing?.items.filter(item => !search.node || (item.live?.node ?? machines.get(item.assignee)) === search.node)
+  const isHere = ({ requester, assignee }: CommissionView) => space === null || machines.has(requester) || machines.has(assignee)
+  const visible = listing?.items.filter(item => isHere(item) && (!search.node || (item.live?.node ?? machines.get(item.assignee)) === search.node))
   return <section className="space-y-2 border-t pt-4">
     <div className="flex flex-wrap items-center justify-between gap-2">
       <h3 className="font-medium">Commissions</h3>

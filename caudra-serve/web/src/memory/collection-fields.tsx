@@ -13,6 +13,7 @@ import { ToggleGroup, ToggleGroupItem } from "#web/components/ui/toggle-group"
 import { Field } from "#web/env/env-sections"
 import { BusyIcon } from "#web/memory/busy-icon"
 import { SHEET } from "#web/memory/move-dialog"
+import { useNewHome } from "#web/spaces/page-scope"
 import { EMPTY_FIELDS, fieldsOf, projectChoices, useFieldsForm, type FieldsForm, type MemoryProjects } from "@/headless/use-memory-collection"
 import type { MemoryCollections } from "@/headless/use-memory-collections"
 import {
@@ -135,6 +136,7 @@ export function CollectionFields({ projects, form, local, readOnly }: { projects
 export function NewCollectionDialog({ memory, projects, onClose }: { memory: MemoryCollections; projects: MemoryProjects; onClose: () => void }) {
   const id = useId()
   const form = useFieldsForm({ ...EMPTY_FIELDS, everywhere: true })
+  const home = useNewHome()
   const [name, setName] = useState("")
   const [refusal, setRefusal] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
@@ -146,7 +148,7 @@ export function NewCollectionDialog({ memory, projects, onClose }: { memory: Mem
     if (form.rowProblems.some((row) => row !== null)) return
     setSaving(true)
     setRefusal(null)
-    const outcome = await memory.create({ name: name.trim(), ...fieldsOf(form.draft) })
+    const outcome = await memory.create({ name: name.trim(), ...fieldsOf(form.draft), space: home.space })
     setSaving(false)
     if (outcome.done) return onClose()
     if (outcome.field !== undefined) form.setProblems({ [outcome.field]: outcome.message })
@@ -157,19 +159,20 @@ export function NewCollectionDialog({ memory, projects, onClose }: { memory: Mem
       <DialogContent className={SHEET} data-testid="memory-new-collection">
         <form className="contents" onSubmit={(event) => void submit(event)} noValidate>
           <DialogHeader>
-            <DialogTitle>{NEW_COLLECTION}</DialogTitle>
+            <DialogTitle>{home.title(NEW_COLLECTION)}</DialogTitle>
             <DialogDescription>{NEW_COLLECTION_DETAIL}</DialogDescription>
           </DialogHeader>
           <DialogBody className="flex flex-col gap-3">
             <Field id={`${id}-name`} label={NAME} hint={NAME_HINT} problem={nameProblem}>
               <Input id={`${id}-name`} value={name} autoComplete="off" spellCheck={false} aria-invalid={nameProblem !== null} onChange={(event) => { setName(event.target.value); form.setProblems(({ name: _, ...rest }) => rest) }} className="font-mono pointer-coarse:min-h-11" data-testid="memory-new-name" />
             </Field>
+            {home.field}
             <CollectionFields projects={projects} form={form} local={false} readOnly={false} />
             {refusal && <Notice tone="danger" role="alert" data-testid="memory-new-failed">{refusal}</Notice>}
           </DialogBody>
           <DialogFooter>
             <Button type="button" variant="outline" onClick={onClose} className="pointer-coarse:min-h-11"><XIcon />{CANCEL}</Button>
-            <Button type="submit" disabled={saving} className="pointer-coarse:min-h-11" data-testid="memory-new-save"><BusyIcon busy={saving} icon={PlusIcon} />{saving ? SAVING : CREATE}</Button>
+            <Button type="submit" disabled={saving || home.gone} className="pointer-coarse:min-h-11" data-testid="memory-new-save"><BusyIcon busy={saving} icon={PlusIcon} />{saving ? SAVING : CREATE}</Button>
           </DialogFooter>
         </form>
       </DialogContent>

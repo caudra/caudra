@@ -400,13 +400,13 @@ test("a machine that does not follow the spaces says why, and one that has not h
 
 test("each limit offers the names it is written with", async () => {
   const model = (id: string, provider: string, providerName?: string) => ({ id, provider, providerName })
-  const endpoints = [{ name: "openai", model: "gpt-6-mini" }]
+  const endpoints = [{ name: "openai", model: "gpt-6-mini" }, { name: "custom", model: "{env:MODEL}" }]
   const github = { id: "c1", integration: "github", host: "github.com", account: { login: "octo" } }
   const state = {
     mcpClient: { read: async () => ({ servers: [{ name: "github" }], projects: [{ servers: [{ name: "github" }, { name: "linear" }] }] }) },
     libraryClient: { read: async () => ({ skills: { own: [{ name: "mine" }], hub: [], builtin: ["emil"] }, profiles: { own: [], hub: [{ name: "review" }], builtin: [] } }) },
     modelCatalog: { models: [model("openai/gpt-6", "openai", "OpenAI"), model("local/qwen", "local"), model("openai/gpt-6-mini", "openai", "OpenAI")] },
-    modelsClient: { read: async () => ({ decisions: { endpoints }, embeddings: { endpoints: [] } }) },
+    modelsClient: { read: async () => ({ decisions: { endpoints }, embeddings: { endpoints: [{ name: "custom", model: "{file:models/embed}" }] } }) },
     hubProviderAccountsClient: { fleet: async () => ({ provider_accounts: [{ provider: "anthropic", provider_name: "Anthropic", provider_account: "work" }] }) },
     refreshIntegrations: async () => undefined,
     integrations: {
@@ -421,6 +421,7 @@ test("each limit offers the names it is written with", async () => {
   expect(await choices("profiles")).toEqual([{ group: "", names: ["builtin", "review"] }])
   expect(await choices("models.chat")).toEqual([{ group: "OpenAI", names: ["openai/gpt-6", "openai/gpt-6-mini"] }, { group: "local", names: ["local/qwen"] }])
   expect(await choices("models.decisions")).toEqual([{ group: "", names: ["openai/gpt-6-mini"] }])
+  expect(await choices("models.embeddings")).toEqual([{ group: "", names: [] }])
   expect(await choices("provider_accounts")).toEqual([{ group: "Anthropic", names: ["anthropic:work"] }])
   expect(await choices("connections")).toEqual([{ group: "", names: ["github:octo on github.com", "github:octo on ghe.example.com", "jira:acme.atlassian.net"] }])
   expect(await choices("repositories")).toEqual([{ group: "octo on github.com", names: ["caudra/caudra"] }])

@@ -277,7 +277,7 @@ test("the hub lends two entries of one name to two nodes, switches one, and a no
     await test.step("a session secret renews and is deleted", async () => {
       await mkdir(sessionSecretDir, { recursive: true, mode: 0o700 })
       await writeFile(join(sessionSecretDir, SESSION_SECRET), JSON.stringify({ value: SESSION_SECRET_CANARY, saved_at: Date.now() - 20 * HOUR_MS }), { mode: 0o600 })
-      await page.goto("/nodes/self/env")
+      await page.goto("/hub/secrets")
       const row = page.locator(`[data-testid="env-secret"][data-name="${SESSION_SECRET}"]`)
       await expect(row.getByTestId("env-secret-expiry")).toContainText(/Expires in [34] h/)
       await row.getByTestId("env-secret-menu").click()

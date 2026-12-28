@@ -64,6 +64,7 @@ function mountStarter({ cwd, sends, projectTree = [APP], setup, offersIncognito 
 }
 
 const chip = (container: HTMLElement) => container.querySelector('[data-testid="place-chip"]')!
+const spaceChoice = (container: HTMLElement) => container.querySelector<HTMLElement>('[data-testid="starter-space"]')
 
 function write(container: HTMLElement, text: string) {
   const field = container.querySelector<HTMLTextAreaElement>('[data-testid="starter-prompt"]')!
@@ -244,7 +245,7 @@ test("a chat in a fresh worktree waits for another start when its project moves 
 
   expect(newSession).not.toHaveBeenCalled()
   expect(container.querySelector('[role="alert"]')?.textContent).toBe(PROJECT_MOVED)
-  expect(chip(container).textContent).toStartWith("Release · ")
+  expect(spaceChoice(container)?.textContent).toBe("SpaceCaudra / Release")
   await start(container)
   expect(newSession.mock.calls).toEqual([[CREATED.root, undefined, SELF_NODE, PLACEMENT, undefined, null]])
 })
@@ -319,23 +320,62 @@ test("a chat the person gives up leaves what was written in the starter, without
   expect([submitDraft.mock.calls, complete.mock.calls]).toEqual([[], []])
 })
 
-test("the chip names the space the chat asks for, else the home of its project, and an incognito chat asks for the same one", async () => {
+test("the starter names the space the chat asks for, else the home of its project, and an incognito chat asks for the same one", async () => {
   const { store, container } = mountStarter({ cwd: APP.root, projectTree: [{ ...APP, spaces: [CLIENT, RELEASE] }], offersIncognito: true })
   await act(async () => store.setState({ spaces: TEST_SPACES }))
   const incognito = container.querySelector<HTMLButtonElement>('[data-testid="incognito-switch"]')!
   const named = (space: SpaceId) => {
     act(() => store.setState({ space }))
-    return chip(container).textContent
+    return spaceChoice(container)?.textContent
   }
 
-  expect([CAUDRA, RELEASE].map(named)).toEqual(["Client · app", "Release · app"])
+  expect([CAUDRA, RELEASE].map(named)).toEqual(["Client", "Caudra / Release"])
   act(() => incognito.click())
-  expect(chip(container).textContent).toBe("Release · app")
+  expect(spaceChoice(container)?.textContent).toBe("Caudra / Release")
   await start(container)
-  expect(named(CAUDRA)).toBe("Client · app")
+  expect(named(CAUDRA)).toBe("Client")
   act(() => incognito.click())
   await start(container)
   expect(Object.values(store.getState().incognito.getState()).map((chat) => chat.space)).toEqual([RELEASE, undefined])
+})
+
+test.each<[string, Project[], string[]]>([
+  ["a project shared with another space offers its home and that one", [{ ...APP, spaces: [CLIENT, RELEASE] }], ["Client", "Caudra / Release"]],
+  ["a folder without a project goes with every space", [], ["General", "Caudra", "Caudra / Release", "Caudra / Release / Canary", "Client"]],
+])("%s, and the chat opens in the one that is chosen", async (_, projectTree, offered) => {
+  const { store, container, newSession } = mountStarter({ cwd: APP.root, projectTree })
+  act(() => store.setState({ spaces: TEST_SPACES }))
+
+  await enter(spaceChoice(container)!)
+  expect(pickerOptions().map(option => option.textContent)).toEqual(offered)
+  await enter(pickerOptions().find(option => option.textContent === "Caudra / Release")!)
+  expect(spaceChoice(container)?.textContent).toBe("Caudra / Release")
+  await start(container)
+
+  expect(newSession.mock.calls).toEqual([[APP.root, undefined, SELF_NODE, PLACEMENT, undefined, RELEASE]])
+})
+
+test("a chosen space gives way to the home once the project is no longer shared with it, which then is only named", async () => {
+  const { store, container, newSession } = mountStarter({ cwd: APP.root, projectTree: [{ ...APP, spaces: [CLIENT, RELEASE] }] })
+  act(() => store.setState({ spaces: TEST_SPACES }))
+  await enter(spaceChoice(container)!)
+  await enter(pickerOptions()[1]!)
+
+  act(() => store.setState({ projectTree: [{ ...APP, spaces: [CLIENT] }] }))
+  expect(spaceChoice(container)?.textContent).toBe("SpaceClient")
+  expect(spaceChoice(container)?.getAttribute("role")).toBeNull()
+  await start(container)
+
+  expect(newSession.mock.calls).toEqual([[APP.root, undefined, SELF_NODE, PLACEMENT, undefined, null]])
+})
+
+test("the starter names no space while the projects are not listed, as the chat may open in the home of one", () => {
+  const { store, container } = mountStarter({ cwd: APP.root, projectTree: null })
+  act(() => store.setState({ spaces: TEST_SPACES }))
+  expect(spaceChoice(container) === null).toBe(true)
+
+  act(() => store.setState({ projectTree: [{ ...APP, spaces: [CLIENT] }] }))
+  expect(spaceChoice(container)?.textContent).toBe("SpaceClient")
 })
 
 test.each<[string, Project[], SpaceId | null]>([

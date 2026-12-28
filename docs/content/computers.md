@@ -12,7 +12,11 @@ Choose a host that supports hardware virtualization:
 
 ## Set up
 
-Open the **Computers** page at `/hub/computers` from the list of [server pages](/docs/serve/web-ui/#server-pages). The first time, the page asks to download the Linux kernel that computers boot. The kernel is microsandbox's `libkrunfw` build under GPL-2.0, which Caudra does not ship. Caudra downloads it once, checks it against the digest its publisher released, and keeps it for every later computer. `caudra computer install-kernel` does the same from a shell.
+Open `Computers` in the sidebar. The full list at `/hub/computers` includes the `Templates` and `Firewalls` tabs. If you use [spaces](/docs/spaces/web/), choose `All spaces` for the full list or one space for computers in or shared with it.
+
+A new computer belongs to the open space in the web UI or to `General` from the command line. Under `All spaces`, choose `Space` for a machine that follows the hub's spaces. A copy stays in the space of the original unless you choose another. `Move to another space…` in the row menu changes the space. `Move to…` in the selection bar changes the machine.
+
+The first time, the page asks to download the Linux kernel that computers boot. The kernel is microsandbox's `libkrunfw` build under GPL-2.0, which Caudra does not ship. Caudra downloads it once, checks it against the digest its publisher released, and keeps it for every later computer. `caudra computer install-kernel` does the same from a shell.
 
 If Caudra reports a missing hypervisor entitlement on a Mac, install the ARM64 release or rebuild with `make build`. A plain `cargo build` does not sign the executable for virtualization. If the VM socket path is too long, set `XDG_DATA_HOME` to a shorter private directory before starting Caudra. Changing this directory also changes where Caudra looks for existing computers.
 
@@ -54,7 +58,9 @@ You can also use an OCI image for the host's processor, such as `ubuntu:24.04`. 
 
 **New computer** marks each catalog image **On this machine**, with its download size, or **Not available**. An image Caudra has not published yet is not available until an archive of it is loaded. Choose **Load from archive…** and enter the full path of an archive on the machine that runs the computer, such as a `.tar` that `docker save` wrote. The dialog shows the archive's size and the image it holds, and the create loads it first. From a shell, `caudra computer image load ARCHIVE --tag desktop-ubuntu` loads an archive as that catalog image.
 
-The new computer shows in the list as soon as the machine accepts it, with a progress bar, the bytes done, the speed, and the time left while its image downloads, unpacks, and starts. Every web page shows the same progress, and it survives a reload. **Cancel** stops the create and forgets the computer. A create that fails stays in the list with its reason, **Try again** with the same settings, and **Remove**. A download that stopped, whether cancelled, failed, or interrupted, picks up where it stopped the next time you create from the same image. `caudra computer create` and `image load` print the same progress in a terminal, and Ctrl-C during `create` cancels it as **Cancel** does.
+The new computer shows in the list as soon as the machine accepts it, with a progress bar, the bytes done, the speed, and the time left while its image downloads, unpacks, and starts. Progress survives a reload. `Cancel` stops the create and forgets the computer. If creation fails, the computer stays in its space's list with the reason. Choose `Try again` to reuse the settings or `Remove` to dismiss it.
+
+A download that stopped, whether cancelled, failed, or interrupted, picks up where it stopped the next time you create from the same image. `caudra computer create` and `image load` print the same progress in a terminal, and Ctrl-C during `create` cancels it as `Cancel` does.
 
 An independent computer created from an image gets 2 virtual CPUs, 4 GiB of memory, a 16 GiB disk and `public` internet access by default. An image that [recommends more memory](#memory-an-image-recommends) gets that instead. [`[computers]`](/docs/configuration/#computers) changes these defaults. Its `max_running` limits how many computers can run on one machine, 4 by default. Drafts, previews and disposables count too. At the limit, Caudra names the running computers so you can stop one first.
 
@@ -206,7 +212,7 @@ To share rules, open `Firewalls` and choose `New profile` on the machine. Editin
 
 A hub profile is a firewall profile that the hub keeps and gives to the machines you choose. Each machine keeps a copy, and its computers use the copy like any other profile. You edit a hub profile only on the hub. `caudra serve firewall` does the same from a shell, as [`caudra serve`](/docs/cli/subcommands/#caudra-serve-firewall) describes.
 
-1. On the hub, open `Firewalls` and choose `New hub profile`. The option shows once the hub links a machine or keeps a hub profile. The hub doesn't need the computers' kernel for this. Only machines whose computers use the profile need it.
+1. On the hub, choose `All spaces` first if you use spaces. Open `Computers` > `Firewalls` and choose `New hub profile`. The option appears once the hub links a machine or keeps a hub profile. Only machines whose computers use the profile need the kernel.
 2. Name the profile, add its rules, and check the machines under `Machines`. `All machines` gives it to the hub and every machine the hub [manages](/docs/serve/nodes/#manage-a-node), including ones it manages later.
 3. Choose `Create profile`. `Status on each machine` shows `Applied`, `Updating`, `Pending (offline)`, `Needs review`, or `Failed` with the reason, and lists the computers each machine changed. A machine retries a failure it can recover from every minute while linked.
 

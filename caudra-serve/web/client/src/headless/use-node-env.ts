@@ -90,15 +90,17 @@ export function useNodeEnv(node: NodeId, onChanged?: () => void) {
   const reread = useCallback(() => setGeneration((current) => current + 1), [])
   const revision = view.state === "ready" ? view.reply.revision : null
 
-  /** Runs one change against the revision read, says `said` once it lands, then reads again whatever it answered. A
-   * stale revision says so on the page as well. */
-  const run = async (change: (revision: string) => Promise<unknown>, said: string): Promise<EnvOutcome> => {
+  /** Runs one change against the revision read, says `said` once it lands, then reads again whatever it answered. Until
+   * that is read, the next change goes against the revision that this one answered. A stale revision says so on the page
+   * as well. */
+  const run = async (change: (revision: string) => Promise<string>, said: string): Promise<EnvOutcome> => {
     if (revision === null) return { done: false, message: STALE_ENV, foreign: false }
     setBusy(true)
     setFailure(null)
     setNotice(null)
     try {
-      await change(revision)
+      const next = await change(revision)
+      setView((shown) => (shown.state === "ready" ? { ...shown, reply: { ...shown.reply, revision: next } } : shown))
       setNotice(said)
       return { done: true }
     } catch (error) {
@@ -112,7 +114,7 @@ export function useNodeEnv(node: NodeId, onChanged?: () => void) {
     }
   }
   /** Runs a change no dialog waits on, saying a refusal on the page. */
-  const act = async (change: (revision: string) => Promise<unknown>, said: string) => {
+  const act = async (change: (revision: string) => Promise<string>, said: string) => {
     const outcome = await run(change, said)
     if (!outcome.done) setFailure(outcome.message)
   }

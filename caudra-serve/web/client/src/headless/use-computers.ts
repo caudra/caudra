@@ -15,6 +15,15 @@ export function useWatchComputers(node: NodeId, watching = true) {
   useEffect(() => (watching ? watch(node) : undefined), [watch, node, watching])
 }
 
+/** Keeps the computers of all `nodes` read. */
+export function useWatchedComputers(nodes: readonly NodeId[]) {
+  const watch = useApp((state) => state.watchComputers)
+  useEffect(() => {
+    const watches = nodes.map((node) => watch(node))
+    return () => watches.forEach((end) => end())
+  }, [watch, nodes.join()])
+}
+
 /** Keeps `node`'s templates read with its computers while `watching`. */
 export function useWatchTemplates(node: NodeId, watching = true) {
   const watch = useApp((state) => state.watchTemplates)

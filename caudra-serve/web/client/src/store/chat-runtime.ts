@@ -47,8 +47,9 @@ export interface SessionRoute {
   /** The node the route names its session on, where the route says. */
   readNode?: () => NodeId | undefined
   /** Names `sessionId` in the address. `takesOver` replaces an address that
-   * names no session, which the tab the session takes over showed. */
-  write: (sessionId: string, takesOver?: boolean, node?: NodeId) => void
+   * names no session, which the tab the session takes over showed. `asked`,
+   * as the user opened the session, also leaves a page that covers its chat. */
+  write: (sessionId: string, takesOver?: boolean, node?: NodeId, asked?: boolean) => void
 }
 
 export interface ChatDeps {
@@ -659,7 +660,7 @@ export function createChatRuntime(
         if (effect.placement === "background") return
         if (effect.placement === "follow" || effect.placement === "retarget") get().pickScopeOf(effect.sessionId)
         const shown = get().sessions[effect.sessionId]
-        deps.route.write(effect.sessionId, typeof effect.placement === "object" && "bind" in effect.placement, shown?.node)
+        deps.route.write(effect.sessionId, typeof effect.placement === "object" && "bind" in effect.placement, shown?.node, effect.placement !== "route" && effect.placement !== "follow")
         get().placeChat(chatTab(effect.sessionId, nodeOf(shown)), effect.placement)
         return
       }

@@ -1392,7 +1392,7 @@ mod tests {
     use caudra_storage::prefs::SelectionPrefs;
     use caudra_storage::sessions::{
         OpenSession, RuntimeRetry, SESSIONS_DB_LOCK_FILE, SessionDatabase, StoredMode,
-        StoredOpenRun,
+        StoredOpenRun, set_eager_load_limit,
     };
     use caudra_storage::spaces::GENERAL;
     use caudra_storage::usage_ledger::{LedgerPurpose, UsageLedger, UsageSlice};
@@ -2215,6 +2215,28 @@ mod tests {
             let result = &frames.last().unwrap()["result"];
             let model = option(&result["configOptions"], "category", MODEL_CATEGORY);
             assert_eq!(model["currentValue"], OFFLINE_SPEC);
+        });
+    }
+
+    #[test]
+    fn a_session_past_the_load_ceiling_loads_and_takes_prompts() {
+        isolated(|| {
+            let mut first = Client::start();
+            first.initialize();
+            let (cwd, script) = first.project(PROJECT);
+            let sid = prompted(&mut first, &cwd, &script);
+            first.hang_up().0.unwrap();
+            set_eager_load_limit(1);
+            let mut client = Client::start();
+            client.initialize();
+            let script = script_for(&client.models, &cwd);
+
+            let frames = client.load(&sid, &cwd);
+
+            assert!(frames.last().unwrap()["result"].is_object(), "{frames:?}");
+            script.reply(Reply::Text(REPLY));
+            let id = client.prompt(&sid, PROMPT);
+            assert_eq!(client.response(id)["result"]["stopReason"], END_TURN);
         });
     }
 

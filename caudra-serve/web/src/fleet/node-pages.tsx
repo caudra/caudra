@@ -21,7 +21,7 @@ import { useNodeOperations } from "@/headless/use-node-library"
 import { LIBRARY_READ_OPERATION } from "@/library/api"
 import { MEMORY_READ_OPERATION } from "@/memory/api"
 import { nodeIdSchema, SELF_NODE, type NodeId } from "@/lib/node"
-import { LOADING_SETTINGS, matchingNodes, NODE_SECTION_LABELS, NODE_SECTIONS, selectAll, type NodeSection } from "@/nodes/fleet"
+import { LOADING_SETTINGS, matchingNodes, NODE_SECTIONS, nodeSectionLabel, selectAll, type NodeSection } from "@/nodes/fleet"
 import { HubOverview, NodeList, NodeOverview, NODES_DETAIL, NodesProblem } from "#web/nodes/nodes-panel"
 import { PairDialog } from "#web/nodes/pair-dialog"
 import { useNodeParam, useNodeSection, useSettingsSection } from "#web/router"
@@ -31,7 +31,7 @@ export const NO_SUCH_NODE = "No node with this id is paired with this server."
 export const SEARCH_MACHINES = "Search nodes"
 export const CLEAR_SELECTION = "Clear"
 export const selectedCount = (count: number) => `${count} selected`
-export const MESSAGING_ON_NODE = "Show in Messaging"
+export const MESSAGING_ON_NODE = "Show in Agents and topics"
 const SECTION_LINK =
   "flex min-h-9 shrink-0 items-center gap-1.5 border-b-2 border-transparent px-2 text-sm text-muted-foreground hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring pointer-coarse:min-h-11 aria-[current=page]:border-primary aria-[current=page]:font-medium aria-[current=page]:text-foreground"
 const LOADING_SECTION = <p role="status" className="text-sm text-muted-foreground">Loading…</p>
@@ -159,7 +159,7 @@ export function NodePage({ children = <Outlet /> }: { children?: ReactNode }) {
       data-testid="node-header"
       header={
         <>
-          <PageHeader title={NODE_SECTION_LABELS[section]} topic={SECTION_HELP[section]} actions={<>
+          <PageHeader title={nodeSectionLabel(section, id)} topic={SECTION_HELP[section]} actions={<>
             {node?.kind === "remote" && (node.revoked_at !== null || !node.online) && <span className="text-sm text-muted-foreground">{node.revoked_at !== null ? "Revoked" : "Offline"}</span>}
             <NodePicker current={id} section={section} />
           </>} />
@@ -168,7 +168,7 @@ export function NodePage({ children = <Outlet /> }: { children?: ReactNode }) {
               const Icon = SECTION_ICONS[shown]
               return (
                 <Link key={shown} to={sectionPath(shown)} params={{ node: id }} className={SECTION_LINK} data-testid={`node-section-${shown}`}>
-                  <Icon aria-hidden className="hidden size-4 @[60rem]:block" />{NODE_SECTION_LABELS[shown]}
+                  <Icon aria-hidden className="hidden size-4 @[60rem]:block" />{nodeSectionLabel(shown, id)}
                   {shown === "providers" && <AttentionMark path={`node:${id}:providers`} compact />}
                 </Link>
               )

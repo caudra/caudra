@@ -298,10 +298,7 @@ impl EnvReport {
                     name,
                 })
                 .collect(),
-            space_secrets: space_secret_rows(state_dir).unwrap_or_else(|error| {
-                warn!(%error, "the secrets of the spaces did not list");
-                Vec::new()
-            }),
+            space_secrets: space_secrets(state_dir),
             session_secrets: session_secret_rows(state_dir, listed),
             lent,
         }
@@ -339,6 +336,14 @@ pub fn hub_rows(
         visible: &visible,
         remembered: &|name| is_remembered_secret(state_dir, name),
         secrets,
+    })
+}
+
+/// The remembered secrets of every space other than General.
+pub fn space_secrets(state_dir: &StateDir) -> Vec<SpaceSecretRow> {
+    space_secret_rows(state_dir).unwrap_or_else(|error| {
+        warn!(%error, "the secrets of the spaces did not list");
+        Vec::new()
     })
 }
 

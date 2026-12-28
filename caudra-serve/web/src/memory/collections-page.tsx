@@ -18,6 +18,7 @@ import { MembersDialog } from "#web/memory/members-dialog"
 import { DeleteCollectionDialog } from "#web/memory/delete-collection-dialog"
 import { MemoryQuickSearch } from "#web/memory/quick-search"
 import { Dotted, WhereShown } from "#web/memory/where-shown"
+import { ItemPlace, PageFoot, ScopedPage, useHeld, useItemMenu, useSpacesOf } from "#web/spaces/page-scope"
 import { useMemoryProjects, type MemoryProjects } from "@/headless/use-memory-collection"
 import { useMemoryCollections, type MemoryCollections } from "@/headless/use-memory-collections"
 import { DEFAULT_COLLECTION, HUB_MEMORY, type MemoryCollection, type MemoryNode, type MemoryOwner } from "@/memory/api"
@@ -41,6 +42,7 @@ import {
   NO_SHARED,
   noteCount,
   OFFLINE_MEMBER,
+  projectName,
   REFRESH,
   SENSITIVE,
   SHARED_DETAIL,
@@ -51,6 +53,8 @@ import {
 } from "@/memory/text"
 
 const firstLine = (text: string) => text.split("\n", 1)[0] ?? ""
+/** The project whose own notes a collection holds. It is empty for those of none, which are in General. */
+const projectOf = ({ project_id = "" }: MemoryCollection) => project_id
 
 function memberLabel(member: MemoryNode) {
   const notes = [!member.online && OFFLINE_MEMBER, !member.memory_allowed && NO_MEMORY_GRANT].filter(Boolean)
@@ -68,15 +72,16 @@ function Members({ members }: { members: readonly MemoryNode[] }) {
   )
 }
 
-/** A shared collection's actions on the hub: which nodes sync it, and deleting it unless it is `default`. Both open a
- * dialog, which keeps the keyboard. */
-function CollectionActions({ collection, onManage, onDelete }: { collection: MemoryCollection; onManage: () => void; onDelete: () => void }) {
-  const actions: RowAction[] = [{ label: MANAGE_NODES, icon: UsersIcon, movesFocus: true, onSelect: onManage, testId: "memory-manage-nodes" }]
+/** A shared collection's actions on the hub: which nodes sync it, which spaces have it, and deleting it unless it is
+ * `default`. Each opens a dialog, which keeps the keyboard. One of another space only leaves this one. */
+function CollectionActions({ collection, inSpaces, sharedIn, onManage, onDelete }: { collection: MemoryCollection; inSpaces: RowAction[]; sharedIn: boolean; onManage: () => void; onDelete: () => void }) {
+  if (sharedIn) return inSpaces.length > 0 && <RowMenu label={actionsFor(collection.id)} actions={inSpaces} />
+  const actions: RowAction[] = [{ label: MANAGE_NODES, icon: UsersIcon, movesFocus: true, onSelect: onManage, testId: "memory-manage-nodes" }, ...inSpaces]
   if (collection.id !== DEFAULT_COLLECTION) actions.push({ label: DELETE, icon: Trash2Icon, destructive: true, movesFocus: true, onSelect: onDelete, testId: "memory-delete-collection" })
   return <RowMenu label={actionsFor(collection.id)} actions={actions} />
 }
 
-function CollectionRow({ memory, projects, collection, title, project, creator, actions }: { memory: MemoryCollections; projects: MemoryProjects; collection: MemoryCollection; title: string; project?: string; creator?: string; actions?: ReactNode }) {
+function CollectionRow({ memory, projects, collection, title, place, project, creator, actions }: { memory: MemoryCollections; projects: MemoryProjects; collection: MemoryCollection; title: string; place: ReactNode; project?: string; creator?: string; actions?: ReactNode }) {
   const go = useMemoryNavigate(memory.owner)
   const shared = collection.kind === "shared"
   return (
@@ -85,6 +90,7 @@ function CollectionRow({ memory, projects, collection, title, project, creator, 
       title={<MemoryLink owner={memory.owner} collection={collection.id} testId="memory-collection-link"><span className="font-mono text-sm break-all">{title}</span></MemoryLink>}
       pills={
         <>
+          {place}
           {collection.sensitive && <StatusPill size="sm" tone="warn" label={SENSITIVE} data-testid="memory-sensitive" />}
           {shared && collection.used_here === false && <StatusPill size="sm" tone="muted" label={HIDDEN_HERE} />}
           {collection.mirrored_from !== undefined && <StatusPill size="sm" tone="busy" label={SYNCED_FROM_HUB} title={SYNCED_DETAIL} data-testid="memory-mirrored" />}
@@ -107,11 +113,14 @@ function CollectionRow({ memory, projects, collection, title, project, creator, 
   )
 }
 
+/** The collections `memory` lists, by kind. */
 function MemoryCollectionsBody({ memory, projects }: { memory: MemoryCollections; projects: MemoryProjects }) {
   const hub = memory.owner === HUB_MEMORY
   const nodeLabel = useNodeLabel()
   const tab = useMemoryTab(memory.owner)
   const navigate = useMemoryNavigate(memory.owner)
+  const held = useHeld()
+  const inSpaces = useItemMenu()
   const [managing, setManaging] = useState<string | null>(null)
   const [deleting, setDeleting] = useState<string | null>(null)
   const [deleteError, setDeleteError] = useState("")
@@ -129,10 +138,10 @@ function MemoryCollectionsBody({ memory, projects }: { memory: MemoryCollections
         <Tabs value={tab} onValueChange={(value) => navigate.list(value === "local" ? "local" : "shared")} className="gap-4">
           {!view.canWrite && <Notice tone="info" data-testid="memory-read-only">{MEMORY_READ_ONLY}</Notice>}
           <TabsList aria-label="Memory collections" variant="line" className="pointer-coarse:min-h-11">
-            <TabsTrigger value="local" data-testid="memory-tab-local">{LOCAL_SECTION} · {memory.collections.length - memory.shared.length}</TabsTrigger>
+            <TabsTrigger value="local" data-testid="memory-tab-local">{LOCAL_SECTION} · {memory.local.length}</TabsTrigger>
             <TabsTrigger value="shared" data-testid="memory-tab-shared">{SHARED_SECTION} · {memory.shared.length}</TabsTrigger>
           </TabsList>
-          <TabsContent value="shared" className="space-y-3" data-testid="memory-shared">
+          <TabsContent value="shared" onFocus={inSpaces.keepFocus} className="space-y-3" data-testid="memory-shared">
             <p className="text-muted-foreground">{SHARED_DETAIL}</p>
             {memory.shared.length === 0 ? <EmptyState compact icon={BrainIcon}>{NO_SHARED}</EmptyState> : (
               <ul className="flex flex-col gap-2">
@@ -143,9 +152,10 @@ function MemoryCollectionsBody({ memory, projects }: { memory: MemoryCollections
                     projects={projects}
                     collection={collection}
                     title={collection.id}
+                    place={hub && <ItemPlace kind="memory" id={collection.id} />}
                     creator={createdBy(collection, nodeLabel)}
                     actions={manageable(collection) && view.canWrite && (
-                      <CollectionActions collection={collection} onManage={() => setManaging(collection.id)} onDelete={() => { setDeleteError(""); setDeleting(collection.id) }} />
+                      <CollectionActions collection={collection} inSpaces={inSpaces.actions("memory", collection.id)} sharedIn={held.sharedIn("memory", collection.id)} onManage={() => setManaging(collection.id)} onDelete={() => { setDeleteError(""); setDeleting(collection.id) }} />
                     )}
                   />
                 ))}
@@ -156,15 +166,16 @@ function MemoryCollectionsBody({ memory, projects }: { memory: MemoryCollections
             <p className="text-muted-foreground">{LOCAL_DETAIL}</p>
             {memory.local.length === 0 ? <EmptyState compact icon={BrainIcon}>{NO_LOCAL}</EmptyState> : (
               <ul className="flex flex-col gap-2">
-                {memory.local.map((group) => group.collections.map((collection) => (
-                  <CollectionRow key={collection.id} memory={memory} projects={projects} collection={collection} title={localName(collection, group.collections)} project={group.project} />
-                )))}
+                {memory.local.map((collection) => (
+                  <CollectionRow key={collection.id} memory={memory} projects={projects} collection={collection} title={localName(collection, memory.collections)} place={hub && <ItemPlace kind="project" id={projectOf(collection)} />} project={projectName(collection.project ?? collection.id)} />
+                ))}
               </ul>
             )}
           </TabsContent>
         </Tabs>
       )}
       {!hub && view.state === "ready" && <ActivitySection owner={memory.owner} collection={null} collections={memory.collections} />}
+      {inSpaces.dialogs}
       {managedCollection && <MembersDialog collection={managedCollection} onClose={() => setManaging(null)} onChanged={(notice) => (notice === null ? memory.reload() : memory.changed(notice))} />}
       {selected && manageable(selected) && view.state === "ready" && view.canWrite && (
         <DeleteCollectionDialog
@@ -183,29 +194,47 @@ function MemoryCollectionsBody({ memory, projects }: { memory: MemoryCollections
   )
 }
 
+/** What the page lists of `everything`: the collections of its space, those shared with it, and the notes of its projects.
+ * `rows` gives the spaces of all collections of the tab `kind`. */
+function useMemoryHere(everything: MemoryCollections, kind: MemoryCollection["kind"]) {
+  const { pick, spacesOf } = useHeld()
+  const held = useSpacesOf("memory", everything.shared.map(({ id }) => id))
+  const memory: MemoryCollections = {
+    ...everything,
+    shared: pick("memory", everything.shared, ({ id }) => id),
+    local: pick("project", everything.local, projectOf),
+  }
+  return { memory, rows: kind === "shared" ? held : everything.local.map((collection) => spacesOf("project", projectOf(collection))) }
+}
+
 /** The hub's memory: what its learners and dreamers filed, for auditing and correcting by hand. */
 export function HubMemoryPage() {
   const tab = useMemoryTab(HUB_MEMORY)
   const notice = useRouterState({ select: (state) => state.location.state.memoryNotice })
   const view = useRouterState({ select: (state) => state.location.search.view })
-  const memory = useMemoryCollections(HUB_MEMORY, notice ?? null)
   const projects = useMemoryProjects(HUB_MEMORY)
+  const { memory, rows } = useMemoryHere(useMemoryCollections(HUB_MEMORY, notice ?? null), tab)
+  const { space } = useHeld()
   const [creating, setCreating] = useState(false)
-  if (view === ACTIVITY_VIEW) return <HubActivity memory={memory} />
+  if (view === ACTIVITY_VIEW && space === null) return <HubActivity memory={memory} />
   return (
-    <>
+    <ScopedPage id="memory">
       <PageHeader
         title={MEMORY_TITLE}
         topic="memory"
         actions={
           <>
-            <NodePicker current={HUB_MEMORY} section="memory" />
-            <Button size="sm" variant="outline" className="pointer-coarse:min-h-11" asChild>
-              <Link to="/hub/memory" search={{ view: ACTIVITY_VIEW, tab: tab === "local" ? tab : undefined }} title={ACTIVITY} data-testid="memory-activity-open">
-                <HistoryIcon />
-                <span className="max-sm:sr-only">{ACTIVITY}</span>
-              </Link>
-            </Button>
+            {space === null && (
+              <>
+                <NodePicker current={HUB_MEMORY} section="memory" />
+                <Button size="sm" variant="outline" className="pointer-coarse:min-h-11" asChild>
+                  <Link to="/hub/memory" search={{ view: ACTIVITY_VIEW, tab: tab === "local" ? tab : undefined }} title={ACTIVITY} data-testid="memory-activity-open">
+                    <HistoryIcon />
+                    <span className="max-sm:sr-only">{ACTIVITY}</span>
+                  </Link>
+                </Button>
+              </>
+            )}
             <Button size="sm" variant="outline" className="pointer-coarse:min-h-11" onClick={memory.reload} title={REFRESH} data-testid="memory-refresh">
               <RefreshCwIcon />
               <span className="max-sm:sr-only">{REFRESH}</span>
@@ -221,8 +250,9 @@ export function HubMemoryPage() {
       />
       <MemoryQuickSearch owner={HUB_MEMORY} collections={memory.collections} />
       <MemoryCollectionsBody memory={memory} projects={projects} />
+      <PageFoot rows={rows} />
       {creating && <NewCollectionDialog memory={memory} projects={projects} onClose={() => setCreating(false)} />}
-    </>
+    </ScopedPage>
   )
 }
 

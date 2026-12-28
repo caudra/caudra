@@ -384,6 +384,7 @@ export default function BrowserPage({ id, tab }: { id: TabId; tab: BrowserTab })
           {!!downloads.length && <DownloadsButton downloads={downloads} actions={downloadActions} />}
           {!!captures.length && <CapturesButton captures={captures} actions={traceActions} refresh={refreshCaptures} />}
           <ProfilePicker
+            node={node}
             profile={status?.profile ?? null}
             filterLists={status?.filterLists ?? []}
             extensions={status?.extensions ?? []}

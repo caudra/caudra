@@ -7,6 +7,7 @@ import {
   type RegionHeader, type ServerMessage, type ViewerKind,
 } from "@/browser/schema"
 import { nodePrefix, type NodeId } from "@/lib/node"
+import type { SpaceId } from "@/spaces/api"
 import { INVALID_MESSAGE_CLOSE, NEWER_PROTOCOL_CLOSE, openSocket } from "@/transport/socket"
 
 export const VIEWER_PROTOCOL = "caudra.browser"
@@ -133,7 +134,8 @@ export function browserClient(
   return {
     status: async () => statusSchema.parse(await (await send(`${prefix}status`)).json()),
     profiles: async () => profilesSchema.parse(await (await send(profiles)).json()),
-    createProfile: async (name: string) => profileSchema.parse(await (await post(profiles, { name })).json()),
+    /** Makes named profile `name` in `space`, or in General. */
+    createProfile: async (name: string, space?: SpaceId) => profileSchema.parse(await (await post(profiles, { name, space })).json()),
     /** Makes named profile `name` filter with `filterLists`, from its browser's next request on. */
     setFilterLists: async (name: string, filterLists: string[]) => profileSchema.parse(await (await json("PUT")(
       `${profiles}/${encodeURIComponent(name)}/filters`, { filterLists },

@@ -9,19 +9,23 @@ import { DrawerToggle, ShellContext, type Shell } from "#web/components/shell"
 import { SidebarProvider } from "#web/components/ui/sidebar"
 import { TooltipProvider } from "#web/components/ui/tooltip"
 import { EVENTS_PATH, type SessionStatus } from "@/events/stream"
-import { type ListedSession, type SessionPage } from "@/sessions/api"
+import { searchPath, type ListedSession, type SessionPage } from "@/sessions/api"
 import { badgeCount, CARD_DELAY_MS, MAX_BADGE, markerLabel } from "#web/sessions/session-rail"
 import { ROW_CARD_DELAY_MS } from "#web/sessions/session-row"
-import { ALL_PROJECTS } from "#web/projects/project-tree"
-import { ELSEWHERE, NO_WORKTREES, SCOPE as SCOPE_WORDS } from "#web/projects/scope"
+import { ALL_PROJECTS, OPEN_BOARD } from "#web/projects/project-tree"
+import { NO_WORKTREES, SCOPE as SCOPE_WORDS } from "#web/projects/scope"
 import { linkedNode, listing } from "@/chat/machine/fixtures"
 import { PLACE_SEPARATOR, projectGroup, worktreeGroup, type Project } from "@/projects/api"
-import { activeTab, HOME_TAB, tabId } from "@/center/model"
+import { activeTab, HOME_TAB, tabId, type TabId } from "@/center/model"
 import { worktreeRefOf } from "#web/workbench/use-worktree"
-import { appRouter } from "#web/router"
+import { appRouter, type AppRouter } from "#web/router"
 import { NO_SESSIONS } from "#web/sessions/session-list"
-import { RECENT_SHELF, SHELF_KEY, SHELF_OPEN } from "#web/sessions/shelves"
+import { RECENT_SHELF, SHELF_CLOSED, SHELF_KEY, SHELF_OPEN } from "#web/sessions/shelves"
+import { OVERVIEW } from "#web/spaces/space-pages"
+import { summary } from "@/apps/fixture"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
+import { CAUDRA, CLIENT } from "@/test/spaces"
+import { type } from "#web/test/spaces"
 import { drag } from "#web/test/touch"
 import { AttentionContext } from "#web/attention/context"
 import { attentionIndex } from "#web/attention/model"
@@ -39,7 +43,6 @@ const SCOPE_PROJECTS = '[data-testid="scope-projects"]'
 const SWITCHER = '[data-testid="scope-switcher"]'
 const GRAPH = '[data-testid="scope-graph"]'
 const CHOICE = '[data-testid="graph-worktree"]'
-const SCOPE_ELSEWHERE = '[data-testid="scope-elsewhere"]'
 const ACTIVITY = '[data-testid="activity"]'
 const DRAWER_TOGGLE = '[data-testid="drawer-toggle"]'
 const TOGGLE_SIDEBAR = "Toggle Sidebar"
@@ -54,6 +57,7 @@ const PROJECT: Project = {
   sessions: [],
   worktrees: [{ id: "app", root: APP, branch: MAIN, main: true, sessions: [] }],
 }
+const TRIAGE = summary({ name: "triage", ui: true })
 const SESSION_ROW = '[data-testid="session-row"]'
 const SIDEBAR_BUTTONS = '[data-testid="sidebar-buttons"]'
 const SETTINGS_BUTTON = '[data-testid="settings"]'
@@ -63,12 +67,16 @@ const RAIL_SESSION = '[data-testid="rail-session"]'
 const RAIL_SUBAGENTS = '[data-testid="rail-subagents"]'
 const RAIL_SHELLS = '[data-testid="rail-shells"]'
 const RAIL_CARD = '[data-testid="rail-card"]'
-const SIDEBAR_CONTENT = '[data-sidebar="content"]'
+const SIDEBAR_CONTENT = '[data-testid="sidebar-scroller"]'
 const LISTED_SUBAGENTS = 2
 const BUSY_SUBAGENTS = MAX_BADGE + 3
 const BUSY_SHELLS = 2
 /** A session the list has not held. */
 const NEW_SESSION = "fresh"
+/** How far above the sidebar's list a row lies that it scrolled past. */
+const ABOVE_PX = 120
+/** How high the groups are that the sidebar lists above its switcher. */
+const GROUPS_PX = 200
 const SHELL: Shell = {
   openPalette: mock(),
   newSession: mock(),
@@ -77,7 +85,6 @@ const SHELL: Shell = {
   openProviderAccounts: mock(),
   openNodes: mock(), openSettings: mock(),
   openIntegrations: mock(),
-  openApps: mock(),
   openConnect: mock(),
   openPush: mock(),
   openMessaging: mock(),
@@ -133,9 +140,11 @@ function onlineStore(chatConnection: "open" | "reconnecting" = "open", respond?:
 /** Lets every answer on its way land, and the sidebar render what it says. */
 const settle = () => act(() => new Promise<void>((resolve) => setTimeout(resolve, 0)))
 
-function sidebar(store: AppStore, open = true, beside: ReactNode = null, mobileSheet = false): ReactNode {
+const routerAt = (path: string) => appRouter(createMemoryHistory({ initialEntries: [path] }))
+
+function sidebar(store: AppStore, open = true, beside: ReactNode = null, mobileSheet = false, router = routerAt("/")): ReactNode {
   return (
-    <RouterContextProvider router={appRouter(createMemoryHistory({ initialEntries: ["/"] }))}>
+    <RouterContextProvider router={router}>
       <StoreContext.Provider value={store}>
         <TooltipProvider>
           <SidebarProvider open={open}>
@@ -152,15 +161,35 @@ function sidebar(store: AppStore, open = true, beside: ReactNode = null, mobileS
 
 /** Mounts the sidebar, and lists the sessions as the event stream's
  * opening has it. */
-function mountSidebar(store: AppStore, open = true, beside: ReactNode = null, mobileSheet = false): HTMLElement {
+function mountSidebar(store: AppStore, open = true, beside: ReactNode = null, mobileSheet = false, router?: AppRouter): HTMLElement {
   const container = document.createElement("div")
   document.body.append(container)
   const root = createRoot(container)
   mounted.push(root)
-  act(() => root.render(sidebar(store, open, beside, mobileSheet)))
+  act(() => root.render(sidebar(store, open, beside, mobileSheet, router)))
   void store.getState().refreshSessions()
   return container
 }
+
+/** A sidebar that `show` opens, or folds to its rail. */
+function foldable(store: AppStore) {
+  const container = document.createElement("div")
+  document.body.append(container)
+  const root = createRoot(container)
+  mounted.push(root)
+  return { container, show: (open: boolean) => act(() => root.render(sidebar(store, open))) }
+}
+
+/** The sidebar's list, with groups of {@link GROUPS_PX} above its switcher. */
+function listIn(container: HTMLElement) {
+  Object.defineProperty(container.querySelector(SWITCHER)!.closest(".sticky")!.previousElementSibling, "offsetHeight", { value: GROUPS_PX })
+  return container.querySelector<HTMLElement>(SIDEBAR_CONTENT)!
+}
+
+const scrollTo = (list: HTMLElement, top: number) => act(() => {
+  list.scrollTop = top
+  list.dispatchEvent(new Event("scroll"))
+})
 
 function click(container: HTMLElement, selector: string) {
   const element = container.querySelector(selector)
@@ -183,7 +212,7 @@ test("global attention stays above both lists and keeps its live count while fol
   }
   show(2)
   const section = container.querySelector('[data-testid="needs-you"]')!
-  expect(section.nextElementSibling?.matches(SCOPE_PROJECTS)).toBe(true)
+  expect(section.previousElementSibling === null).toBe(true)
   click(container, '[data-testid="needs-you-group-held"]')
   expect(visit).toHaveBeenCalledTimes(1)
   const toggle = '[data-testid="needs-you-toggle"]'
@@ -282,7 +311,7 @@ test("the phone sidebar keeps its brand and close button outside the list, and t
     const sheet = document.querySelector<HTMLElement>(MOBILE_SIDEBAR)!
     const close = sheet.querySelector<HTMLElement>(CLOSE_SIDEBAR)!
     const header = sheet.querySelector('[data-sidebar="header"]')!
-    const content = sheet.querySelector('[data-sidebar="content"]')!
+    const content = sheet.querySelector(SIDEBAR_CONTENT)!
     expect(header.querySelector("h1")?.textContent).toBe("Caudra")
     expect(header.contains(close)).toBe(true)
     expect(content.contains(header)).toBe(false)
@@ -321,7 +350,7 @@ test.each([
   expect(buttonNames(container, SIDEBAR_BUTTONS)).toEqual(["Toggle Sidebar", "Search everything", "New session"])
   expect(container.querySelector(SETTINGS_BUTTON)).not.toBeNull()
   expect(container.querySelector(SETTINGS_BUTTON)!.textContent === "").toBe(railed)
-  expect(container.querySelector(SESSION_SEARCH)!.closest(".hidden") !== null).toBe(railed)
+  expect(container.querySelector(SESSION_SEARCH) === null).toBe(railed)
   expect(container.querySelector(SESSION_ROW)!.closest(".invisible") !== null).toBe(railed)
   expect(container.querySelector(SESSION_RAIL) !== null).toBe(railed)
 
@@ -339,7 +368,92 @@ const statusOf = (session: string, state: SessionStatus["state"]): SessionStatus
 
 const subagent = (index: number) => ({ id: `task-${index}`, name: `subagent ${index}`, started_at_ms: 0 })
 
-test("the rail marks what needs you, the pins, what works and what finished unseen, and opens a session", async () => {
+test("the search box keeps its words while the projects show, and those of a search while the sidebar is a rail", async () => {
+  const store = onlineStore("open", async (path) => Response.json(path.startsWith(searchPath()) ? { matches: [], indexing: false } : []))
+  const { container, show } = foldable(store)
+  const box = () => container.querySelector<HTMLInputElement>(SESSION_SEARCH)!
+  show(true)
+  await type(box(), "build")
+  click(container, SWITCHER)
+  click(container, SWITCHER)
+  expect(box().value).toBe("build")
+
+  await act(async () => box().form!.requestSubmit())
+  show(false)
+  show(true)
+  expect(box().value).toBe("build")
+})
+
+test("the switcher and the search box stay where they are while what shows below them changes, and the sessions come back to where they were", async () => {
+  const store = onlineStore("open", async (path) => Response.json(path.startsWith(searchPath()) ? { matches: [], indexing: false } : []))
+  store.setState({ listSessions: paged([LISTED]), projectTree: [PROJECT], pickProject: (group) => store.setState({ group }) })
+  const { container, show } = foldable(store)
+  show(true)
+  const list = listIn(container)
+
+  scrollTo(list, 300)
+  click(container, SWITCHER)
+  expect(list.scrollTop).toBe(GROUPS_PX)
+  scrollTo(list, 120)
+  click(container, SWITCHER)
+  expect(list.scrollTop).toBe(300)
+  show(false)
+  scrollTo(list, 0)
+  show(true)
+  expect(list.scrollTop).toBe(300)
+
+  const box = container.querySelector<HTMLInputElement>(SESSION_SEARCH)!
+  for (const words of ["build", "test", ""]) {
+    await type(box, words)
+    scrollTo(list, 300)
+    await act(async () => box.form!.requestSubmit())
+    expect(list.scrollTop).toBe(GROUPS_PX)
+  }
+
+  scrollTo(list, 120)
+  click(container, SWITCHER)
+  expect(list.scrollTop).toBe(120)
+  scrollTo(list, 160)
+  click(container, `${SCOPE_PROJECTS} [data-testid="project"]`)
+  expect(list.scrollTop).toBe(160)
+
+  for (const next of [{ space: CLIENT }, { search: { words: "test", matches: [], indexing: false, error: null } }, { space: CAUDRA }, { group: null }]) {
+    scrollTo(list, 300)
+    act(() => store.setState(next))
+    expect(list.scrollTop).toBe(GROUPS_PX)
+  }
+})
+
+test("the sidebar opens from its rail where it was, or where a session opened meanwhile shows", async () => {
+  const busy = listedIn("busy", 0)
+  const pinned = { ...listedIn("pinned", 0), pinned: true, pinOrder: 1 }
+  const store = onlineStore()
+  store.setState({ listSessions: paged([busy, pinned]), statuses: { [busy.id]: statusOf(busy.id, "working") }, activeSessionId: busy.id })
+  const { container, show } = foldable(store)
+  show(true)
+  await act(() => store.getState().refreshSessions())
+  const list = listIn(container)
+  list.style.overflowY = "auto"
+  Object.defineProperty(list, "scrollHeight", { value: 900 })
+  const boxes = spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+    return new DOMRect(0, this.matches(SESSION_ROW) ? -ABOVE_PX : 0, 200, 28)
+  })
+
+  try {
+    scrollTo(list, 300)
+    show(false)
+    show(true)
+    expect(list.scrollTop).toBe(300)
+    show(false)
+    act(() => store.setState({ activeSessionId: pinned.id }))
+    show(true)
+    expect(list.scrollTop).toBe(300 - ABOVE_PX)
+  } finally {
+    boxes.mockRestore()
+  }
+})
+
+test("the rail marks what needs you, what works, the pins and what finished unseen, and opens a session", async () => {
   const pinned = { ...listedIn("pinned", 0), pinned: true, pinOrder: 1 }
   const asks = listedIn("asks", 0)
   const done = listedIn("done", 0)
@@ -367,14 +481,14 @@ test("the rail marks what needs you, the pins, what works and what finished unse
   const markers = [...container.querySelectorAll<HTMLElement>(`${SESSION_RAIL} ${RAIL_SESSION}`)]
   expect(markers.map((marker) => [marker.dataset.sessionId, marker.dataset.attention, marker.dataset.active])).toEqual([
     [asks.id, "approval", "false"],
-    [pinned.id, undefined, "true"],
     [busy.id, "working", "false"],
+    [pinned.id, undefined, "true"],
     [done.id, "unseen", "false"],
   ])
   expect(markers[0]!.getAttribute("aria-label")).toBe(markerLabel(asks.name, "approval"))
-  expect(markers[2]!.getAttribute("aria-label")).toBe(markerLabel(busy.name, "working", BUSY_SUBAGENTS, BUSY_SHELLS))
-  expect(markers.map((marker) => marker.querySelector(RAIL_SUBAGENTS)?.textContent)).toEqual([undefined, undefined, `${MAX_BADGE}+`, undefined])
-  expect(markers.map((marker) => marker.querySelector(RAIL_SHELLS) !== null)).toEqual([false, false, true, false])
+  expect(markers[1]!.getAttribute("aria-label")).toBe(markerLabel(busy.name, "working", BUSY_SUBAGENTS, BUSY_SHELLS))
+  expect(markers.map((marker) => marker.querySelector(RAIL_SUBAGENTS)?.textContent)).toEqual([undefined, `${MAX_BADGE}+`, undefined, undefined])
+  expect(markers.map((marker) => marker.querySelector(RAIL_SHELLS) !== null)).toEqual([false, true, false, false])
 
   act(() => markers[3]!.click())
   expect(open).toHaveBeenCalledWith(done)
@@ -508,6 +622,31 @@ test("a row's card stays while the pointer moves over the row or the card, and c
 })
 
 test.each([
+  ["a rail marker", false, `${SESSION_RAIL} ${RAIL_SESSION}`],
+  ["the open session under a folded Recent", true, `details[data-section="${RECENT_SHELF}"] + * ${SESSION_ROW}`],
+])("%s opens one card, which stays while the pointer moves over it, although the list holds a hidden row of that session", async (_, open, selector) => {
+  localStorage.setItem(`${SHELF_KEY}${RECENT_SHELF}`, SHELF_CLOSED)
+  const store = onlineStore()
+  store.setState({ listSessions: paged([LISTED]), activeSessionId: LISTED.id })
+  const container = mountSidebar(store, open)
+  await settle()
+  const shown = container.querySelector<HTMLElement>(selector)!
+  const cards = () => document.querySelectorAll(RAIL_CARD).length
+  jest.useFakeTimers()
+  try {
+    act(() => {
+      shown.dispatchEvent(new PointerEvent("pointerover", { bubbles: true, pointerType: "mouse" }))
+      jest.advanceTimersByTime(Math.max(CARD_DELAY_MS, ROW_CARD_DELAY_MS))
+    })
+    const opened = cards()
+    act(() => void shown.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, pointerType: "mouse" })))
+    expect([opened, cards()]).toEqual([1, 1])
+  } finally {
+    jest.useRealTimers()
+  }
+})
+
+test.each([
   [1, "1"],
   [MAX_BADGE, String(MAX_BADGE)],
   [MAX_BADGE + 1, `${MAX_BADGE}+`],
@@ -516,13 +655,15 @@ test.each([
 })
 
 test.each([
-  ["nothing", null, 0, null, "build", "fix"],
-  ["a status", "working", 0, null, "build", "fix · Working"],
-  ["a session that plans", "working", 0, null, "plan", "fix · Planning"],
-  ["what it runs", "working", 1, 1, "build", "fix · Working, 1 subagent, 1 shell running"],
-  ["no shells", null, 3, 0, "build", "fix · 3 subagents"],
-] as const)("a marker's label tells %s", (_, pill, subagents, shells, mode, label) => {
-  expect(markerLabel("fix", pill, subagents, shells, mode)).toBe(label)
+  ["nothing", null, 0, null, "build", null, "fix"],
+  ["a status", "working", 0, null, "build", null, "fix · Working"],
+  ["a session that plans", "working", 0, null, "plan", null, "fix · Planning"],
+  ["what it runs", "working", 1, 1, "build", null, "fix · Working, 1 subagent, 1 shell running"],
+  ["no shells", null, 3, 0, "build", null, "fix · 3 subagents"],
+  ["its space alone", null, 0, null, "build", "Work", "fix · Work"],
+  ["its space before what it does", "working", 1, null, "build", "Work", "fix · Work · Working, 1 subagent"],
+] as const)("a marker's label tells %s", (_, pill, subagents, shells, mode, space, label) => {
+  expect(markerLabel("fix", pill, subagents, shells, mode, space)).toBe(label)
 })
 
 test("folding a busy project keeps the open graph and pages only the selected worktree", async () => {
@@ -664,10 +805,36 @@ test("the inline navigator keeps one scoped list, and Graph and Overview reuse t
   expect(Object.keys(store.getState().center.tabs).sort()).toEqual([HOME_TAB, graphId].sort())
 })
 
+const pressKey = (element: Element, key: string) => act(async () => void element.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true })))
+
+test.each<[string, TabId, (container: HTMLElement) => Promise<void>]>([
+  ["Graph", tabId({ kind: "graph", ...worktreeRefOf(PROJECT.worktrees![0]!) }), async (container) => click(container, GRAPH)],
+  ["Overview", HOME_TAB, async (container) => click(container, '[data-testid="scope-overview"]')],
+  ["Open board", tabId({ kind: "board", ...worktreeRefOf(PROJECT.worktrees![0]!) }), async (container) => {
+    click(container, SWITCHER)
+    await pressKey(container.querySelector('[data-testid="project-actions"]')!, "ArrowDown")
+    act(() => [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(({ textContent }) => textContent === OPEN_BOARD)!.click())
+  }],
+  ["an app", tabId({ kind: "app", app: TRIAGE.name }), async (container) => {
+    await pressKey(container.querySelector('[data-testid="apps-launcher"]')!, "ArrowDown")
+    click(document.body, '[data-testid="apps-list-item"]')
+  }],
+])("%s opens its tab in place of the page of a space", async (_, tab, open) => {
+  const store = onlineStore()
+  store.setState({ listSessions: paged([LISTED]), projectTree: [PROJECT], group: projectGroup(PROJECT), appsListing: [TRIAGE] })
+  const router = routerAt(OVERVIEW)
+  const container = mountSidebar(store, true, null, false, router)
+  await settle()
+
+  await open(container)
+
+  expect([activeTab(store.getState().center), router.history.location.pathname]).toEqual([tab, "/"])
+})
+
 test.each([
   ["open", true],
   ["collapsed to its rail", false],
-])("the sidebar %s offers the projects, and marks what works outside the picked one", async (_, open) => {
+])("the sidebar %s says which project is picked, and still shows what works outside it", async (_, open) => {
   const busy = { ...listedIn("busy", 0), cwd: DOCS }
   const store = onlineStore()
   store.setState({
@@ -685,8 +852,8 @@ test.each([
   act(() => store.getState().pickProject(projectGroup(PROJECT)))
   await settle()
 
-  expect(scope().getAttribute("aria-label")).toContain(`${SCOPE_WORDS} ${PROJECT.name}${PLACE_SEPARATOR}${MAIN}. ${ELSEWHERE}Working`)
-  expect(scope().querySelector(open ? ACTIVITY : SCOPE_ELSEWHERE)?.getAttribute("data-attention")).toBe("working")
+  expect(scope().getAttribute("aria-label")).toEndWith(`${SCOPE_WORDS} ${PROJECT.name}${PLACE_SEPARATOR}${MAIN}`)
+  expect(container.querySelector(`${open ? SESSION_ROW : RAIL_SESSION}[data-session-id="${busy.id}"]`)?.getAttribute("data-attention")).toBe("working")
 })
 
 test("the drawer's toggle marks what the sessions in the drawer do, but the open one, and keeps its name", async () => {

@@ -1,6 +1,7 @@
 import type { AdminAccess, Computer, ComputerImage, ComputerKind, DisposableSource, TaskOutput, Template, TemplateCatalog, TemplateSize } from "@/computers/api"
 import { DEFAULT_HOME_GIB, DISPOSABLE_PILL, startingSize, templateBases, versionsOf, versionText } from "@/computers/templates"
 import type { PillTone } from "@/lib/state-tone"
+import type { SpaceId } from "@/spaces/api"
 
 const MIB_PER_GIB = 1024
 const MINUTES_PER_HOUR = 60
@@ -118,6 +119,8 @@ export interface LaunchedTask {
   name: string
   command: string
   deadline: number | null
+  /** The space it was started in, General when left out. */
+  space?: SpaceId
 }
 
 export function sourceKey(source: DisposableSource): string {

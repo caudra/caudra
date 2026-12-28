@@ -35,6 +35,7 @@ use crate::client::Client;
 use crate::link::{MAIL_OFF, local_hub, now_ms};
 use crate::mail_ingress::{MailError, MailIngress, service};
 use crate::routes::AppState;
+use crate::spaces::{UNKNOWN_SPACE_KIND, unknown_space};
 use crate::workbench::page::encoded;
 use crate::{ServeError, ServeRecord};
 
@@ -447,14 +448,22 @@ fn parsed<T: DeserializeOwned>(name: &str) -> Result<T, MailError> {
         .map_err(|_| MailError::bad(INVALID_DEFINITION))
 }
 
+pub(crate) fn space_refusal(error: SpaceError) -> MailError {
+    if let SpaceError::Storage(error) = error {
+        return MailError::internal(error);
+    }
+    match unknown_space(&error) {
+        Some(refusal) => {
+            MailError::new(StatusCode::NOT_FOUND, UNKNOWN_SPACE_KIND).with_detail(refusal)
+        }
+        None => MailError::bad(SPACE_REFUSED).with_detail(error.to_string()),
+    }
+}
+
 pub(crate) fn refusal(error: AgentError) -> MailError {
     let (status, reason) = match error {
-        AgentError::Session(error) | AgentError::Space(SpaceError::Storage(error)) => {
-            return MailError::internal(error);
-        }
-        AgentError::Space(error) => {
-            return MailError::bad(SPACE_REFUSED).with_detail(error.to_string());
-        }
+        AgentError::Session(error) => return MailError::internal(error),
+        AgentError::Space(error) => return space_refusal(error),
         AgentError::UnknownAgent(_) => (StatusCode::NOT_FOUND, AGENT_NOT_FOUND),
         AgentError::UnknownAlias(_) => (StatusCode::NOT_FOUND, ALIAS_NOT_FOUND),
         AgentError::InvalidAlias(_) => (StatusCode::BAD_REQUEST, INVALID_ALIAS),

@@ -8,7 +8,7 @@ type ClipboardCopy = Pick<ClipboardEvent, "clipboardData" | "preventDefault">
 
 /** Whether an IME is composing with `event`'s key, which Safari reports only
  * through its key code on the key that commits a composition. */
-export function composing(event: Pick<KeyboardEvent, "keyCode">, field: HTMLTextAreaElement): boolean {
+export function composing(event: Pick<KeyboardEvent, "keyCode">, field: HTMLTextAreaElement | HTMLInputElement): boolean {
   return event.keyCode === COMPOSING_KEY_CODE || field.dataset.composing !== undefined
 }
 

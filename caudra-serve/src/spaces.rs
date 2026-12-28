@@ -3,7 +3,8 @@
 //! reads included, because an agent's shell may hold it.
 //!
 //! - `GET /api/spaces` lists the spaces, `GET /api/spaces/items` everything a
-//!   space can hold, `GET /api/spaces/choices` what limits can name, `GET
+//!   space can hold, `GET /api/spaces/choices` what limits can name, `POST
+//!   /api/spaces/access` where they block the items it lists, `GET
 //!   /api/spaces/history?space=&before=` a page of what changed, and `GET
 //!   /api/spaces/{id}/activity` what sessions used and were refused.
 //! - `POST /api/spaces`, `PATCH` and `DELETE /api/spaces/{id}`, `PUT
@@ -17,6 +18,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
+use std::iter;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -29,13 +31,18 @@ use axum::{Extension, Json, Router};
 use caudra_agent::mcp::config::{McpConfigSource, RawTransport, read_config};
 use caudra_agent::secrets::scope;
 use caudra_agent::spaces::activity;
-use caudra_agent::spaces::owner::{self, Edit, OwnerError, SpaceChange, Spent, Written, sentence};
+use caudra_agent::spaces::owner::{
+    self, Edit, OwnerError, SpaceChange, Spent, SpentIn, Written, sentence,
+};
 use caudra_agent::spaces::{COMPUTERS_ONLY_BLOCKS, open, tool_names};
 use caudra_agent::tools::SHELL_TOOL_NAME;
-use caudra_config::limits::{Allowance, LimitPart};
+use caudra_config::limits::{Allowance, LevelOwner, LimitPart, ModelUse};
 use caudra_config::mcp::MCP_FILE;
 use caudra_config::spaces::SpaceView;
+use caudra_providers::spending::handed_on;
 use caudra_storage::StateDir;
+use caudra_storage::auth::now_millis;
+use caudra_storage::chains::day_of;
 use caudra_storage::id::SpaceId;
 use caudra_storage::project_identity::ProjectId;
 use caudra_storage::sessions::PermissionMode;
@@ -64,6 +71,7 @@ pub(crate) const SPACES_PATH: &str = "/api/spaces";
 pub(crate) const ITEMS_PATH: &str = "/api/spaces/items";
 pub(crate) const HISTORY_PATH: &str = "/api/spaces/history";
 pub(crate) const CHOICES_PATH: &str = "/api/spaces/choices";
+pub(crate) const ACCESS_PATH: &str = "/api/spaces/access";
 pub(crate) const UNDO_PATH: &str = "/api/spaces/history/{change}/undo";
 pub(crate) const SPACE_PATH: &str = "/api/spaces/{id}";
 pub(crate) const SPACE_ITEMS_PATH: &str = "/api/spaces/{id}/items";
@@ -73,8 +81,9 @@ pub(crate) const ACTIVITY_PATH: &str = "/api/spaces/{id}/activity";
 
 const DEVICES_ONLY: &str = "Only you can change spaces, from a signed-in browser or phone, or with `caudra space` in your own terminal.";
 const REVISION_REQUIRED: &str = "Send the revision you read the spaces at in If-Match.";
+const UNKNOWN_SPACE: &str = "This machine does not know this space. A linked machine gets its spaces from the hub that manages it.";
 const DEVICES_ONLY_KIND: &str = "devices_only";
-const UNKNOWN_SPACE_KIND: &str = "unknown_space";
+pub(crate) const UNKNOWN_SPACE_KIND: &str = "unknown_space";
 const FIXED_KIND: &str = "fixed";
 const NAME_CLASH_KIND: &str = "name_clash";
 const UNDO_REFUSED_KIND: &str = "undo_refused";
@@ -98,6 +107,7 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
         .route(ITEMS_PATH, get(items))
         .route(HISTORY_PATH, get(history))
         .route(CHOICES_PATH, get(choices))
+        .route(ACCESS_PATH, post(access))
         .route(UNDO_PATH, post(undo))
         .route(SPACE_PATH, patch(change).delete(remove))
         .route(SPACE_ITEMS_PATH, put(hold))
@@ -159,6 +169,15 @@ impl From<QueryRejection> for Refusal {
 impl From<serde_json::Error> for Refusal {
     fn from(error: serde_json::Error) -> Self {
         Self::new(StatusCode::BAD_REQUEST, INVALID_BODY_KIND, &error)
+    }
+}
+
+/// Why nothing new can go to the space that a request names, if `error` says that.
+pub(crate) fn unknown_space(error: &SpaceError) -> Option<String> {
+    match error {
+        SpaceError::NotFound(_) => Some(UNKNOWN_SPACE.to_owned()),
+        SpaceError::Baseline => Some(sentence(error)),
+        _ => None,
     }
 }
 
@@ -369,6 +388,7 @@ struct SpaceRow {
     /// this machine.
     shell: bool,
     spent: Spent,
+    spent_in: SpentIn,
 }
 
 async fn spaces(State(state): State<Arc<AppState>>, _: Owner) -> Answer {
@@ -377,32 +397,37 @@ async fn spaces(State(state): State<Arc<AppState>>, _: Owner) -> Answer {
 }
 
 fn view(state: &StateDir) -> Result<SpacesView, OwnerError> {
-    let database = open(state)?;
-    let spaces = database.spaces();
-    let tree = Arc::new(spaces.tree()?);
-    let mut rows = Vec::new();
-    for (depth, space) in tree.outline() {
-        let view = SpaceView::of(space.id, Arc::clone(&tree));
-        rows.push(SpaceRow {
-            id: space.id,
-            parent: space.parent,
-            name: space.name.clone(),
-            path: tree.path(space.id),
-            depth,
-            limits: space.limits.clone(),
-            default_mode: space.default_mode.clone(),
-            paused: space.paused,
-            revision: space.revision,
-            shell: view.is_ok_and(|view| view.limits().allows(LimitPart::Tool, SHELL_TOOL_NAME)),
-            spent: owner::spent(&spaces, &tree, space.id)?,
-        });
-    }
-    Ok(SpacesView {
-        revision: tree.revision(),
-        used: tree.is_used(),
-        managed_by: spaces.managed_by()?,
-        spaces: rows,
-    })
+    let today = day_of(now_millis());
+    let view = open(state)?.spaces().at_once(|spaces| {
+        let tree = Arc::new(spaces.tree()?);
+        let mut rows = Vec::new();
+        for (depth, space) in tree.outline() {
+            let view = SpaceView::of(space.id, Arc::clone(&tree));
+            let spent_in = owner::spent_in(spaces, &tree, space.id, today)?;
+            rows.push(SpaceRow {
+                id: space.id,
+                parent: space.parent,
+                name: space.name.clone(),
+                path: tree.path(space.id),
+                depth,
+                limits: space.limits.clone(),
+                default_mode: space.default_mode.clone(),
+                paused: space.paused,
+                revision: space.revision,
+                shell: view
+                    .is_ok_and(|view| view.limits().allows(LimitPart::Tool, SHELL_TOOL_NAME)),
+                spent: spent_in.against(space.limits.budget.as_ref()),
+                spent_in,
+            });
+        }
+        Ok(SpacesView {
+            revision: tree.revision(),
+            used: tree.is_used(),
+            managed_by: spaces.managed_by()?,
+            spaces: rows,
+        })
+    })?;
+    Ok(view)
 }
 
 #[derive(Serialize)]
@@ -552,6 +577,52 @@ async fn runs_computers(state: &AppState) -> bool {
 #[cfg(not(caudra_computers))]
 async fn runs_computers(_: &AppState) -> bool {
     false
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ToCheck {
+    part: LimitPart,
+    items: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct Checked {
+    /// The spaces that may not use an item, each with the one whose limits
+    /// block it there. An item that every space may use is left out.
+    blocked: BTreeMap<String, BTreeMap<SpaceId, SpaceId>>,
+}
+
+async fn access(State(state): State<Arc<AppState>>, _: Owner, body: Bytes) -> Answer {
+    let asked = serde_json::from_slice(&body)?;
+    let checked = blocking(move || check(&state.state_dir, asked)).await?;
+    Ok(Json(checked).into_response())
+}
+
+fn check(state: &StateDir, ToCheck { part, items }: ToCheck) -> Result<Checked, OwnerError> {
+    let answering: Vec<_> = items
+        .iter()
+        .map(|item| match part {
+            LimitPart::Model(ModelUse::Chat) => handed_on(item),
+            _ => None,
+        })
+        .collect();
+    let tree = Arc::new(open(state)?.spaces().tree()?);
+    let mut blocked: BTreeMap<String, BTreeMap<SpaceId, SpaceId>> = BTreeMap::new();
+    for space in tree.spaces() {
+        let view = SpaceView::of(space.id, Arc::clone(&tree))
+            .map_err(|refusal| OwnerError::Unreadable(refusal.to_string()))?;
+        for (item, answers) in items.iter().zip(&answering) {
+            let refused = iter::once(item)
+                .chain(answers)
+                .find_map(|name| view.limits().check(part, name).err());
+            if let Some(LevelOwner::Space { id, .. }) = refused.map(|refused| refused.by) {
+                let blocked_in = blocked.entry(item.clone()).or_default();
+                blocked_in.insert(space.id, id);
+            }
+        }
+    }
+    Ok(Checked { blocked })
 }
 
 #[derive(Deserialize)]
@@ -727,9 +798,13 @@ async fn undo(
 mod tests {
     use std::array;
     use std::fs;
+    #[cfg(debug_assertions)]
+    use std::io;
 
     use caudra_agent::projects::sync::changed;
     use caudra_config::config_file::CONFIG_FILE;
+    #[cfg(debug_assertions)]
+    use caudra_storage::fault::{self, Fault};
     use caudra_storage::id::SessionId;
     use caudra_storage::project_registry::{
         Binding, BindingState, DecidedBy, Decision, LOCAL_NODE, ProjectKind,
@@ -761,6 +836,8 @@ mod tests {
     const OUTER: &str = "Caudra";
     const INNER: &str = "Release";
     const OTHER: &str = "Client";
+    const BASELINE: &str = "All spaces";
+    const HOME: &str = "General";
     const APP: &str = "builds";
     const OTHER_APP: &str = "beacons";
     const GONE: &str = "spc_01k8zpx2scfn79y451pb1x9sfp";
@@ -795,6 +872,8 @@ mod tests {
     const FIXTURE_TOOLS: [&str; 3] = ["shell", "browser", "browser:open"];
     /// How many sessions with the same tools it takes for an offer.
     const SESSIONS: usize = 6;
+    /// More models than any provider or gateway lists.
+    const MODELS: usize = 5_000;
 
     /// A change to send: its method, its path and its body, `null` for none.
     type Sent = (Method, String, Value);
@@ -831,6 +910,11 @@ mod tests {
     fn block(space: SpaceId, tool: &str) -> Sent {
         let what = json!({"part": "tool", "item": tool});
         (Method::POST, at(BLOCK_PATH, space), what)
+    }
+
+    fn check(part: Value, items: &[&str]) -> Sent {
+        let asked = json!({"part": part, "items": items});
+        (Method::POST, ACCESS_PATH.to_owned(), asked)
     }
 
     fn undo(change: &str) -> Sent {
@@ -991,9 +1075,10 @@ mod tests {
         }
         let writes = browser.every_write();
         let reads = reads.map(|path| (Method::GET, path.to_owned(), Value::Null));
+        let access = check(json!("tool"), &[SHELL_TOOL_NAME]);
 
         browser.token = browser.server.server.secret().expose().to_owned();
-        for sent in reads.into_iter().chain(writes) {
+        for sent in reads.into_iter().chain([access]).chain(writes) {
             let reply = browser.send(&sent, Some(OLD_TAG));
             assert_eq!(reply.status, StatusCode::FORBIDDEN, "{sent:?}");
             let expected = json!({"error": DEVICES_ONLY, "kind": DEVICES_ONLY_KIND});
@@ -1235,6 +1320,75 @@ mod tests {
         );
     }
 
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_charge_while_spending_is_read_shows_in_every_amount_or_in_none() {
+        let browser = Browser::open();
+        let space = browser.space(OUTER, ALL_SPACES);
+        let database = browser.database();
+        let spend = SpaceSpend::new(1.5, 100);
+        fault::at(Fault::SpendRead, move || {
+            let charged = database.spaces().charge(space, spend);
+            charged.map_err(io::Error::other)
+        });
+
+        let view = view(&browser.server.state_dir).unwrap();
+
+        for row in json!(view)["spaces"].as_array().unwrap() {
+            let amount = json!({"usd": row["spent"]["usd"], "tokens": row["spent"]["tokens"]});
+            let amounts = json!({"day": amount, "week": amount, "month": amount});
+            assert_eq!(row["spent_in"], amounts, "{}", row["path"]);
+        }
+        assert_eq!(browser.row(space)["spent"]["tokens"], spend.tokens);
+    }
+
+    #[test_case(INNER, json!({"tools": {"except": ["browser"]}}), json!("tool"), ["browser:open", "shell"], &[INNER]; "by_the_space_itself")]
+    #[test_case(OUTER, json!({"skills": {"except": ["deploy*"]}}), json!("skill"), ["deploy-site", "typst"], &[OUTER, INNER]; "by_one_around_it")]
+    #[test_case(BASELINE, json!({"websites": {"except": ["example.com"]}}), json!("website"), ["docs.example.com", "docs.rs"], &[BASELINE, HOME, OUTER, INNER, OTHER]; "by_the_baseline")]
+    #[test_case(OUTER, json!({"models": {"chat": {"except": ["openai/gpt-5.6-sol"]}}}), json!({"model": "chat"}), ["openai/gpt-5.6", "openai/gpt-5.6-terra"], &[OUTER, INNER]; "by_the_other_name_of_a_model")]
+    #[test_case(OUTER, json!({"models": {"chat": {"only": ["opencode/*"]}}}), json!({"model": "chat"}), ["opencode/openai/gpt-5.6-sol", "opencode/gpt-5.6-sol"], &[OUTER, INNER]; "by_the_model_that_answers")]
+    #[test_case(OUTER, json!({"models": {"chat": {"only": ["openai/*"]}}}), json!({"model": "chat"}), ["opencode/openai/gpt-5.6-sol", "openai/gpt-5.6-sol"], &[OUTER, INNER]; "by_the_model_that_hands_on")]
+    #[test_case(OUTER, json!({"models": {"chat": {"only": ["openai/*"]}}}), json!({"model": "chat"}), ["nobody/knows", "openai/nobody-knows"], &[OUTER, INNER]; "by_the_bare_name_of_an_unknown_model")]
+    #[test_case(HOME, json!({"mcp_servers": {"only": ["docs"]}}), json!("mcp_server"), ["files", "docs"], &[HOME]; "by_a_list_of_the_only_ones")]
+    fn a_blocked_item_names_the_space_that_blocks_it(
+        limited: &str,
+        limits: Value,
+        part: Value,
+        [blocked, free]: [&str; 2],
+        blocked_in: &[&str],
+    ) {
+        let browser = Browser::open();
+        let outer = browser.space(OUTER, ALL_SPACES);
+        let spaces = BTreeMap::from([
+            (BASELINE, ALL_SPACES),
+            (HOME, GENERAL),
+            (OUTER, outer),
+            (INNER, browser.space(INNER, outer)),
+            (OTHER, browser.space(OTHER, ALL_SPACES)),
+        ]);
+        browser.done(&change(spaces[limited], json!({ "limits": limits })));
+
+        let answer = browser.send(&check(part, &[blocked, free]), None);
+
+        let expected: BTreeMap<SpaceId, SpaceId> = blocked_in
+            .iter()
+            .map(|space| (spaces[space], spaces[limited]))
+            .collect();
+        assert_eq!(body(&answer), json!({"blocked": {blocked: expected}}));
+    }
+
+    #[test]
+    fn a_page_of_models_that_nothing_limits_is_blocked_nowhere() {
+        let browser = Browser::open();
+        browser.space(OUTER, ALL_SPACES);
+        let models: Vec<String> = (0..MODELS)
+            .map(|model| format!("{MODEL}-{model}"))
+            .collect();
+        let models: Vec<&str> = models.iter().map(String::as_str).collect();
+        let answer = browser.send(&check(json!({"model": "chat"}), &models), None);
+        assert_eq!(body(&answer), json!({"blocked": {}}));
+    }
+
     #[test_case(GONE; "a_deleted_one")]
     #[test_case(OUTER; "a_name")]
     fn activity_of_an_unknown_space_is_not_found(space: &str) {
@@ -1393,6 +1547,9 @@ mod tests {
         let offered = activity["offer"]["tools"].as_array_mut().unwrap();
         offered.retain(known);
 
+        let access = check(json!("tool"), &["browser:open", SHELL_TOOL_NAME]);
+        let access = body(&browser.send(&access, None));
+
         let written = browser.done(&allow(
             outer,
             json!({"part": "tool", "item": "browser:open"}),
@@ -1425,6 +1582,7 @@ mod tests {
             ("items", browser.read(ITEMS_PATH)),
             ("history", history),
             ("choices", choices),
+            ("access", access),
             ("activity", activity),
             ("written", written),
             ("preview", previewed),

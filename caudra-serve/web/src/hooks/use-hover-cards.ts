@@ -3,6 +3,7 @@ import {
   useContext,
   useEffect,
   useEffectEvent,
+  useId,
   useRef,
   useState,
   useSyncExternalStore,
@@ -120,12 +121,14 @@ export function useHeldCard(trigger: RefObject<HTMLElement | null>, open: boolea
   }
 }
 
-/** Whether the hover card of row `id` is open, and the way to open or close
- * it: the list's one card inside a `HoverCardsContext`, else the row's own. */
-export function useHoverCard(id: string): [boolean, (open: boolean) => void] {
+/** Whether the calling row's hover card is open, and the way to open or close
+ * it: the list's one card inside a `HoverCardsContext`, else the row's own. A
+ * session can have a second, hidden row there, which never opens with it. */
+export function useHoverCard(): [boolean, (open: boolean) => void] {
+  const row = useId()
   const shared = useContext(HoverCardsContext)
   const [own, setOwn] = useState(false)
-  const isOpen = () => shared?.card() === id
+  const isOpen = () => shared?.card() === row
   const open = useSyncExternalStore(shared?.subscribe ?? NO_CARDS, isOpen, isOpen)
-  return shared ? [open, shared.cardFor(id)] : [own, setOwn]
+  return shared ? [open, shared.cardFor(row)] : [own, setOwn]
 }

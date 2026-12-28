@@ -27,7 +27,7 @@ caudra space move project acme-api Acme
 caudra space new Release --in Acme --limits release.toml
 ```
 
-In the web UI, use `New space` on the [Spaces page](/docs/spaces/web/#create-a-space-on-the-page).
+In the web UI, choose `Settings` > `Spaces` > [`New space`](/docs/spaces/web/#create-a-space-on-the-page).
 
 A new space starts in YOLO and has no limits of its own. `--mode ask` or `--mode auto` picks another [permission mode](#permission-mode-of-a-space). `caudra space show Acme` lists what holds in a space and from which level it comes.
 
@@ -40,6 +40,7 @@ Everything in this table has one home space. Without a choice of yours, that is 
 | [Projects](/docs/projects/) | Their sessions, [boards](/docs/board/), notes and browser profile come along when you move a project. |
 | [Memory collections](/docs/memory/global/#collections-and-spaces) | A collection shown everywhere is shown in every project of its space. One that shows only in certain projects moves once all of them are in the same other space. |
 | [Computers](/docs/computers/) | An agent that creates a computer creates it in its own space. |
+| [Named browser profiles](/docs/spaces/computers/#browser-profiles-of-a-space) | A new profile belongs to the open space in the web UI or to `General` from the command line. |
 | [Agents](/docs/messaging/#messaging-and-spaces) and their topics | Two spaces can each have an agent or a topic called `builds`. |
 | [Apps](/docs/apps/) | An app runs under the limits of its own space and of the agent that calls it. The space of the caller pays. |
 | [Saved secrets](/docs/secrets/) | A secret belongs to the space it was saved in. |
@@ -79,7 +80,7 @@ Agents reach only their own space and what is shared with it, in every part of C
 - Folders of projects that belong to other spaces, and the directories where Caudra keeps its state, data and cache
 - Temporary files. Each space has its own scratch directory, unless you set `TMPDIR` in `[agent.shell_env]`.
 
-Something hidden looks the same to an agent as something that does not exist, with two exceptions. A name that another space uses for an app, a memory collection or a computer is refused as taken. A closed folder is refused as not open to the space. Your own views, such as the list of sessions that need you, show every space with its name.
+Something hidden looks the same to an agent as something that does not exist, with two exceptions. A name that another space uses for an app, a memory collection or a computer is refused as taken. A closed folder is refused as not open to the space. You can still see the sessions that need you across all spaces.
 
 These rules decide which folders an agent can open:
 
@@ -143,12 +144,11 @@ The status bar names the space of your session after the mode, as `[Release]`. A
 
 ## In the web UI
 
-The [Spaces page](/docs/spaces/web/) shows every space with its limits, its contents and what it spent. Once you have a second space, the sidebar and the chats show spaces too:
+With only `General`, the sidebar lists the [pages](/docs/spaces/web/#pages-of-a-space) under `Workspace`. Once you have a second space, use the switcher at the top to choose one. Choose `All spaces` to see everything together or `Manage spaces…` to compare limits, spending and session counts.
 
-- Select the name beside `Graph` in the sidebar. The list that opens holds your spaces above the projects. Pick a space to see [only its sessions](/docs/serve/chat/#pick-a-project-or-worktree) and those of the spaces inside it.
-- A session outside `General` shows the name of its space before its project. While a project is picked, only sessions outside the space of that project show one.
-- `Needs you`, `Action required` and `Working` hold the sessions of every space, whichever one you picked.
-- A new chat works in the space you picked if that space may use the project of the folder, or if the folder has no project. Otherwise it works in the space of the project.
+- The [session list](/docs/serve/chat/#pick-a-project-or-worktree) includes the open space and its inner spaces. Switching spaces leaves an open chat in its original space.
+- `Needs you` and `Working` show sessions from every space. With several spaces, they name each session's space. Other [session rows](/docs/serve/chat/#session-rows) leave out the selected space's name.
+- A new chat uses the open space if it can use the project or if the folder has no project. Otherwise it uses the project's space. When several spaces can use the folder, choose one beside the folder name.
 - When a space blocks something, the chat names the space and offers to [allow it](/docs/spaces/limits/#allow-something-from-a-chat).
 - When several spaces have the same name, the web UI shows their paths, such as `Acme/Release`.
 
@@ -156,7 +156,7 @@ The [Spaces page](/docs/spaces/web/) shows every space with its limits, its cont
 
 - `caudra space set Release --in Client` moves a space into another one, and `--name` renames it.
 - `caudra space delete Release --into Acme` deletes a space and gives everything it held to another one, with its sessions and the spaces inside it.
-- `caudra space history` lists who changed what and when. The [Spaces page](/docs/spaces/web/#see-who-changed-a-space) can also undo a change.
+- `caudra space history` lists who changed what and when. In the web UI, [`Activity`](/docs/spaces/web/#see-who-changed-a-space) also lets you undo a change.
 
 When you delete `Release` into `Acme`:
 

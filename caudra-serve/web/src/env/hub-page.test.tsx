@@ -7,7 +7,7 @@ import { TooltipProvider } from "#web/components/ui/tooltip"
 import { HubEnvPage } from "#web/env/hub-page"
 import { NodeEnvPage } from "#web/env/node-env-page"
 import { switchFrom, switches, usesSibling } from "#web/hub-provider-accounts/manage-nodes"
-import { ENV_READ_OPERATION, ENV_REVEAL_OPERATION, ENV_WRITE_OPERATION, envPath, envRevealPath, HUB_ENV_PATH, HUB_ENV_REVEAL_PATH, hubEntryPath, hubUsesPath, type EnvReply, type HubEntry, type HubEnvReply } from "@/env/api"
+import { ENV_READ_OPERATION, ENV_REVEAL_OPERATION, ENV_WRITE_OPERATION, envPath, envRevealPath, HUB_ENV_PATH, HUB_ENV_REVEAL_PATH, hubEntryPath, hubUsesPath, type EnvReply, type HubEntry, type HubEnvReply, type LentKind } from "@/env/api"
 import { heldConflict, hubEntryWords, MASKED, NO_ENTRY, STALE_ENV, STALE_HUB_ENV, VALUE_REQUIRED } from "@/env/text"
 import { HUB_ASSIGNMENTS_PATH, type AssignmentsReply } from "@/hub-provider-accounts/api"
 import { keptSibling, NEW_ENTRY_REFUSED, switchedFrom } from "@/hub-provider-accounts/text"
@@ -80,7 +80,7 @@ async function click(element: HTMLElement | null) {
   await settled()
 }
 
-/** Mounts the hub's Env & secrets page, answering writes with `answer` and anything else it asks as the hub would. */
+/** Mounts the hub's page of variables, answering writes with `answer` and anything else it asks as the hub would. */
 async function mount(answer: (sent: Sent) => Response | null = () => null, self = false, reads: string[] = [], hubRead: () => HubEnvReply | Promise<HubEnvReply> = () => HUB) {
   const sent: Sent[] = []
   const store = createAppStore({
@@ -122,7 +122,7 @@ async function mount(answer: (sent: Sent) => Response | null = () => null, self 
     </RouterContextProvider>,
   ))
   await settled()
-  return sent
+  return { sent, router }
 }
 
 test("entries show under their name, a literal masked with Reveal, a secret without one, and a reference as its text", async () => {
@@ -145,6 +145,18 @@ test("entries show under their name, a literal masked with Reveal, a secret with
   expect(testId("hub-env-value-shown", row(PROD.id))?.textContent).toBe(PROD_VALUE)
 })
 
+test.each<[LentKind, string, string | undefined]>([
+  ["variable", "/hub/env", PROD.name],
+  ["secret", "/hub/secrets", undefined],
+])("the entry made from a %s of the hub itself is changed on %s", async (kind, path, focused) => {
+  const own = entry("env_own", "hub", { kind, config_backed: true })
+  const { router } = await mount(undefined, false, [], () => ({ ...HUB, names: [{ name: own.name, entries: [own], skipped_on_hub: false }] }))
+
+  await click(testId("hub-env-edit", row(own.id)))
+
+  expect([router.state.location.pathname, document.activeElement?.closest<HTMLElement>('[data-testid="env-variable"]')?.dataset.name]).toEqual([path, focused])
+})
+
 async function pick(trigger: HTMLElement, label: string) {
   const enter = (el: HTMLElement) => act(async () => { el.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })) })
   await enter(trigger)
@@ -154,7 +166,7 @@ async function pick(trigger: HTMLElement, label: string) {
 
 test.each([[STAGING.label, STAGING.id, false], [NO_ENTRY, null, false], [STAGING.label, STAGING.id, true]] as const)("the hub's node page picks %s (%s, stale %p) and reloads both views", async (label, entry, stale) => {
   const reads: string[] = []
-  const sent = await mount(() => stale ? Response.json({ error: "changed" }, { status: STALE_STATUS }) : null, true, reads)
+  const { sent } = await mount(() => stale ? Response.json({ error: "changed" }, { status: STALE_STATUS }) : null, true, reads)
   const section = testId("env-hub-use")!
   const selects = [...section.querySelectorAll<HTMLElement>('[role="combobox"]')]
   expect(selects.map((select) => select.getAttribute("aria-label"))).toEqual(HUB.names.map((group) => group.name))
@@ -170,7 +182,7 @@ test("a slow env edit reread cannot roll back a later picker selection or its re
   const slow = Promise.withResolvers<HubEnvReply>()
   const latest = { ...HUB, revision: "5", names: HUB.names.map((group) => ({ ...group, entries: group.entries.map((entry) => ({ ...entry, used_on_hub: entry.id === STAGING.id })) })) }
   let reads = 0
-  const sent = await mount(() => Response.json({ revision: latest.revision }), true, [], () => {
+  const { sent } = await mount(() => Response.json({ revision: latest.revision }), true, [], () => {
     reads++
     return reads === 1 ? HUB : reads === 2 ? slow.promise : latest
   })
@@ -191,7 +203,7 @@ test("a slow env edit reread cannot roll back a later picker selection or its re
 })
 
 test("This hub uses one entry per name: ticking another names the one it replaces and points the name at it", async () => {
-  const sent = await mount()
+  const { sent } = await mount()
   await click(testId("manage-nodes", row(STAGING.id)))
   const dialog = testId("manage-nodes-dialog")!
   const hubBox = testId("manage-nodes-hub", dialog)!.querySelector<HTMLElement>('[role="checkbox"]')!
@@ -205,7 +217,7 @@ test("This hub uses one entry per name: ticking another names the one it replace
 })
 
 test("unticking the entry in use leaves the name unused on this hub", async () => {
-  const sent = await mount()
+  const { sent } = await mount()
   await click(testId("manage-nodes", row(PROD.id)))
   const dialog = testId("manage-nodes-dialog")!
   await click(testId("manage-nodes-hub", dialog)!.querySelector<HTMLElement>('[role="checkbox"]'))
@@ -215,7 +227,7 @@ test("unticking the entry in use leaves the name unused on this hub", async () =
 })
 
 test("a node holding a sibling switches in one save, listed apart in review, and a conflict keeps it off", async () => {
-  const sent = await mount((request) => {
+  const { sent } = await mount((request) => {
     if (request.path !== HUB_ASSIGNMENTS_PATH) return null
     return Response.json({
       ...ASSIGNMENTS,
@@ -299,7 +311,7 @@ test.each([
   ["may set an empty value", "", { value: "" }],
   ["sends the new value", "dev", { value: "dev" }],
 ])("editing a literal variable %s", async (_, value, body) => {
-  const sent = await mount((request) => (request.method === "PATCH" ? Response.json({ revision: "5", entry: PROD }) : null))
+  const { sent } = await mount((request) => (request.method === "PATCH" ? Response.json({ revision: "5", entry: PROD }) : null))
 
   await edit(PROD.id, value)
 
@@ -307,7 +319,7 @@ test.each([
 })
 
 test("a secret's new value may not be empty", async () => {
-  const sent = await mount()
+  const { sent } = await mount()
 
   await edit("env_token", "")
 
@@ -316,7 +328,7 @@ test("a secret's new value may not be empty", async () => {
 })
 
 test("a variable of the hub's own reveals its literal value, and a stale save says so and reads again", async () => {
-  const sent = await mount((request) => {
+  const { sent } = await mount((request) => {
     if (request.path === envRevealPath(SELF_NODE)) return Response.json({ name: "EDITOR", value: "vim" })
     if (request.path === envPath(SELF_NODE) && request.method === "PATCH") return Response.json({ error: "changed", kind: "stale_revision" }, { status: STALE_STATUS })
     return null

@@ -141,7 +141,6 @@ test("guide, replace and cancel a real subagent through the Tasks panel", async 
     if (!desktop) await page.getByRole("button", { name: "Toggle Sidebar", exact: true }).click()
     const row = page.locator('[data-testid="session-row"][data-active="true"]')
     const item = row.locator("xpath=ancestor::li[1]")
-    await expect(row.getByTestId("subagent-count")).toBeVisible()
     await expect(item.locator("ul")).toHaveCount(0)
     if (desktop) {
       await row.hover()

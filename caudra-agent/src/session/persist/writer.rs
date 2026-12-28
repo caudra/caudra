@@ -2052,8 +2052,8 @@ impl Writer {
             return;
         }
         self.notify(format!(
-            "Session is {} MiB of the {} MiB it can still be opened at; \
-             run `caudra storage trim {id}` or start a new session",
+            "Session is {} MiB. Past {} MiB the terminal UI cannot open it and forking it can fail. \
+             Run `caudra storage trim {id}` or start a new session",
             mib(logical_bytes as u64),
             mib(limit as u64)
         ));
@@ -4216,9 +4216,9 @@ mod tests {
         );
     }
 
-    /// A session past the ceiling stops opening, so the warning has to arrive
-    /// while there is still room to trim or fork, and has to say which session
-    /// to act on without repeating itself on every save.
+    /// A session past the ceiling stops opening in the terminal UI, so the
+    /// warning has to arrive while there is still room to trim or fork, and has
+    /// to say which session to act on without repeating itself on every save.
     #[test]
     fn the_session_size_warning_arrives_once_before_the_ceiling() {
         let (_tmp, dir) = state_dir();

@@ -25,7 +25,7 @@ import { lazy, Suspense, useContext, useState } from "react"
 import { useSessionWorktree } from "#web/board/use-board"
 import { newestShell, type ChatTarget } from "@/chat/reveal"
 import { useSidebar } from "#web/components/ui/sidebar"
-import { MESSAGING_PATH } from "#web/messaging/search"
+import { pageAddress, pageNamed, usePickedSpace } from "#web/spaces/space-pages"
 import type { ListedSession } from "@/sessions/api"
 import type { ForcedHostAction } from "@/sessions/hosts"
 import { useRevealInChat } from "#web/sessions/reveal"
@@ -41,6 +41,7 @@ import {
 import { moreSubagents, shellsLabel, useSessionStatus } from "#web/status/session-status"
 import { nodeOf } from "@/lib/node"
 import { FORK_FEATURE } from "@/acp/composer"
+import { sessionSpace } from "@/spaces/scope"
 import { machineReachable, useApp, webhooksOn, withheld } from "@/store"
 import { copy } from "#web/lib/clipboard"
 
@@ -48,7 +49,7 @@ const SessionCardPicker = lazy(() => import("#web/board/session-card-picker"))
 
 export const OPEN_IN_CHAT_TAB = "Open in new chat tab"
 export const OPEN_BESIDE = "Open to the side"
-export const SHOW_IN_MESSAGING = "Show in Messaging"
+export const SHOW_IN_MESSAGING = "Show in Agents and topics"
 const OPEN_IN_BROWSER_TAB = "Open in new browser tab"
 const MENU_ITEM =
   "flex min-h-11 items-center gap-2 rounded-sm px-3 text-sm outline-none focus:bg-accent data-disabled:opacity-40 [&_svg]:size-4 [&_svg]:shrink-0"
@@ -71,6 +72,8 @@ export default function SessionMenu({
   const reachable = useApp((state) => machineReachable(state, nodeOf(session), session.id))
   const forkWithheld = useApp((state) => withheld(state, session.id, FORK_FEATURE))
   const routesMail = useApp(webhooksOn)
+  const picked = usePickedSpace()
+  const home = useApp((state) => sessionSpace(state, session))
   const router = useRouter({ warn: false })
   const blocked = busy || !reachable
   const { isMobile, setOpenMobile } = useSidebar()
@@ -207,7 +210,7 @@ export default function SessionMenu({
             <DropdownMenu.Item
               className={MENU_ITEM}
               onSelect={() => {
-                void router.navigate({ to: MESSAGING_PATH, search: { view: "participants", session: session.id } })
+                void router.navigate({ to: pageAddress(pageNamed("agents"), picked && home), search: { view: "participants", session: session.id } })
                 if (isMobile) setOpenMobile(false)
               }}
               data-testid="session-messaging"

@@ -5,6 +5,7 @@ import { nodeIdSchema, type NodeId } from "@/lib/node"
 import { isComputerRefusal, useApp } from "@/store"
 import { usePhoneLayout } from "#web/hooks/use-mobile"
 import { onFleetPage, useLeaveFleet, useShowPanel, type AppRouter } from "#web/router"
+import { spaceAddress, usePageAddress } from "#web/spaces/space-pages"
 
 export const COMPUTERS_PATH = "/hub/computers"
 
@@ -51,17 +52,18 @@ export function useOpenTemplate(): (node: NodeId, template: string) => void {
   return (node, template) => void router?.navigate({ to: "/hub/computers/$node/templates/$template", params: { node, template } })
 }
 
-/** Shows the Templates tab, from a component that may render outside the router, where it does nothing. */
-export function useShowTemplates(): () => void {
-  const router = useRouter({ warn: false }) as AppRouter | undefined
-  return () => void router?.navigate({ to: COMPUTERS_PATH, search: { tab: TEMPLATES_TAB } })
-}
-
 /** Shows the Computers page with the dialog that makes a computer or template open, on machine `node` when given, from
- * a component that may render outside the router, as in its own tests, where it does nothing. */
+ * a component that may render outside the router, as in its own tests, where it does nothing. The computers of a space
+ * stay open. */
 function useCreate(tab?: typeof TEMPLATES_TAB): (node?: NodeId) => void {
+  const page = usePageAddress("computers")
   const router = useRouter({ warn: false }) as AppRouter | undefined
-  return (node) => void router?.navigate({ to: COMPUTERS_PATH, search: { ...(tab && { tab }), create: true, ...(node && { node }) }, replace: router.latestLocation.pathname === COMPUTERS_PATH })
+  return (node) => {
+    if (!router) return
+    const address = spaceAddress(router.latestLocation.pathname)
+    const listed = address?.page?.id === "computers" && address.list
+    void router.navigate({ to: listed ? "." : tab ? COMPUTERS_PATH : page, search: { ...(tab && { tab }), create: true, ...(node && { node }) }, replace: listed })
+  }
 }
 
 export function useNewComputer(): (node?: NodeId) => void {
@@ -75,14 +77,16 @@ export function useNewTemplate(): (node?: NodeId) => void {
 /** Shows the Computers page with the Start disposable sheet open, from a component that may render outside the router,
  * where it does nothing. */
 export function useStartDisposable(): () => void {
+  const page = usePageAddress("computers")
   const router = useRouter({ warn: false }) as AppRouter | undefined
-  return () => void router?.navigate({ to: COMPUTERS_PATH, search: { disposable: true } })
+  return () => void router?.navigate({ to: page, search: { disposable: true } })
 }
 
 /** Shows the Computers page, from a component that may render outside the router, where it does nothing. */
 export function useShowComputers(): () => void {
+  const page = usePageAddress("computers")
   const router = useRouter({ warn: false }) as AppRouter | undefined
-  return () => void router?.navigate({ to: COMPUTERS_PATH })
+  return () => void router?.navigate({ to: page })
 }
 
 /** Leaves a server page for the workspace to show a terminal or desktop tab, in the center panel on a phone, whose

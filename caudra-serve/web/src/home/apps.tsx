@@ -8,6 +8,11 @@ import { useAttention } from "#web/attention/context"
 import { useAppsListing } from "@/headless/use-apps"
 import { APPS, HealthDot, useOpenApp } from "#web/apps/apps-list"
 import { Disclosure, Row, Rows, useSectionOpen } from "#web/home/section"
+import { useHeld } from "#web/spaces/page-scope"
+import { usePageAddress } from "#web/spaces/space-pages"
+import { pickedHome } from "@/spaces/place"
+import { spaceBefore } from "@/spaces/text"
+import { useApp } from "@/store"
 
 export const ALL_APPS = "All apps"
 const NO_APPS: AppSummary[] = []
@@ -24,12 +29,15 @@ export function useHomeApps(shown: boolean): AppSummary[] {
 export function AppAttentionItem({ app }: { app: AppSummary }) {
   const navigate = useNavigate()
   const reason = app.reasons[0]
+  const home = useHeld("sidebar").itemOf("app", app.name)?.home
+  const space = useApp((state) => spaceBefore(state.spaces, home, pickedHome(state)))
   return (
     <Row
       testId="home-app-attention"
       data-app={app.name}
       title={app.name}
       icon={<HealthDot health={app.health} testId={HEALTH_TEST_ID} />}
+      space={space}
       details={[HEALTH[app.health].label, reason === undefined ? null : reasonText(reason).title]}
       onOpen={() => void navigate({ to: "/hub/apps/$name", params: { name: app.name } })}
     />
@@ -54,10 +62,11 @@ function AppItem({ app, group, now }: { app: AppSummary; group: string | undefin
 /** Every app folded to `summary`, at most `limit` rows once opened, and a link to the Apps page. */
 export function AppsSection({ apps, summary, limit, group, now }: { apps: AppSummary[]; summary: string; limit: number; group: string | undefined; now: number }) {
   const [open, setOpen] = useSectionOpen("apps")
+  const page = usePageAddress("apps")
   const navigate = useNavigate()
   return (
     <Disclosure title={APPS} summary={summary} testId="home-apps" open={open} setOpen={setOpen}>
-      <Rows rows={apps.map((app) => <AppItem key={app.name} app={app} group={group} now={now} />)} limit={limit} more={{ label: ALL_APPS, run: () => void navigate({ to: "/hub/apps" }) }} />
+      <Rows rows={apps.map((app) => <AppItem key={app.name} app={app} group={group} now={now} />)} limit={limit} more={{ label: ALL_APPS, run: () => void navigate({ to: page }) }} />
     </Disclosure>
   )
 }

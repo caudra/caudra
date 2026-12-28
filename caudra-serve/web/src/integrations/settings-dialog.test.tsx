@@ -4,6 +4,8 @@ import IntegrationsSettings, { ADD_CONNECTION, CHECKING, CONNECTION_PILLS, Conne
 import { integrationLogos } from "./registry"
 import { cleanup, click, CONNECTION, DESCRIPTOR, HOST, mount } from "./testing"
 import type { Connection } from "@/integrations/schema"
+import { SPACE_ACCESS_PATH } from "@/spaces/api"
+import { TEST_SPACES } from "@/test/spaces"
 
 const SECRET = "one-use-token"
 const secure = Object.getOwnPropertyDescriptor(window, "isSecureContext")
@@ -113,6 +115,17 @@ test.each([null, "other.example.test"])("a fixed host replaces the host field, h
     expect(document.querySelector<HTMLAnchorElement>("a")!.href).toBe(`https://${HOST}/user/settings/applications`)
   }
   expect(requests).toEqual(Array(2).fill({ integration: descriptor.id, host: HOST, source: "token", fields: { token: SECRET, login: "alex" } }))
+})
+
+test("access uses the service, login when known, and host of each connection", async () => {
+  const requests: unknown[] = []
+  const { store } = await mount(<IntegrationsSettings />, async (path, init) => {
+    if (path !== SPACE_ACCESS_PATH) return Response.json({ integrations: [DESCRIPTOR], connections: [CONNECTION, { ...SECOND, account: null }] })
+    requests.push(JSON.parse(String(init?.body)))
+    return Response.json({ blocked: {} })
+  })
+  await act(async () => store.setState({ spaces: TEST_SPACES }))
+  expect(requests).toEqual([{ part: "connection", items: [`forge:alex on ${HOST}`, `forge:${SECOND.host}`] }])
 })
 
 test.each([null, HOST])("disconnect needs confirmation and recheck uses the saved connection with fixed host %p", async fixed_host => {

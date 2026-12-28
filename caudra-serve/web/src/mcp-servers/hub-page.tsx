@@ -12,6 +12,7 @@ import { ManageNodes, ResourceActions, useNodeLabel } from "#web/hub-provider-ac
 import type { HubRow } from "#web/hub-provider-accounts/manage-nodes"
 import { AddServer, asksSignIn, asksSignInOnMachine, LOADING_MCP, McpNotices, ServerCard, ServerList, useServerEditor, type CardActions } from "#web/mcp-servers/server-list"
 import { McpSignInDialog } from "#web/mcp-servers/sign-in-dialog"
+import { AccessFailure, ItemAccess, useItemAccess, type AccessList } from "#web/spaces/item-access"
 import { useFleetMcp, useMcpSignIn, useNodeMcp, type McpSignIn, type NodeMcp } from "@/headless/use-mcp-servers"
 import { NEVER_LENT, usedBy } from "@/hub-provider-accounts/text"
 import { SELF_NODE } from "@/lib/node"
@@ -95,7 +96,7 @@ function useLending({ server, label, signIn, offersSignIn, hub, onChanged }: { s
 }
 
 /** A server the lending list names but the hub's own list does not hold, such as one read before a change landed. */
-function LentOnlyCard({ server, label, signIn, onChanged }: { server: FleetMcpServer; label: (node: string) => string; signIn: McpSignIn; onChanged: () => void }) {
+function LentOnlyCard({ server, label, signIn, access, onChanged }: { server: FleetMcpServer; label: (node: string) => string; signIn: McpSignIn; access: AccessList; onChanged: () => void }) {
   const { details, actions } = useLending({ server, label, signIn, offersSignIn: true, onChanged })
   const header = <><LendingPills server={server} owned={false} /><ResourceActions>{actions}</ResourceActions></>
   const meta = (
@@ -107,11 +108,13 @@ function LentOnlyCard({ server, label, signIn, onChanged }: { server: FleetMcpSe
   return (
     <ListCard icon={server.transport === "stdio" ? TerminalIcon : GlobeIcon} title={server.name} pills={header} meta={meta} data-testid="hub-mcp-server" data-server={server.name}>
       {details}
+      <ItemAccess access={access} item={server.name} />
     </ListCard>
   )
 }
 
 interface HubCardProps extends CardActions {
+  access: AccessList
   lent: FleetMcpServer | undefined
   mcp: NodeMcp
   signIn: McpSignIn
@@ -128,7 +131,7 @@ const hubRow = (server: McpServer, mcp: NodeMcp): HubRow => ({
   ...HUB_MCP_WORDS,
 })
 
-function HubServerCard({ server, lent, mcp, signIn, label, onChanged, ...actions }: HubCardProps) {
+function HubServerCard({ server, lent, mcp, signIn, label, access, onChanged, ...actions }: HubCardProps) {
   const offersSignIn = !asksSignIn(server, mcp) && !asksSignInOnMachine(server, mcp)
   const lending = useLending({ server: lent, label, signIn, offersSignIn, hub: hubRow(server, mcp), onChanged })
   return (
@@ -146,6 +149,7 @@ function HubServerCard({ server, lent, mcp, signIn, label, onChanged, ...actions
       testId="hub-mcp-server"
     >
       {lending.details}
+      <ItemAccess access={access} item={server.name} />
     </ServerCard>
   )
 }
@@ -163,6 +167,7 @@ export function HubMcpPage() {
   const editor = useServerEditor(own)
   const lending = new Map((fleet.servers ?? []).map((server) => [server.name, server]))
   const lentOnly = (fleet.servers ?? []).filter((server) => !editor.taken.includes(server.name))
+  const access = useItemAccess("mcp_server", view.state === "ready" ? [...editor.taken, ...lentOnly.map(({ name }) => name)] : [])
   const refresh = () => {
     fleet.reload()
     void mcp.refresh()
@@ -181,6 +186,7 @@ export function HubMcpPage() {
         }
       />
       <McpNotices mcp={mcp} signIn={signIn} />
+      <AccessFailure lists={[access]} />
       {fleet.failure && <Notice tone="danger" role="alert" data-testid="hub-mcp-failed">{fleet.failure}</Notice>}
       {view.state === "failed" && <Notice tone="danger" role="alert" data-testid="mcp-unreadable">{view.message}</Notice>}
       {view.state === "loading" && <p role="status" className="text-muted-foreground">{LOADING_MCP}</p>}
@@ -191,12 +197,12 @@ export function HubMcpPage() {
             mcp={mcp}
             editor={editor}
             removeDetail={HUB_REMOVE_DETAIL}
-            card={(actions) => <HubServerCard {...actions} lent={lending.get(actions.server.name)} mcp={mcp} signIn={signIn} label={label} onChanged={fleet.reload} />}
+            card={(actions) => <HubServerCard {...actions} lent={lending.get(actions.server.name)} mcp={mcp} signIn={signIn} access={access} label={label} onChanged={fleet.reload} />}
             empty={lentOnly.length === 0 && <EmptyState icon={ServerCogIcon} action={<AddServer editor={editor} mcp={mcp} testId="mcp-add-empty" />} data-testid="hub-mcp-empty">{NO_HUB_MCP}</EmptyState>}
           />
           {lentOnly.length > 0 && (
             <ul className="flex flex-col gap-2">
-              {lentOnly.map((server) => <LentOnlyCard key={server.name} server={server} label={label} signIn={signIn} onChanged={fleet.reload} />)}
+              {lentOnly.map((server) => <LentOnlyCard key={server.name} server={server} label={label} signIn={signIn} access={access} onChanged={fleet.reload} />)}
             </ul>
           )}
         </div>

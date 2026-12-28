@@ -1991,8 +1991,12 @@ fn resolve_session(
         } else {
             Some(Arc::new(SessionLease::acquire(&storage, session_ref.id())?))
         };
-        let session = crate::setup::load_session(session_ref.id(), &storage)
-            .map_err(|e| eyre!("load session {id}: {e}"))?;
+        let session = if cli.fork_session {
+            crate::setup::load_session(session_ref.id(), &storage)
+        } else {
+            crate::setup::load_session_conversation(session_ref.id(), &storage)
+        }
+        .map_err(|e| eyre!("load session {id}: {e}"))?;
         let history = crate::setup::active_session_history(&session)
             .map_err(|e| eyre!("load active history for session {id}: {e}"))?;
         if cli.fork_session {

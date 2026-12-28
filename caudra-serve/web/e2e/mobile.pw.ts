@@ -305,7 +305,8 @@ test("the phone layout ends at 1024 px", async ({ page }, info) => {
   test.skip(info.project.name !== "tablet", "one landscape tablet run covers the boundary")
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
   const shot = (name: string) => page.screenshot({ path: join(process.env.E2E_ARTIFACTS!, `breakpoint-${name}.png`), animations: "disabled" })
-  const bottomBar = page.getByRole("navigation", { name: "Workspace", exact: true })
+  // The sidebar of a desktop lists its pages under the same name.
+  const bottomBar = page.getByRole("navigation", { name: "Workspace", exact: true }).filter({ has: page.getByRole("button", { name: "Tabs", exact: true }) })
   const openPanel = page.getByRole("button", { name: "Open right panel", exact: true })
   await page.setViewportSize({ width: PHONE_LAYOUT_PX - 1, height: LANDSCAPE_TABLET_HEIGHT })
   await signIn(page, runtime.project)

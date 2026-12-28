@@ -39,13 +39,13 @@ interface DialogProps {
   close: () => void
 }
 
-function PauseDialog({ space, close }: DialogProps) {
+export function PauseDialog({ space, close }: DialogProps) {
   const said = useSaidSaved()
   const review = useReviewedEdit({ kind: "change", id: space.id, patch: { paused: true } }, ({ change }) => said(pausedSpace(space.name), change), close, space.name)
   return <ReviewedDialog title={pauseTitle(space.name)} detail={PAUSE_DETAIL} action={PAUSE} icon={PauseIcon} review={review} close={close} testId="space-pause" />
 }
 
-function RenameDialog({ space, close }: DialogProps) {
+export function RenameDialog({ space, close }: DialogProps) {
   const id = useId()
   const said = useSaidSaved()
   const [written, setWritten] = useState(space.name)
@@ -66,7 +66,7 @@ function RenameDialog({ space, close }: DialogProps) {
   )
 }
 
-function MoveDialog({ view, space, close }: DialogProps) {
+export function MoveDialog({ view, space, close }: DialogProps) {
   const said = useSaidSaved()
   const [chosen, setChosen] = useState<SpaceId>()
   const inside = within(view, space.id)

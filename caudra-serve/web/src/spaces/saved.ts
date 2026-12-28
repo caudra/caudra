@@ -3,18 +3,20 @@ import { useRouter } from "@tanstack/react-router"
 import { toast } from "sonner"
 
 import { undoToast } from "#web/lib/toast"
-import { nextSearch, SPACES_PAGE } from "#web/spaces/search"
+import { nextSearch } from "#web/spaces/search"
+import { OVERVIEW, spaceAddress } from "#web/spaces/space-pages"
 import { Refused } from "@/lib/api"
 import { GONE, type SpaceEdit, type Written } from "@/spaces/api"
 import { SPACE_GONE } from "@/spaces/text"
 import { failureText, StoreContext } from "@/store"
 
-/** Says what was saved. A change that can be undone offers it, which asks on the Spaces page first. */
+/** Says what was saved. A change that can be undone offers it, which asks first, on the page of a space that is open or
+ * else on the overview. */
 export function useSaidSaved(): (text: string, change: number | null) => void {
   const router = useRouter()
   return (text, change) => {
     if (change === null) toast.success(text)
-    else undoToast(text, () => router.navigate({ to: SPACES_PAGE, search: (previous) => nextSearch(previous, { undo: change }) }))
+    else undoToast(text, () => router.navigate({ to: spaceAddress(router.latestLocation.pathname) === null ? OVERVIEW : ".", search: (previous: Record<string, unknown>) => nextSearch(previous, { undo: change }) }))
   }
 }
 

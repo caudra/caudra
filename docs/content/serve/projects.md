@@ -18,6 +18,8 @@ Branch switches and worktrees added or removed through Git or `/worktree` appear
 
 Select `All projects` or the current name beside `Graph` in the sidebar to see each project's checkouts. When two projects share a name, each row adds the name of the folder that holds it.
 
+If you have several spaces, the [space switcher](/docs/spaces/web/#switch-spaces) narrows the list to projects in or shared with the selected space or any space inside it.
+
 - A project with one checkout shows its branch beside the project name. If the project and checkout have separate saved tabs, use `Show project tabs` or `Show checkout tabs` in the row menu to switch.
 - For several checkouts, the number beside the branch icon counts them all. Expand the project to see the primary checkout and linked worktrees. Inactive projects start folded. This browser remembers which ones you open or fold.
 - Pick a project to see [sessions](/docs/serve/chat/#pick-a-project-or-worktree) across its checkouts or a worktree to see just its sessions. As you scroll, the machine, project and parent worktrees stay at the top as space allows.
@@ -32,6 +34,7 @@ Open `⋯`, right-click, or touch and hold for row commands.
 | `New worktree…` | Ask for a branch, [create a worktree](#create-and-remove-worktrees), select it, and start a chat there. |
 | `Open board` | Open the repository's [board](/docs/board/). |
 | `Copy path` | Copy the directory path. |
+| `Move to another space…` or `Share with another space…` | [Move or share a project](/docs/spaces/web/#move-or-share-what-a-space-holds) when you have several spaces. A project shared with the selected space offers `Stop sharing` instead. |
 | [`Publish to`](/docs/integrations/#publish-a-project) | Publish a project without a remote on a connected host. |
 | `Remove…` | Confirm [worktree removal](#create-and-remove-worktrees) or [project removal](#remove-a-project). For projects, review which sessions archive and which terminals, browser tabs, and page tabs close. |
 
@@ -53,7 +56,7 @@ The arrow before a row's name hides the rows under it: a project's checkouts, or
 | Robot and count | Running subagents |
 | Dot | Running shell commands |
 
-The project switcher shows these marks for sessions outside the picked row that need you or are working. In the [collapsed sidebar](/docs/serve/web-ui/#collapsed-sidebar), the corner of the folder button shows the most pressing status.
+`Needs you` and `Working` above the project switcher include sessions outside the picked row. In the [collapsed sidebar](/docs/serve/web-ui/#collapsed-sidebar), their session icons follow the folder button.
 
 When a session runs `git worktree add` in its shell, the new worktree's row has a chip with that session's status icon. Click the chip to open the session. The same Git hook [credits commits](/docs/serve/changes/#session-marks-and-commit-credit) to sessions.
 

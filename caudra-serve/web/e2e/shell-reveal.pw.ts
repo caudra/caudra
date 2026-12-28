@@ -102,12 +102,11 @@ test("Show in chat from a command a subagent ran opens the subagent's conversati
   await page.screenshot({ path: join(process.env.E2E_ARTIFACTS!, SHOW_IN_CHAT_SHOTS, `${info.project.name}-child-command.png`) })
 })
 
-/** Follows the active session's shell link, from its hover card on a wide
- * screen and its row menu on a phone, once its row counts `count` commands. */
+/** Follows the active session's link to its `count` shell commands, from its
+ * hover card on a wide screen and its row menu on a phone. */
 async function followShellLink(page: Page, desktop: boolean, count: number) {
   if (!desktop) await page.getByRole("button", { name: "Toggle Sidebar", exact: true }).click()
   const row = page.locator('[data-testid="session-row"][data-active="true"]')
-  await expect(row.getByTestId("shell-count")).toContainText(shellsLabel(count))
   if (desktop) {
     await row.hover()
     const card = page.getByTestId("rail-card")

@@ -5,6 +5,7 @@ import { createRoot, type Root } from "react-dom/client"
 import { createAppStore, StoreContext } from "@/store"
 import { MESSAGING, type Participant, type Snapshot, type Trace } from "@/store/messaging"
 import { TEST_PAGE } from "@/test/page"
+import { Routed } from "#web/test/router"
 import { MapView } from "./map"
 import {
   CANVAS_FAILED, CHANGE_MEMBERSHIP, DELIVERY_LABELS, gone, LIST_LABEL, NO_MATCHES, POST_TOPIC, ROUTING_NOW, SEARCH_MAP, SHOW_EVERYTHING, SHOW_SESSIONS,
@@ -59,9 +60,9 @@ async function open(search: MessagingSearch) {
   })
   const noop = () => undefined
   root = createRoot(document.body.appendChild(document.createElement("div")))
-  await act(async () => root.render(<StoreContext.Provider value={store}>
+  await act(async () => root.render(<StoreContext.Provider value={store}><Routed>
     <MapView data={DATA} search={search} go={change => moves.push(change)} compose={(kind, target) => composed.push([kind, target])} newTopic={noop} refresh={noop} />
-  </StoreContext.Provider>))
+  </Routed></StoreContext.Provider>))
   await act(async () => { await import("./map-render").catch(() => undefined) })
   return { moves, composed }
 }

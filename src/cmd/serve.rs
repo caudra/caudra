@@ -14,7 +14,7 @@ use caudra_acp::native::{LinkControllers, NativeLink};
 use caudra_acp::{
     AcpHost, AcpParams, Activity, ActivityChange, ActivitySink, ConnectionPolicy,
     IdleClose as HostClose, IncognitoSteps, NativeAttachment, Open, PolicySource, RemotePolicy,
-    TabParams,
+    TabParams, error_text,
 };
 use caudra_agent::incognito::{self, Update};
 use caudra_agent::mcp::McpServerSet;
@@ -164,7 +164,7 @@ impl SharedHost {
             opening
                 .ok_or_else(|| HOST_STOPPED.to_owned())?
                 .await
-                .map_err(|error| error.to_string())
+                .map_err(|error| error_text(&error))
         })
     }
 }
@@ -497,7 +497,7 @@ impl AcpConnector for SharedHost {
         let policy = self.policy.clone();
         let controllers = Arc::clone(&self.controllers);
         Some(Box::pin(async move {
-            let attachment = joining.await.map_err(|error| error.to_string())?;
+            let attachment = joining.await.map_err(|error| error_text(&error))?;
             let link = NativeLink::admit(attachment, policy, read_only)?;
             let serving: NativeServing = Box::new(move |input, output| {
                 Box::pin(async move { link.serve(&controllers, controller, input, output).await })

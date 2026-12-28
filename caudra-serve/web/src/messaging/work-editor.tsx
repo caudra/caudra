@@ -1,14 +1,14 @@
 import { useState, type SubmitEvent } from "react"
 
-import { GENERAL } from "@/spaces/api"
 import { scopedName, splitName } from "@/spaces/names"
 import { MESSAGING, type WorkGroup } from "@/store/messaging"
 import { Button } from "#web/components/ui/button"
 import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, DialogForm, DialogHeader, DialogTitle } from "#web/components/ui/dialog"
 import { Input } from "#web/components/ui/input"
+import { useNewHome } from "#web/spaces/page-scope"
 import { matches } from "./memberships"
 import { type MessagingProps, useMailRequest, useReadNames } from "./model"
-import { GROUP_SPACE, SpaceField } from "./space-field"
+import { GROUP_SPACE } from "./space-field"
 
 const GROUPS = `${MESSAGING}/groups`
 const ACTIONS = { create: "Create group", edit: "Save changes", pause: "Pause group", resume: "Resume group", delete: "Delete group" }
@@ -37,7 +37,8 @@ export function GroupEditor({ edit, close, data, refresh, go }: Pick<MessagingPr
   const { action, group } = edit
   const request = useMailRequest()
   const read = useReadNames()
-  const [space, setSpace] = useState(splitName(group?.name ?? "").space)
+  const home = useNewHome({ hint: GROUP_SPACE })
+  const space = group ? splitName(group.name).space : home.into
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState("")
   const [input, setInput] = useState(group?.patterns.join(", ") ?? "")
@@ -58,7 +59,7 @@ export function GroupEditor({ edit, close, data, refresh, go }: Pick<MessagingPr
     setError("")
     try {
       if (!group) {
-        const created = await request<WorkGroup>(GROUPS, { name: form.get("name"), space: space === GENERAL ? undefined : space, patterns, policy: limits })
+        const created = await request<WorkGroup>(GROUPS, { name: form.get("name"), space: home.space, patterns, policy: limits })
         go({ group: created.name, node: undefined, status: undefined })
       } else {
         const path = `${GROUPS}/${encodeURIComponent(group.name)}`
@@ -82,14 +83,14 @@ export function GroupEditor({ edit, close, data, refresh, go }: Pick<MessagingPr
   return <Dialog open onOpenChange={open => { if (!open && !busy) close() }}>
     <DialogContent showCloseButton={!busy}>
       <DialogHeader>
-        <DialogTitle className="break-all">{action === "edit" ? "Edit group" : ACTIONS[action]} {read(group?.name ?? "")}</DialogTitle>
+        <DialogTitle className="break-all">{group ? `${action === "edit" ? "Edit group" : ACTIONS[action]} ${read(group.name)}` : home.title(ACTIONS.create)}</DialogTitle>
         <DialogDescription>{WARNINGS[action]}</DialogDescription>
       </DialogHeader>
       <DialogForm onSubmit={submit}>
         <DialogBody>
           {editing && <fieldset className="grid gap-3 text-sm" disabled={busy}>
             {!group && <label>Group name<Input required name="name" pattern="[a-z0-9][a-z0-9\-]{0,31}" placeholder="ci-workers" /></label>}
-            {!group && <SpaceField value={space} onChange={setSpace} hint={GROUP_SPACE} testId="group-space" />}
+            {!group && home.field}
             <label>Topic patterns, separated by commas<Input required value={input} onChange={event => setInput(event.target.value)} placeholder="ci.*, builds.**" /></label>
             <p className="break-words text-muted-foreground">{topics.length} known topics match{topics.length ? `: ${topics.slice(0, MAX_TOPICS).map(topic => splitName(topic.name).name).join(", ")}${topics.length > MAX_TOPICS ? "…" : ""}` : "."}</p>
             <label>Concurrent leases<Input name="concurrency" type="number" min={1} max={16} required defaultValue={policy.concurrency} /></label>
@@ -100,7 +101,7 @@ export function GroupEditor({ edit, close, data, refresh, go }: Pick<MessagingPr
         </DialogBody>
         <DialogFooter>
           <Button type="button" variant="outline" disabled={busy} onClick={close}>Back</Button>
-          <Button type="submit" variant={action === "delete" ? "destructive" : "default"} disabled={busy || (editing && !patterns.length)}>{ACTIONS[action]}</Button>
+          <Button type="submit" variant={action === "delete" ? "destructive" : "default"} disabled={busy || home.gone || (editing && !patterns.length)}>{ACTIONS[action]}</Button>
         </DialogFooter>
       </DialogForm>
     </DialogContent>

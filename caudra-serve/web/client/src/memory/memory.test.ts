@@ -2,7 +2,7 @@ import { expect, test } from "bun:test"
 
 import { accessChange, collisionsOf } from "@/headless/use-memory-bulk"
 import { addedTargets, draftOf, matchingNotes, patchOf, projectChoices, projectNames, saveImpact, targetProblems, targetsOf } from "@/headless/use-memory-collection"
-import { localGroups, refusedOutcome } from "@/headless/use-memory-collections"
+import { localCollections, refusedOutcome } from "@/headless/use-memory-collections"
 import { memberPlan, memberRows } from "@/headless/use-memory-assignments"
 import { Refused } from "@/lib/api"
 import { activityPath, HUB_MEMORY, type CollectionPatch, memoryClient, type MemoryCollection, type MemoryNode, type MemoryNote, type MemorySearchReply, type NoteHit, searchPath } from "@/memory/api"
@@ -33,6 +33,7 @@ import {
   visibleTo,
   whereShown,
 } from "@/memory/text"
+import { GENERAL } from "@/spaces/api"
 import { testNodeId } from "@/test/ids"
 
 const GPU = testNodeId("gpu")
@@ -163,9 +164,9 @@ test("members are by label, and a change names only nodes whose membership it fl
   expect([plan.add.map((row) => row.id), plan.remove.map((row) => row.id)]).toEqual([[], [NAS]])
 })
 
-test("local collections group by project name, and where a collection shows reads plainly", () => {
-  const groups = localGroups([collection("work"), collection("local:b", { kind: "local", project: "zeta-0123456789abcdef" }), collection("local:a", { kind: "local", project: "alpha-0123456789abcdef" })])
-  expect(groups.map((group) => [group.project, group.collections.map((listed) => listed.id)])).toEqual([["alpha", ["local:a"]], ["zeta", ["local:b"]]])
+test("local collections are by project name, and where a collection shows reads plainly", () => {
+  const local = localCollections([collection("work"), collection("local:b", { kind: "local", project: "zeta-0123456789abcdef" }), collection("local:a", { kind: "local", project: "alpha-0123456789abcdef" })])
+  expect(local.map(({ id }) => id)).toEqual(["local:a", "local:b"])
   expect(projectName("caudra")).toBe("caudra")
   const names: Record<string, string> = { prj_1: "caudra", prj_2: "web" }
   expect(whereShown({ everywhere: false, targets: [{ project: "prj_1", subpath: "api/" }, { project: "prj_2" }] }, (id) => names[id]!)).toBe("caudra · api/, web")
@@ -250,8 +251,9 @@ test.each([
   expect(movedActive(active, count, key)).toBe(moved)
 })
 
-test("a search asks the owner's machine, scoped to one collection when named, and reads its reply", async () => {
+test("a search asks the owner's machine, scoped to one collection or space when named, and reads its reply", async () => {
   expect(searchPath(HUB_MEMORY, { q: "deploy steps" })).toBe("/api/memory/search?q=deploy+steps")
+  expect(searchPath(HUB_MEMORY, { q: "x", space: GENERAL })).toBe(`/api/memory/search?q=x&space=${GENERAL}`)
   expect(searchPath(GPU, { q: "x", collection: "local:a", limit: 200 })).toBe(`/api/n/${GPU}/manage/memory/search?q=x&collection=local%3Aa&limit=200`)
   const reply: MemorySearchReply = { collections: [], notes: [{ collection: "work", name: "a.md", heading: "Deploys", tokens: 12, updated_ms: 1, match: { field: "body", text: "…tag 🚀 deploy…", highlights: [[7, 13]] } }], truncated: true }
   const { client, sent } = recording(() => Response.json(reply))
@@ -261,7 +263,7 @@ test("a search asks the owner's machine, scoped to one collection when named, an
 
 test("a project's own memory never shows its id, listed or not", () => {
   const local = collection("local:Y2F1ZHJh", { kind: "local", project: "caudra-0123456789abcdef" })
-  expect(collectionLabel(local.id, [local])).toBe("caudra (Local)")
+  expect(collectionLabel(local.id, [local])).toBe("caudra (Project notes)")
   expect(collectionLabel("local:Z29uZQ", [local])).toBe(PROJECT_MEMORY)
   expect(collectionLabel("work", [])).toBe("work")
   expect(deletedCollection("local:Z29uZQ")).toBe(`${PROJECT_MEMORY} (deleted)`)
@@ -271,7 +273,7 @@ test("two projects' own memories of one name are numbered in id order, never by 
   const second = collection("local:b", { kind: "local", project: "web-0123456789abcdef" })
   const first = collection("local:a", { kind: "local", project: "web-fedcba9876543210" })
   const listed = [second, first, collection("local:c", { kind: "local", project: "api-0123456789abcdef" })]
-  expect(listed.map((local) => collectionTitle(local, listed))).toEqual(["web (2) (Local)", "web (1) (Local)", "api (Local)"])
+  expect(listed.map((local) => collectionTitle(local, listed))).toEqual(["web (2) (Project notes)", "web (1) (Project notes)", "api (Project notes)"])
   expect(localName(second, listed)).toBe("web (2)")
 })
 

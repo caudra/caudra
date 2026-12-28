@@ -188,7 +188,7 @@ Node scopes set what the server may do on a paired node. Before the server forwa
 | `browser` | View and drive its built-in browser |
 | `mail` | Carry [mail](/docs/messaging/) between the node's sessions and this server |
 | `mail:wake` | Start the node's [persistent agents](/docs/messaging/#persistent-agents) when mail waits for them |
-| `mail:control` | Change the topic subscriptions, consumer groups, and broadcast setting of the node's live sessions from the [Messaging page](/docs/messaging/web/#change-memberships) |
+| `mail:control` | Change the topic subscriptions, consumer groups, and broadcast setting of the node's live sessions from the [`Agents and topics` page](/docs/messaging/web/#change-memberships) |
 | `memory` | Sync the [shared memory collections](/docs/memory/global/#sync-through-a-hub-experimental) the server shares with the node, which is experimental |
 
 Pairing grants every scope but `mail:control`, or the scopes the invitation names when [`POST /api/nodes/invitations`](/docs/serve/api/) minted it with `scopes`. The server's own sessions and the processes that share its state directory always have every scope.

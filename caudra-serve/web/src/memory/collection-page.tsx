@@ -4,7 +4,7 @@ import { ArrowLeftIcon, FolderInputIcon, LoaderCircleIcon, PencilIcon, PlusIcon,
 
 import { ConfirmAction } from "#web/components/surfaces/confirm-action"
 import { EmptyState } from "#web/components/surfaces/empty-state"
-import { RowMenu } from "#web/components/surfaces/list-card"
+import { RowMenu, type RowAction } from "#web/components/surfaces/list-card"
 import { Notice } from "#web/components/surfaces/notice"
 import { StatusPill } from "#web/components/surfaces/status-pill"
 import { Button } from "#web/components/ui/button"
@@ -25,6 +25,7 @@ import { NewNoteDialog } from "#web/memory/new-note-dialog"
 import { PlacementStrip } from "#web/memory/placement-review"
 import { Highlighted, MemoryTopBar } from "#web/memory/quick-search"
 import { WhereShown } from "#web/memory/where-shown"
+import { ItemPlace, useItemMenu } from "#web/spaces/page-scope"
 import { useMemoryBulk, type MemoryBulk } from "@/headless/use-memory-bulk"
 import { draftOf, matchingNotes, patchOf, projectLabel, saveImpact, useMemoryCollection, useMemoryProjects, type MemoryCollectionPage, type MemoryProjects, type NoteMatch, type NoteOrder } from "@/headless/use-memory-collection"
 import { useMemoryPlacement, type MemoryPlacement } from "@/headless/use-memory-placement"
@@ -167,7 +168,7 @@ function Notes({ owner, page, bulk }: { owner: MemoryOwner; page: MemoryCollecti
   const [creating, setCreating] = useState(false)
   const [deleting, setDeleting] = useState<readonly string[]>([])
   const detail = page.detail!
-  const search = useMemorySearch(owner, query, detail.id, COLLECTION_SEARCH_LIMIT)
+  const search = useMemorySearch(owner, query, { collection: detail.id, limit: COLLECTION_SEARCH_LIMIT })
   const reply = shownReply(search)
   const shown = matchingNotes(detail.notes, query, order, reply?.notes)
   const searching = search.state === "loading"
@@ -337,12 +338,17 @@ export function CollectionView({ owner, id }: { owner: MemoryOwner; id: string }
   const placement = useMemoryPlacement(owner, id, page.detail?.revision ?? null, page.reload)
   const projects = useMemoryProjects(owner)
   const navigate = useMemoryNavigate(owner)
+  const inSpaces = useItemMenu()
   const [managing, setManaging] = useState(false)
   const [deleting, setDeleting] = useState(false)
   const [deleteError, setDeleteError] = useState("")
   const { view, detail, catalog } = page
   const title = detail === null ? collectionLabel(id, catalog?.collections ?? []) : collectionTitle(detail, catalog?.collections)
   const shareable = owner === HUB_MEMORY && page.canWrite && detail?.kind === "shared" && detail.mirrored_from === undefined
+  const menu: RowAction[] = shareable ? [
+    ...inSpaces.actions("memory", detail.id),
+    ...(detail.id === DEFAULT_COLLECTION ? [] : [{ label: DELETE, icon: Trash2Icon, destructive: true, movesFocus: true, onSelect: () => { setDeleteError(""); setDeleting(true) }, testId: "memory-delete-collection" }]),
+  ] : []
   const actions = detail !== null && page.canWrite && (
     <>
       <Button size="sm" variant="outline" disabled={placement.starting || placement.active} onClick={() => void placement.start()} className="pointer-coarse:min-h-11" data-testid="memory-review-placement">
@@ -353,12 +359,7 @@ export function CollectionView({ owner, id }: { owner: MemoryOwner; id: string }
           <UsersIcon />{MANAGE_NODES}
         </Button>
       )}
-      {shareable && detail.id !== DEFAULT_COLLECTION && (
-        <RowMenu
-          label={actionsFor(detail.id)}
-          actions={[{ label: DELETE, icon: Trash2Icon, destructive: true, movesFocus: true, onSelect: () => { setDeleteError(""); setDeleting(true) }, testId: "memory-delete-collection" }]}
-        />
-      )}
+      {menu.length > 0 && <RowMenu label={actionsFor(detail.id)} actions={menu} />}
     </>
   )
   return (
@@ -375,7 +376,8 @@ export function CollectionView({ owner, id }: { owner: MemoryOwner; id: string }
         </div>
       )}
       {detail && (
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2 empty:hidden">
+          {owner === HUB_MEMORY && detail.kind === "shared" && <ItemPlace kind="memory" id={detail.id} />}
           {detail.kind === "local" && <StatusPill size="sm" label={LOCAL_BADGE} data-testid="memory-local-badge" />}
           {detail.sensitive && <StatusPill size="sm" tone="warn" label={SENSITIVE} />}
           {detail.mirrored_from !== undefined && <StatusPill size="sm" tone="busy" label={SYNCED_FROM_HUB} data-testid="memory-mirrored" />}
@@ -393,6 +395,7 @@ export function CollectionView({ owner, id }: { owner: MemoryOwner; id: string }
           <ActivitySection owner={owner} collection={detail.id} collections={catalog?.collections ?? []} refresh={detail} />
         </>
       )}
+      {inSpaces.dialogs}
       {managing && detail && (
         <MembersDialog
           collection={detail}

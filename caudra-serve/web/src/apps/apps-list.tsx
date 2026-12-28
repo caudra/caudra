@@ -1,7 +1,7 @@
 import { useNavigate } from "@tanstack/react-router"
 import { cn } from "cn"
 import { AppWindowIcon, BlocksIcon, RefreshCwIcon, SlidersHorizontalIcon } from "lucide-react"
-import { useMemo, useRef } from "react"
+import { useRef } from "react"
 
 import type { AppHealth, AppSummary } from "@/apps/api"
 import { byHealth, needsAttention } from "@/apps/attention"
@@ -12,12 +12,16 @@ import { Button } from "#web/components/ui/button"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from "#web/components/ui/dropdown-menu"
 import { useSidebar } from "#web/components/ui/sidebar"
 import { Tooltip, TooltipContent, TooltipTrigger } from "#web/components/ui/tooltip"
+import { useShowCenterTab } from "#web/computers/address"
+import { useInPicked } from "#web/spaces/page-scope"
+import { usePageAddress } from "#web/spaces/space-pages"
 
 export const APPS = "Apps"
 export const MANAGE_APPS = "Manage apps"
 export const NO_UI_APPS = "No app has a UI yet"
 export const RETRY = "Retry"
 const OFFLINE = "Offline"
+const NO_APPS: AppSummary[] = []
 const LISTING_FAILED = "could not list them"
 const DOT_TONES: Record<PillTone, string> = {
   muted: "bg-muted-foreground",
@@ -32,13 +36,16 @@ export function HealthDot({ health, className, testId = "app-health" }: { health
   return <span aria-hidden title={label} className={cn("size-2 shrink-0 rounded-full", DOT_TONES[tone], className)} data-testid={testId} data-health={health} />
 }
 
-/** Opens an app's UI in a tab, focused, beside `group` when given, or its page when it has none. */
+/** Opens an app's UI in a tab, focused, beside `group` when given, or its page when it has none. The tab takes the place
+ * of a page of a space. */
 export function useOpenApp(): (app: AppSummary, group?: string) => void {
   const navigate = useNavigate()
   const openCenterTab = useApp((state) => state.openCenterTab)
+  const show = useShowCenterTab()
   return (app, group) => {
-    if (app.ui) openCenterTab({ kind: "app", app: app.name }, { group, focus: true })
-    else void navigate({ to: "/hub/apps/$name", params: { name: app.name } })
+    if (!app.ui) return void navigate({ to: "/hub/apps/$name", params: { name: app.name } })
+    openCenterTab({ kind: "app", app: app.name }, { group, focus: true })
+    show()
   }
 }
 
@@ -47,10 +54,12 @@ function launcherLabel(attention: number, failed: boolean): string {
   return attention === 0 ? APPS : `${APPS}, ${attention} ${attention === 1 ? "needs" : "need"} attention`
 }
 
-/** The apps with a UI and those that need the user, behind one icon that takes no height of its own.
+/** The apps of the picked space that have a UI or need the user, behind one icon that takes no height of its own.
  * Nothing while the server runs no app and listing them did not fail. */
 export function AppsLauncher() {
-  const listing = useApp((state) => state.appsListing)
+  const listing = useApp((state) => state.appsListing) ?? NO_APPS
+  const inPicked = useInPicked("app")
+  const page = usePageAddress("apps")
   const error = useApp((state) => state.appsError)
   const online = useApp((state) => state.connection === "online")
   const refresh = useApp((state) => state.refreshApps)
@@ -58,11 +67,11 @@ export function AppsLauncher() {
   const openApp = useOpenApp()
   const { isMobile, setOpenMobile } = useSidebar()
   const moving = useRef(false)
-  const apps = useMemo(() => byHealth(listing ?? []), [listing])
+  const apps = byHealth(listing.filter(({ name }) => inPicked(name)))
   const shown = apps.filter((app) => app.ui || needsAttention(app))
   const attention = apps.filter(needsAttention)
   const alarm = error !== null ? "failing" : attention[0]?.health
-  if (apps.length === 0 && error === null) return null
+  if (listing.length === 0 && error === null) return null
   const leave = (go: () => void) => () => {
     moving.current = true
     go()
@@ -117,7 +126,7 @@ export function AppsLauncher() {
           </DropdownMenuItem>
         ))}
         <DropdownMenuSeparator />
-        <DropdownMenuItem disabled={!online} className="pointer-coarse:min-h-11" onSelect={leave(() => void navigate({ to: "/hub/apps" }))} data-testid="apps-list-manage">
+        <DropdownMenuItem disabled={!online} className="pointer-coarse:min-h-11" onSelect={leave(() => void navigate({ to: page }))} data-testid="apps-list-manage">
           <SlidersHorizontalIcon />
           <span className="flex-1">{MANAGE_APPS}</span>
           {!online && <span className="text-xs text-muted-foreground">{OFFLINE}</span>}

@@ -10,7 +10,7 @@ import { documentTitle, type TitlePart } from "#web/lib/document-title"
 import { baseName } from "@/lib/paths"
 import { FLEET_PAGES } from "#web/fleet/layout"
 import { SELF_NODE } from "@/lib/node"
-import { NODE_SECTION_LABELS } from "@/nodes/fleet"
+import { nodeSectionLabel } from "@/nodes/fleet"
 import { useFleetShown, useNodeParam, useNodeSection, usePanel } from "#web/router"
 import { hubName, listedNodes, useApp } from "@/store"
 import { useWorktree } from "#web/workbench/use-worktree"
@@ -26,7 +26,7 @@ function useFleetParts(): TitlePart[] | null {
   const section = useNodeSection()
   const machine = useApp((state) => node === SELF_NODE ? hubName(state) : listedNodes(state).find((listed) => listed.id === node)?.label)
   if (!fleet) return null
-  if (node !== undefined) return [NODE_SECTION_LABELS[section], machine]
+  if (node !== undefined) return [nodeSectionLabel(section, node), machine]
   return [FLEET_PAGES.find((page) => page.to === pathname)?.label]
 }
 

@@ -4,6 +4,7 @@
 use std::path::PathBuf;
 
 use caudra_config::browser::FilterList;
+use caudra_storage::id::SpaceId;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
@@ -993,6 +994,9 @@ pub struct DomainCookies {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CreateProfile {
     pub name: String,
+    /// The space it belongs to, General when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space: Option<SpaceId>,
 }
 
 /// The body of `PUT /api/n/<node>/browser/{project}/profile`: a named profile, or `null` for the

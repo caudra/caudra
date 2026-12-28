@@ -3,6 +3,7 @@ import { z } from "zod"
 import { HUB_PROJECTS_PATH } from "@/hub-projects/api"
 import { signedIn } from "@/lib/api"
 import { nodePrefix, type NodeId } from "@/lib/node"
+import type { SpaceId } from "@/spaces/api"
 import type { Fetch, TokenStorage } from "@/store/shell"
 
 const JSON_TYPE = "application/json"
@@ -36,7 +37,12 @@ export type MemoryNode = z.infer<typeof memberSchema>
 const targetSchema = z.object({ project: z.string(), subpath: z.string().optional() })
 export type MemoryTarget = z.infer<typeof targetSchema>
 
-const targetProjectSchema = z.object({ id: z.string(), name: z.string(), description: z.string().optional(), aliases: z.array(z.string()) })
+const targetProjectSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  description: z.string().optional(),
+  aliases: z.array(z.string()),
+})
 const targetProjectsSchema = z.object({ projects: z.array(targetProjectSchema) })
 export type TargetProject = z.infer<typeof targetProjectSchema>
 
@@ -45,6 +51,8 @@ const collectionSchema = z.object({
   generation: z.string().nullish(),
   /** The state directory name of the project a local collection is. */
   project: z.string().optional(),
+  /** The ID of the project a local collection belongs to, which decides its space. Absent for one of no project, while there is no space besides General, and from older machines. */
+  project_id: z.string().optional(),
   kind: z.enum(["local", "shared"]),
   description: z.string(),
   belongs: z.string(),
@@ -119,7 +127,8 @@ export interface CollectionFields {
   targets: MemoryTarget[]
 }
 
-export type CollectionDraft = CollectionFields & { name: string }
+/** `space` is where the collection goes, General when left out. */
+export type CollectionDraft = CollectionFields & { name: string; space?: SpaceId }
 export type CollectionPatch = Partial<CollectionFields>
 
 const placementSchema = z.object({
@@ -209,11 +218,14 @@ export type Highlights = z.infer<typeof highlightsSchema>
 export interface SearchQuery {
   q: string
   collection?: string
+  /** Keeps only what the agents of this space may use. Older machines ignore it. */
+  space?: SpaceId
   limit?: number
 }
-export const searchPath = (owner: MemoryOwner, { q, collection, limit }: SearchQuery) => {
+export const searchPath = (owner: MemoryOwner, { q, collection, space, limit }: SearchQuery) => {
   const params = new URLSearchParams({ q })
   if (collection !== undefined) params.set("collection", collection)
+  if (space !== undefined) params.set("space", space)
   if (limit !== undefined) params.set("limit", String(limit))
   return `${memoryRoot(owner)}/search?${params}`
 }

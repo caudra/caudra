@@ -89,9 +89,11 @@ export function AttentionProvider({ show, close, review, children }: {
     if (issue.kind === "review") return review(issue.review)
     close()
     if (issue.kind === "session") {
-      session(issue.id)
-      const row = store.getState().known[issue.id]
-      if (issue.stall?.subagent && row) reveal(row, { kind: "subagent", id: issue.stall.subagent.id })
+      const { known, open } = store.getState()
+      const row = known[issue.id]
+      if (!row) session(issue.id)
+      else if (issue.stall?.subagent) reveal(row, { kind: "subagent", id: issue.stall.subagent.id })
+      else open(row)
       return
     }
     if (issue.kind === "app") return void router.navigate({ to: "/hub/apps/$name", params: { name: issue.name } })

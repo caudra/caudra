@@ -6,6 +6,7 @@ import { createRoot, type Root } from "react-dom/client"
 import { chatTab, worktreeKey, type CenterTab } from "@/center/model"
 import { emptySession } from "@/chat/reducer"
 import { SIGN_IN_TITLE, UNSAVED_MARK, useDocumentTitle } from "#web/components/document-title"
+import { ENV_TITLE } from "@/env/text"
 import { EVENTS_PATH } from "@/events/stream"
 import { APP_TITLE } from "#web/lib/document-title"
 import { SELF_NODE } from "@/lib/node"
@@ -99,6 +100,7 @@ test("a focused file names itself and its worktree, and marks unsaved changes", 
 test.each([
   ["/hub/push", `Notifications · ${APP_TITLE}`],
   ["/nodes/self/providers", `Providers · ${HUB} · ${APP_TITLE}`],
+  ["/nodes/self/env", `${ENV_TITLE} · ${HUB} · ${APP_TITLE}`],
 ])("the fleet page at %s names itself in place of the focused tab", async (path, title) => {
   const store = onlineStore()
   store.getState().openCenterTab(chatTab(SESSION, SELF_NODE), { focus: true })

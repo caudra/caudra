@@ -54,6 +54,7 @@ import {
   GENERAL_ELSEWHERE,
   HIDDEN_HERE,
   hubVisibility,
+  LOCAL_SECTION,
   memberReason,
   MEMBER_OUTCOMES,
   MEMORY_UNSUPPORTED,
@@ -75,6 +76,7 @@ import {
   RESULTS_LIMITED,
   SEARCHING_TEXT,
   SHARE_DEFAULT_DETAIL,
+  SHARED_SECTION,
   STALE_COLLECTION,
   STALE_NOTE,
   SYNCED_DETAIL,
@@ -85,9 +87,10 @@ import {
 import { NODES_PATH } from "@/nodes/api"
 import { SELF_NODE } from "@/lib/node"
 import { capabilitiesPath } from "@/settings/api"
+import { GENERAL } from "@/spaces/api"
 import { createAppStore, StoreContext } from "@/store"
 import { testNodeId } from "@/test/ids"
-import { TEST_SPACES } from "@/test/spaces"
+import { ONLY_GENERAL, TEST_SPACES, withSpace } from "@/test/spaces"
 
 const GPU = testNodeId("gpu")
 const NAS = testNodeId("nas")
@@ -471,10 +474,10 @@ test("a new collection that no checkout sees says its review did not start", asy
   expect(testId("memory-notice")!.textContent).toBe(createdUnreviewed("ops", NO_CHECKOUT))
 })
 
-test("the hub opens Shared and separates project memory from sync controls", async () => {
+test("the hub opens the collections and separates project notes from sync controls", async () => {
   const { router } = await mount(<HubMemoryPage />, { at: "/hub/memory?tab=unknown" })
-  expect(testId("memory-tab-shared")!.textContent).toBe("Shared · 2")
-  expect(testId("memory-tab-local")!.textContent).toBe("Local · 1")
+  expect(testId("memory-tab-shared")!.textContent).toBe(`${SHARED_SECTION} · 2`)
+  expect(testId("memory-tab-local")!.textContent).toBe(`${LOCAL_SECTION} · 1`)
   const shared = testId("memory-shared")!
   expect([...shared.querySelectorAll<HTMLElement>('[data-testid="memory-collection"]')].map((row) => row.dataset.collection)).toEqual(["default", "work"])
   const work = shared.querySelector<HTMLElement>('[data-collection="work"]')!
@@ -507,7 +510,7 @@ test("local processes and revoked nodes do not turn the hub label into a picker"
   expect(document.querySelector("header")!.textContent).toContain("This hub")
 })
 
-test("switching back before a node answers keeps the hub's Local list", async () => {
+test("switching back before a node answers keeps the hub's project notes", async () => {
   const pending = Promise.withResolvers<Response>()
   const { router, reads } = await mount(<MachineLists />, {
     at: "/hub/memory?tab=local",
@@ -543,14 +546,14 @@ test("a late delete cannot take the reader back to the previous machine", async 
   expect(router.state.location.href).toBe(`/nodes/${GPU}/memory?tab=local`)
 })
 
-test("a read-only node opens Local, counts collections with the same project name and keeps Shared on return", async () => {
+test("a read-only node opens the project notes, counts collections with the same project name and keeps the shared ones on return", async () => {
   const other = { ...LOCAL, id: "local:b3RoZXI", project: "caudra-fedcba9876543210" }
   const { router } = await mount(<MachineLists />, {
     at: `/nodes/${GPU}/memory`, operations: [MEMORY_READ_OPERATION],
     read: (path) => path === collectionsPath(GPU) ? Response.json({ ...CATALOG, collections: [WORK, LOCAL, other] }) : null,
   })
   expect(testId("memory-read-only")).not.toBeNull()
-  expect(testId("memory-tab-local")!.textContent).toBe("Local · 2")
+  expect(testId("memory-tab-local")!.textContent).toBe(`${LOCAL_SECTION} · 2`)
   expect(new Set(all("memory-collection-link").map((row) => row.textContent)).size).toBe(2)
   await key(testId("memory-tab-shared"), "Enter")
   expect(testId("memory-collection-link")!.textContent).toBe(WORK.id)
@@ -907,11 +910,14 @@ test("Manage nodes lists each node the hub refused, and warns inline on default"
   expect(testId("memory-members-result")!.dataset.outcome).toBe("refused")
 })
 
-test.each([true, false])("Manage nodes says where a node without the spaces of this hub keeps the collection, once spaces are in use: %p", async (used) => {
+test.each([
+  ["once there is a space besides General", TEST_SPACES, GENERAL_ELSEWHERE],
+  ["but not while a paused General is the only one", { ...withSpace(ONLY_GENERAL, GENERAL, { paused: true }), used: true }, null],
+])("Manage nodes says where a node without the spaces of this hub keeps the collection, %s", async (_, spaces, said) => {
   const { store } = await mount(<HubMemoryPage />)
-  act(() => store.setState({ spaces: { ...TEST_SPACES, used } }))
+  act(() => store.setState({ spaces }))
   await menu(actionsFor("work"), "memory-manage-nodes")
-  expect(testId("memory-members-spaces")?.textContent ?? null).toBe(used ? GENERAL_ELSEWHERE : null)
+  expect(testId("memory-members-spaces")?.textContent ?? null).toBe(said)
 })
 
 test.each(["added", "removed", "refused"] as const)("This hub reviews a self-only memory change and shows its %s result", async (outcome) => {
@@ -1177,8 +1183,8 @@ test("quick search results group collections before notes, mark the hits, name a
   expect(results().map(marks)).toEqual([["deploy"], ["deploy"], ["Deploy"]])
   expect(testId("memory-search-snippet", results()[1])!.textContent).toBe("Tag 🚀 deploy on Tuesday")
   expect(testId("memory-search-note-collection", results()[2])!.textContent).toBe("caudra")
-  expect(results()[1]!.textContent).toContain("Shared")
-  expect(results()[2]!.textContent).toContain("Local")
+  expect(results()[1]!.textContent).toContain(SHARED_SECTION)
+  expect(results()[2]!.textContent).toContain(LOCAL_SECTION)
   expect(testId("memory-search-limited")!.textContent).toBe(RESULTS_LIMITED)
   expect(testId("memory-search-status")!.textContent).toBe(resultCount(3))
   expect(field.getAttribute("aria-activedescendant")).toBe(results()[0]!.id)
@@ -1290,7 +1296,7 @@ test("a project's own memory found by its name reads as the title the pages give
   const field = testId("memory-search-field")
   await searchFor(field, "cau")
   expect(results()[0]!.textContent).toStartWith("caudra")
-  expect(results()[0]!.textContent).toContain("Local")
+  expect(results()[0]!.textContent).toContain(LOCAL_SECTION)
   expect(marks(results()[0]!)).toEqual(["cau"])
   await searchFor(field, "caudra-0")
   expect(results()[0]!.textContent).toStartWith("caudra")
