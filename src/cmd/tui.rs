@@ -143,6 +143,8 @@ const PATTERN_HISTORY_BYTES: usize = 4 * 1024 * 1024;
 const PATTERN_HISTORY_ROW_BYTES: usize = 128 * 1024;
 const PATTERN_HISTORY_CALLS: usize = 512;
 const PATTERN_ANALYSIS_BYTES: usize = 512 * 1024;
+#[cfg(test)]
+const PATTERN_TEST_SCAN: Duration = Duration::from_secs(10);
 const PATTERN_SCAN_UNAVAILABLE: &str = "History could not be read or analyzed. Refresh to retry.";
 const PATTERN_PROJECT_UNAVAILABLE: &str = "Discovery requires a canonical local project directory.";
 const PATTERN_CACHE_LIMIT: &str = "Proposal display/cache limit reached";
@@ -371,6 +373,8 @@ fn load_history_patterns(
     let mut limits = DiscoveryLimits {
         max_calls: PATTERN_HISTORY_CALLS,
         max_analysis_bytes: PATTERN_ANALYSIS_BYTES,
+        #[cfg(test)]
+        max_elapsed_ms: PATTERN_TEST_SCAN.as_millis() as u64,
         ..DiscoveryLimits::default()
     };
     limits.history.max_sessions = PATTERN_HISTORY_SESSIONS;
@@ -2979,9 +2983,13 @@ mod tests {
             .unwrap();
         let mut worker = PatternSuggestionWorker::spawn(&storage).unwrap();
         let outcome = (worker.loader)(root, PatternDiscoveryMode::Cached)
-            .recv_timeout(PATTERN_TEST_WAIT)
+            .recv_timeout(PATTERN_TEST_SCAN + PATTERN_TEST_WAIT)
             .unwrap();
-        let candidates = scan_candidates(&outcome);
+        let PatternDiscoveryOutcome::Ready(report) = outcome.as_ref() else {
+            panic!("expected a successful scan");
+        };
+        assert!(report.max_elapsed_ms > DiscoveryLimits::default().max_elapsed_ms);
+        let candidates = &report.candidates;
         assert!(worker.shutdown(PATTERN_TEST_WAIT));
         assert_eq!(candidates.len(), 1);
         assert_eq!(
