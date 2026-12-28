@@ -183,7 +183,8 @@ export interface SpacePatch {
   paused?: boolean
 }
 
-export type Allowance = { part: LimitPart; item: string } | { call: BlockedCall }
+/** One thing to allow again: an item of a list, a blocked call, or commands that only read where the shell is blocked. */
+export type Allowance = { part: LimitPart; item: string } | { call: BlockedCall } | { read_only_commands: true }
 
 export type AllowEdit = { kind: "allow"; id: SpaceId; allowance: Allowance }
 export type BlockEdit = { kind: "block"; id: SpaceId; part: LimitPart; item: string }

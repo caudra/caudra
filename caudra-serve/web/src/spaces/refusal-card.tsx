@@ -10,8 +10,8 @@ import { useKeptFocus } from "#web/spaces/use-kept-focus"
 import { ServicesContext } from "@/chat/transcript"
 import { SEND_AGAIN } from "@/hub-provider-accounts/text"
 import type { AllowEdit } from "@/spaces/api"
-import { allowanceOf, limitToOpen, type SpaceRefusal } from "@/spaces/model"
-import { allowIn, allowWords, blockedBy, namedThing, openNamed, spaceLabel } from "@/spaces/text"
+import { allowancesOf, limitToOpen, type SpaceRefusal } from "@/spaces/model"
+import { allowIn, allowWords, blockedBy, namedThing, ONLY_READS_HERE, openNamed, spaceLabel } from "@/spaces/text"
 import { spacesOn, useApp } from "@/store"
 
 /** Leaves half of a wide card to its text. In a narrow one a long name takes a row of its own. */
@@ -19,7 +19,7 @@ const BUTTON = "max-w-full @md:max-w-[50cqw] pointer-coarse:min-h-11"
 /** Gives a link the height that `timeline.css` gives the buttons of the chat. */
 const LINK = cn(BUTTON, "min-h-8")
 
-/** What a space refused in a chat, and the button that lifts it. `text` is the error of the call, or of the turn when that
+/** What a space refused in a chat, and the buttons that lift it. `text` is the error of the call, or of the turn when that
  * `ended`. A call shows its error itself, so the card under it only names what was blocked, where the refusal says that.
  * There is no button once the space is gone, nor in a chat on a machine with spaces of its own. While a hub manages this
  * machine, the card can open the limits and allow nothing. */
@@ -32,25 +32,30 @@ export default function RefusalCard({ refusal, text, ended = false }: { refusal:
   const askAboutLimit = useApp((state) => state.askAboutLimit)
   const { space } = refusal.by
   const label = view ? spaceLabel(view, space.id) : undefined
-  const allowed = view && allowanceOf(view, refusal)
-  const edit: AllowEdit | null = allowed && { kind: "allow", id: space.id, allowance: allowed.allowance }
-  const written = useApp((state) => state.limitAnswers[JSON.stringify(edit)])
-  const words = view && allowed && allowWords(view, allowed.space, allowed.allowance)
-  // A later change of the space, such as the undo, may have blocked it again.
-  const said = words && written && allowed.space.revision <= written.revision ? (written.change === null ? words.unchanged : words.saved) : null
+  const answers = useApp((state) => state.limitAnswers)
+  const allowed = view && allowancesOf(view, refusal)
+  const offers = allowed ? allowed.allowances.map((allowance) => {
+    const edit: AllowEdit = { kind: "allow", id: space.id, allowance }
+    const words = allowWords(view, allowed.space, allowance)
+    const written = answers[JSON.stringify(edit)]
+    // A later change of the space, such as the undo, may have blocked it again.
+    const said = written && allowed.space.revision <= written.revision && (written.change === null ? words.unchanged : words.saved)
+    return { edit, words, said, name: allowIn(label ?? space.name, allowance) }
+  }) : []
+  const said = offers.find((offer) => offer.said)?.said || null
   const opens = limitToOpen(refusal)
-  const told = !ended && ("item" in refusal || "call" in refusal) ? namedThing(refusal) : text
+  const told = refusal.refusal === "not_read_only" ? ONLY_READS_HERE : !ended && ("item" in refusal || "call" in refusal) ? namedThing(refusal) : text
   return (
     <div tabIndex={-1} className="@container my-1 rounded-lg" onFocus={keepFocus} data-ended={ended ? "error" : undefined} data-testid="refusal-card">
       <Notice
         id={id}
         tone={said === null ? "warning" : "info"}
         action={
-          label !== undefined && said === null && (edit && words ? (
-            <Button size="sm" variant="outline" className={BUTTON} title={allowIn(label)} aria-describedby={id} onClick={() => askAboutLimit({ edit, words })} data-testid="refusal-allow">
-              <span className="truncate">{allowIn(label)}</span>
+          label !== undefined && said === null && (offers.length > 0 ? offers.map(({ edit, words, name }) => (
+            <Button key={name} size="sm" variant="outline" className={BUTTON} title={name} aria-describedby={id} onClick={() => askAboutLimit({ edit, words })} data-testid="refusal-allow">
+              <span className="truncate">{name}</span>
             </Button>
-          ) : opens && (
+          )) : opens && (
             <Button asChild size="sm" variant="outline" className={LINK}>
               <Link to="/spaces/$space/limits" params={{ space: space.id }} search={opens} title={openNamed(label)} aria-describedby={id} data-testid="refusal-open" {...{ [COPY_SKIP]: true }}>
                 <span className="truncate">{openNamed(label)}</span>

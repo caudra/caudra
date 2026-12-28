@@ -72,6 +72,7 @@ export const ALL_COMMANDS_DETAIL = "Agents here can run any command except those
 export const READ_ONLY_COMMANDS = "Read-only commands"
 /** `several` is false while General is the only space, where every folder is open. */
 export const readOnlyDetail = (several: boolean) => `Commands that only look, such as ls, cat, rg, git log and git diff${several ? ", in the folders this space may open" : ""}. Everything else is refused, also builds and tests.`
+export const ONLY_READS_HERE = "Only read-only commands run here."
 export const NO_COMMANDS = "No commands"
 export const NO_COMMANDS_DETAIL = "Agents here cannot use shell on this machine. They can still run commands in computers."
 export const READ_ONLY_GETS_AROUND = "Caudra checks each command before it runs, but does not sandbox it. Agents here can also change files on this machine, so they can still get around this limit."
@@ -92,7 +93,8 @@ export function allowedIn(count: number, spaces: number): string {
   return count === 0 ? "Blocked in every space" : `Allowed in ${count} of ${spaces} spaces`
 }
 export const FOR_EVERY_SESSION = "This changes the limits for every session in this space and its inner spaces."
-export const allowIn = (space: string) => `${ALLOW} in ${space}`
+/** The button that allows `thing` again. The one for read-only commands says so, as it stands beside the one for all. */
+export const allowIn = (space: string, thing?: Allowance) => `${ALLOW} ${thing && "read_only_commands" in thing ? `${inSentence(READ_ONLY_COMMANDS)} ` : ""}in ${space}`
 export const blockIn = (space: string) => `${BLOCK} in ${space}`
 export const BLOCKS_THE_TOOL = "This blocks the shell tool, not only this command."
 export const openNamed = (space: string) => `Open ${space}`
@@ -301,7 +303,7 @@ const callText = ({ tool, scope }: BlockedCall) => `${tool} ${scope}`
 /** A call under the title of the commands, which needs no word for the shell. */
 const commandText = (call: BlockedCall) => (call.tool === SHELL ? call.scope : callText(call))
 /** One thing a space blocks, as its limits write it: "shell", or "shell git push *". */
-const thingText = (thing: Allowance) => ("call" in thing ? callText(thing.call) : thing.item)
+const thingText = (thing: Allowance) => ("read_only_commands" in thing ? inSentence(READ_ONLY_COMMANDS) : "call" in thing ? callText(thing.call) : thing.item)
 
 function commandsText({ runs, blocked }: Commands, most?: number): string {
   if (runs === "none") return NO_COMMANDS
@@ -372,7 +374,7 @@ const NOUNS: Record<Extract<NamedPart, string>, string> = {
 const nounOf = (part: NamedPart) => (typeof part === "string" ? NOUNS[part] : "model")
 
 /** One thing a space blocks, as a sentence names it: "the connection github", but only "shell" for a tool. */
-export const namedThing = (thing: Allowance) => ("call" in thing || thing.part === "tool" ? thingText(thing) : `the ${nounOf(thing.part)} ${thing.item}`)
+export const namedThing = (thing: Allowance) => ("part" in thing && thing.part !== "tool" ? `the ${nounOf(thing.part)} ${thing.item}` : thingText(thing))
 
 /** What the dialog says that allows or blocks one thing in a space. */
 export interface ItemWords {
@@ -391,7 +393,13 @@ export interface ItemWords {
 const ALLOWING = { action: ALLOW, does: "allows", ofShell: SHELL_GETS_AROUND }
 const BLOCKING = { action: BLOCK, does: "blocks", ofShell: BLOCKS_THE_TOOL }
 
-function itemWords({ action, does, ofShell }: typeof ALLOWING, view: SpacesView, { id, name, path }: SpaceView, thing: Allowance): ItemWords {
+/** What to know before `thing` is allowed or blocked. */
+function warningOf(thing: Allowance, ofShell: string, writes: boolean): string | undefined {
+  if ("read_only_commands" in thing) return writes ? READ_ONLY_GETS_AROUND : undefined
+  return "part" in thing && thing.part === "tool" && thing.item === SHELL ? ofShell : undefined
+}
+
+function itemWords({ action, does, ofShell }: typeof ALLOWING, view: SpacesView, { id, name, path, writes }: SpaceView, thing: Allowance): ItemWords {
   const item = thingText(thing)
   const named = namedThing(thing)
   const label = spaceLabel(view, id) ?? name
@@ -400,7 +408,7 @@ function itemWords({ action, does, ofShell }: typeof ALLOWING, view: SpacesView,
     title: `${action} ${named} in ${path}?`,
     action,
     link: openNamed(label),
-    warning: "part" in thing && thing.part === "tool" && item === SHELL ? ofShell : undefined,
+    warning: warningOf(thing, ofShell, writes),
     saved: `${label} ${does} ${named} now.`,
     unchanged: `${label} ${does} this already.`,
   }

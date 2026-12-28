@@ -158,5 +158,5 @@ test("only what a space refused is told, and nothing that a task, an agent or no
   const all = refusals.map((refusal) => refusalSchema.parse(refusal))
   const told = refusalsOf({ structured: { output: batchOf(...all.map((refusal) => ({ Plain: { text: "", state: { refusal } } }))) } })
   expect(told.map(({ refusal }) => refusal)).toEqual(all.filter(isBySpace))
-  expect(new Set(told.map(({ refusal }) => refusal.refusal))).toEqual(new Set(["blocked", "blocked_call", "paused", "unpriced"]))
+  expect(new Set(told.map(({ refusal }) => refusal.refusal))).toEqual(new Set(["blocked", "blocked_call", "not_read_only", "paused", "unpriced"]))
 })

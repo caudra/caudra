@@ -8,7 +8,8 @@
         "id": "spc_00000000000000000000000002",
         "name": "General"
       }
-    }
+    },
+    "reads": true
   },
   {
     "refusal": "blocked",
@@ -149,6 +150,15 @@
       "space": {
         "id": "spc_00000000000000000000000001",
         "name": "All spaces"
+      }
+    }
+  },
+  {
+    "refusal": "not_read_only",
+    "by": {
+      "space": {
+        "id": "spc_00000000000000000000000002",
+        "name": "General"
       }
     }
   },

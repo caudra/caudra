@@ -175,12 +175,14 @@ export type SpaceRefusal = Extract<Refusal, { by: LevelOwner }> & { by: Extract<
 
 export const isBySpace = (refusal: Refusal): refusal is SpaceRefusal => "by" in refusal && "space" in refusal.by
 
-/** Where the space that refused has the limit to change, nowhere in particular for a pause. Null when `allowanceOf` says
+/** Where the space that refused has the limit to change, nowhere in particular for a pause. Null when `allowancesOf` says
  * what to allow instead. */
 export function limitToOpen(refusal: SpaceRefusal): { edit?: Part } | null {
   switch (refusal.refusal) {
     case "unnamed":
       return { edit: typeof refusal.part === "string" ? REFUSED_PARTS[refusal.part] : REFUSED_MODELS[refusal.part.model] }
+    case "not_read_only":
+      return { edit: "commands" }
     case "spent":
     case "unpriced":
       return { edit: "budget" }
@@ -192,13 +194,16 @@ export function limitToOpen(refusal: SpaceRefusal): { edit?: Part } | null {
   }
 }
 
-/** What allows again what `refusal` blocked, and the space that blocked it, as the tree has it now. Null for any other
- * refusal, for one by a task or an agent, once the space is gone, and where a hub decides over the spaces. */
-export function allowanceOf(view: SpacesView, refusal: Refusal): { space: SpaceView; allowance: Allowance } | null {
+/** The ways to allow again what `refusal` blocked, the one that allows least first, and the space that blocked it, as the
+ * tree has it now. Null for any other refusal, for one by a task or an agent, once the space is gone, and where a hub
+ * decides over the spaces. */
+export function allowancesOf(view: SpacesView, refusal: Refusal): { space: SpaceView; allowances: Allowance[] } | null {
   if (view.managed_by !== null || (refusal.refusal !== "blocked" && refusal.refusal !== "blocked_call")) return null
   const space = "space" in refusal.by ? spaceOf(view, refusal.by.space.id) : undefined
   if (space === undefined) return null
-  return { space, allowance: refusal.refusal === "blocked" ? { part: refusal.part, item: refusal.item } : { call: refusal.call } }
+  if (refusal.refusal === "blocked_call") return { space, allowances: [{ call: refusal.call }] }
+  const item = { part: refusal.part, item: refusal.item }
+  return { space, allowances: refusal.reads ? [{ read_only_commands: true }, item] : [item] }
 }
 
 /** Whether a computer belongs to `id` or a space in it, or is shared with one of them. Nobody can rule that out while the

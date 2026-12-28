@@ -15,8 +15,8 @@ import { useKeptFocus } from "#web/spaces/use-kept-focus"
 import { relativeTime } from "@/apps/text"
 import { formatTime } from "@/devices/text"
 import { UNTITLED } from "@/sessions/send-to"
-import { ALL_SPACES, type SpaceActivity, type SpaceChange, type SpaceHistory, type SpaceId, type SpacesView, type SpaceView } from "@/spaces/api"
-import { allowanceOf, mayHoldComputer, PARTS, type Part } from "@/spaces/model"
+import { ALL_SPACES, type Allowance, type SpaceActivity, type SpaceChange, type SpaceHistory, type SpaceId, type SpacesView, type SpaceView } from "@/spaces/api"
+import { allowancesOf, mayHoldComputer, PARTS, type Part } from "@/spaces/model"
 import {
   actorName,
   allowIn,
@@ -169,20 +169,25 @@ function Uses({ part, uses }: { part: Part; uses: SpaceActivity["used"] }) {
   )
 }
 
-function Blocked({ view, entry: { refusal, text, session }, now, allow }: { view: SpacesView; entry: SpaceActivity["blocked"][number]; now: number; allow: () => void }) {
+interface Allowing {
+  space: SpaceView
+  allowance: Allowance
+}
+
+function Blocked({ view, entry: { refusal, text, session }, now, allow }: { view: SpacesView; entry: SpaceActivity["blocked"][number]; now: number; allow: (allowing: Allowing) => void }) {
   const id = useId()
-  const allowed = allowanceOf(view, refusal)
+  const allowed = allowancesOf(view, refusal)
   return (
     <li className="flex flex-wrap items-start gap-x-3 gap-y-2 py-2.5" data-testid="space-blocked">
       <div className="flex min-w-0 flex-1 basis-60 flex-col gap-0.5">
         <p id={id} className="wrap-anywhere">{text}</p>
         <p className="text-xs text-muted-foreground"><SessionLink {...session} />, {LAST_ACTIVE} <Ago at={session.at} now={now} /></p>
       </div>
-      {allowed && (
-        <Button size="sm" variant="outline" className={SPACE_BUTTON} aria-describedby={id} onClick={allow} data-testid="space-allow-start">
-          {allowIn(spaceLabel(view, allowed.space.id)!)}
+      {allowed?.allowances.map((allowance) => (
+        <Button key={JSON.stringify(allowance)} size="sm" variant="outline" className={SPACE_BUTTON} aria-describedby={id} onClick={() => allow({ space: allowed.space, allowance })} data-testid="space-allow-start">
+          {allowIn(spaceLabel(view, allowed.space.id)!, allowance)}
         </Button>
-      )}
+      ))}
     </li>
   )
 }
@@ -196,7 +201,7 @@ function Usage({ view, space }: { view: SpacesView; space: SpaceView }) {
   const [activity, setActivity] = useState<SpaceActivity | null>(null)
   // `view` also changes without a new revision, once a session spent something.
   const { failed, retry } = useReadAgain(() => client.activity(space.id), setActivity, [client, space.id, view])
-  const [allowing, setAllowing] = useState<ReturnType<typeof allowanceOf>>(null)
+  const [allowing, setAllowing] = useState<Allowing | null>(null)
   const keepFocus = useKeptFocus(allowing !== null)
   return (
     <div className="flex flex-col gap-4" tabIndex={-1} onFocus={keepFocus} data-testid="space-usage">
@@ -226,7 +231,7 @@ function Usage({ view, space }: { view: SpacesView; space: SpaceView }) {
           <Group title={BLOCKED_LATELY}>
             {activity.blocked.length === 0 && <p className="py-2 text-muted-foreground">{NOTHING_BLOCKED}</p>}
             <ul className="flex flex-col divide-y">
-              {activity.blocked.map((entry) => <Blocked key={JSON.stringify([entry.refusal, entry.session.id])} view={view} entry={entry} now={now} allow={() => setAllowing(allowanceOf(view, entry.refusal))} />)}
+              {activity.blocked.map((entry) => <Blocked key={JSON.stringify([entry.refusal, entry.session.id])} view={view} entry={entry} now={now} allow={setAllowing} />)}
             </ul>
           </Group>
         </>

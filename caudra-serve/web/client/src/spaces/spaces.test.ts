@@ -6,9 +6,9 @@ import type { LinkedNode } from "@/nodes/api"
 import { ALL_SPACES, GENERAL, SPACES_PATH, spacesClient, type Allowance, type Limits, type Mode, type SpaceEdit, type SpaceItem, type SetPart, type SpaceItems, type SpacesView } from "@/spaces/api"
 import { choicesFor } from "@/spaces/choices"
 import refusals from "@/spaces/fixtures/refusals.json"
-import { allowanceOf, ancestors, askingSpace, commandsIn, countsBySpace, covering, divided, inherited, isBySpace, limitToOpen, mayHoldComputer, modeCap, PARTS, partOf, pausedBy, spaceOf, spentShare, startSpace, within, withNames, withoutNames, withPart, type Commands, type Part } from "@/spaces/model"
+import { allowancesOf, ancestors, askingSpace, commandsIn, countsBySpace, covering, divided, inherited, isBySpace, limitToOpen, mayHoldComputer, modeCap, PARTS, partOf, pausedBy, spaceOf, spentShare, startSpace, within, withNames, withoutNames, withPart, type Commands, type Part } from "@/spaces/model"
 import { limitPartSchema, refusalSchema, type LevelOwner, type LimitPart, type Refusal } from "@/spaces/refusal"
-import { actorName, affectedText, allowWords, blockWords, HOLDS_FOR_OPEN, listText, machineNotes, NOTHING_USED, partWords, placeInSpace, quietText, SHELL_GETS_AROUND, spaceLabel, spaceSummary, spendText } from "@/spaces/text"
+import { actorName, affectedText, allowWords, blockWords, HOLDS_FOR_OPEN, listText, machineNotes, NOTHING_USED, partWords, placeInSpace, quietText, READ_ONLY_GETS_AROUND, SHELL_GETS_AROUND, spaceLabel, spaceSummary, spendText } from "@/spaces/text"
 import { STATUS_RETRY_FIRST_MS, WORKING_GRACE_MS, type AppState, type TokenStorage } from "@/store"
 import { activityPath, CANARY, CAUDRA, CLIENT, NEW_SPACE, NOTHING_DONE, RELEASE, spacesHub, storeOn, TEST_SPACES, testItem, testMachine, testSpace, testStatus, TWO_RELEASES, withSpace, written } from "@/test/spaces"
 
@@ -106,29 +106,33 @@ test("only a chat that asks before a tool can hear of an offer, for a space that
 const PUSH = { tool: "shell", scope: "git push *" }
 const blockedBy = (by: LevelOwner): Refusal => ({ refusal: "blocked", part: "tool", item: "shell", by })
 
-test("what a space blocks can be allowed there, whatever the space was called then", () => {
+test("what a space blocks can be allowed there, whatever the space was called then, and commands that only read before the whole shell", () => {
   const by = { space: { id: RELEASE, name: "Launch" } }
+  const shell: Allowance = { part: "tool", item: "shell" }
   const allowed = (refusal: Refusal) => {
-    const { space, allowance } = allowanceOf(TEST_SPACES, refusal)!
-    return [space.path, allowance]
+    const { space, allowances } = allowancesOf(TEST_SPACES, refusal)!
+    return [space.path, ...allowances]
   }
-  expect(allowed(blockedBy(by))).toEqual(["Caudra/Release", { part: "tool", item: "shell" }])
+  expect(allowed(blockedBy(by))).toEqual(["Caudra/Release", shell])
+  expect(allowed({ refusal: "blocked", ...shell, by, reads: true })).toEqual(["Caudra/Release", { read_only_commands: true }, shell])
   expect(allowed({ refusal: "blocked_call", call: PUSH, by })).toEqual(["Caudra/Release", { call: PUSH }])
 })
 
 test("nothing else that the limits refused can be allowed in a space", () => {
-  const allowed = refusals.map((refusal) => refusalSchema.parse(refusal)).filter((refusal) => allowanceOf(TEST_SPACES, refusal) !== null)
+  const allowed = refusals.map((refusal) => refusalSchema.parse(refusal)).filter((refusal) => allowancesOf(TEST_SPACES, refusal) !== null)
   expect(new Set(allowed.map(({ refusal }) => refusal))).toEqual(new Set(["blocked", "blocked_call"]))
-  for (const by of [{ task: "scout" }, { agent: "reviewer" }, { space: { id: "spc_gone", name: "Release" } }]) expect(allowanceOf(TEST_SPACES, blockedBy(by))).toBeNull()
-  expect(allowanceOf({ ...TEST_SPACES, managed_by: "Home hub" }, blockedBy({ space: { id: RELEASE, name: "Release" } }))).toBeNull()
+  for (const by of [{ task: "scout" }, { agent: "reviewer" }, { space: { id: "spc_gone", name: "Release" } }]) expect(allowancesOf(TEST_SPACES, blockedBy(by))).toBeNull()
+  expect(allowancesOf({ ...TEST_SPACES, managed_by: "Home hub" }, blockedBy({ space: { id: RELEASE, name: "Release" } }))).toBeNull()
 })
 
 const IN_RELEASE = { space: { id: RELEASE, name: "Release" } }
+const WARNINGS: Record<string, string> = { shell: SHELL_GETS_AROUND, "read-only commands": READ_ONLY_GETS_AROUND }
 const opened = (refusal: Refusal) => (isBySpace(refusal) ? limitToOpen(refusal) : undefined)
 
 test.each<[Refusal, ReturnType<typeof opened>]>([
   [{ refusal: "unnamed", part: "repository", by: IN_RELEASE }, { edit: "repositories" }],
   [{ refusal: "unnamed", part: { model: "decision" }, by: IN_RELEASE }, { edit: "models.decisions" }],
+  [{ refusal: "not_read_only", by: IN_RELEASE }, { edit: "commands" }],
   [{ refusal: "spent", budget: { usd: 5, per: "day" }, next: "2026-12-26", by: IN_RELEASE }, { edit: "budget" }],
   [{ refusal: "unpriced", model: "local/qwen", by: IN_RELEASE }, { edit: "budget" }],
   [{ refusal: "paused", by: IN_RELEASE }, {}],
@@ -151,6 +155,7 @@ test("every part that holds names has a limit of its own to change", () => {
 test.each<[Allowance, string]>([
   [{ part: "tool", item: "shell" }, "shell"],
   [{ call: PUSH }, "shell git push *"],
+  [{ read_only_commands: true }, "read-only commands"],
   [{ part: "skill", item: "shell" }, "the skill shell"],
   [{ part: "website", item: "docs.rs" }, "the website docs.rs"],
   [{ part: "provider_account", item: "work" }, "the provider account work"],
@@ -160,9 +165,8 @@ test.each<[Allowance, string]>([
   [{ part: "repository", item: "caudra/caudra" }, "the repository caudra/caudra"],
   [{ part: { model: "embedding" }, item: "openai/*" }, "the model openai/*"],
 ])("allowing %j is asked about %p", (allowance, named) => {
-  const item = "call" in allowance ? named : allowance.item
-  const warning = named === "shell" ? SHELL_GETS_AROUND : undefined
-  expect(allowWords(TEST_SPACES, spaceOf(TEST_SPACES, RELEASE)!, allowance)).toMatchObject({ item, title: `Allow ${named} in Caudra/Release?`, warning, saved: `Release allows ${named} now.` })
+  const item = "part" in allowance ? allowance.item : named
+  expect(allowWords(TEST_SPACES, spaceOf(TEST_SPACES, RELEASE)!, allowance)).toMatchObject({ item, title: `Allow ${named} in Caudra/Release?`, warning: WARNINGS[named], saved: `Release allows ${named} now.` })
 })
 
 test("what a space allows is said of its path where another space has the same name", () => {
@@ -241,6 +245,7 @@ test.each<[SpaceEdit, string, string, unknown]>([
   [{ kind: "delete", id: CLIENT, into: GENERAL }, "DELETE", `${SPACES_PATH}/${CLIENT}?into=${GENERAL}`, undefined],
   [{ kind: "hold", id: CLIENT, items: [{ kind: "topic", item: "t" }], access: null }, "PUT", `${SPACES_PATH}/${CLIENT}/items`, { items: [{ kind: "topic", item: "t" }], access: null }],
   [{ kind: "allow", id: CLIENT, allowance: { part: { model: "chat" }, item: "a/b" } }, "POST", `${SPACES_PATH}/${CLIENT}/allow`, { part: { model: "chat" }, item: "a/b" }],
+  [{ kind: "allow", id: CLIENT, allowance: { read_only_commands: true } }, "POST", `${SPACES_PATH}/${CLIENT}/allow`, { read_only_commands: true }],
   [{ kind: "block", id: CLIENT, part: "tool", item: "shell" }, "POST", `${SPACES_PATH}/${CLIENT}/block`, { part: "tool", item: "shell" }],
   [{ kind: "undo", change: 7 }, "POST", `${SPACES_PATH}/history/7/undo`, undefined],
 ])("%j names the revision it was made from, as a preview too", async (edit, method, path, body) => {
