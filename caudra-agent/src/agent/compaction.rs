@@ -27,7 +27,9 @@ use super::history::{History, is_user_turn, remove_orphaned_tool_results, repair
 use super::requirements::{
     self, REQUIREMENTS_MARKER, REQUIREMENTS_OUTPUT_TOKENS, RequirementsInput,
 };
-use super::run::{estimate_message_tokens, restated_todos, standing_kind, stranded_reminders};
+use super::run::{
+    estimate_message_tokens, last_shown_todos, restated_todos, standing_kind, stranded_reminders,
+};
 use super::side_model::{self, SideModel};
 use super::streaming::{StreamError, StreamRetry, stream_with_retry};
 use crate::cancel::CancelToken;
@@ -169,12 +171,16 @@ impl PreparedCompaction {
         session: BackgroundReminderContext<'_>,
     ) -> Result<CompactionSpend, AgentError> {
         self.validate()?;
-        // The live list, which may have changed while the summary was written.
-        if let Some(todos) = history
+        // The live list, which may have changed while the summary was written. A fork or a
+        // resumed subagent starts without one, so the last list its messages show counts.
+        let todos = history
             .todos()
-            .and_then(|todos| restated_todos(todos, self.history.as_slice()))
+            .map(<[_]>::to_vec)
+            .or_else(|| last_shown_todos(history.as_slice()));
+        if let Some(reminder) =
+            todos.and_then(|todos| restated_todos(&todos, self.history.as_slice()))
         {
-            self.history.push(todos);
+            self.history.push(reminder);
         }
         let reminders = self.history.as_slice()[self.reminders_from..].to_vec();
         let mut ids: Vec<_> = self
@@ -469,7 +475,7 @@ pub async fn prepare_compaction(
                     if e.is_context_overflow() && attempt < max_attempts - 1 =>
                 {
                     last_error = Some(e);
-                    truncate_oldest_round(&mut compaction_history);
+                    drop_oldest_rounds(&mut compaction_history);
                 }
                 Err(e) => return Err(AgentError::from(e)),
             }
@@ -1173,6 +1179,27 @@ fn utf8_suffix_start(text: &str, max_bytes: usize) -> usize {
     start
 }
 
+/// Shortens a request that did not fit. An earlier summary and its anchor stay, since nothing
+/// else in the request tells what they cover. The oldest rounds after them go until as much is
+/// freed as the two take.
+fn drop_oldest_rounds(messages: &mut Vec<Message>) {
+    let Some(summary) = messages
+        .iter()
+        .position(|message| message.is_compaction_summary)
+    else {
+        return truncate_oldest_round(messages);
+    };
+    let first = summary + 1;
+    let mut wanted = estimate_message_tokens(&messages[..first]);
+    while wanted > 0 && messages.len() > first + 1 {
+        // A user message has to follow the summary, so the first one goes after its replies.
+        let oldest = first + usize::from(matches!(messages[first + 1].role, Role::Assistant));
+        let dropped = messages.remove(oldest);
+        wanted = wanted.saturating_sub(estimate_message_tokens(slice::from_ref(&dropped)));
+        remove_orphaned_tool_results(messages);
+    }
+}
+
 fn truncate_oldest_round(messages: &mut Vec<Message>) {
     if messages.len() <= 1 {
         return;
@@ -1217,18 +1244,21 @@ mod tests {
         Model, ModelPricing, ProviderEvent, ReasoningSource, RequestOptions, Role, StopReason,
         StreamResponse, TokenUsage,
     };
-    use caudra_storage::id::SessionId;
+    use caudra_storage::StateDir;
+    use caudra_storage::id::{SessionId, SessionRef};
     use caudra_storage::tool_outputs::ToolOutputRef;
     use serde_json::Value;
+    use tempfile::TempDir;
     use test_case::test_case;
 
     use super::*;
     use crate::mcp::code::catalog::Helpers;
+    use crate::session_fork::{ForkTarget, fork_stored_session};
     use crate::tools::TODOWRITE_TOOL_NAME;
     use crate::tools::native::todo_write;
     use crate::tools::test_support::{SERVING_ACCOUNT, api_key_account, subscription_account};
     use crate::types::{TodoItem, TodoPriority, TodoStatus};
-    use crate::{AgentConfig, AgentMode, ToolDoneEvent, ToolOutput};
+    use crate::{AgentConfig, AgentMode, StoredSession, ToolDoneEvent, ToolOutput};
 
     const KEPT_THINKING: &str = "weighing the kept turn";
     const NOTICE_KEPT_TYPED: &str = "the plan notice stays a harness notice across compaction";
@@ -1964,6 +1994,7 @@ mod tests {
         "after a compaction the model sees each item of the current todo list once";
     const TODO_CALL: &str = "todo-call";
     const QUOTED_LIST_OPEN: &str = "{\"todos\"";
+    const FORKED_CWD: &str = "/repo";
 
     fn todo(content: &str, status: TodoStatus) -> TodoItem {
         TodoItem {
@@ -2094,6 +2125,52 @@ mod tests {
                 "{LIST_SHOWN_ONCE}"
             );
             assert_eq!(history.todos(), Some(changed_todos().as_slice()));
+        });
+    }
+
+    fn forked(history: &History) -> History {
+        let temp = TempDir::new().unwrap();
+        let storage = StateDir::from_path(temp.path().join("state"));
+        let mut source = StoredSession::new(CACHING_MODEL_SPEC, FORKED_CWD);
+        source.replace_messages(history.active_items().to_vec());
+        let id = SessionRef::generate();
+        let target = ForkTarget::placed(&id, &source, None, None);
+        History::restored(fork_stored_session(&storage, &source, target).unwrap()).unwrap()
+    }
+
+    fn resumed_subagent(history: &History) -> History {
+        History::restored(History::new(history.as_slice().to_vec()).into_items()).unwrap()
+    }
+
+    #[test_case(forked ; "in_a_fork")]
+    #[test_case(resumed_subagent ; "in_a_resumed_subagent")]
+    fn a_todo_list_only_the_messages_tell_outlives_a_compaction(reopen: fn(&History) -> History) {
+        smol::block_on(async {
+            let provider = MockProvider::new(vec![
+                Ok(text_response(StopReason::EndTurn)),
+                Ok(text_response(StopReason::EndTurn)),
+            ]);
+            let model = default_model();
+            let config = AgentConfig::default();
+            let (raw_tx, _rx) = flume::unbounded();
+            let events = EventSender::new(raw_tx, 0);
+            let mut history = History::new(vec![Message::user("work".into())]);
+            commit_todo_call(&mut history, first_todos());
+            compact(&provider, &model, &mut history, &events, &config, None)
+                .await
+                .unwrap();
+
+            let mut reopened = reopen(&history);
+            assert_eq!(reopened.todos(), None);
+            compact(&provider, &model, &mut reopened, &events, &config, None)
+                .await
+                .unwrap();
+
+            assert_eq!(
+                shown_todos(reopened.as_slice()),
+                first_todos(),
+                "{LIST_SHOWN_ONCE}"
+            );
         });
     }
 
@@ -2925,6 +3002,152 @@ mod tests {
                     .iter()
                     .flat_map(|message| &message.content)
                     .any(|block| matches!(block, ContentBlock::ToolResult { .. }))
+            );
+        });
+    }
+
+    /// Small enough that no round below stays outside the summarized head.
+    const CRAMPED_WINDOW: u32 = 16_000;
+    const ROUNDS: usize = 4;
+    const ROUND_WORDS: usize = 2_500;
+    /// More than one round and less than two.
+    const EARLIER_SUMMARY_WORDS: usize = 4_000;
+    const ROUNDS_LEFT_BY_A_RETRY: usize = ROUNDS - 2;
+    const SUMMARY_LEADS: &str = "every request opens with the anchor and the earlier summary";
+
+    fn words(count: usize) -> String {
+        "word ".repeat(count)
+    }
+
+    fn refused() -> Result<StreamResponse, AgentError> {
+        Err(AgentError::api(413, "prompt is too long"))
+    }
+
+    fn summarized_before(later: Vec<Message>) -> History {
+        let mut summary = assistant_text(&words(EARLIER_SUMMARY_WORDS));
+        summary.is_compaction_summary = true;
+        let mut messages = vec![Message::synthetic(COMPACTION_ANCHOR.into()), summary];
+        messages.extend(later);
+        History::new(messages)
+    }
+
+    fn prompted_rounds() -> Vec<Message> {
+        (0..ROUNDS)
+            .flat_map(|round| {
+                [
+                    Message::user(round.to_string()),
+                    assistant_text(&words(ROUND_WORDS)),
+                ]
+            })
+            .collect()
+    }
+
+    fn rounds_of_one_run() -> Vec<Message> {
+        let mut messages = vec![Message::synthetic(CONTINUE_OPENING.into())];
+        for round in 0..ROUNDS {
+            let id = round.to_string();
+            let mut call = tool_use(&id);
+            call.content.insert(
+                0,
+                ContentBlock::Text {
+                    text: words(ROUND_WORDS),
+                },
+            );
+            messages.extend([call, tool_result_carrier(&id)]);
+        }
+        messages
+    }
+
+    /// Some providers take no two replies in a row, so a user message has to follow the summary.
+    fn opens_with_the_summary(request: &[Message]) -> bool {
+        matches!(
+            request,
+            [anchor, summary, next, ..]
+                if anchor.first_text_content() == Some(COMPACTION_ANCHOR)
+                    && summary.is_compaction_summary
+                    && matches!(next.role, Role::User)
+        )
+    }
+
+    fn rounds(request: &[Message]) -> usize {
+        request
+            .iter()
+            .filter(|message| {
+                matches!(message.role, Role::Assistant) && !message.is_compaction_summary
+            })
+            .count()
+    }
+
+    #[test_case(prompted_rounds() ; "rounds_with_prompts")]
+    #[test_case(rounds_of_one_run() ; "a_run_without_prompts")]
+    fn a_retry_drops_the_oldest_rounds_after_the_earlier_summary(later: Vec<Message>) {
+        smol::block_on(async {
+            let provider =
+                MockProvider::new(vec![refused(), Ok(text_response(StopReason::EndTurn))]);
+            let mut history = summarized_before(later);
+            let (raw_tx, _rx) = flume::unbounded();
+
+            compact(
+                &provider,
+                &small_context_model(CRAMPED_WINDOW),
+                &mut history,
+                &EventSender::new(raw_tx, 0),
+                &AgentConfig::default(),
+                None,
+            )
+            .await
+            .unwrap();
+
+            let requests = provider.requests.lock().unwrap();
+            assert!(
+                requests
+                    .iter()
+                    .all(|request| opens_with_the_summary(request)),
+                "{SUMMARY_LEADS}"
+            );
+            assert_eq!(
+                requests
+                    .iter()
+                    .map(|request| rounds(request))
+                    .collect::<Vec<_>>(),
+                [ROUNDS, ROUNDS_LEFT_BY_A_RETRY]
+            );
+            assert_tool_results_have_calls(&requests[1]);
+        });
+    }
+
+    #[test]
+    fn an_earlier_summary_that_never_fits_fails_the_compaction() {
+        smol::block_on(async {
+            let provider = MockProvider::new(vec![refused(), refused(), refused()]);
+            let mut history = summarized_before(vec![Message::user("go on".into())]);
+            let before = (history.len(), history.epoch(), history.item_head());
+            let (raw_tx, _rx) = flume::unbounded();
+
+            let error = compact(
+                &provider,
+                &default_model(),
+                &mut history,
+                &EventSender::new(raw_tx, 0),
+                &AgentConfig::default(),
+                None,
+            )
+            .await
+            .expect_err("no request fits");
+
+            assert!(error.is_context_overflow());
+            assert_eq!(
+                (history.len(), history.epoch(), history.item_head()),
+                before
+            );
+            assert!(
+                provider
+                    .requests
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .all(|request| opens_with_the_summary(request)),
+                "{SUMMARY_LEADS}"
             );
         });
     }

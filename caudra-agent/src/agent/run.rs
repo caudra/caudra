@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use crate::tools::json_repair::RepairState;
 use futures_lite::future;
-use serde_json::{Map, Value, json};
+use serde_json::{Deserializer, Map, Value, json};
 use tracing::{Instrument, debug, error, info, info_span, warn};
 
 use caudra_providers::calibration;
@@ -6742,32 +6742,48 @@ fn open_todos_reminder(todos: &[TodoItem]) -> Option<Message> {
 }
 
 /// The todo list to show after a compaction, whose summary leaves it out, or
-/// `None` when there is none or `kept` still shows it as it stands.
+/// `None` when nothing on it is open or `kept` still shows it as it stands.
 pub(super) fn restated_todos(todos: &[TodoItem], kept: &[Message]) -> Option<Message> {
-    if todos.is_empty() {
+    let open = todos.iter().any(|item| item.status.is_open());
+    if !open || last_shown_todos(kept).as_deref() == Some(todos) {
         return None;
     }
-    let quoted = quoted_todos(todos)?;
-    let sets_it =
-        |input: &Value| todo_write::parse_list(input).is_ok_and(|list| list.as_slice() == todos);
-    let shown = kept
-        .iter()
-        .flat_map(|message| &message.content)
-        .any(|block| match block {
-            ContentBlock::Text { text } => text.contains(&quoted),
-            ContentBlock::ToolUse { input, .. } => {
-                sets_it(input)
-                    || batch::child_calls(input)
-                        .iter()
-                        .any(|(_, params)| sets_it(params))
+    Some(Message::standing_reminder(
+        crate::prompt::TODO_LIST_PROMPT.replace(crate::prompt::TODOS_SLOT, &quoted_todos(todos)?),
+        StandingReminderKind::OpenTodos,
+    ))
+}
+
+/// The todo list `messages` show last, in a call that succeeded or in a reminder.
+pub(super) fn last_shown_todos(messages: &[Message]) -> Option<Vec<TodoItem>> {
+    let mut succeeded = BTreeSet::new();
+    messages.iter().rev().find_map(|message| {
+        let reminds = message.standing_reminder == Some(StandingReminderKind::OpenTodos);
+        message.content.iter().rev().find_map(|block| match block {
+            ContentBlock::ToolResult {
+                tool_use_id,
+                is_error: false,
+                ..
+            } => {
+                succeeded.insert(tool_use_id);
+                None
             }
-            _ => false,
-        });
-    (!shown).then(|| {
-        Message::standing_reminder(
-            crate::prompt::TODO_LIST_PROMPT.replace(crate::prompt::TODOS_SLOT, &quoted),
-            StandingReminderKind::OpenTodos,
-        )
+            ContentBlock::ToolUse { id, input, .. } if succeeded.contains(id) => {
+                todos_set_by(input)
+            }
+            ContentBlock::Text { text } if reminds => todos_quoted_in(text),
+            _ => None,
+        })
+    })
+}
+
+/// The todo list a call with `input` sets, itself or through its batch.
+fn todos_set_by(input: &Value) -> Option<Vec<TodoItem>> {
+    todo_write::parse_list(input).ok().or_else(|| {
+        batch::child_calls(input)
+            .iter()
+            .rev()
+            .find_map(|(_, params)| todo_write::parse_list(params).ok())
     })
 }
 
@@ -6783,6 +6799,16 @@ fn quoted_todos(todos: &[TodoItem]) -> Option<String> {
             .replace('<', ESCAPED_OPEN_ANGLE)
             .replace('>', ESCAPED_CLOSE_ANGLE),
     )
+}
+
+/// The list [`quoted_todos`] put into `text`.
+fn todos_quoted_in(text: &str) -> Option<Vec<TodoItem>> {
+    let quoted = &text[text.find(TODOS_OPEN)?..];
+    let list = Deserializer::from_str(quoted)
+        .into_iter::<Value>()
+        .next()?
+        .ok()?;
+    todo_write::parse_list(&list).ok()
 }
 
 fn working_directory(environment: &str) -> Option<&str> {
@@ -17552,17 +17578,35 @@ mod tests {
         );
     }
 
-    fn todo_call(tool: &str, input: Value) -> Message {
-        tool_use_response(tool, input).message
+    fn answered_call(tool: &str, input: Value, is_error: bool) -> Vec<Message> {
+        let call = tool_use_response(tool, input).message;
+        let tool_use_id = call.tool_uses().next().unwrap().0.to_owned();
+        let answer = Message {
+            role: Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id,
+                content: String::new(),
+                is_error,
+                output_ref: None,
+            }],
+            ..Default::default()
+        };
+        vec![call, answer]
+    }
+
+    fn todo_call(todos: Value) -> Vec<Message> {
+        answered_call(TODOWRITE_TOOL_NAME, json!({ "todos": todos }), false)
     }
 
     #[test_case(mixed_todos(), vec![] => true ; "nothing_is_kept")]
-    #[test_case(closed_todos(), vec![] => true ; "every_item_is_closed")]
+    #[test_case(closed_todos(), vec![] => false ; "every_item_is_closed")]
     #[test_case(Vec::new(), vec![] => false ; "the_list_is_empty")]
-    #[test_case(mixed_todos(), vec![todo_call(TODOWRITE_TOOL_NAME, json!({ "todos": closed_todos() }))] => true ; "a_kept_call_set_an_older_list")]
-    #[test_case(mixed_todos(), vec![todo_call(TODOWRITE_TOOL_NAME, json!({ "todos": mixed_todos() }))] => false ; "a_kept_call_set_it")]
-    #[test_case(mixed_todos(), vec![todo_call(TODOWRITE_TOOL_NAME, json!({ "todos": json!(mixed_todos()).to_string() }))] => false ; "a_kept_call_set_it_as_a_string")]
-    #[test_case(mixed_todos(), vec![todo_call(BATCH_TOOL_NAME, json!({ "tool_calls": [{ "tool": TODOWRITE_TOOL_NAME, "parameters": { "todos": mixed_todos() } }] }))] => false ; "a_kept_batch_set_it")]
+    #[test_case(mixed_todos(), todo_call(json!(closed_todos())) => true ; "a_kept_call_set_an_older_list")]
+    #[test_case(mixed_todos(), [todo_call(json!(mixed_todos())), todo_call(json!(closed_todos()))].concat() => true ; "a_kept_call_set_another_list_after_it")]
+    #[test_case(mixed_todos(), answered_call(TODOWRITE_TOOL_NAME, json!({ "todos": mixed_todos() }), true) => true ; "the_kept_call_that_would_set_it_failed")]
+    #[test_case(mixed_todos(), todo_call(json!(mixed_todos())) => false ; "a_kept_call_set_it")]
+    #[test_case(mixed_todos(), todo_call(json!(json!(mixed_todos()).to_string())) => false ; "a_kept_call_set_it_as_a_string")]
+    #[test_case(mixed_todos(), answered_call(BATCH_TOOL_NAME, json!({ "tool_calls": [{ "tool": TODOWRITE_TOOL_NAME, "parameters": { "todos": mixed_todos() } }] }), false) => false ; "a_kept_batch_set_it")]
     #[test_case(mixed_todos(), vec![open_todos_reminder(&mixed_todos()).unwrap()] => false ; "a_kept_reminder_quotes_it")]
     fn a_compaction_restates_a_todo_list_it_took_out_of_view(
         todos: Vec<TodoItem>,

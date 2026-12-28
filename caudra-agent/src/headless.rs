@@ -27,7 +27,7 @@ use caudra_providers::provider::{self, Provider};
 use caudra_providers::{
     AutopilotMessageKind, AutopilotOrigin, CacheKey, HistoryItem, HistoryItemKind,
     HistoryProjectionError, HookEventOrigin, Message, OutputControls, RequestOptions, Timeouts,
-    TranscriptPath, UserOrigin, active_history_items, active_history_refs, resolve_history_head,
+    TranscriptPath, active_history_items, active_history_refs, resolve_history_head,
     transcript_history_path, transcript_history_refs,
 };
 #[cfg(debug_assertions)]
@@ -5150,32 +5150,6 @@ fn restored(
     }
 }
 
-/// The prompt that started the run going on `items`, the session's live conversation, as
-/// the TUI finds it: past the standing reminders the run announced after it.
-fn running_prompt(items: &[HistoryItem]) -> Option<BeforePrompt> {
-    let started = items.iter().rev().find(|item| match &item.kind {
-        HistoryItemKind::User {
-            origin: UserOrigin::Turn,
-            ..
-        } => true,
-        HistoryItemKind::User {
-            origin: UserOrigin::Observation,
-            standing_reminder: None,
-            text,
-            ..
-        } => !standing_reminder(text),
-        _ => false,
-    })?;
-    before_prompt(items, started.group_id)
-}
-
-/// Whether `text` is a standing reminder a run announces, such as its environment.
-fn standing_reminder(text: &str) -> bool {
-    crate::prompt::STANDING_KINDS
-        .iter()
-        .any(|markers| markers.iter().any(|marker| text.contains(marker)))
-}
-
 /// What [`InteractiveHandle::fork`] read of the session for [`fork_session`].
 struct ForkRequest {
     at: Option<HistoryAnchor>,
@@ -5902,7 +5876,7 @@ mod tests {
     use caudra_hooks::request::GoalClaim;
     use caudra_hooks::snapshot::FiringStatus;
     use caudra_providers::{ContentBlock, Role};
-    use caudra_providers::{HistoryItemKind, StandingReminderKind, TokenUsage};
+    use caudra_providers::{HistoryItemKind, TokenUsage};
     use caudra_storage::autopilot::{AutopilotBudget, AutopilotStopper};
     use caudra_storage::background::{JobKind, JobOwner};
     use caudra_storage::engine_decisions::StoredDecisionAnchor;
@@ -5946,7 +5920,7 @@ mod tests {
     use crate::hooks::manager::{GOAL_OWNED_BY_AUTOPILOT, HookRuntime};
     use crate::hooks::testing::HookFixture;
     use crate::permissions::{PermissionAnswer, PermissionLifetime, PermissionRequest};
-    use crate::prompt::{ResolvedSlots, TODO_LIST_PROMPT};
+    use crate::prompt::ResolvedSlots;
     use crate::restart::{RestoredInterruption, RestoredWork, StopCause};
 
     use crate::code::output::{
@@ -7630,28 +7604,6 @@ mod tests {
 
         assert!(deferral.deferred(DEFERRED_RUN));
         assert!(!deferral.deferred(DEFERRED_RUN + 1));
-    }
-
-    const STANDING_REMINDER: &str = "<system-reminder>\n# Environment\n</system-reminder>";
-
-    const TASK_OBSERVATION: &str = "Task done: success.";
-
-    /// A fork asked during a run drafts the prompt the run started on and cuts before it,
-    /// past the standing reminders the run announced after it, and still takes an
-    /// observation that started the run.
-    #[test_case(Message::observation(STANDING_REMINDER.into()) => (PROMPT.to_owned(), Some(0)) ; "past_a_reminder")]
-    #[test_case(Message::standing_reminder(TODO_LIST_PROMPT.into(), StandingReminderKind::OpenTodos) => (PROMPT.to_owned(), Some(0)) ; "past_the_todo_list_a_compaction_left")]
-    #[test_case(Message::observation(TASK_OBSERVATION.into()) => (TASK_OBSERVATION.to_owned(), Some(1)) ; "woken_by_a_task")]
-    fn the_running_prompt_is_the_one_the_run_started_on(
-        observed: Message,
-    ) -> (String, Option<usize>) {
-        let items = History::new(vec![Message::user(PROMPT.into()), observed]).into_items();
-
-        let running = running_prompt(&items).unwrap();
-        let cut = items
-            .iter()
-            .position(|item| item.group_id == running.message);
-        (running.text, cut)
     }
 
     const FIRE_ID: &str = "fire-1";

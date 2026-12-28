@@ -396,12 +396,12 @@ In the status bar, `300.1k/372k (81%/90%)` means 81% used and compaction at 90%.
 
 Compaction preserves recent turns starting at one of your messages, up to a quarter of the usable window and at most 15,000 tokens. The usable window is the chat model's context window without the [reserve](#when-the-window-fills). Tool calls stay with their results.
 
-A summary replaces the older turns and any earlier summary. Its maximum size is a sixteenth of the usable window, at least 2,000 and at most 10,000 tokens, so it does not grow with each compaction. Caudra tells the model this maximum, and keeps the whole summary if the model exceeds it.
+A summary replaces the older turns and any earlier summary. Its maximum size is a sixteenth of the usable window, at least 2,000 and at most 10,000 tokens, so it does not grow with each compaction. The maximum is lower if the model that writes the summary cannot output that many tokens. Caudra tells the model this maximum, and keeps the whole summary if the model exceeds it.
 
 - When space is short, the summary leaves out finished work first, then details that a file, a commit, or a note already holds. It names that file, commit, or note instead.
 - The model must keep the goal, your instructions, open work, and next steps.
 - To keep other details through many compactions, have the agent write them to a file or a [memory note](/docs/memory/).
-- The todo list is not part of the summary. Caudra adds the current list after it as a reminder, unless the preserved turns already show the list.
+- The todo list is not part of the summary. If the list has open items, Caudra adds it after the summary as a reminder, unless the preserved turns already show it.
 
 The main session summary ends with `# User requirements`, the list of what you asked for. This list does not count toward the maximum. The Extract model uses all your messages, answers to questions, and the replies you responded to across the whole transcript. If extraction fails, the previous list carries over. Run [`/extract`](/docs/commands/#requirements) to see the list on demand.
 
