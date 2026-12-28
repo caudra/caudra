@@ -24,7 +24,7 @@ use caudra_agent::tools::NotRead;
 use workcell::shell::ShellCommandAnalysis;
 use workcell::shell::{
     PreparedShell, ShellCommandScope, ShellWord,
-    bash::{BashCwdSet, VariableEffect, logical_path, variable_effect},
+    bash::{BashCwdSet, VariableEffect, logical_path, tests_or_prints, variable_effect},
 };
 
 use crate::pattern_analysis::{CommandFacts, NULL_DEVICE, ShellFacts, shell_facts};
@@ -240,7 +240,7 @@ const GIT_READ_VALUE_FLAGS: &[&str] = &[
     "--diff-filter=",
     "--untracked-files=",
     "--ignored=",
-    "--sort=",
+    GIT_SORT_FLAG,
     "--count=",
     "--exclude=",
     "--contains=",
@@ -249,9 +249,14 @@ const GIT_READ_VALUE_FLAGS: &[&str] = &[
     "--points-at=",
 ];
 const GIT_FORMAT_FLAGS: &[&str] = &["--format=", "--pretty="];
-/// `%G?`, `%GS`, and the rest of the signature placeholders verify a signature,
-/// which runs gpg.
-const GIT_SIGNATURE_PLACEHOLDER: &str = "%G";
+const GIT_SORT_FLAG: &str = "--sort=";
+/// What has git verify a signature, which runs gpg: placeholders such as `%G?`
+/// and `%GS`, and a field, as in `%(signature:key)`.
+const GIT_SIGNATURE_PLACEHOLDER: char = 'G';
+const GIT_SIGNATURE_FIELD: &str = "signature";
+/// What can stand between the `%` and either name, as in `%-GS` and
+/// `%(*signature)`.
+const GIT_FIELD_PREFIXES: [char; 5] = ['+', '-', ' ', '(', '*'];
 const GIT_LIST_FLAGS: &[&str] = &["--list", "-l", "--no-color", "--color=never"];
 const GIT_BRANCH_FLAGS: &[&str] = &["--all", "-a", "--remotes", "-r", "--verbose", "-v", "-vv"];
 const RG: &str = "rg";
@@ -623,6 +628,15 @@ const LS: &str = "ls";
 const PS: &str = "ps";
 const ECHO: &str = "echo";
 const PRINTF: &str = "printf";
+const TAIL: &str = "tail";
+/// Follows a file, alone or behind a count, as in `-5f`.
+const TAIL_FOLLOW_FLAG: &str = "-f";
+/// Only what lets `tail` end by itself.
+const TAIL_OPTIONS: Options = Options::switches(
+    "qvz0123456789",
+    &["--quiet", "--silent", "--verbose", "--zero-terminated"],
+)
+.valued("cn", &["--bytes", "--lines"]);
 const TR: &str = "tr";
 const UNIQ: &str = "uniq";
 const END_OF_FLAGS: &str = "--";
@@ -669,7 +683,7 @@ pub(crate) const SHELL_STATE_VARIABLES: &[&str] = &[
 /// than by its flags and is not in the list below.
 const READ_ONLY_COMMANDS: &[&str] = &[
     "[", "basename", "cat", "cd", "df", "dirname", ECHO, "head", LS, PS, "pwd", "readlink",
-    "realpath", "stat", "tail", "test", "true", "uname", "which",
+    "realpath", "stat", TAIL, "test", "true", "uname", "which",
 ];
 /// Commands that open what they name and nothing below it, unless one of
 /// `RECURSIVE_FLAGS` says so. Every other command counts as one that opens
@@ -704,7 +718,7 @@ const NAMED_ONLY: &[&str] = &[
     "sha256sum",
     SORT,
     "stat",
-    "tail",
+    TAIL,
     "test",
     TR,
     "true",
@@ -744,7 +758,7 @@ const GLOB_READERS: &[&str] = &[
     "sha256sum",
     SORT,
     "stat",
-    "tail",
+    TAIL,
     "tree",
     "wc",
 ];
@@ -1149,11 +1163,19 @@ pub(crate) fn shell_read_only_verdict(
     scope: &ShellCommandScope,
     globs: &[Option<&str>],
 ) -> Result<(), NotReadOnly> {
+    verdict(scope, globs, only_reads)
+}
+
+fn verdict(
+    scope: &ShellCommandScope,
+    globs: &[Option<&str>],
+    judge: fn(&str, &[&str]) -> Result<(), NotReadOnly>,
+) -> Result<(), NotReadOnly> {
     let arguments = decoded_arguments(scope, globs)?;
     if version_probe(&scope.executable, &arguments) {
         return Ok(());
     }
-    only_reads(&scope.executable, &arguments)
+    judge(&scope.executable, &arguments)
 }
 
 /// The words of a command that names its program as the rules here do.
@@ -1197,9 +1219,12 @@ fn only_reads(executable: &str, arguments: &[&str]) -> Result<(), NotReadOnly> {
         "date" => arguments.iter().all(|argument| {
             matches!(*argument, "-u" | "--utc" | "--universal") || argument.starts_with('+')
         }),
-        PRINTF => arguments
-            .first()
-            .is_some_and(|format| !format.starts_with('-') || *format == "--"),
+        PRINTF => {
+            arguments
+                .first()
+                .is_some_and(|format| !format.starts_with('-') || *format == END_OF_FLAGS)
+                && tests_or_prints(&[&[PRINTF], arguments].concat())
+        }
         LOOKUP_COMMAND | LOOKUP_TYPE => name_lookup(executable, arguments),
         UNSET | SET => inert_variables(executable, arguments),
         executable if READ_ONLY_COMMANDS.contains(&executable) => true,
@@ -1212,13 +1237,34 @@ fn only_reads(executable: &str, arguments: &[&str]) -> Result<(), NotReadOnly> {
     }
 }
 
+/// [`only_reads`] for an agent that may only read. Its commands find the
+/// variables Caudra gave them, and they end.
+fn reads_alone(executable: &str, arguments: &[&str]) -> Result<(), NotReadOnly> {
+    match executable {
+        UNSET => Err(NotReadOnly::UnknownCommand),
+        TAIL if !tail_ends(arguments) => Err(NotReadOnly::UnsupportedInvocation),
+        executable => only_reads(executable, arguments),
+    }
+}
+
+/// Whether `tail` ends once it has read its files. `+5f` follows one too.
+fn tail_ends(arguments: &[&str]) -> bool {
+    !denies(arguments, &[TAIL_FOLLOW_FLAG])
+        && TAIL_OPTIONS.parse(arguments).is_some_and(|parsed| {
+            parsed
+                .operands
+                .iter()
+                .all(|&operand| !arguments[operand].starts_with('+'))
+        })
+}
+
 /// Why a line is not a read, as a read-only agent is told when its call is
 /// refused, or `None` when it is one.
 pub(crate) fn refusal(facts: &ShellFacts) -> Option<String> {
     let reason = match facts.read_opacity {
         Some(cause) => opacity_refusal(cause),
         None => facts.commands.iter().find_map(|command| {
-            let cause = shell_read_only_verdict(&command.scope, &command.globs).err()?;
+            let cause = verdict(&command.scope, &command.globs, reads_alone).err()?;
             Some(command_refusal(&command.scope, &cause))
         })?,
     };
@@ -1276,7 +1322,7 @@ impl Opened {
         let scope = &command.scope;
         let executable = scope.executable.as_str();
         let arguments = decoded_arguments(scope, &command.globs)
-            .and_then(|arguments| only_reads(executable, &arguments).map(|()| arguments))
+            .and_then(|arguments| reads_alone(executable, &arguments).map(|()| arguments))
             .map_err(|cause| command_refusal(scope, &cause))?;
         if executable == PS {
             return Err(PS_REFUSAL.into());
@@ -1589,10 +1635,22 @@ fn git_read_arguments(arguments: &[&str]) -> bool {
 
 fn git_read_value_flag(argument: &str) -> bool {
     GIT_READ_VALUE_FLAGS.iter().any(|flag| {
-        argument.strip_prefix(flag).is_some_and(|value| {
-            !GIT_FORMAT_FLAGS.contains(flag) || !value.contains(GIT_SIGNATURE_PLACEHOLDER)
-        })
+        argument
+            .strip_prefix(flag)
+            .is_some_and(|value| !verifies_signatures(flag, value))
     })
+}
+
+/// Whether git verifies signatures to print them or to sort by them.
+fn verifies_signatures(flag: &str, value: &str) -> bool {
+    if flag == GIT_SORT_FLAG {
+        return value.contains(GIT_SIGNATURE_FIELD);
+    }
+    GIT_FORMAT_FLAGS.contains(&flag)
+        && value.split('%').skip(1).any(|field| {
+            let field = field.trim_start_matches(GIT_FIELD_PREFIXES);
+            field.starts_with(GIT_SIGNATURE_PLACEHOLDER) || field.starts_with(GIT_SIGNATURE_FIELD)
+        })
 }
 
 pub(crate) fn decimal(value: &str) -> bool {
@@ -1909,6 +1967,8 @@ mod tests {
     #[cfg(unix)]
     use std::os::unix::{fs::symlink, net::UnixListener};
     use std::path::{Path, PathBuf};
+    #[cfg(target_os = "linux")]
+    use std::process::Command;
     use std::sync::Arc;
 
     use super::{
@@ -1964,6 +2024,7 @@ mod tests {
     #[test_case("git", Err(NotReadOnly::UnsupportedInvocation); "missing_subcommand")]
     #[test_case("git log -n nope", Err(NotReadOnly::UnsupportedInvocation); "invalid_count_operand")]
     #[test_case("printf", Err(NotReadOnly::UnsupportedInvocation); "missing_format")]
+    #[test_case("printf 'x%n' NAME", Err(NotReadOnly::UnsupportedInvocation); "a_format_that_sets_a_variable")]
     #[test_case("sed 's/a/b/' notes.md", Err(NotReadOnly::UnsupportedInvocation); "unsupported_script")]
     #[test_case("sed -i 's/a/b/' notes.md", Err(NotReadOnly::UnsupportedInvocation); "writing_script")]
     #[test_case("find . -delete", Err(NotReadOnly::UnsupportedInvocation); "denied_delete")]
@@ -1974,7 +2035,13 @@ mod tests {
     #[test_case("git log --pretty --abbrev-commit --follow -- notes.md", Ok(()); "git_log_pretty_follow")]
     #[test_case("git log --pretty='format:%G?'", Err(NotReadOnly::UnsupportedInvocation); "git_signature_placeholder_runs_gpg")]
     #[test_case("git log --format=%GS", Err(NotReadOnly::UnsupportedInvocation); "git_signer_placeholder_runs_gpg")]
+    #[test_case("git log --format=%-GS", Err(NotReadOnly::UnsupportedInvocation); "git_signer_without_an_empty_line_runs_gpg")]
+    #[test_case("git log '--format=%h% G?'", Err(NotReadOnly::UnsupportedInvocation); "git_signature_behind_a_space_runs_gpg")]
     #[test_case("git log --show-signature", Err(NotReadOnly::UnsupportedInvocation); "git_show_signature_runs_gpg")]
+    #[test_case("git for-each-ref '--format=%(if)%(signature:grade)%(then)x%(end)'", Err(NotReadOnly::UnsupportedInvocation); "git_signature_field_runs_gpg")]
+    #[test_case("git for-each-ref '--format=%(*signature)'", Err(NotReadOnly::UnsupportedInvocation); "git_signature_field_behind_a_tag_runs_gpg")]
+    #[test_case("git for-each-ref --sort=-version:signature:key", Err(NotReadOnly::UnsupportedInvocation); "git_sort_by_a_signature_runs_gpg")]
+    #[test_case("git for-each-ref '--format=%(contents:signature)' --sort=-creatordate", Ok(()); "git_text_of_a_signature")]
     #[test_case("git log --format '%h'", Err(NotReadOnly::UnsupportedInvocation); "git_detached_format_value")]
     #[test_case("git diff --ext-diff", Err(NotReadOnly::UnsupportedInvocation); "git_external_diff")]
     #[test_case("git stash list -- --output=.git/config", Err(NotReadOnly::UnsupportedInvocation); "git_stash_writing_from_behind_two_dashes")]
@@ -2022,9 +2089,7 @@ mod tests {
     #[test_case("rg --pre cat x", Some(WRAPPER_REFUSAL); "rg_pre")]
     #[test_case("timeout 5 cat notes.md", Some(FILE_TOOLS); "a_runner")]
     fn a_refusal_says_why(command: &str, reason: Option<&str>) {
-        let program = parse_bash(command).unwrap();
-        let contexts = assumed_contexts(&program, Path::new(PROJECT));
-        let refusal = refusal(&shell_facts(&program, &contexts));
+        let refusal = refusal_of(command);
         match reason {
             Some(reason) => {
                 let refusal = refusal.expect("a refusal");
@@ -2033,6 +2098,12 @@ mod tests {
             }
             None => assert_eq!(refusal, None),
         }
+    }
+
+    fn refusal_of(command: &str) -> Option<String> {
+        let program = parse_bash(command).unwrap();
+        let contexts = assumed_contexts(&program, Path::new(PROJECT));
+        refusal(&shell_facts(&program, &contexts))
     }
 
     fn parsed_verdict(command: &str) -> Result<(), NotReadOnly> {
@@ -2829,7 +2900,8 @@ mod tests {
     #[test_case("wc -l notes.md && file notes.md && sort -u notes.md && uniq -c notes.md && cut -c1 notes.md && nl -ba notes.md && paste notes.md notes.md && tr a b < notes.md"; "text_tools")]
     #[test_case("cmp notes.md src/lib.rs && comm notes.md src/lib.rs && diff notes.md src/lib.rs && md5sum notes.md && sha1sum notes.md && sha256sum notes.md"; "comparisons")]
     #[test_case("du -sh && tree src && sed -n 1,5p notes.md && date -u && printf '%s' x"; "sizes_and_slices")]
-    #[test_case("command -v rg && type rg && set -e && unset NAME"; "builtins")]
+    #[test_case("set -euo pipefail && command -v rg && type rg"; "builtins")]
+    #[test_case("tail notes.md && tail -5 notes.md && tail -qc5 notes.md && tail --lines=+2 notes.md && tail -n +2 -- notes.md"; "ends_of_a_file")]
     #[test_case("cat notes.md src/lib.rs | head -3"; "a_pipe")]
     #[test_case("cat < notes.md"; "an_input_redirect")]
     #[test_case("cat src/*"; "a_glob")]
@@ -2999,6 +3071,84 @@ mod tests {
             panic!("{command}: {checked:?}");
         };
         assert!(refusal.contains(reason), "{refusal}");
+    }
+
+    /// A command must find the variables and options Caudra started the shell
+    /// with, because they keep git from running programs.
+    #[test_case("unset GIT_OPTIONAL_LOCKS; git status"; "unset")]
+    #[test_case("export GIT_OPTIONAL_LOCKS=1; git status"; "export")]
+    #[test_case("readonly GIT_OPTIONAL_LOCKS; git status"; "readonly")]
+    #[test_case("declare GIT_OPTIONAL_LOCKS=1; git status"; "declare")]
+    #[test_case("typeset GIT_OPTIONAL_LOCKS=1; git status"; "typeset")]
+    #[test_case("local GIT_OPTIONAL_LOCKS=1; git status"; "local")]
+    #[test_case("GIT_OPTIONAL_LOCKS=1; git status"; "an_assignment")]
+    #[test_case("true ${GIT_OPTIONAL_LOCKS:=1}; git status"; "an_expansion_that_assigns")]
+    #[test_case("read GIT_OPTIONAL_LOCKS < notes.md; git status"; "read")]
+    #[test_case("mapfile GIT_OPTIONAL_LOCKS < notes.md; git status"; "mapfile")]
+    #[test_case("readarray GIT_OPTIONAL_LOCKS < notes.md; git status"; "readarray")]
+    #[test_case("getopts a GIT_OPTIONAL_LOCKS; git status"; "getopts")]
+    #[test_case("printf -v GIT_OPTIONAL_LOCKS 1; git status"; "printf_into_a_variable")]
+    #[test_case("printf 'x%n' GIT_OPTIONAL_LOCKS; git status"; "printf_that_counts")]
+    #[test_case("wait -p GIT_OPTIONAL_LOCKS; git status"; "wait")]
+    #[test_case("let GIT_OPTIONAL_LOCKS=1; git status"; "arithmetic")]
+    #[test_case("((GIT_OPTIONAL_LOCKS=1)); git status"; "an_arithmetic_command")]
+    #[test_case("for GIT_OPTIONAL_LOCKS in 1; do git status; done"; "a_loop")]
+    #[test_case("select GIT_OPTIONAL_LOCKS in 1; do git status; done"; "a_menu")]
+    #[test_case("set -k; git status GIT_OPTIONAL_LOCKS=1"; "an_option")]
+    #[test_case("set -- x; git status"; "the_arguments_of_the_shell")]
+    #[test_case("shopt -s expand_aliases; git status"; "shopt")]
+    #[test_case("alias git=./x; git status"; "alias")]
+    #[test_case("hash -p ./x git; git status"; "hash")]
+    #[test_case("enable -f ./x git; git status"; "enable")]
+    #[test_case("trap ./x EXIT; git status"; "trap")]
+    fn a_line_that_changes_what_its_commands_find_is_refused(command: &str) {
+        let checked = Neighbors::new().check(command);
+        assert!(
+            matches!(checked, Err(NotRead::Unproven(_))),
+            "{command}: {checked:?}"
+        );
+        assert!(refusal_of(command).is_some(), "{command}");
+    }
+
+    #[test_case("tail -f notes.md"; "a_flag")]
+    #[test_case("tail -F notes.md"; "a_flag_that_opens_the_file_again")]
+    #[test_case("tail --follow notes.md"; "a_long_flag")]
+    #[test_case("tail --fol notes.md"; "a_shortened_flag")]
+    #[test_case("tail -5f notes.md"; "a_flag_behind_a_count")]
+    #[test_case("tail -cf notes.md"; "a_flag_in_the_place_of_a_count")]
+    #[test_case("tail +1f notes.md"; "a_count_from_the_start")]
+    #[test_case("tail +1f -- notes.md"; "such_a_count_before_two_dashes")]
+    fn a_tail_that_never_ends_is_refused(command: &str) {
+        let checked = Neighbors::new().check(command);
+        assert!(
+            matches!(&checked, Err(NotRead::Unproven(refusal)) if refusal.contains(FILE_TOOLS)),
+            "{command}: {checked:?}"
+        );
+        assert!(refusal_of(command).is_some(), "{command}");
+    }
+
+    /// A process that Caudra starts sees another folder there than Caudra.
+    #[cfg(target_os = "linux")]
+    #[test_case("cat /proc/self/cwd/../closed/notes.md"; "the_folder_it_runs_in")]
+    #[test_case("cat /proc/thread-self/cwd/../closed/notes.md"; "that_folder_through_its_thread")]
+    #[test_case("cat /dev/fd/../cwd/../closed/notes.md"; "that_folder_through_its_files")]
+    #[test_case("cat /proc/net/../cwd/../closed/notes.md"; "that_folder_through_its_network")]
+    #[test_case("cd /proc/self/cwd/../closed && cat notes.md"; "a_move")]
+    #[test_case("grep -rh needle /proc/self/cwd/../closed/notes.md"; "a_search")]
+    #[test_case("cat process.md"; "a_link")]
+    fn a_line_may_not_read_through_a_process(command: &str) {
+        let neighbors = Neighbors::new();
+        let open = neighbors.base.join(OPEN);
+        symlink("/proc/self/cwd/../closed/notes.md", open.join("process.md")).expect("link");
+        let read = Command::new("bash")
+            .args(["-c", command])
+            .current_dir(&open)
+            .output()
+            .expect("bash");
+
+        assert_eq!(String::from_utf8_lossy(&read.stdout).trim_end(), "needle");
+        let checked = neighbors.check(command);
+        assert!(matches!(checked, Err(NotRead::Closed(_))), "{checked:?}");
     }
 
     /// The walls would judge another name than the one the command opens.

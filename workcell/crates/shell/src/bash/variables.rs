@@ -24,6 +24,10 @@ const TEST_NAME_OPERATORS: [&str; 2] = ["-v", "-R"];
 const SUBSCRIPT: char = '[';
 /// `printf -v NAME` and `printf -vNAME` assign the output to a variable.
 const PRINTF_VARIABLE_FLAG: &str = "-v";
+/// `printf %n NAME` assigns the number of characters before it to a variable.
+const PRINTF_COUNT: char = 'n';
+/// What stands between the `%` of a `printf` directive and its letter, besides digits.
+const PRINTF_MODIFIERS: &str = "#'-+ .*hjlLtz";
 /// The flag letter with which `wait -p NAME` assigns a variable.
 const NAME_FLAG: char = 'p';
 /// The attribute whose values Bash evaluates as arithmetic on every assignment.
@@ -167,14 +171,27 @@ pub fn evaluates_code(argv: &[Option<&str>]) -> bool {
 /// can hold a subscript, and `printf` assigns no variable.
 pub fn tests_or_prints(argv: &[&str]) -> bool {
     match argv.split_first() {
-        Some((&PRINTF, operands)) => !operands
-            .first()
-            .is_some_and(|format| format.starts_with(PRINTF_VARIABLE_FLAG)),
+        Some((&PRINTF, [END_OF_OPTIONS, format, ..])) => !counts_characters(format),
+        Some((&PRINTF, [format, ..])) => {
+            !format.starts_with(PRINTF_VARIABLE_FLAG) && !counts_characters(format)
+        }
+        Some((&PRINTF, [])) => true,
         Some((builtin, _)) if TEST_BUILTINS.contains(builtin) => {
             !evaluates_code(&argv.iter().copied().map(Some).collect::<Vec<_>>())
         }
         _ => false,
     }
+}
+
+/// Whether a `printf` format holds a `PRINTF_COUNT` directive.
+fn counts_characters(format: &str) -> bool {
+    format.split('%').skip(1).any(|directive| {
+        directive
+            .trim_start_matches(|letter: char| {
+                letter.is_ascii_digit() || PRINTF_MODIFIERS.contains(letter)
+            })
+            .starts_with(PRINTF_COUNT)
+    })
 }
 
 fn plain_name(name: Option<&str>) -> bool {
@@ -490,6 +507,10 @@ mod tests {
     #[test_case("test -v a[$(id)]", false; "test_of_a_subscript")]
     #[test_case("printf -v out x", false; "printf_into_a_name")]
     #[test_case("printf -vout x", false; "printf_into_an_attached_name")]
+    #[test_case("printf -- -vout", true; "printf_of_a_format_that_looks_like_a_flag")]
+    #[test_case("printf %d%%\\n 5", true; "printf_of_a_percentage")]
+    #[test_case("printf %sx%n a name", false; "printf_counting_into_a_name")]
+    #[test_case("printf -- %-05.3lln name", false; "printf_counting_with_modifiers")]
     #[test_case("echo x", false; "echo")]
     fn only_tests_and_prints_leave_the_shell_alone(source: &str, leaves_alone: bool) {
         assert_eq!(

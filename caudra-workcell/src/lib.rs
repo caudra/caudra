@@ -1595,9 +1595,11 @@ impl ToolInvocation for WorkcellInvocation {
     /// A shell line counts as read-only when every one of its commands only
     /// reads, wherever it reaches: how far it may reach without asking is the
     /// permission rules' answer, not the effect's. An unparsed line keeps the
-    /// registered effect.
+    /// registered effect, and so does one that is refused to an agent that may
+    /// only read.
     fn call_effect(&self, registered: ToolEffect) -> ToolEffect {
-        if self.plan_mode_access() == PlanModeAccess::ReadOnly {
+        if self.plan_mode_access() == PlanModeAccess::ReadOnly && self.read_only_refusal().is_none()
+        {
             ToolEffect::ReadOnly
         } else {
             registered
@@ -5147,6 +5149,9 @@ mod tests {
     #[test_case("rg needle src && cargo build", true => ToolEffect::Mutating ; "one command short")]
     #[test_case("$UNREADABLE", true => ToolEffect::Mutating ; "a line nobody could parse")]
     #[test_case("rg needle src", false => ToolEffect::Mutating ; "a line nobody has parsed")]
+    #[test_case("unset NAME; rg needle src", true => ToolEffect::Mutating ; "a line that clears a variable")]
+    #[test_case("tail -f notes.md", true => ToolEffect::Mutating ; "a read that never ends")]
+    #[test_case("tail -n 5 notes.md", true => ToolEffect::ReadOnly ; "a read that ends")]
     fn a_shell_line_is_read_only_when_every_command_only_reads(
         command: &str,
         preflight: bool,

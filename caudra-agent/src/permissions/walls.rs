@@ -9,7 +9,7 @@ use std::cell::{LazyCell, OnceCell};
 use std::collections::HashMap;
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use caudra_config::files::CONFIG_FILES;
@@ -53,6 +53,8 @@ use crate::worktree::WORKTREES_DIR;
 const PROCESSES: &str = "/proc";
 /// The folder there of the process that looks.
 const OWN_PROCESS: &str = "/proc/self";
+/// How many links Linux follows in one path.
+const MAX_LINKS: usize = 40;
 /// What is in the configuration directory besides [`CONFIG_FILES`].
 const OTHER_CONFIGURATION: [&str; 6] = [
     INSTRUCTION_FILES[0],
@@ -500,6 +502,33 @@ fn shows_a_process(path: &Path) -> bool {
             .is_some_and(|(_, name)| name.bytes().all(|digit| digit.is_ascii_digit()))
 }
 
+/// The folder of the first process that `path` leads through. Behind it lies
+/// what that process sees, and `/proc/self` is another one for each that looks.
+pub(super) fn entered_process(path: &Path) -> Option<PathBuf> {
+    let mut place = PathBuf::new();
+    let mut rest = path.to_path_buf();
+    for _ in 0..MAX_LINKS {
+        let mut steps = rest.components();
+        let target = loop {
+            match steps.next()? {
+                Component::ParentDir => {
+                    place.pop();
+                }
+                step => place.push(step),
+            }
+            if shows_a_process(&place) {
+                return Some(place);
+            }
+            if let Ok(target) = fs::read_link(&place) {
+                break target;
+            }
+        };
+        place.pop();
+        rest = target.join(steps.as_path());
+    }
+    None
+}
+
 fn lets(access: Option<Access>, reading: bool) -> bool {
     match access {
         Some(Access::Home | Access::Use) => true,
@@ -527,9 +556,12 @@ pub(super) fn places(named: &str, cwd: &Path) -> [PathBuf; 2] {
     [normalize_scope_path(named, cwd), on_disk].map(|place| resolved(Path::new(&place)))
 }
 
-/// `path` with its links followed as far as it exists.
+/// `path` with its links followed as far as it exists, or the folder of the
+/// first process it leads through.
 fn resolved(path: &Path) -> PathBuf {
-    incremental_canonicalize(path).unwrap_or_else(|| path.to_path_buf())
+    entered_process(path)
+        .or_else(|| incremental_canonicalize(path))
+        .unwrap_or_else(|| path.to_path_buf())
 }
 
 /// The entry of `shelf` that `path` is in, with its name.
@@ -818,11 +850,25 @@ mod tests {
     #[test_case("thread-self/cmdline" => [false, false]; "its_arguments")]
     #[test_case("1/status" => [false, false]; "what_else_is_told_of_it")]
     #[test_case("1" => [false, false]; "its_folder")]
+    #[test_case("self/cwd" => [false, false]; "the_folder_it_runs_in")]
+    #[test_case("thread-self/cwd" => [false, false]; "that_folder_through_its_thread")]
+    #[test_case("net/../cwd" => [false, false]; "that_folder_through_its_network")]
+    #[test_case("/dev/fd/../cwd" => [false, false]; "that_folder_through_its_files")]
     #[test_case("cpuinfo" => [true, true]; "nothing_of_a_process")]
     fn no_space_opens_what_a_process_was_given(file: &str) -> [bool; 2] {
         let fixture = Fixture::new();
         let file = Path::new(PROCESSES).join(file);
         [fixture.caudra, GENERAL].map(|space| read(&fixture.walls(space), &file).is_ok())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn no_space_follows_a_link_into_a_process() {
+        let fixture = Fixture::new();
+        let link = fixture.base.join("ours/link");
+        std::os::unix::fs::symlink("/proc/self/cwd/../cwd", &link).unwrap();
+        let read = read(&fixture.walls(fixture.caudra), &link.join(NOTE));
+        assert!(matches!(read, Err(WallError::Closed(place)) if place == Path::new(OWN_PROCESS)));
     }
 
     #[cfg(target_os = "linux")]
@@ -983,6 +1029,19 @@ mod tests {
     fn git_runs_only_where_it_surely_finds_a_checkout_or_nothing(folder: &str) -> bool {
         let fixture = Fixture::new();
         fixture.git_may_run_in(&fixture.base.join(folder), fixture.caudra)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn git_does_not_run_where_a_process_tells_its_repository() {
+        let fixture = Fixture::new();
+        let [peek, ours] = ["plain", "ours"].map(|folder| fixture.base.join(folder));
+        let lead = format!(
+            "gitdir: {OWN_PROCESS}/root{}",
+            ours.join(GIT_MARKER).display()
+        );
+        fs::write(peek.join(GIT_MARKER), lead).unwrap();
+        assert!(!fixture.git_may_run_in(&peek, fixture.caudra));
     }
 
     #[test_case(None => true; "a_bare_repository")]

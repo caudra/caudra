@@ -10,6 +10,7 @@ use gix::bstr::ByteSlice;
 use gix::config::File as ConfigFile;
 use gix::odb::alternate;
 
+use super::walls::entered_process;
 use crate::projects::GIT_MARKER;
 
 const GITDIR_PREFIX: &str = "gitdir: ";
@@ -53,7 +54,7 @@ fn may_be_bare(folder: &Path) -> bool {
 /// What git reads through the `.git` at `marker` in the checkout `root`.
 fn opened_through(marker: &Path, root: &Path) -> Option<Vec<PathBuf>> {
     let git_dir = if marker.is_dir() {
-        marker.canonicalize().ok()?
+        followed(marker)?
     } else {
         recorded(marker, GITDIR_PREFIX)?
     };
@@ -80,7 +81,16 @@ fn opened_through(marker: &Path, root: &Path) -> Option<Vec<PathBuf>> {
 fn recorded(file: &Path, prefix: &str) -> Option<PathBuf> {
     let text = contents(file)?;
     let folder = text.strip_prefix(prefix)?.trim_end_matches(['\n', '\r']);
-    file.parent()?.join(folder).canonicalize().ok()
+    followed(&file.parent()?.join(folder))
+}
+
+/// `path` with its links followed, or `None` through a process, where git finds
+/// something else than Caudra.
+fn followed(path: &Path) -> Option<PathBuf> {
+    if entered_process(path).is_some() {
+        return None;
+    }
+    path.canonicalize().ok()
 }
 
 /// Whether git surely takes `file` for the `HEAD` of a repository. What a link
@@ -98,13 +108,13 @@ fn is_head(file: &Path) -> bool {
 /// The folder of objects at `first` and every one it borrows from. Git follows
 /// a relative name from the folder that borrows, by its text.
 fn object_stores(first: &Path) -> Option<Vec<PathBuf>> {
-    let mut stores = vec![first.canonicalize().ok()?];
+    let mut stores = vec![followed(first)?];
     let mut read = 0;
     while let Some(store) = stores.get(read).cloned() {
         read += 1;
         let alternates = optional_contents(&store.join(ALTERNATES_FILE))?;
         for named in alternate::parse(alternates.as_bytes()).ok()? {
-            let borrowed = normalize_path(&store.join(named)).canonicalize().ok()?;
+            let borrowed = followed(&normalize_path(&store.join(named)))?;
             if !stores.contains(&borrowed) {
                 stores.push(borrowed);
             }
