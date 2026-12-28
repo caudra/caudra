@@ -330,3 +330,15 @@ test.each([false, true])("viewed batches ranges, collapses files and reverts on 
   expect(document.body.textContent).toContain(fail ? "0 / 3 viewed" : "3 / 3 viewed")
   expect(hasToast(VIEWED_FAILED)).toBe(fail)
 })
+
+test.each([["heading", () => button(PATHS[1]!)], ["box", () => labelled(`Viewed ${PATHS[1]}`)]] as const)("a file folded by its %s stays in sight", async (_, control) => {
+  const scrolled: string[] = []
+  const spy = spyOn(Element.prototype, "scrollIntoView").mockImplementation(function (this: Element) { scrolled.push(this.textContent ?? "") })
+  timers.push(() => spy.mockRestore())
+  await setup()
+  await click(button("Files"))
+  await click(button(PATHS[1]!))
+  expect(scrolled).toEqual([])
+  await click(control())
+  expect(scrolled.map(text => PATHS.filter(path => text.includes(path)))).toEqual([[PATHS[1]!]])
+})

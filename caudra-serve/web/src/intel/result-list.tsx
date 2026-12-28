@@ -52,7 +52,7 @@ export function ResultList<T extends Item>({ items, label, menu, copy }: { items
   const choose = (row: Row<T>) => { if (row.group) toggle(row.path); else row.reveal() }
   const withMenu = (row: Row<T>, button: ReactElement) => !menu ? button : <ContextMenu key={row.id}>
     <ContextMenuTrigger asChild>{button}</ContextMenuTrigger>
-    <ContextMenuContent className="w-56">{menu(target(row))}</ContextMenuContent>
+    <ContextMenuContent className="w-56" onCloseAutoFocus={event => { event.preventDefault(); scroll.current?.focus() }}>{menu(target(row))}</ContextMenuContent>
   </ContextMenu>
   useEffect(() => {
     if (selected >= 0) sticky.reveal(selected)

@@ -100,7 +100,7 @@ function QuestionField({
   const title = <>{answered !== null && <AnsweredMark answered={answered} />}{question.header}</>
   const stick = question.options.length > 1 && question.header.length <= MAX_STICKY_TITLE
   return (
-    <fieldset className="flex flex-col gap-1 text-sm" data-question={question.header} data-answered={answered ?? undefined}>
+    <fieldset className={cn("relative flex flex-col gap-1 text-sm", stick && "-scroll-mt-5.25")} data-question={question.header} data-answered={answered ?? undefined}>
       <legend className={stick ? "sr-only" : "mb-1 flex items-center gap-1.5 font-medium"}>{title}</legend>
       {stick && <Sticky aria-hidden className={`${QUESTION_HEADING} flex items-center gap-1.5 font-medium`}>{title}</Sticky>}
       <BoundedText text={question.question} className="font-sans whitespace-pre-wrap" />

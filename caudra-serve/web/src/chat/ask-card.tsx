@@ -201,7 +201,7 @@ function FieldRow({ field, error, children }: { field: Field; error: string | un
     </span>
   )
   return (
-    <Wrapper className={inline ? "flex items-center gap-2 text-sm" : "flex flex-col gap-1 text-sm"} data-field={field.name}>
+    <Wrapper className={inline ? "flex items-center gap-2 text-sm" : "relative flex flex-col gap-1 text-sm"} data-field={field.name}>
       {options ? <legend className={stick ? "sr-only" : "mb-1"}>{title}</legend> : !inline && title}
       {stick && <Sticky aria-hidden className={QUESTION_HEADING}>{title}</Sticky>}
       {children}

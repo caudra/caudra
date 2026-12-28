@@ -42,7 +42,7 @@ function Commissions({ data, search, go }: Pick<MessagingProps, "data" | "search
   const isHere = ({ requester, assignee }: CommissionView) => space === null || machines.has(requester) || machines.has(assignee)
   const visible = listing?.items.filter(item => isHere(item) && (!search.node || (item.live?.node ?? machines.get(item.assignee)) === search.node))
   return <section className="space-y-2 border-t pt-4">
-    <Sticky className="-mx-4 -my-1 flex flex-wrap items-center justify-between gap-2 px-4 py-1">
+    <Sticky className="-mx-4 -mt-1 mb-1 flex flex-wrap items-center justify-between gap-2 px-4 py-1">
       <h3 className="font-medium">Commissions</h3>
       <Button variant="outline" size="sm" onClick={() => go({ view: "inbox", box: "review" })}>Needs review</Button>
     </Sticky>
@@ -76,7 +76,7 @@ function Members({ people, group, data, refresh, go }: Pick<MessagingProps, "dat
   const [target, setTarget] = useState("")
   const person = joining.find(member => member.id === target)
   return <section className="space-y-2">
-    <Sticky className="-mx-4 -my-1 px-4 py-1"><h4 className="font-medium">Members in scope</h4></Sticky>
+    <Sticky className="-mx-4 -mt-1 mb-1 px-4 py-1"><h4 className="font-medium">Members in scope</h4></Sticky>
     {members.length === 0 && <p>No live or saved members in this scope.</p>}
     {members.map(member => {
       const live = member.live?.groups.includes(group.name)
@@ -109,7 +109,7 @@ export function Work({ data, search, go, refresh }: MessagingProps) {
   const counts = current?.counts
   const list = <div className="min-w-0 space-y-4 wrap-anywhere">
     <section className="space-y-4">
-      <Sticky className="-mx-4 -my-1 flex flex-wrap items-center justify-between gap-2 px-4 py-1">
+      <Sticky className="-mx-4 -mt-1 mb-3 flex flex-wrap items-center justify-between gap-2 px-4 py-1">
         <h3 className="font-medium">Consumer groups</h3>
         <Button size="sm" variant="outline" onClick={() => setEdit({ action: "create" })}>New group</Button>
       </Sticky>

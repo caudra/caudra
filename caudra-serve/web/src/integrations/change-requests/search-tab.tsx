@@ -76,7 +76,7 @@ export default function PullRequestsTab({ tab, shown = true }: { tab: Extract<Ce
     {catalog.data && !loading && !rows.length && !inputError && <EmptyState compact icon={SearchXIcon} action={<Button variant="link" size="xs" className="h-auto p-0 pointer-coarse:min-h-11" onClick={clear}>{CLEAR_SEARCH}</Button>}>{!repos.length ? "No repositories on connected hosts in this scope." : search.failures.length || search.errors.length ? `No ${noun}s loaded.` : `No ${noun}s match this search.`}</EmptyState>}
     {sweep.selected && <p role="status">{sweep.selected.length} selected to close. Release to close them. Escape cancels.</p>}
     {groups.map(group => <section key={group.name} className="space-y-2">
-      <Sticky className="-mx-4 -my-1 px-4 py-1"><h2 className="text-xs font-medium tracking-wide text-muted-foreground uppercase">{group.name}</h2></Sticky>
+      <Sticky className="-mx-4 -mt-1 mb-1 px-4 py-1"><h2 className="text-xs font-medium tracking-wide text-muted-foreground uppercase">{group.name}</h2></Sticky>
       <ul className="space-y-2">{group.rows.map(row => {
         const key = requestKey(row)
         const item = quick.find(item => requestKey(item.ref) === key)!

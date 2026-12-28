@@ -126,7 +126,7 @@ function Subscribers({ topic, data, search, go, edit }: MessagingProps & { topic
   const selectedPatterns = rows.filter(r => checked.includes(r.target.id)).flatMap(r => r.patterns)
   const value = adding || selectedPatterns.some(p => !p.includes("*")) ? topic.name : selectedPatterns[0]
   return <section className="space-y-2 border-t pt-3">
-    <StickyStack className="z-20 -mx-4 -my-1 flex flex-col gap-2 px-4 py-1" header={<>
+    <StickyStack className="z-20 -mx-4 -mt-1 mb-1 flex flex-col gap-2 px-4 py-1" header={<>
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h3 className="font-medium">Subscriptions · {matches.length}{search.node && " in scope"}</h3>
         <Button size="sm" variant="outline" onClick={() => { setAdding(!adding); setChecked([]) }}>{adding ? "Show subscribers" : "Attach participants"}</Button>
@@ -176,7 +176,7 @@ function TopicDetail({ topic, edit, membership, ...props }: MessagingProps & { t
     </div>
     <Subscribers {...props} topic={topic} edit={membership} />
     {!!groups.length && <section className="space-y-2 border-t pt-3">
-      <Sticky className="-mx-4 -my-1 px-4 py-1"><h3 className="font-medium">Consumer groups · {groups.length}</h3></Sticky>
+      <Sticky className="-mx-4 -mt-1 mb-1 px-4 py-1"><h3 className="font-medium">Consumer groups · {groups.length}</h3></Sticky>
       <p className="text-xs text-muted-foreground">Each group queues one job per new post, separate from notifications. Replies don’t queue work.</p>
       {groups.map(group => <button key={group.name} className="block text-left hover:underline" onClick={() => go({ view: "work", group: group.name })}>
         {read(group.name)}{group.paused && " (paused)"} · {matchingPatterns(group, topic.name).join(", ")}
@@ -207,7 +207,7 @@ export function Topics(props: MessagingProps) {
   return <>
     <Directory selected={search.topic} back={() => go({ topic: undefined })} detail={selected ?
       <TopicDetail key={selected.name} {...props} topic={selected} edit={setEdit} membership={setSelection} /> : <p role="status">This topic is no longer in the catalog or retained history.</p>}>
-      <Sticky className="-mx-4 -my-1 flex flex-wrap gap-2 px-4 py-1">
+      <Sticky className="-mx-4 -mt-1 mb-2 flex flex-wrap gap-2 px-4 py-1">
         <Input type="search" className="min-w-32 flex-1" value={query} onChange={event => setQuery(event.target.value)} aria-label="Search topics" placeholder="Name or description" />
         <select className={SELECT} value={search.status ?? ""} aria-label="Topic status" onChange={event => go({ status: event.target.value || undefined })}>
           <option value="">All topics</option>

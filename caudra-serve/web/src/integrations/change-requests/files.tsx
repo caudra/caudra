@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from "react"
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import { InfoIcon } from "lucide-react"
 import { Sticky } from "#web/components/surfaces/sticky"
 import { Button } from "#web/components/ui/button"
@@ -76,8 +76,14 @@ function FileContents({ file, ...props }: FilesProps & { file: ChangedFile }) {
 function FileRow(props: FilesProps & { file: ChangedFile; viewed?: ViewedState; toggleViewed: (shift: boolean) => void }) {
   const [expanded, setExpanded] = useState(false)
   const { file } = props
+  const section = useRef<HTMLElement>(null)
+  const wasExpanded = useRef(false)
   useEffect(() => { if (props.viewed === "viewed") setExpanded(false) }, [props.viewed])
-  return <section className="overflow-clip rounded border">
+  useLayoutEffect(() => {
+    if (wasExpanded.current && !expanded) section.current?.scrollIntoView({ block: "nearest" })
+    wasExpanded.current = expanded
+  }, [expanded])
+  return <section ref={section} className="overflow-clip rounded border">
     <Sticky className="flex items-center gap-2 pr-3 [--sticky-inset:-1rem]"><Button variant="ghost" aria-expanded={expanded} className="h-auto min-w-0 flex-1 flex-wrap justify-start gap-2 whitespace-normal rounded-none py-3 text-left" onClick={() => setExpanded(value => !value)}>
       <span className="break-all font-mono">{file.previous_path && <>{file.previous_path} → </>}{file.path}</span>
       <span>{file.status}</span><span className="text-(--git-added)">+{file.additions}</span><span className="text-destructive">−{file.deletions}</span>
@@ -86,7 +92,7 @@ function FileRow(props: FilesProps & { file: ChangedFile; viewed?: ViewedState; 
       <input type="checkbox" aria-label={`Viewed ${file.path}`} checked={props.viewed === "viewed"} onChange={() => {}} onClick={event => props.toggleViewed(event.shiftKey)} />{props.viewed === "dismissed" ? "Changed" : "Viewed"}
     </label></TooltipTrigger><TooltipContent>{props.viewed === "dismissed" ? VIEWED_CHANGED : `Mark ${file.path} as viewed`}</TooltipContent></Tooltip>}
     </Sticky>
-    {expanded && <FileContents {...props} />}
+    {expanded && <div className="isolate"><FileContents {...props} /></div>}
   </section>
 }
 

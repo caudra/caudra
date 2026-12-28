@@ -76,7 +76,7 @@ export function SuggestionPopup({ kind, listId, activeIndex, suggestions, choose
         <StickyScope>
           {suggestionGroups(suggestions).map(({ label, start, items }) => (
             <li key={start} role={label ? "group" : "presentation"} aria-label={label}>
-              {label && <Sticky className="px-3 pt-2 pb-1 text-xs font-medium text-muted-foreground">{label}</Sticky>}
+              {label && <Sticky aria-hidden className="px-3 pt-2 pb-1 text-xs font-medium text-muted-foreground">{label}</Sticky>}
               {items.map((item, index) => (
                 <button
                   key={item.id}

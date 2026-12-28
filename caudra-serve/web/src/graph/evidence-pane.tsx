@@ -81,7 +81,7 @@ export function EvidencePane({ graph, target, view, scope, outline, id, show }: 
 
 function Part({ title, children }: { title: string; children: ReactNode }) {
   return <section className="space-y-1.5">
-    <Sticky className="-mx-3 -my-1 px-3 py-1"><h3 className="text-xs font-medium text-muted-foreground uppercase">{title}</h3></Sticky>
+    <Sticky className="-mx-3 -mt-1 mb-0.5 px-3 py-1"><h3 className="text-xs font-medium text-muted-foreground uppercase">{title}</h3></Sticky>
     {children}
   </section>
 }

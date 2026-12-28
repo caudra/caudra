@@ -195,7 +195,7 @@ function Files({ scroll, detail, commands }: { scroll: RefObject<HTMLDivElement 
       {shown.map(item => {
         const row = rows[item.index]!
         const top = item.start - margin
-        return <div key={row.path} className="contents" onFocus={() => sticky.reveal(item.index)}>
+        return <div key={row.path} className="contents" onFocus={event => { if (event.target.matches(":focus-visible")) sticky.reveal(item.index) }}>
           {row.kind === "file"
             ? <FileLine row={row} top={top} tree={tree} stats={stats.get(row.path) ?? null} commands={commands} />
             : <FolderLine row={row} top={top} toggle={toggle} />}

@@ -142,7 +142,7 @@ export function Queue({ group, status, go, refresh }: Navigation & { group: Work
   const { value: page, error } = useWorkRead<Page>(`${WORK}?${params}`)
   const next = page?.next
   return <section className="space-y-2">
-    <Sticky className="-mx-4 -my-1 flex flex-wrap items-center justify-between gap-2 px-4 py-1">
+    <Sticky className="-mx-4 -mt-1 mb-1 flex flex-wrap items-center justify-between gap-2 px-4 py-1">
       <h4 className="font-medium">Work items</h4>
       <select aria-label="Work status" value={params.get("status") ?? ""} className={SELECT} onChange={event => go({ status: event.target.value || undefined })}>
         <option value="">All states</option>
