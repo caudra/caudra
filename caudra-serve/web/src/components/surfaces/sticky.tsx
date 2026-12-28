@@ -11,8 +11,10 @@ const STICKY =
 /** The layer of a header that is in no stack. */
 const TOP_LAYER = 10
 /** On a phone and in a low window, how much of a tucking stack's header scrolls away: its first row and the space below
- * it. */
-const TUCKS = "contents max-sm:[--sticky-tuck:var(--sticky-tuck-size)] [@media(height<40rem)]:[--sticky-tuck:var(--sticky-tuck-size)]"
+ * it. The row stays while a control in it has the keyboard focus or an open popup, but not for the page's title, which
+ * takes the focus on arrival. */
+const TUCKS =
+  "contents max-sm:[--sticky-tuck:var(--sticky-tuck-size)] [@media(height<40rem)]:[--sticky-tuck:var(--sticky-tuck-size)] has-[>[data-slot=sticky]>:first-child_:is(:focus-visible:not([tabindex='-1']),[aria-expanded=true])]:[--sticky-tuck:0px]"
 const TUCKED = "var(--sticky-tuck, 0px)"
 
 /** How far below its scroll area's top edge a sticky header sticks, past every header stuck above it, as a CSS length. */
@@ -80,10 +82,12 @@ function placeOf(header: HTMLElement) {
   return { root, line }
 }
 
+const sticks = (header: HTMLElement) => getComputedStyle(header).position === "sticky"
+
 /** Marks `element` with `data-stuck` while it is stuck: past its line. An observer whose edge sits a pixel below that
  * line tells it, so nothing runs as the area scrolls. The area keeps the header's height below that line as scroll
- * padding. A change of `placement`, or a window resized until the header sticks elsewhere, sets both up again, and null
- * takes both away. */
+ * padding. A change of `placement` sets both up again, as does a header found to stick elsewhere once the window is
+ * resized or the header comes loose. Null takes both away. */
 function useStuck(element: RefObject<HTMLElement | null>, placement: string | null) {
   const [moves, moved] = useReducer((count: number) => count + 1, 0)
   useLayoutEffect(() => {
@@ -95,15 +99,14 @@ function useStuck(element: RefObject<HTMLElement | null>, placement: string | nu
     }
     const { root, line } = placeOf(header)
     const area = root ?? document.documentElement
+    const places = placesIn(area)
     const check = () => {
       const now = placeOf(header)
-      if (now.root !== root || now.line !== line) moved()
+      if (now.root !== root || now.line !== line || sticks(header) !== places.has(header)) moved()
     }
     addEventListener("resize", check)
-    const sticks = () => getComputedStyle(header).position === "sticky"
-    const places = placesIn(area)
     const keep = () => {
-      if (sticks()) places.set(header, { line, end: line + header.offsetHeight })
+      if (sticks(header)) places.set(header, { line, end: line + header.offsetHeight })
       else places.delete(header)
       pad(area, places, document.activeElement)
     }
@@ -111,10 +114,12 @@ function useStuck(element: RefObject<HTMLElement | null>, placement: string | nu
     const resizes = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(keep)
     resizes?.observe(header)
     const observer = typeof IntersectionObserver === "undefined" ? null : new IntersectionObserver(
-      ([entry]) => {
+      (entries) => {
+        const entry = entries.at(-1)
         if (entry === undefined) return
         const past = entry.isIntersecting && entry.intersectionRatio < 1 && entry.boundingClientRect.top < (entry.rootBounds?.top ?? 0)
-        header.toggleAttribute(STUCK, past && sticks())
+        check()
+        header.toggleAttribute(STUCK, past && sticks(header))
       },
       { root, rootMargin: `${-(line + 1)}px 0px 0px 0px`, threshold: [0, 1] },
     )
@@ -147,7 +152,7 @@ interface StickyStackProps extends Omit<ComponentProps<"div">, "children"> {
   header: ReactNode
   children: ReactNode
   /** On a phone and in a low window, let the header's first row scroll away and stick only the rest, so the stack stays
-   * short. */
+   * short. The row comes back when the keyboard reaches it. */
   tuck?: boolean
 }
 

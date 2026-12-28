@@ -1,10 +1,15 @@
-import { expect, test } from "bun:test"
+import { afterEach, expect, test } from "bun:test"
 import { act } from "react"
 import { createRoot } from "react-dom/client"
 
 import { Sticky } from "#web/components/surfaces/sticky"
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
+
+const BrowserObserver = globalThis.IntersectionObserver
+afterEach(() => {
+  globalThis.IntersectionObserver = BrowserObserver
+})
 
 test("a header keeps scroll padding in the area it sticks in, also once a resized window scrolls another one", () => {
   const [page, dialog] = [document.createElement("div"), document.createElement("div")]
@@ -25,4 +30,31 @@ test("a header keeps scroll padding in the area it sticks in, also once a resize
   act(() => root.unmount())
   expect(padding()).toEqual(["", ""])
   page.remove()
+})
+
+test("a header that came loose and stuck again before its observer reported stays marked as stuck", () => {
+  let report!: (entries: unknown[]) => void
+  globalThis.IntersectionObserver = class {
+    constructor(callback: (entries: unknown[]) => void) {
+      report = callback
+    }
+    observe() {}
+    disconnect() {}
+  } as unknown as typeof IntersectionObserver
+  const container = document.body.appendChild(document.createElement("div"))
+  const root = createRoot(container)
+  act(() => root.render(<Sticky style={{ position: "sticky" }}>Projects</Sticky>))
+  const entry = (intersectionRatio: number, top: number) => ({ isIntersecting: intersectionRatio > 0, intersectionRatio, boundingClientRect: { top }, rootBounds: { top: 1 } })
+  const [stuck, loose] = [entry(0.9, 0), entry(1, 40)]
+  const marked = () => container.querySelector("[data-stuck]") !== null
+
+  act(() => report([stuck]))
+  expect(marked()).toBe(true)
+  act(() => report([loose, stuck]))
+  expect(marked()).toBe(true)
+  act(() => report([stuck, loose]))
+  expect(marked()).toBe(false)
+
+  act(() => root.unmount())
+  container.remove()
 })
