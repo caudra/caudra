@@ -3,7 +3,7 @@ import { useContext } from "react"
 import { worktreeRef, type CenterTab, type CompareSide, type DiffTarget, type TabId, type WorktreeRef } from "@/center/model"
 import { usePhoneLayout } from "#web/hooks/use-mobile"
 import type { Worktree } from "@/projects/api"
-import { usePanel, useShowPanel } from "#web/router"
+import { useLeaveFleet, usePanel, useShowPanel } from "#web/router"
 import { StoreContext, useApp, type AppState } from "@/store"
 import type { CompareOptions, DiffOptions, OpenFileOptions, Placing } from "@/store/center"
 import { folderHolding } from "@/workbench/model"
@@ -49,9 +49,10 @@ export function useRevealFolder() {
 export function useOpenInTab(source?: TabId) {
   const phone = usePhoneLayout()
   const { setPanel } = usePanel()
+  const leave = useLeaveFleet()
   const store = useContext(StoreContext)!
   const where: Placing = phone ? { side: false } : source === undefined ? {} : { source }
-  const show = () => { if (phone) setPanel("chat") }
+  const show = () => { if (phone) setPanel("chat"); else leave() }
   return {
     file: (worktree: WorktreeRef, path: string, options?: OpenFileOptions) => { store.getState().openFile(worktree, path, { ...options, ...where }); show() },
     /** Opens the file and selects it in the Files tree, which a desktop shows at once. */

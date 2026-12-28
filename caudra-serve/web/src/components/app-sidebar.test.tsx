@@ -12,15 +12,17 @@ import { EVENTS_PATH, type SessionStatus } from "@/events/stream"
 import { type ListedSession, type SessionPage } from "@/sessions/api"
 import { badgeCount, CARD_DELAY_MS, MAX_BADGE, markerLabel } from "#web/sessions/session-rail"
 import { ROW_CARD_DELAY_MS } from "#web/sessions/session-row"
-import { ALL_PROJECTS } from "#web/projects/project-tree"
+import { ALL_PROJECTS, OPEN_BOARD } from "#web/projects/project-tree"
 import { NO_WORKTREES, SCOPE as SCOPE_WORDS } from "#web/projects/scope"
 import { linkedNode, listing } from "@/chat/machine/fixtures"
 import { PLACE_SEPARATOR, projectGroup, worktreeGroup, type Project } from "@/projects/api"
-import { activeTab, HOME_TAB, tabId } from "@/center/model"
+import { activeTab, HOME_TAB, tabId, type TabId } from "@/center/model"
 import { worktreeRefOf } from "#web/workbench/use-worktree"
-import { appRouter } from "#web/router"
+import { appRouter, type AppRouter } from "#web/router"
 import { NO_SESSIONS } from "#web/sessions/session-list"
 import { RECENT_SHELF, SHELF_KEY, SHELF_OPEN } from "#web/sessions/shelves"
+import { OVERVIEW } from "#web/spaces/space-pages"
+import { summary } from "@/apps/fixture"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
 import { drag } from "#web/test/touch"
 import { AttentionContext } from "#web/attention/context"
@@ -53,6 +55,7 @@ const PROJECT: Project = {
   sessions: [],
   worktrees: [{ id: "app", root: APP, branch: MAIN, main: true, sessions: [] }],
 }
+const TRIAGE = summary({ name: "triage", ui: true })
 const SESSION_ROW = '[data-testid="session-row"]'
 const SIDEBAR_BUTTONS = '[data-testid="sidebar-buttons"]'
 const SETTINGS_BUTTON = '[data-testid="settings"]'
@@ -131,9 +134,11 @@ function onlineStore(chatConnection: "open" | "reconnecting" = "open", respond?:
 /** Lets every answer on its way land, and the sidebar render what it says. */
 const settle = () => act(() => new Promise<void>((resolve) => setTimeout(resolve, 0)))
 
-function sidebar(store: AppStore, open = true, beside: ReactNode = null, mobileSheet = false): ReactNode {
+const routerAt = (path: string) => appRouter(createMemoryHistory({ initialEntries: [path] }))
+
+function sidebar(store: AppStore, open = true, beside: ReactNode = null, mobileSheet = false, router = routerAt("/")): ReactNode {
   return (
-    <RouterContextProvider router={appRouter(createMemoryHistory({ initialEntries: ["/"] }))}>
+    <RouterContextProvider router={router}>
       <StoreContext.Provider value={store}>
         <TooltipProvider>
           <SidebarProvider open={open}>
@@ -150,12 +155,12 @@ function sidebar(store: AppStore, open = true, beside: ReactNode = null, mobileS
 
 /** Mounts the sidebar, and lists the sessions as the event stream's
  * opening has it. */
-function mountSidebar(store: AppStore, open = true, beside: ReactNode = null, mobileSheet = false): HTMLElement {
+function mountSidebar(store: AppStore, open = true, beside: ReactNode = null, mobileSheet = false, router?: AppRouter): HTMLElement {
   const container = document.createElement("div")
   document.body.append(container)
   const root = createRoot(container)
   mounted.push(root)
-  act(() => root.render(sidebar(store, open, beside, mobileSheet)))
+  act(() => root.render(sidebar(store, open, beside, mobileSheet, router)))
   void store.getState().refreshSessions()
   return container
 }
@@ -662,6 +667,32 @@ test("the inline navigator keeps one scoped list, and Graph and Overview reuse t
   expect(activeTab(store.getState().center)).toBe(HOME_TAB)
   click(container, GRAPH)
   expect(Object.keys(store.getState().center.tabs).sort()).toEqual([HOME_TAB, graphId].sort())
+})
+
+const pressKey = (element: Element, key: string) => act(async () => void element.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true })))
+
+test.each<[string, TabId, (container: HTMLElement) => Promise<void>]>([
+  ["Graph", tabId({ kind: "graph", ...worktreeRefOf(PROJECT.worktrees![0]!) }), async (container) => click(container, GRAPH)],
+  ["Overview", HOME_TAB, async (container) => click(container, '[data-testid="scope-overview"]')],
+  ["Open board", tabId({ kind: "board", ...worktreeRefOf(PROJECT.worktrees![0]!) }), async (container) => {
+    click(container, SWITCHER)
+    await pressKey(container.querySelector('[data-testid="project-actions"]')!, "ArrowDown")
+    act(() => [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(({ textContent }) => textContent === OPEN_BOARD)!.click())
+  }],
+  ["an app", tabId({ kind: "app", app: TRIAGE.name }), async (container) => {
+    await pressKey(container.querySelector('[data-testid="apps-launcher"]')!, "ArrowDown")
+    click(document.body, '[data-testid="apps-list-item"]')
+  }],
+])("%s opens its tab in place of the page of a space", async (_, tab, open) => {
+  const store = onlineStore()
+  store.setState({ listSessions: paged([LISTED]), projectTree: [PROJECT], group: projectGroup(PROJECT), appsListing: [TRIAGE] })
+  const router = routerAt(OVERVIEW)
+  const container = mountSidebar(store, true, null, false, router)
+  await settle()
+
+  await open(container)
+
+  expect([activeTab(store.getState().center), router.history.location.pathname]).toEqual([tab, "/"])
 })
 
 test.each([
