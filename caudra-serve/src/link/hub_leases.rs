@@ -1968,7 +1968,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc::{self, Receiver};
     use std::time::Duration;
-    use std::{fs, iter, thread};
+    use std::{env, fs, iter, thread};
 
     use caudra_agent::decisions::follow;
     use caudra_config::ModelPolicy;
@@ -2010,7 +2010,7 @@ mod tests {
         NINFER, NINFER_EFFORTS, NINFER_MODEL, NINFER_OUTPUT, NINFER_WINDOW, ninfer, told,
     };
     use crate::manage::Managers;
-    use crate::test_server::private_dir;
+    use crate::test_server::{OWN_CONFIG_DONE, OWN_CONFIG_ENV, in_own_config, private_dir};
 
     const MANAGING: &str = "managing";
     const OTHER: &str = "other";
@@ -2041,16 +2041,8 @@ mod tests {
     const LENT_PROTOCOL: &str = "openai";
     const LENT_MODEL: &str = "jev-1";
     const UNKNOWN_PROTOCOL: &str = "carrier-pigeon";
-    /// The name of an endpoint of the node's own, which no other test in
-    /// the run lends, as they share one `providers.toml`.
     const OWN_ENDPOINT: &str = "own-tunnel";
     const OWN_URL: &str = "https://own.example.com/v1";
-    /// A lent endpoint whose name an endpoint of the node's own takes
-    /// later, which no other test in the run defines.
-    const LATE: &str = "late-tunnel";
-    /// The name of an endpoint of the node's own that a hub renames one of
-    /// its own to, which no other test in the run defines.
-    const TAKEN: &str = "taken-tunnel";
     /// Slugs of a provider the hub renames, which no other test in the run
     /// defines, as a followed rename lands in the run's shared state.
     const MOVED_FROM: &str = "hub-box";
@@ -3134,16 +3126,20 @@ mod tests {
     /// key lease, and leaves the node's own endpoint as it was.
     #[test]
     fn a_hubs_rename_onto_a_name_the_node_holds_lapses_as_taken() {
+        if env::var_os(OWN_CONFIG_ENV).is_none() {
+            return in_own_config(thread::current().name().unwrap(), &[]);
+        }
         let class = ModelClass::Decisions;
         let node = Node::leased_endpoint(&lent(class, LENT, true));
         let mut file = ProvidersFile::load().unwrap();
-        file.upsert_endpoint(TAKEN, &own_decisions()).unwrap();
+        file.upsert_endpoint(OWN_ENDPOINT, &own_decisions())
+            .unwrap();
         file.save().unwrap();
 
-        node.told_endpoints(vec![lent_as(class, TAKEN, LENT)]);
+        node.told_endpoints(vec![lent_as(class, OWN_ENDPOINT, LENT)]);
 
         assert_eq!(node.leases.follows.run(), None);
-        assert_eq!(node.chosen(class), Some(node.hubs(TAKEN)));
+        assert_eq!(node.chosen(class), Some(node.hubs(OWN_ENDPOINT)));
         assert!(node.leases.leasing().held.is_empty());
         let refused = node
             .leases
@@ -3154,13 +3150,12 @@ mod tests {
             .unwrap_or_default();
         assert_eq!(refused.len(), 1);
         assert_eq!(refused[0].code, REFUSED_NAME_TAKEN);
-        let mut file = ProvidersFile::load().unwrap();
+        let file = ProvidersFile::load().unwrap();
         assert_eq!(
-            file.endpoints::<DecisionEndpointDef>().get(TAKEN),
+            file.endpoints::<DecisionEndpointDef>().get(OWN_ENDPOINT),
             Some(&own_decisions())
         );
-        file.remove_endpoint::<DecisionEndpointDef>(TAKEN);
-        file.save().unwrap();
+        println!("{OWN_CONFIG_DONE}");
     }
 
     fn own_decisions() -> DecisionEndpointDef {
@@ -3180,14 +3175,17 @@ mod tests {
     /// the name is free again the hub's is taken back.
     #[test]
     fn a_name_the_node_takes_later_drops_the_hubs_endpoint_and_its_key() {
+        if env::var_os(OWN_CONFIG_ENV).is_none() {
+            return in_own_config(thread::current().name().unwrap(), &[]);
+        }
         let node = Node::managed();
-        let endpoint = lent(ModelClass::Decisions, LATE, true);
+        let endpoint = lent(ModelClass::Decisions, OWN_ENDPOINT, true);
         node.told_endpoints(vec![endpoint.clone()]);
-        node.asking_for(ModelClass::Decisions.as_str(), LATE);
+        node.asking_for(ModelClass::Decisions.as_str(), OWN_ENDPOINT);
         node.answered(0, node.granted());
         let key = || {
             node.leases
-                .lent_key(EndpointClass::Decisions, LATE, &endpoint.digest())
+                .lent_key(EndpointClass::Decisions, OWN_ENDPOINT, &endpoint.digest())
         };
         let refused = || {
             node.leases
@@ -3200,7 +3198,8 @@ mod tests {
         assert_eq!(key().as_deref(), Some(KEY));
 
         let mut file = ProvidersFile::load().unwrap();
-        file.upsert_endpoint(LATE, &own_decisions()).unwrap();
+        file.upsert_endpoint(OWN_ENDPOINT, &own_decisions())
+            .unwrap();
         file.save().unwrap();
         node.leases.rescreen();
 
@@ -3208,15 +3207,16 @@ mod tests {
         assert!(key().is_none());
         let taken = refused();
         assert_eq!(taken.len(), 1);
-        assert_eq!(taken[0].name, LATE);
+        assert_eq!(taken[0].name, OWN_ENDPOINT);
         assert_eq!(taken[0].code, REFUSED_NAME_TAKEN);
 
-        file.remove_endpoint::<DecisionEndpointDef>(LATE);
+        file.remove_endpoint::<DecisionEndpointDef>(OWN_ENDPOINT);
         file.save().unwrap();
         node.leases.rescreen();
 
         assert_eq!(node.leases.lent_endpoints().decisions.len(), 1);
         assert!(refused().is_empty());
+        println!("{OWN_CONFIG_DONE}");
     }
 
     /// Sessions hear once for each change of what the hub lends or of an
@@ -3256,6 +3256,9 @@ mod tests {
     /// class is taken.
     #[test]
     fn a_lent_endpoint_never_takes_the_name_of_one_of_the_nodes_own() {
+        if env::var_os(OWN_CONFIG_ENV).is_none() {
+            return in_own_config(thread::current().name().unwrap(), &[]);
+        }
         let mut file = ProvidersFile::load().unwrap();
         file.upsert_endpoint(OWN_ENDPOINT, &own_decisions())
             .unwrap();
@@ -3271,6 +3274,7 @@ mod tests {
         assert_eq!(refused.len(), 1);
         assert_eq!(refused[0].class, ModelClass::Decisions);
         assert_eq!(refused[0].code, REFUSED_NAME_TAKEN);
+        println!("{OWN_CONFIG_DONE}");
     }
 
     #[test]
