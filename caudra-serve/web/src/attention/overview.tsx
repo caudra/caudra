@@ -9,6 +9,7 @@ import { sessionSpace } from "@/spaces/scope"
 import { machineLabel, useApp } from "@/store"
 import { TONES, useAttention } from "#web/attention/context"
 import { groupLabel, HEADINGS, NEEDS_YOU, PRIORITIES, remaining } from "#web/attention/model"
+import { Sticky } from "#web/components/surfaces/sticky"
 import { Sheet, SheetBody, SheetContent, SheetHeader, SheetTitle } from "#web/components/ui/sheet"
 import { appPlace, placeText } from "#web/spaces/switch"
 
@@ -64,7 +65,7 @@ export function OverviewSheet({ filter, close, onCloseAutoFocus }: { filter: str
             if (!rows.length) return null
             return (
               <section key={priority}>
-                <h3 className="mb-1 px-2 text-xs font-medium text-muted-foreground">{HEADINGS[priority]}</h3>
+                <Sticky className="-mx-4 px-6 pb-1"><h3 className="text-xs font-medium text-muted-foreground">{HEADINGS[priority]}</h3></Sticky>
                 {rows.map(issue => {
                   const { title, detail, action } = details(issue)
                   return (
