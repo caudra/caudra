@@ -38,6 +38,7 @@ use caudra_agent::memory::store::{
     MemoryError, MemoryStore, folder_of, journal_body, note_name, now_ms, project_ids,
     project_of_scope, project_scope,
 };
+use caudra_agent::projects::BoundFolders;
 use caudra_providers::tokens::estimate_tokens_cached;
 use caudra_storage::anchored::AnchoredDir;
 use caudra_storage::fault::{self, Fault};
@@ -56,7 +57,7 @@ use caudra_storage::memory_placement::ActiveReview;
 use caudra_storage::project_identity::{ProjectId, Target};
 use caudra_storage::project_registry::ProjectRegistryError;
 use caudra_storage::sessions::SessionDatabase;
-use caudra_storage::spaces::GENERAL;
+use caudra_storage::spaces::{GENERAL, SpaceTree};
 use caudra_storage::{StateClass, StateDir};
 use http::header::IF_NONE_MATCH;
 use http::{HeaderMap, StatusCode};
@@ -216,6 +217,11 @@ pub(crate) struct CollectionView {
     /// The state directory name of the project a local collection is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
+    /// The registry's ID of the project a local collection belongs to, which
+    /// decides its space. `None` for one of no project, and while there is only
+    /// General.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<ProjectId>,
     #[serde(flatten)]
     pub meta: CollectionMeta,
     pub note_count: usize,
@@ -1152,6 +1158,7 @@ struct Context<'a> {
     generations: BTreeMap<String, String>,
     members: BTreeMap<String, BTreeSet<String>>,
     mirrored: BTreeMap<String, String>,
+    folders: BoundFolders,
 }
 
 impl<'a> Context<'a> {
@@ -1165,6 +1172,7 @@ impl<'a> Context<'a> {
             generations: journal.collections().generations()?,
             members,
             mirrored: journal.accepted_collections()?.into_iter().collect(),
+            folders: bound_folders(journal)?.0,
         })
     }
 
@@ -1198,6 +1206,9 @@ impl<'a> Context<'a> {
         CollectionView {
             id: address.to_string(),
             generation: self.generations.get(&meta.scope).cloned(),
+            project_id: project
+                .as_deref()
+                .and_then(|project| self.folders.keeper(project, None)),
             project,
             meta,
             note_count,
@@ -1206,6 +1217,14 @@ impl<'a> Context<'a> {
             mirrored_from,
         }
     }
+}
+
+/// The folders that are bound to a project, none while there is only General,
+/// and the spaces.
+fn bound_folders(journal: &MemoryJournal) -> Result<(BoundFolders, SpaceTree), AdminError> {
+    let registry = journal.project_registry();
+    BoundFolders::with_spaces(&journal.spaces(), || BoundFolders::read(&registry))
+        .map_err(|error| AdminError::Storage(error.to_string()))
 }
 
 fn catalog_rows(

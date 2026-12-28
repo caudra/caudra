@@ -45,6 +45,8 @@ const collectionSchema = z.object({
   generation: z.string().nullish(),
   /** The state directory name of the project a local collection is. */
   project: z.string().optional(),
+  /** The ID of the project a local collection belongs to, which decides its space. Absent for one of no project, while there is no space besides General, and from older machines. */
+  project_id: z.string().optional(),
   kind: z.enum(["local", "shared"]),
   description: z.string(),
   belongs: z.string(),

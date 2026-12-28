@@ -663,7 +663,7 @@ The `/api/memory` routes manage every memory collection on the server. While the
 `GET /api/memory/collections` answers `{"revision": "…", "collections": [{"id": "work", "scope": "global/work", "kind": "shared", "description", "belongs", "excludes", "sensitive", "everywhere", "targets", "created_by", "revision": 3, "note_count": 2, "bytes": 240, "members": [{"id": "<node>", "label", "online", "memory_allowed"}]}]}`, with `revision` also in the `ETag`.
 
 - A shared collection's `id` is its name.
-- Each project's own memory follows as `local:` and the base64url of its state directory's name, with `project` naming that directory and no members.
+- Each project's own memory follows as `local:` and the base64url of its state directory's name, with `project` naming that directory and no members. Once you have a second [space](/docs/spaces/), `project_id` is the ID of the [project](/docs/projects/) that the memory belongs to. The memory of a folder in no project has none and belongs to `General`.
 - A collection this server mirrors from another hub has `mirrored_from`.
 - A note's `revision` is the journal number of its current version. `origin.kind` is `session`, `external`, `import`, `learner`, `dream`, `revert`, or `synced`.
 
