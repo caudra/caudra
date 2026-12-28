@@ -3,6 +3,8 @@ import { act } from "react"
 
 import { ShellContext, type Shell } from "#web/components/shell"
 import type { MessagingSearch } from "#web/messaging/model"
+import { COMPOSE } from "#web/messaging/page"
+import type { AppRouter } from "#web/router"
 import { pageAddress, pageNamed, type SpacePageId } from "#web/spaces/space-pages"
 import { buttonNamed, click, flush, menuOf, mount, pause, pickFromMenu, saveButton, shows, SpacePage, testId, testIds, type, unmount } from "#web/test/spaces"
 import { APPS_PATH } from "@/apps/api"
@@ -14,7 +16,7 @@ import { ENV_READ_OPERATION, ENV_WRITE_OPERATION, envPath, type EnvReply } from 
 import { HUB_PROJECTS_PATH } from "@/hub-projects/api"
 import { nodePrefix, SELF_NODE } from "@/lib/node"
 import { collectionsPath, HUB_MEMORY, type MemoryCollection } from "@/memory/api"
-import { LOCAL_SECTION } from "@/memory/text"
+import { LOCAL_SECTION, NEW_COLLECTION } from "@/memory/text"
 import { capabilitiesPath } from "@/settings/api"
 import { GENERAL, SPACE_ITEMS_PATH, type ItemKind, type SpaceId, type SpaceItem } from "@/spaces/api"
 import { isMovable, staysHere } from "@/spaces/model"
@@ -162,6 +164,14 @@ async function open(listed: Listed, space: SpaceId | null, { things = THINGS, se
   return { hub, store, router }
 }
 
+async function goBack(router: AppRouter) {
+  await act(async () => {
+    router.history.back()
+    await router.load()
+  })
+  await flush()
+}
+
 const NAMES = THINGS.map(({ name }) => name)
 const nameIn = (row: HTMLElement) => NAMES.find((name) => row.textContent!.includes(name))
 /** The rows of the page, each by the name of its thing and what it says of where that is from. */
@@ -169,6 +179,7 @@ const rows = ({ row }: Listed) => testIds(row).map((shown) => [nameIn(shown), te
 const names = (listed: Listed) => rows(listed).map(([name]) => name)
 const menuIn = (row: HTMLElement | undefined) => row?.querySelector<HTMLElement>('[aria-haspopup="menu"]') ?? null
 const foot = () => testId("page-foot")?.textContent
+const asksSomething = () => document.querySelector('[role="dialog"]') !== null
 const linkIn = (space: string) => [...testId("page-foot-inside")!.querySelectorAll("a")].find(({ textContent }) => textContent!.endsWith(space))!
 
 test.each(EVERY_KIND)("%s: the page of a space lists its own, then those shared with it, and tells what else there is", async (_, listed) => {
@@ -186,10 +197,7 @@ test.each(EVERY_KIND)("%s: behind each number of the foot is a list of as many",
   for (const space of ["Release", "Canary"]) {
     await click(linkIn(space))
     behind[space] = rows(listed).length
-    await act(async () => {
-      router.history.back()
-      await router.load()
-    })
+    await goBack(router)
   }
   expect(foot()).toStartWith(`${alsoInside("Caudra")} ${countIn(behind.Release!, "Release")}, ${countIn(behind.Canary!, "Canary")}`)
 
@@ -259,6 +267,21 @@ test.each(WITH_MENU)("%s: the focus goes back to the row after a dialog, and to 
   await act(async () => store.getState().refreshSpaceItems())
   await flush()
   expect([names(listed), document.activeElement === list]).toEqual([[], true])
+})
+
+test.each<[string, Listed, () => Promise<void>]>([
+  [COMPOSE, AGENTS, () => click(testId("messaging-compose"))],
+  [NEW_COLLECTION, COLLECTIONS, () => click(testId("memory-new-collection-open"))],
+  [MOVE_ITEM, APPS, () => pickFromMenu(menuIn(testIds(APPS.row)[0]), MOVE_ITEM)],
+])("%s: Back to the page of another space leaves the dialog behind", async (_, listed, ask) => {
+  const { router } = await open(listed, CLIENT)
+  await act(() => router.navigate({ to: pageAddress(pageNamed(listed.page), CAUDRA), search: listed.search ?? {} }))
+  await flush()
+  await ask()
+  expect([names(listed), asksSomething()]).toEqual([["echo", "bravo"], true])
+
+  await goBack(router)
+  expect([names(listed), asksSomething()]).toEqual([["bravo", "golf"], false])
 })
 
 test("what the spaces hold is told to load and to fail, and is read again when asked", async () => {
