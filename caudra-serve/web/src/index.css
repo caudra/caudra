@@ -6,6 +6,9 @@
 
 @import "./theme.css";
 
+/* A phone, or a window too low for a dialog with a list that scrolls by itself. */
+@custom-variant tight { @media (width < 40rem), (height < 50rem) { @slot; } }
+
 /* App frames build their own stylesheet from app-frame/. */
 @source not "./app-frame";
 
