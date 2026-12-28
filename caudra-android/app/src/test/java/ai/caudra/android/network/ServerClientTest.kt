@@ -294,7 +294,7 @@ class ServerClientTest {
         val nodes = requests.single { it.path == "/api/nodes" }
         assertEquals("Bearer $TOKEN", nodes.getHeader("Authorization"))
         val prompts = requests.filter { it.path == "/auth/challenge" }
-        assertEquals(6, prompts.size)
+        assertTrue(prompts.isNotEmpty())
         assertTrue(prompts.all { it.getHeader("Authorization") == null })
         val opened = requests.filter { it.path!!.startsWith("/api/acp?") }
         assertEquals(setOf("/api/acp?node=self", "/api/acp?node=$remote"), opened.map { it.path }.toSet())
@@ -311,8 +311,11 @@ class ServerClientTest {
         val seen = mutableListOf<String>()
         linkedSessions({ nodes.toString() }) { _, name -> seen.add(name); emptyList() }
         assertEquals(listOf("Machine 1"), seen)
-        assertTrue(linkedSessions({ throw IOException() }) { _, _ -> error("unexpected node") }.isEmpty())
-        assertTrue(linkedSessions({ "invalid" }) { _, _ -> error("unexpected node") }.isEmpty())
+        for (directory in listOf<suspend () -> String>({ throw IOException() }, { "invalid" })) {
+            val unknown = linkedSessions(directory) { _, _ -> error("unexpected node") }
+            assertTrue(unknown.rows.isEmpty())
+            assertNull(unknown.silent)
+        }
     }
 
     @Test fun cleanEventStreamEofDoesNotMakeASuccessfulListingLive() = runBlocking {
@@ -335,10 +338,9 @@ class ServerClientTest {
                 else -> MockResponse().setResponseCode(404)
             }
         }
-        val feed = withTimeout(5_000) { client.updates(server).first() }
+        val feed = withTimeout(5_000) { client.updates(server).first { it.revision > 0 } }
         assertFalse(feed.live)
-        assertEquals("unavailable", feed.rows?.single()?.status)
-        assertEquals(1, tickets.get())
+        assertEquals("a", feed.rows?.single()?.id)
     }
 
     @OptIn(ExperimentalCoroutinesApi::class)
@@ -346,7 +348,7 @@ class ServerClientTest {
         var active = 0
         var peak = 0
         val nodes = JSONArray((1..8).map(::node)).toString()
-        val rows = linkedSessions({ nodes }) { id, label ->
+        val linked = linkedSessions({ nodes }) { id, label ->
             peak = maxOf(peak, ++active)
             try {
                 when (label) {
@@ -363,7 +365,8 @@ class ServerClientTest {
         assertEquals(3, peak)
         assertEquals(0, active)
         assertEquals(2_000L, testScheduler.currentTime)
-        assertEquals((3..8).map { "Machine $it" }, rows.map { it.machine })
+        assertEquals((3..8).map { "Machine $it" }, linked.rows.map { it.machine })
+        assertEquals(setOf(node(1), node(2)).map { it.getString("id") }.toSet(), linked.silent)
     }
 
     @Test fun localTerminalStatusFollowsTheServerListingWithoutChangingItsIdentity() = runTest {
@@ -436,7 +439,6 @@ class ServerClientTest {
         states.accept("snapshot", "[]")
         states.accept("sessions", "{}")
         runCurrent()
-        assertTrue(feeds.isEmpty())
         advanceTimeBy(500)
         assertEquals(SessionFeed(listOf(row), true, 1), feeds.single())
         val waiting = JSONObject("""{"session":"a","state":{"blocked":"auth"},"mode":"plan"}""")
@@ -497,61 +499,127 @@ class ServerClientTest {
     }
 
     @OptIn(ExperimentalCoroutinesApi::class)
-    @Test fun streamLossMasksActivityButKeepsTheHostUntilResynchronized() = runTest {
+    @Test fun aLostStreamKeepsTheLastActivityUntilTheNextSnapshot() = runTest {
         val local = node(1).getString("id")
         val row = Session("a", "self", "Title", "", "", "idle", 0)
-        val page = SessionListing(listOf(row), local)
-        val states = SessionStates()
+        val states = SessionStates { 7 }
         val feeds = mutableListOf<SessionFeed>()
-        backgroundScope.launch { states.watch({ page }, feeds::add) }
+        backgroundScope.launch { states.watch({ SessionListing(listOf(row), local) }, feeds::add) }
         states.accept("snapshot", """[{"session":"a","node":"$local","held_by":{"node":"$local"},"state":{"blocked":"question"},"mode":"build"}]""")
         advanceTimeBy(500)
-        assertEquals("question", feeds.single().rows?.single()?.blocker)
+        val asking = row.copy(status = "waiting", host = local, blocker = "question", waitingSince = 7, mode = "build")
+        assertEquals(SessionFeed(listOf(asking), true, 1), feeds.last())
         states.disconnected()
         runCurrent()
-        val stale = listOf(row.copy(host = local, status = "unavailable"))
-        assertEquals(SessionFeed(stale, false, 1), feeds.last())
-        assertEquals(stale, states.project(page))
+        assertEquals(SessionFeed(listOf(asking), false, 1), feeds.last())
         assertFalse(states.accept("status", """{"session":"a","state":"working"}"""))
-        states.accept("sessions", "{}")
-        advanceTimeBy(500)
-        assertEquals(SessionFeed(stale, false, 2), feeds.last())
         states.accept("snapshot", "[]")
         runCurrent()
-        assertEquals(SessionFeed(stale, false, 2), feeds.last())
+        assertEquals(SessionFeed(listOf(row), false, 1), feeds.last())
         advanceTimeBy(500)
-        assertEquals(SessionFeed(listOf(row), true, 3), feeds.last())
+        assertEquals(SessionFeed(listOf(row), true, 2), feeds.last())
     }
 
     @OptIn(ExperimentalCoroutinesApi::class)
-    @Test fun newerMetadataDiscardsAnInFlightListingAndUsesTheLatestStatus() = runTest {
+    @Test fun rowsFromBeforeStandInUntilTheHubAndItsNodesAnswer() = runTest {
+        val remote = node(1).getString("id")
+        val silent = node(2).getString("id")
+        val row = Session("a", "self", "Title", "", "", "idle", 0)
+        val far = row.copy(node = remote)
+        val mute = row.copy(node = silent)
+        val gone = row.copy(node = node(3).getString("id"))
+        val before = listOf(row.copy(title = "Old", status = "working", host = "node"), far.copy(status = SAVED), mute.copy(status = SAVED), gone)
+        val states = SessionStates(before)
+        val feeds = mutableListOf<SessionFeed>()
+        backgroundScope.launch {
+            states.watch({ hub ->
+                hub(listOf(row))
+                delay(1_000)
+                SessionListing(listOf(row, far), silent = setOf(silent))
+            }, feeds::add)
+        }
+        states.accept("snapshot", "[]")
+        runCurrent()
+        assertEquals(SessionFeed(listOf(row.copy(status = "working", host = "node"), far.copy(status = SAVED), mute.copy(status = SAVED), gone), false, 0), feeds.last())
+        advanceTimeBy(1_001)
+        assertEquals(SessionFeed(listOf(row, far, mute), true, 1), feeds.last())
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun changesDoNotCutARunningListingShortAndFailuresAreRetriedSoon() = runTest {
         val row = Session("a", "self", "Title", "", "", "idle", 0)
         val states = SessionStates()
         val feeds = mutableListOf<SessionFeed>()
         var lists = 0
         backgroundScope.launch {
             states.watch({
-                when (++lists) {
-                    1 -> throw IOException()
-                    2 -> {
-                        states.accept("sessions", "{}")
-                        SessionListing(listOf(row.copy(title = "Stale")))
-                    }
-                    else -> {
-                        states.accept("status", """{"session":"a","state":"error"}""")
-                        SessionListing(listOf(row))
-                    }
-                }
+                if (++lists == 1) throw IOException()
+                delay(300)
+                SessionListing(listOf(row.copy(title = "Title $lists")))
             }, feeds::add)
         }
         states.accept("snapshot", """[{"session":"a","state":"working"}]""")
-        advanceTimeBy(500)
-        assertEquals(SessionFeed(null, false, 0), feeds.single())
-        states.accept("node", "{}")
+        runCurrent()
+        assertEquals(SessionFeed(null, false, 0), feeds.last())
+        advanceTimeBy(501)
+        repeat(20) {
+            states.accept("sessions", "{}")
+            advanceTimeBy(20)
+        }
+        assertEquals(SessionFeed(listOf(row.copy(title = "Title 2", status = "working")), true, 1), feeds.last())
         advanceTimeBy(500)
         assertEquals(3, lists)
-        assertEquals(SessionFeed(listOf(row.copy(status = "failed")), true, 1), feeds.last())
-        assertTrue(feeds.none { it.rows?.single()?.title == "Stale" })
+        assertEquals("Title 3", feeds.last().rows?.single()?.title)
+        advanceTimeBy(5_000)
+        assertEquals(3, lists)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun aDeadAddressCostsAHeadStartAndTheFirstProofWins() = runTest {
+        val tried = mutableListOf<String>()
+        suspend fun reach(vararg origins: String) = firstToAnswer(origins.toList()) { origin ->
+            tried += origin
+            when (origin) {
+                "dead" -> awaitCancellation()
+                "refused" -> throw IOException(origin)
+                "slow" -> delay(600)
+            }
+            origin
+        }
+        assertEquals("last", reach("last", "other"))
+        assertEquals(listOf("last"), tried)
+        assertEquals("near", reach("dead", "near"))
+        assertEquals(500L, testScheduler.currentTime)
+        assertEquals("near", reach("refused", "near"))
+        assertEquals(500L, testScheduler.currentTime)
+        assertEquals("slow", reach("slow", "dead"))
+        assertEquals(1_100L, testScheduler.currentTime)
+        assertEquals("refused", runCatching { reach("refused", "refused") }.exceptionOrNull()?.message)
+    }
+
+    @Test fun aProvedConnectionIsUsedAgainForReadsButNeverForChanges() = runBlocking {
+        client.pair(link)
+        var taken = 0
+        fun sent() = List(host.requestCount - taken) { take() }.also { taken += it.size }.map { it.path }
+        sent()
+        val challenge = "/auth/challenge"
+        answer = { MockResponse().setBody("{}") }
+        repeat(2) { client.request(server, "GET", "/api/check") }
+        client.request(server, "POST", "/api/acp/ticket")
+        assertEquals(listOf(challenge, "/api/check", "/api/check", "/api/acp/ticket"), sent())
+        repeat(2) { client.request(server, "POST", "/api/change") }
+        assertEquals(listOf(challenge, "/api/change", challenge, "/api/change"), sent())
+        client.reset()
+        client.request(server, "GET", "/api/check")
+        assertEquals(listOf(challenge, "/api/check"), sent())
+    }
+
+    @Test fun aKeptConnectionThatDiedIsReplacedByAProvedOne() = runBlocking {
+        client.pair(link)
+        answer = { MockResponse().setBody("{}").setSocketPolicy(SocketPolicy.DISCONNECT_AT_END) }
+        repeat(3) { assertEquals("{}", client.request(server, "GET", "/api/check")) }
+        val requests = List(host.requestCount) { take() }
+        assertTrue(requests.filter { it.getHeader("Authorization") != null }.all { it.sequenceNumber == 1 })
     }
 
     @Test fun appClocksFollowSnapshotsChangesAndRemovalsAcrossReset() = runBlocking {

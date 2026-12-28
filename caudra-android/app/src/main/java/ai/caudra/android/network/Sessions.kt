@@ -5,13 +5,14 @@ import java.io.IOException
 import java.text.ParsePosition
 import java.text.SimpleDateFormat
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Response
@@ -50,15 +51,22 @@ data class SessionShell(val callId: String, val subagent: String?, val task: Str
 
 data class SessionShells(val count: Int, val rows: List<SessionShell>)
 
+/** `rows` is null while the hub's list can't be read. Without a `live` stream, the activity in them is the last this phone heard of. */
 data class SessionFeed(val rows: List<Session>?, val live: Boolean, val revision: Long)
 
-internal data class SessionListing(val rows: List<Session>, val local: String? = null, val online: Boolean = true)
+/** `silent` are the linked nodes that didn't answer, or null where the hub didn't say which it has. */
+internal data class SessionListing(val rows: List<Session>, val local: String? = null, val online: Boolean = true, val silent: Set<String>? = emptySet())
 
+internal class LinkedSessions(val rows: List<Session>, val silent: Set<String>?)
+
+/** The status of a row this phone saved, whose session may be doing anything by now. */
+internal const val SAVED = "saved"
 private const val SELF = "self"
 private const val IDLE = "idle"
 private const val UNAVAILABLE = "unavailable"
 private const val LIST_FAILED = "Could not read the session list."
 private const val LIST_COALESCE_MS = 100L
+private const val FIRST_RETRY_MS = 500L
 private const val LIST_RETRY_MS = 5_000L
 private const val EVENT_LIMIT = 4L * 1024 * 1024
 private const val LIST_TIMEOUT_MS = 30_000L
@@ -191,10 +199,12 @@ internal suspend fun linkedSessions(
     discover: suspend () -> String,
     local: (String?, Boolean) -> Unit = { _, _ -> },
     list: suspend (String, String) -> List<Session>,
-): List<Session> {
-    val results = mutableListOf<List<Session>>()
+): LinkedSessions {
+    var nodes = emptyList<Map.Entry<String, String>>()
+    val results = ConcurrentHashMap<String, List<Session>>()
+    var known = false
     withTimeoutOrNull(LINKED_BUDGET_MS) {
-        val nodes = try {
+        nodes = try {
             val directory = JSONArray(discover())
             val terminal = (0 until directory.length()).mapNotNull { directory.optJSONObject(it) }
                 .singleOrNull { it.sessionNode("local") != null }
@@ -205,23 +215,24 @@ internal suspend fun linkedSessions(
         } catch (_: JSONException) {
             return@withTimeoutOrNull
         }
-        repeat(nodes.size) { results.add(emptyList()) }
+        known = true
         val next = AtomicInteger()
         repeat(minOf(nodes.size, LINKED_WORKERS)) {
             launch {
                 while (true) {
                     val index = next.getAndIncrement()
                     val (node, label) = nodes.getOrNull(index) ?: break
-                    results[index] = try {
-                        list(node, label)
+                    try {
+                        results[node] = list(node, label)
                     } catch (_: IOException) {
-                        emptyList()
+                        continue
                     }
                 }
             }
         }
     }
-    return results.flatten()
+    val silent = nodes.map { it.key }.filterNot(results::containsKey).toSet()
+    return LinkedSessions(nodes.flatMap { results[it.key].orEmpty() }, silent.takeIf { known })
 }
 
 private data class Holder(val kind: String?, val instance: String?, val tenure: Long?)
@@ -253,33 +264,37 @@ private fun shellsOf(row: JSONObject): SessionShells? {
     return SessionShells(maxOf(count, rows.size), rows)
 }
 
-internal class SessionStates(private val now: () -> Long = System::currentTimeMillis) {
+private fun Session.atRest() = unavailable().copy(status = IDLE, host = null)
+
+private fun Session.withActivityOf(other: Session) = copy(status = other.status, host = other.host, blocker = other.blocker,
+    waitingSince = other.waitingSince, mode = other.mode, progress = other.progress, shells = other.shells)
+
+/** [before] are the rows on screen when the hub was last heard of. They stand in for what it hasn't told yet. */
+internal class SessionStates(before: List<Session> = emptyList(), private val now: () -> Long = System::currentTimeMillis) {
     private var states = mutableMapOf<Pair<String, String>, Status>()
     private val requests = MutableStateFlow(0L)
     private val changes = Channel<Unit>(Channel.CONFLATED)
     private var order = 0L
     private var revision = 0L
-    private var listing: SessionListing? = null
-    private var known = emptySet<Pair<String, String>>()
-    private var last: SessionFeed? = null
+    private var heard = before.associateBy { it.node to it.id }
+    private var listing = before.takeIf { it.isNotEmpty() }?.let { rows -> SessionListing(rows.map { it.atRest() }) }
+    private var known = heard.keys
+    private var failed = false
     private var connected = false
-    private var live = false
+    private var listed = false
+    private val live get() = connected && listed
 
     @Synchronized fun applyTo(rows: List<Session>, local: String? = null, online: Boolean = true) = rows.map { row ->
         val direct = states[row.node to row.id]
         val terminal = if (row.node == SELF && local != null) states[local to row.id] else null
         val state = if (terminal != null && terminal.order > (direct?.order ?: 0)) terminal else direct
         when {
-            state == null || state.closed -> row
+            state == null -> heard[row.node to row.id]?.let(row::withActivityOf) ?: row
+            state.closed -> row
             state === terminal && (state.holder == null || !online) -> row.copy(status = UNAVAILABLE)
             else -> row.copy(status = state.label, host = local.takeIf { state === terminal }, blocker = state.blocker,
                 waitingSince = state.waitingSince, mode = state.mode, progress = state.progress, shells = state.shells, space = state.space)
         }
-    }
-
-    @Synchronized fun project(page: SessionListing): List<Session> {
-        val rows = applyTo(page.rows, page.local, page.online)
-        return if (live) rows else rows.map { it.unavailable() }
     }
 
     private fun update(row: JSONObject, snapshot: MutableMap<Pair<String, String>, Status>? = null) {
@@ -340,11 +355,11 @@ internal class SessionStates(private val now: () -> Long = System::currentTimeMi
                     for (i in 0 until rows.length()) update(rows.getJSONObject(i), snapshot)
                     states = snapshot
                     connected = true
-                    live = false
-                    requests.value++
+                    if (listed) heard = emptyMap()
+                    relist()
                 }
                 "status" -> if (connected) update(JSONObject(data)) else return false
-                "sessions", "node", "nodes", "spaces" -> requests.value++
+                "sessions", "node", "nodes", "spaces" -> relist()
                 else -> return false
             }
         } catch (_: JSONException) {
@@ -357,36 +372,62 @@ internal class SessionStates(private val now: () -> Long = System::currentTimeMi
     @Synchronized fun disconnected() {
         if (!connected) return
         connected = false
-        live = false
+        listed = false
         changes.trySend(Unit)
     }
 
-    @Synchronized private fun listed(request: Long, result: SessionListing?) {
-        if (request != requests.value) return
-        listing = result
-        known = result?.rows?.mapTo(mutableSetOf()) { it.node to it.id }.orEmpty()
-        if (result != null) revision++ else last = SessionFeed(null, false, revision)
-        live = result != null && connected
+    /** Reads the list once more, and answers whether the hub is being heard. */
+    @Synchronized fun relist(): Boolean {
+        requests.value++
+        return live
+    }
+
+    private fun show(page: SessionListing) {
+        listing = page
+        known = page.rows.mapTo(mutableSetOf()) { it.node to it.id }
+        failed = false
         changes.trySend(Unit)
+    }
+
+    private fun linked(from: (String) -> Boolean) = listing?.rows.orEmpty().filter { it.node != SELF && from(it.node) }
+
+    @Synchronized private fun hub(rows: List<Session>) {
+        show(SessionListing(rows + linked { true }, listing?.local, listing?.online ?: true))
+    }
+
+    @Synchronized private fun listed(result: SessionListing?) {
+        if (result == null) {
+            failed = true
+            changes.trySend(Unit)
+            return
+        }
+        listed = true
+        revision++
+        if (connected) heard = emptyMap()
+        show(result.copy(rows = result.rows + linked { result.silent == null || it in result.silent }))
     }
 
     @Synchronized private fun feed(): SessionFeed? {
-        val page = listing ?: return last
-        val stale = last?.takeIf { !live && it.revision == revision }?.rows
-        val rows = stale?.map { it.unavailable() } ?: project(page)
-        return SessionFeed(rows, live, revision).also { last = it }
+        if (failed) return SessionFeed(null, false, revision)
+        return listing?.let { SessionFeed(applyTo(it.rows, it.local, it.online), live, revision) }
     }
 
-    suspend fun watch(list: suspend () -> SessionListing, publish: (SessionFeed) -> Unit) = coroutineScope {
+    /** `list` may hand the hub's own sessions over first, while linked nodes still have to answer. */
+    suspend fun watch(list: suspend (hub: (List<Session>) -> Unit) -> SessionListing, publish: (SessionFeed) -> Unit) = coroutineScope {
         launch {
-            requests.collectLatest { request ->
-                delay(LIST_COALESCE_MS)
-                while (true) {
-                    val result = try { list() } catch (_: IOException) { null }
-                    listed(request, result)
-                    if (result != null) break
-                    delay(LIST_RETRY_MS)
+            var retry = FIRST_RETRY_MS
+            while (true) {
+                val request = requests.value
+                val result = try { list(::hub) } catch (_: IOException) { null }
+                listed(result)
+                if (result == null) {
+                    delay(retry)
+                    retry = (retry * 2).coerceAtMost(LIST_RETRY_MS)
+                    continue
                 }
+                retry = FIRST_RETRY_MS
+                requests.first { it != request }
+                delay(LIST_COALESCE_MS)
             }
         }
         for (change in changes) feed()?.let(publish)

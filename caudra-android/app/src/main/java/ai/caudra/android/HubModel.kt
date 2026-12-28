@@ -39,9 +39,12 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
@@ -64,6 +67,7 @@ internal data class HubState(
     val sessions: List<Session>? = null,
     val offline: Boolean = false,
     val live: Boolean = false,
+    val overdue: Boolean = false,
     val refreshing: Boolean = false,
     val seen: Seen? = null,
     val saved: SavedSessions? = null,
@@ -76,9 +80,15 @@ internal data class HubState(
     val incognito: PrivateChat? = null,
     val showingPrivate: Boolean = false,
     val link: LaunchLink? = null,
-)
+) {
+    /** The sessions shown are the ones this phone last knew, and the hub's own are on their way. */
+    val updating get() = !live && !offline && !overdue
+}
 
 private class HubComputers(val server: String, val model: ComputersModel, val scope: CoroutineScope)
+
+/** How long the last known sessions stand in for a hub that doesn't answer. */
+private const val PATIENCE_MS = 5_000L
 
 internal class HubModel(app: Application) : AndroidViewModel(app) {
     private val preferences = app.getSharedPreferences("navigation", Context.MODE_PRIVATE)
@@ -97,6 +107,7 @@ internal class HubModel(app: Application) : AndroidViewModel(app) {
     val shares = Shares(app, viewModelScope)
     private var computers: HubComputers? = null
     private var observing: Job? = null
+    private val reloads = MutableStateFlow(0)
     private var foreground = false
     private var started = false
 
@@ -116,9 +127,14 @@ internal class HubModel(app: Application) : AndroidViewModel(app) {
                 client = ServerClient(app, ::forgotten)
                 client.servers()
             }
+            val first = servers.find { it.id == preferences.getString("server", null) } ?: servers.firstOrNull()
+            val saved = if (first == null) null else withContext(Dispatchers.IO) {
+                DraftStores.of(app, first.id).load()
+                cache.read(first)
+            }
             if (app.vault.access.value.locked) return
             push = PushManager(app, viewModelScope, client, ::openNotification)
-            select(servers.find { it.id == preferences.getString("server", null) } ?: servers.firstOrNull(), servers)
+            select(first, servers, saved = saved)
         } catch (cancel: CancellationException) {
             throw cancel
         } catch (_: Exception) {
@@ -126,7 +142,7 @@ internal class HubModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun select(server: Server?, servers: List<Server> = state.value.servers, notification: NotificationLink? = null) {
+    fun select(server: Server?, servers: List<Server> = state.value.servers, notification: NotificationLink? = null, saved: SavedSessions? = null) {
         if (state.value.active != server) shares.resetPicker()
         if (computers?.server != server?.id) leaveComputers()
         state.value.incognito?.clear()
@@ -134,7 +150,7 @@ internal class HubModel(app: Application) : AndroidViewModel(app) {
         preferences.edit().putString("server", server?.id).apply()
         mutable.value = HubState(ready = true, servers = servers, active = server,
             pairing = server == null, last = preferences.getString("last.${server?.id}", null), link = notification,
-            keepPreviews = server == null || cache.enabled(server))
+            saved = saved, sessions = saved?.rows, keepPreviews = server == null || cache.enabled(server))
         push.select(server)
         refresh()
     }
@@ -327,21 +343,20 @@ internal class HubModel(app: Application) : AndroidViewModel(app) {
             push.foreground(false)
             drafts.values.forEach { it.messages.flush() }
             state.value.incognito?.interrupt()
-            observing?.cancel()
-            loseStatus()
+            pause()
             client.suspendNetwork()
         }
     }
 
     private fun stop() {
         state.value.incognito?.interrupt()
-        observing?.cancel()
-        loseStatus()
+        pause()
         if (::client.isInitialized) client.reset()
     }
 
-    private fun loseStatus() {
-        mutable.update { state -> state.copy(live = false, refreshing = false, sessions = state.sessions?.map { it.unavailable() }) }
+    private fun pause() {
+        observing?.cancel()
+        mutable.update { it.copy(live = false, overdue = false, refreshing = false) }
     }
 
     fun networkChanged() {
@@ -350,46 +365,37 @@ internal class HubModel(app: Application) : AndroidViewModel(app) {
         refresh()
     }
 
+    /** Reads the sessions again. An open stream is asked for them, unless [indicate] says that somebody wants it opened anew. */
     fun refresh(indicate: Boolean = false) {
         val server = state.value.active ?: return
         if (!foreground || state.value.pairing) return
-        if (indicate) mutable.update { it.copy(refreshing = true) }
+        reloads.value++
+        if (!indicate && observing?.isActive == true && (client.relist(server) || state.value.updating)) return
         observing?.cancel()
+        mutable.update { it.copy(live = false, overdue = false, refreshing = indicate) }
         observing = viewModelScope.launch {
-            launch {
-                val previous = state.value.seen
-                val seen = client.readSeen(server, previous)
-                mutable.update { if (it.active == server && it.seen === previous) it.copy(seen = seen) else it }
-            }
-            launch {
-                try {
-                    outbox(server).load()
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (_: Exception) {
-                    mutable.update { it.copy(problem = "Couldn’t open saved messages on this phone.") }
-                }
-            }
-            launch {
-                val last = preferences.getLong("terminal.${server.id}", -1)
-                val terminal = client.runningTerminal(server, last)
-                mutable.update { it.copy(terminal = terminal) }
-            }
+            launch { reloads.collectLatest { reload(server) } }
             if (state.value.keepPreviews && state.value.saved == null) {
                 val copy = withContext(Dispatchers.IO) { cache.read(server) }
-                mutable.update { if (it.keepPreviews) it.copy(saved = copy) else it }
+                mutable.update { if (it.keepPreviews) it.copy(saved = copy, sessions = it.sessions ?: copy?.rows) else it }
+            }
+            var reached = false
+            launch {
+                state.map { it.live }.distinctUntilChanged().collectLatest { live ->
+                    if (live) return@collectLatest
+                    delay(PATIENCE_MS)
+                    mutable.update { it.copy(offline = !reached, overdue = true, refreshing = false, sessions = it.sessions?.map(Session::unavailable)) }
+                }
             }
             var revision = 0L
-            client.updates(server).catch {
-                mutable.update { it.copy(offline = true, live = false, refreshing = false) }
-            }.collect { feed ->
-                val rows = feed.rows
-                if (rows == null) {
-                    mutable.update { it.copy(offline = true, live = false, refreshing = false) }
-                    return@collect
-                }
+            client.updates(server, state.value.sessions.orEmpty()).catch { reached = false }.collect { feed ->
+                reached = feed.rows != null
+                val rows = feed.rows ?: return@collect mutable.update { it.copy(live = false, offline = it.offline || it.overdue) }
                 if (state.value.offline) push.sync()
-                mutable.update { it.copy(sessions = rows, offline = false, live = feed.live, refreshing = false) }
+                mutable.update {
+                    it.copy(sessions = if (feed.live || !it.overdue) rows else rows.map(Session::unavailable), offline = false, live = feed.live,
+                        overdue = it.overdue && !feed.live, refreshing = it.refreshing && !feed.live)
+                }
                 if (feed.revision == revision) return@collect
                 revision = feed.revision
                 launch {
@@ -400,6 +406,28 @@ internal class HubModel(app: Application) : AndroidViewModel(app) {
                 mutable.update { it.copy(saved = copy) }
                 withContext(Dispatchers.IO) { cache.write(server, copy) }
             }
+        }
+    }
+
+    private suspend fun reload(server: Server) = coroutineScope {
+        launch {
+            val previous = state.value.seen
+            val seen = client.readSeen(server, previous) ?: return@launch
+            mutable.update { if (it.active == server && it.seen === previous) it.copy(seen = seen) else it }
+        }
+        launch {
+            try {
+                outbox(server).load()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                mutable.update { it.copy(problem = "Couldn’t open saved messages on this phone.") }
+            }
+        }
+        launch {
+            val last = preferences.getLong("terminal.${server.id}", -1)
+            val terminal = client.runningTerminal(server, last)
+            mutable.update { it.copy(terminal = terminal) }
         }
     }
 

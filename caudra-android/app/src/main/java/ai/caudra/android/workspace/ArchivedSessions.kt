@@ -86,7 +86,7 @@ internal fun ArchivedSessions(client: ServerClient, server: Server, onBack: () -
             if (busy) return
             refreshing = true
             request("Could not load archived sessions from ${server.name}.") {
-                rows = client.sessions(server, archived = true).distinctBy { it.sessionKey }
+                rows = client.archived(server).distinctBy { it.sessionKey }
             }
             refreshing = false
         }

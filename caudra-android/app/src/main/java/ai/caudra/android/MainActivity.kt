@@ -50,6 +50,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
@@ -77,6 +78,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -106,11 +108,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 class MainActivity : GuardedActivity() {
@@ -118,13 +123,16 @@ class MainActivity : GuardedActivity() {
     private val connectivity by lazy { getSystemService(ConnectivityManager::class.java) }
     private val changes = object : ConnectivityManager.NetworkCallback() {
         private var addresses: Pair<Network, LinkProperties>? = null
+        var missing = false
         override fun onLinkPropertiesChanged(network: Network, properties: LinkProperties) {
             val next = network to properties
-            if (addresses != null && addresses != next) changed()
+            if (missing || (addresses != null && addresses != next)) changed()
+            missing = false
             addresses = next
         }
         override fun onLost(network: Network) {
             addresses = null
+            missing = true
             changed()
         }
         private fun changed() = runOnUiThread { model.networkChanged() }
@@ -195,6 +203,7 @@ class MainActivity : GuardedActivity() {
     override fun onStart() {
         super.onStart()
         model.foreground(true)
+        changes.missing = connectivity.activeNetwork == null
         connectivity.registerDefaultNetworkCallback(changes)
     }
 
@@ -225,6 +234,7 @@ private val fileLocation = listSaver<Place?, String>(
 )
 
 private const val SERVER_TAG_LENGTH = 6
+private const val NOTICED_MS = 400L
 
 internal fun Server.label(servers: List<Server>): String {
     val matches = servers.filter { it.id != id && it.name == name }
@@ -236,6 +246,17 @@ internal fun Server.label(servers: List<Server>): String {
 @Composable
 private fun Loading() {
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
+}
+
+/** Shows once an update takes long enough to be noticed. */
+@Composable
+private fun Updating(active: Boolean, modifier: Modifier) {
+    var noticed by remember { mutableStateOf(false) }
+    LaunchedEffect(active) {
+        if (active) delay(NOTICED_MS)
+        noticed = active
+    }
+    if (noticed) LinearProgressIndicator(modifier.fillMaxWidth().height(2.dp).semantics { contentDescription = "Updating sessions" })
 }
 
 @Composable
@@ -274,10 +295,9 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server, spaces: 
     }
     var overlay by rememberSaveable { mutableStateOf<Overlay?>(null) }
     var fromInbox by rememberSaveable { mutableStateOf(false) }
-    val sessions = remember(state.sessions, state.live, state.seen) {
+    val sessions = remember(state.sessions, state.seen) {
         val seen = state.seen
-        if (!state.live || seen == null) state.sessions
-        else state.sessions?.map { if (seen.isNew(it)) it.copy(unseen = true) else it }
+        if (seen == null) state.sessions else state.sessions?.map { if (seen.isNew(it)) it.copy(unseen = true) else it }
     }
     val holder = rememberSaveableStateHolder()
     val chatState = key(selected, destinationKey, draftGeneration) { rememberSaveableStateHolder() }
@@ -344,7 +364,8 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server, spaces: 
         model.refresh()
     }
     fun open(row: Session) {
-        val target = model.state.value.resolve(server, row.node, row.id, row.blocker)
+        val now = model.state.value
+        val target = now.resolve(server, row.node, row.id, row.blocker.takeIf { now.live })
         if (target?.node == row.node) {
             launches.route = null
             showChat(target)
@@ -422,20 +443,20 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server, spaces: 
         }, { projectRefresh++ })
         return
     }
-    LaunchedEffect(state.link, state.sessions, state.offline) {
+    LaunchedEffect(state.link, state.sessions, state.updating) {
         val link = state.link ?: return@LaunchedEffect
         fromInbox = false
         if (link is ShortcutLink) {
-            if (state.sessions == null && !state.offline) return@LaunchedEffect
-            model.consumedLink()
             val beginning = Begin.of(link.id)
+            val row = if (beginning != null) null else state.shortcutSession(link.id)
+            if (state.updating && (state.sessions == null || (beginning == null && row == null))) return@LaunchedEffect
+            model.consumedLink()
             if (beginning == Begin.Incognito && state.incognito != null) {
                 menu = false
                 overlay = null
                 model.openPrivate()
                 return@LaunchedEffect
             }
-            val row = if (beginning != null) null else state.shortcutSession(link.id)
             if (state.offline || (beginning == null && row == null)) {
                 if (selected == "") draftGeneration++
                 val message = if (state.offline) "Reconnect to open this shortcut." else "This chat isn’t available on this hub."
@@ -457,7 +478,8 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server, spaces: 
             return@LaunchedEffect
         }
         val target = link.target
-        if (target is NotificationTarget.Chat && state.sessions == null && !state.offline) return@LaunchedEffect
+        val chat = (target as? NotificationTarget.Chat)?.let { state.resolve(server, it.node, it.session) }
+        if (target is NotificationTarget.Chat && chat == null && state.updating) return@LaunchedEffect
         model.consumedLink()
         menu = false
         overlay = null
@@ -465,9 +487,8 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server, spaces: 
         selected = null
         when (target) {
             is NotificationTarget.Chat -> {
-                val row = state.resolve(server, target.node, target.session)
-                if (row == null) scope.launch { snackbar.showSnackbar("This chat isn’t available on this hub.") }
-                else { model.opened(row); selected = row.key }
+                if (chat == null) scope.launch { snackbar.showSnackbar("This chat isn’t available on this hub.") }
+                else { model.opened(chat); selected = chat.key }
             }
             is NotificationTarget.App -> { tab = Tab.Apps; appLink = target.name }
             NotificationTarget.Inbox -> overlay = Overlay.Inbox
@@ -585,6 +606,7 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server, spaces: 
                                 } else if (tab != Tab.Apps && !state.offline && state.sessions?.isEmpty() == true) {
                                     Button({ start(null) }, Modifier.align(Alignment.Center)) { Text(stringResource(R.string.new_session)) }
                                 }
+                                if (tab != Tab.Apps && sessions != null) Updating(state.updating && !state.refreshing, Modifier.align(Alignment.TopCenter))
                                 SnackbarHost(snackbar, Modifier.align(Alignment.BottomCenter))
                             }
                         }
