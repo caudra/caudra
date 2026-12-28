@@ -43,6 +43,8 @@ export interface SessionLayout {
   panel: PanelSelection
   right: number
   sidebar: number
+  /** The user closed the Artifacts panel and has not opened it since, so nothing opens it for them. */
+  artifactsClosed?: true
 }
 
 export const DEFAULT_LAYOUT: SessionLayout = { panel: "chat", right: 35, sidebar: 20 }
@@ -109,6 +111,7 @@ export function readLayout(storage: Pick<TokenStorage, "getItem">, sessionId: st
       panel: isPanel(value.panel) ? value.panel : DEFAULT_LAYOUT.panel,
       right: validWidth(value.right) ? value.right : DEFAULT_LAYOUT.right,
       sidebar: validWidth(value.sidebar) ? value.sidebar : DEFAULT_LAYOUT.sidebar,
+      ...(value.artifactsClosed === true && { artifactsClosed: true }),
     }
   } catch {
     return DEFAULT_LAYOUT

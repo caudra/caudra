@@ -1,14 +1,4 @@
-import {
-  lazy,
-  Suspense,
-  useCallback,
-  useContext,
-  useEffect,
-  useLayoutEffect,
-  useRef,
-  useState,
-  useSyncExternalStore
-} from "react"
+import { lazy, Suspense, useContext, useEffect } from "react"
 import { ExpandIcon, FileTextIcon, ImageIcon } from "lucide-react"
 
 import { RecentVisuals, useNear } from "#web/chat/near"
@@ -16,10 +6,10 @@ import { COPY_MARKDOWN } from "#web/chat/selection-markdown"
 import { useShowPanel } from "#web/router"
 import { ARTIFACTS_PANEL, artifactFileName, shownChoice } from "@/media/artifacts"
 import { parseImageCaption } from "./caption"
-import { imageNode, LOADING_IMAGE, mediaError } from "./client"
-import { useMedia, useMediaRetry, useMediaSession, useMediaTarget, useMediaWorktree, useMediaWorktreeKey } from "./context"
+import { LOADING_IMAGE, mediaError } from "./client"
+import { useMedia } from "./context"
 import { Download } from "./download"
-import { imageKey, images, readImage } from "./image-store"
+import { useImageUrl } from "./use-image-url"
 import { MEDIA_CAPABILITIES, mediaKey, type ImageMedia, type InlineMedia, type MediaItem } from "@/media/model"
 
 const HtmlPreview = lazy(() => import("./html-preview"))
@@ -39,41 +29,7 @@ function aspectRatio(item: ImageMedia): number {
 export function ImageThumbnail({ item }: { item: ImageMedia }) {
   const { ref, near } = useNear<HTMLSpanElement>()
   const media = useMedia()
-  const worktree = useMediaWorktree()
-  const { node } = useMediaTarget()
-  const session = useMediaSession()
-  const treeKey = useMediaWorktreeKey()
-  const scope = { tree: worktree(), treeKey, node }
-  const key = imageKey(item.source, scope)
-  const url = useSyncExternalStore(
-    useCallback((listener: () => void) => images.subscribe(key, listener), [key]),
-    () => images.url(key),
-    () => undefined
-  )
-  const [failure, setFailure] = useState<{ key: string; error: unknown } | null>(null)
-  const error = !url && near && failure?.key === key ? failure.error : null
-  const { attempt, button } = useMediaRetry(error, imageNode(item.source, scope), session)
-  const source = useRef(item.source)
-  source.current = item.source
-  const cached = url !== undefined
-  const read = useCallback(
-    (signal?: AbortSignal) =>
-      readImage(source.current, { tree: worktree(), treeKey, node, session }, signal),
-    [worktree, treeKey, node, session]
-  )
-  useLayoutEffect(() => images.hold(key), [key])
-  useEffect(() => {
-    if (images.peek(key)) void read()
-  }, [key, read])
-  useEffect(() => {
-    if (cached || !near) return
-    const controller = new AbortController()
-    setFailure(null)
-    read(controller.signal).catch((error: unknown) => {
-      if (!controller.signal.aborted) setFailure({ key, error })
-    })
-    return () => controller.abort()
-  }, [key, cached, near, read, attempt])
+  const { url, error, button } = useImageUrl(item.source, near)
   return (
     <span ref={ref} className="my-2 block" {...{ [COPY_MARKDOWN]: item.source.type === "file" ? `![${item.title}](${item.source.path})` : undefined }}>
       <button
