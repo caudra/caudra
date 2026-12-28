@@ -199,7 +199,7 @@ pub(crate) fn holding(
 
 /// What the agents `view` holds for may do with what the project `keeper` has,
 /// or General without one.
-pub(crate) fn kept_access(view: &SpaceView, keeper: Option<ProjectId>) -> Option<Access> {
+pub fn kept_access(view: &SpaceView, keeper: Option<ProjectId>) -> Option<Access> {
     match keeper {
         Some(project) => view.access(ItemKind::Project, &project.to_string()),
         None => (view.space() == GENERAL).then_some(Access::Home),

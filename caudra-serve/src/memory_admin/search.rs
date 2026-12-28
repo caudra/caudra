@@ -1,16 +1,24 @@
 mod matching;
 
+use std::sync::Arc;
+
 use axum::response::Response;
 use caudra_agent::memory::store::{MemoryError, project_ids_while, project_scope};
+use caudra_agent::projects::kept_access;
+use caudra_config::spaces::SpaceView;
 use caudra_providers::tokens::estimate_tokens_cached;
-use caudra_storage::memory_collections::{Collection, CollectionKind, CreatedBy};
-use caudra_storage::memory_journal::heading;
+use caudra_storage::id::SpaceId;
+use caudra_storage::memory_collections::{
+    Collection, CollectionKind, CollectionStoreError, CreatedBy,
+};
+use caudra_storage::memory_journal::{MemoryJournal, heading};
+use caudra_storage::spaces::ItemKind;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    Address, AdminError, MemoryAdmin, address, answered, blocking, in_inventory, live_files,
-    readable,
+    Address, AdminError, MemoryAdmin, address, answered, blocking, bound_folders, in_inventory,
+    live_files, readable,
 };
 use matching::{Hit, QueryMatcher};
 
@@ -27,6 +35,8 @@ pub(crate) struct SearchQuery {
     q: Option<String>,
     collection: Option<String>,
     limit: Option<i64>,
+    /// Keeps the search to what the agents of this space may use.
+    space: Option<SpaceId>,
 }
 
 impl SearchQuery {
@@ -177,6 +187,10 @@ fn search(
                 .filter_map(|m| Some((Address::of_scope(&m.scope)?, m))),
         );
     }
+    if let Some(space) = query.space {
+        let usable = usable_in(&journal, space)?;
+        candidates.retain(|(address, _)| usable(address));
+    }
     'catalog: for (address, meta) in candidates {
         if remaining == 0 || !visit() {
             top.truncated = true;
@@ -266,6 +280,22 @@ fn search(
     Ok(results)
 }
 
+/// Whether the agents of `space` may use a collection.
+fn usable_in(
+    journal: &MemoryJournal,
+    space: SpaceId,
+) -> Result<impl Fn(&Address) -> bool, AdminError> {
+    let holder = journal.spaces().check_holder(space);
+    holder.map_err(CollectionStoreError::from)?;
+    let (folders, tree) = bound_folders(journal)?;
+    let view = SpaceView::of(space, Arc::new(tree))
+        .map_err(|refusal| AdminError::Storage(refusal.to_string()))?;
+    Ok(move |address: &Address| match address {
+        Address::Shared(collection) => view.sees(ItemKind::Memory, collection.as_str()),
+        Address::Local(project) => kept_access(&view, folders.keeper(project, None)).is_some(),
+    })
+}
+
 pub(crate) async fn get(admin: MemoryAdmin, query: SearchQuery) -> Response {
     let stop = CancellationToken::new();
     let _guard = stop.clone().drop_guard();
@@ -293,13 +323,100 @@ mod tests {
     use super::{AdminError, READ_BUDGET, SearchQuery, VISIT_BUDGET, search};
     use crate::memory_admin::{Address, BODY_READS, MemoryAdmin, Nodes};
     use caudra_agent::memory::store::{MemoryStore, collection_dir};
+    use caudra_agent::projects::{bind, unbind};
     use caudra_storage::StateDir;
-    use caudra_storage::memory_collections::Collection;
+    use caudra_storage::id::SpaceId;
+    use caudra_storage::memory_collections::{Collection, CollectionDraft, CreatedBy};
     use caudra_storage::memory_journal::EntryOrigin;
-    use std::{fs, time::Instant};
+    use caudra_storage::project_registry::{DecidedBy, LOCAL_NODE, ProjectKind};
+    use caudra_storage::projects::local_project_id;
+    use caudra_storage::spaces::{Access, GENERAL, ItemKind};
+    use std::{collections::BTreeSet, fs, time::Instant};
     use tempfile::tempdir;
     use test_case::test_case;
     use tokio_util::sync::CancellationToken;
+
+    const SPACE: &str = "Client";
+    const OTHER_SPACE: &str = "Release";
+    const LENT: &str = "lent";
+    const ACTOR: &str = "test";
+
+    /// The notes that a space may not use match better, so they would come
+    /// first and fill the limit.
+    #[test]
+    fn a_space_finds_only_what_it_may_use() {
+        let root = tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let state = StateDir::from_path(root.join("state"));
+        let admin = MemoryAdmin::new(state.clone());
+        let journal = admin.journal().unwrap();
+        let (registry, spaces) = (journal.project_registry(), journal.spaces());
+        let [space, other] = [SPACE, OTHER_SPACE].map(|name| spaces.made(name));
+        let shared = |name: &str, home: SpaceId| {
+            let collection = Collection::new(name).unwrap();
+            let draft = CollectionDraft::default();
+            journal
+                .collections()
+                .create(&collection, &draft, CreatedBy::Operator, home)
+                .unwrap();
+            MemoryStore::global(&state, &collection).unwrap()
+        };
+        let local = |name: &str, home: Option<SpaceId>| {
+            let folder = root.join(name);
+            fs::create_dir(&folder).unwrap();
+            match home {
+                Some(home) => {
+                    let project = registry
+                        .create(name, ProjectKind::Folder, LOCAL_NODE, false)
+                        .unwrap()
+                        .id;
+                    registry.place(project, home).unwrap();
+                    bind(&state, &folder, project, DecidedBy::Operator).unwrap();
+                }
+                None => unbind(&state, &folder).unwrap(),
+            }
+            let id = local_project_id(&folder);
+            MemoryStore::project(&state, &id).unwrap().unwrap()
+        };
+        let usable = [
+            shared("own", space),
+            shared(LENT, other),
+            local("client", Some(space)),
+            local("client/inside", None),
+        ];
+        let kept_from_it = [
+            shared("release", other),
+            shared("habits", GENERAL),
+            local("product", Some(other)),
+            local("apart", None),
+        ];
+        spaces
+            .share(ItemKind::Memory, LENT, space, Some(Access::Read), ACTOR)
+            .unwrap();
+        for (stores, name) in [(&usable, "note.md"), (&kept_from_it, "needle.md")] {
+            for store in stores {
+                store.write(name, "needle", &EntryOrigin::External).unwrap();
+            }
+        }
+
+        let query = SearchQuery {
+            q: Some("needle".into()),
+            collection: None,
+            limit: Some(usable.len() as i64),
+            space: Some(space),
+        };
+        let stop = CancellationToken::new();
+        let found = search(&admin, query, READ_BUDGET, VISIT_BUDGET, &stop).unwrap();
+
+        let searched: BTreeSet<_> = found
+            .notes
+            .into_iter()
+            .map(|note| note.collection)
+            .collect();
+        let usable = usable.map(|store| Address::of_scope(store.scope()).unwrap().to_string());
+        assert_eq!(searched, BTreeSet::from(usable));
+        assert!(!found.truncated);
+    }
 
     #[test_case("needle"; "one_inventory")]
     fn memory_inventory_distinguishes_unreadable_notes_and_caches_reads(q: &str) {
@@ -344,6 +461,7 @@ mod tests {
                 q: Some(q.into()),
                 collection: None,
                 limit: None,
+                space: None,
             },
             READ_BUDGET,
             VISIT_BUDGET,
@@ -401,7 +519,8 @@ mod tests {
                 SearchQuery {
                     q: Some("release verification".into()),
                     collection: None,
-                    limit: None
+                    limit: None,
+                    space: None,
                 },
                 READ_BUDGET,
                 VISIT_BUDGET,
@@ -430,6 +549,7 @@ mod tests {
             q: Some("found".into()),
             collection: Some(collection.to_string()),
             limit: None,
+            space: None,
         };
         let result = search(
             &MemoryAdmin::new(state),
@@ -462,6 +582,7 @@ mod tests {
                 q: Some("found".into()),
                 collection: Some(c.to_string()),
                 limit: None,
+                space: None,
             },
             READ_BUDGET,
             if cancelled { VISIT_BUDGET } else { 1 },
@@ -481,7 +602,8 @@ mod tests {
             SearchQuery {
                 q: None,
                 collection: scoped.then(String::new),
-                limit: Some(asked)
+                limit: Some(asked),
+                space: None,
             }
             .limit(),
             expected
@@ -496,7 +618,8 @@ mod tests {
             SearchQuery {
                 q,
                 collection: None,
-                limit: None
+                limit: None,
+                space: None,
             }
             .text(),
             Err(AdminError::InvalidQuery { field: "q", .. })

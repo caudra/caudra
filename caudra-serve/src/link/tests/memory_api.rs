@@ -923,6 +923,17 @@ fn no_collection_is_created_in_a_space(space: SpaceId) {
     assert!(hub_row(&rig, FRESH).is_none());
 }
 
+#[test_case(SpaceId::generate() ; "nobody_knows")]
+#[test_case(ALL_SPACES ; "that_only_holds_limits")]
+fn no_memory_is_searched_in_a_space(space: SpaceId) {
+    let rig = sharing_hub();
+
+    let path = format!("{SEARCH_PATH}?q={TEAM}&{SPACE_FIELD}={space}");
+    let reply = rig.send(Method::GET, &path, None);
+
+    refused(&reply, StatusCode::NOT_FOUND, UNKNOWN_SPACE_KIND);
+}
+
 /// A folder that nobody bound is in the space of the one around it.
 #[test]
 fn notes_name_the_project_whose_space_they_are_in() {

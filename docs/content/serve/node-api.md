@@ -658,6 +658,7 @@ The `/api/memory` routes manage every memory collection on the server. While the
 | `DELETE /api/memory/collections/<id>` | [Delete a shared collection](#change-or-delete-a-memory-collection) |
 | `GET`, `PUT`, `DELETE /api/memory/collections/<id>/notes/<name>` | Read, write, and delete [notes](#memory-notes) |
 | `POST /api/memory/bulk` | [Move or delete notes](#memory-notes) in bulk |
+| `GET /api/memory/search?q=<text>` | Finds collections and notes by a text of up to 200 characters. `limit` is 20 by default and at most 50. `collection=<id>` searches the notes of one collection, with a `limit` of up to 200. `space=<space>` searches only what the agents of that [space](/docs/spaces/) may use. A space this server does not have gets `404 Not Found` with the `kind` `unknown_space` |
 | `GET` and `POST /api/memory/assignments` | Read and change [sync assignments](#memory-assignments) |
 
 `GET /api/memory/collections` answers `{"revision": "…", "collections": [{"id": "work", "scope": "global/work", "kind": "shared", "description", "belongs", "excludes", "sensitive", "everywhere", "targets", "created_by", "revision": 3, "note_count": 2, "bytes": 240, "members": [{"id": "<node>", "label", "online", "memory_allowed"}]}]}`, with `revision` also in the `ETag`.
