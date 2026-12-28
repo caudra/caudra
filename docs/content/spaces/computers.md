@@ -47,7 +47,9 @@ A [session in a computer](/docs/computers/sessions/) follows the limits and the 
 
 The profile of a project belongs to the space of the project. If you share a project that uses no named profile, agents of the other space use the same cookies and logins. If you share it for reading, they can read open pages but cannot open or click anything.
 
-A named profile belongs to `General` until you move it, as in `caudra space move browser_profile work Acme`. Agents of other spaces do not see it unless you share it. If their project uses it, they work in the project's own profile instead, without its logins.
+A new [named profile](/docs/serve/browser/#browser-profiles) belongs to the open space in the web UI or to `General` from the command line. Under `All spaces`, choose `Space` in the form. To move a profile, run `caudra space move browser_profile work Acme`.
+
+Agents of other spaces do not see the profile unless you share it. If their project uses it, they work in the project's own profile instead, without its logins.
 
 If a space limits websites, the tabs its agents open load nothing from other websites. Pages in those tabs also cannot use what Caudra cannot check:
 

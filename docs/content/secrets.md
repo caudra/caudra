@@ -76,11 +76,11 @@ A remembered secret belongs to the [space](/docs/spaces/) of the session it was 
 | `m` | Move the secret between this session and all sessions. |
 | `d` | Delete the secret after confirmation. For a remembered secret, Caudra removes both the `set` entry and the file. |
 
-Moves and replacements apply to the next shell command. When you replace a remembered secret, every session sees the new value immediately, also in other running Caudra processes.
+Moves and replacements apply to the next shell command. When you replace a remembered secret, every session that uses it sees the new value immediately, also in other running Caudra processes.
 
-In the web UI, open `Secrets` in the sidebar to see the hub's remembered secrets and session secrets with their sessions and time left. For a linked machine, open its [`Variables` tab](/docs/serve/node-settings/#node-env-and-secrets). You can replace, renew, move, or delete secrets. The machine never sends the value back to the browser.
+In the web UI, open `Secrets` in the sidebar to see the hub's remembered secrets and session secrets with their sessions and time left. For a linked machine, open its [`Variables and secrets` tab](/docs/serve/node-settings/#node-env-and-secrets). You can replace, renew, move, or delete secrets. The machine never sends the value back to the browser.
 
-`Add secret` saves a secret for sessions in the open [space](#secrets-and-spaces). Under `All spaces`, choose `Space` in the form. To give another space access, choose `Share with another space…` in the secret's row menu.
+On the hub, `Add secret` saves a secret for sessions in the open [space](#secrets-and-spaces). Under `All spaces`, choose `Space` in the form. If you have several spaces, choose `Share with another space…` in a saved secret's row menu to give another space access.
 
 ## Secrets from the hub
 
@@ -97,7 +97,7 @@ The node's `/env` lists labels and read-only statuses under `Lent by hub`.
 | Status | Meaning |
 | --- | --- |
 | `active` | Commands receive the value. `execution_environment` lists `NAME (lent by hub: <label>)`. |
-| `overridden` | The node's `pass`, `set`, or secret wins. `Variables` also marks the override. |
+| `overridden` | The node's `pass`, `set`, or secret wins. `Variables and secrets` also marks the override. |
 | `unavailable` | The link is down. `execution_environment` also reports this. |
 | `refused` | The row gives the reason. |
 

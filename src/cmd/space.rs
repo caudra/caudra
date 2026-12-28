@@ -578,7 +578,7 @@ mod tests {
         let database = SessionDatabase::open_state(&state).unwrap();
         database.install_app(APP).unwrap();
         database
-            .create_browser_profile(PROFILE, 0, &[], &[])
+            .create_browser_profile(PROFILE, 0, &[], &[], GENERAL)
             .unwrap();
         let computer = ComputerRecord {
             id: COMPUTER_ID.parse().unwrap(),

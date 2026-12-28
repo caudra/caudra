@@ -344,7 +344,7 @@ export const profileSchema = z.strictObject({
   extensions: z.array(extensionSchema),
 })
 export const profilesSchema = z.array(profileSchema)
-export const createProfileSchema = z.strictObject({ name: z.string().min(1) })
+export const createProfileSchema = z.strictObject({ name: z.string().min(1), space: z.string().optional() })
 /** Each list is `easylist`, `easyprivacy`, an http(s) URL, or an absolute path on the server. */
 export const setFilterListsSchema = z.strictObject({ filterLists: z.array(z.string().min(1)) })
 /** Each is the absolute path of a directory on the server that holds a Manifest V3 `manifest.json`. */

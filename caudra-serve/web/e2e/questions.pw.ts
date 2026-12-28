@@ -152,7 +152,7 @@ test("a session asking for a secret waits under Needs you with a key until the s
 
   if (info.project.name !== "phone") {
     await expect(row).toHaveAttribute("data-attention", "secret")
-    await expect(row.getByTestId("attention-pill")).toHaveText(ATTENTION_LABELS.secret)
+    await expect(row.getByTestId("session-space")).toHaveText(ATTENTION_LABELS.secret)
     await expect(row.locator("svg.lucide-key-round")).toBeVisible()
   }
   await shown.getByLabel(ASK_SECRET.label).fill("canary-token")

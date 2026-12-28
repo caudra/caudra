@@ -905,6 +905,7 @@ mod tests {
     #[test_case("service_unavailable_error", 503, true   ; "service_unavailable_error")]
     #[test_case("service_unavailable", 503, true         ; "service_unavailable")]
     #[test_case("server_error", 500, true                ; "server_error")]
+    #[test_case("api_error", 500, true                   ; "api_error")]
     #[test_case("rate_limit_error", 429, true            ; "rate_limited")]
     #[test_case("timeout_error", 408, true               ; "timeout")]
     #[test_case("request_timeout", 408, true             ; "request_timeout")]

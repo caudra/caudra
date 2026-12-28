@@ -37,8 +37,9 @@ use caudra_config::WebUserAgent;
 use caudra_config::browser::FilterList;
 use caudra_storage::StateDir;
 use caudra_storage::browser_profiles::{BrowserProfile, ProfileRemoval};
-use caudra_storage::id::SessionId;
+use caudra_storage::id::{SessionId, SpaceId};
 use caudra_storage::sessions::{SessionDatabase, SessionError, SessionName};
+use caudra_storage::spaces::SpaceError;
 use futures_util::future::join_all;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -132,6 +133,8 @@ pub(crate) enum ProfileError {
     Busy(BrowserError),
     #[error(transparent)]
     Store(#[from] StoreError),
+    #[error(transparent)]
+    Space(#[from] SpaceError),
     #[error("could not remove the profile's files: {0}")]
     Files(#[from] io::Error),
 }
@@ -1159,9 +1162,13 @@ impl Browsers {
         profile_view(profile, assigned, running)
     }
 
-    /// Makes profile `name`, which filters with `[browser] filter_lists` and loads `[browser]
-    /// extensions`.
-    pub(crate) fn create_profile(&self, name: &str) -> Result<ProfileView, ProfileError> {
+    /// Makes profile `name` in `space`. It filters with `[browser] filter_lists` and loads
+    /// `[browser] extensions`.
+    pub(crate) fn create_profile(
+        &self,
+        name: &str,
+        space: SpaceId,
+    ) -> Result<ProfileView, ProfileError> {
         profile::check_name(name)?;
         let created = BrowserProfile {
             name: name.to_owned(),
@@ -1174,6 +1181,7 @@ impl Browsers {
             created.created_ms,
             &created.filter_lists,
             &created.extensions,
+            space,
         )? {
             return Err(ProfileError::Exists);
         }

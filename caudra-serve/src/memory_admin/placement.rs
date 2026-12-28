@@ -19,7 +19,7 @@ use std::path::Path;
 
 use super::{
     Address, AdminError, ChangedCollection, ManageGuard, MemoryAdmin, Nodes, address, answered,
-    blocking, collection_match, parsed, targets,
+    blocking, bound_folders, collection_match, parsed, targets,
 };
 
 #[derive(Deserialize)]
@@ -139,9 +139,7 @@ impl MemoryAdmin {
             .bindings()
             .map_err(|e| AdminError::Storage(e.to_string()))?;
         paths.extend(bindings.iter().map(|b| b.root.clone()));
-        let read = || BoundFolders::read(&registry);
-        let (folders, tree) = BoundFolders::with_spaces(&journal.spaces(), read)
-            .map_err(|e| AdminError::Storage(e.to_string()))?;
+        let (folders, tree) = bound_folders(journal)?;
         let resolver = Persisted {
             bindings: bindings
                 .into_iter()

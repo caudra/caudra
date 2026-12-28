@@ -20,7 +20,9 @@ import type { Project } from "@/projects/api"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
 import { testNodeId } from "@/test/ids"
 import { UNTITLED } from "@/sessions/send-to"
-import ArtifactsPanel, { ARTIFACTS, SAVE_TO_PROJECT, SHOW_LATEST, tooLargeToSave } from "./artifacts-panel"
+import { MORE_ACTIONS, SAVE_TO_PROJECT, tooLargeToSave } from "./artifact-actions"
+import { NONE_MATCH, ONLY_VIEWED, SEARCH_ARTIFACTS, SHOW_VIEWED } from "./artifact-gallery"
+import ArtifactsPanel, { ALL_ARTIFACTS, FULLSCREEN, SHOW_LATEST } from "./artifacts-panel"
 import { ATTACHED_SIDE } from "./drawing-render"
 import { notDrawn, pictureNote } from "./drawing-words"
 import { images } from "./image-store"
@@ -48,6 +50,9 @@ const PHOTO_PIXEL_BYTES = 4
 /** The most a project copy of anything but a drawing holds. */
 const FILE_BYTES = 8 * 1024 * 1024
 const SAVE_DIALOG = "Pick where a copy"
+const PAGE_CHOICE = `&artifact=page:${encodeURIComponent(REPORT)}`
+const BOOK_CHOICE = `&artifact=sheet:${encodeURIComponent(BOOK.path!)}`
+const DRAWING_CHOICE = `&artifact=drawing:${encodeURIComponent(`${ROOT}/${DRAWING}`)}`
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean
@@ -70,10 +75,12 @@ function tool(key: string, output: unknown): ChatItem {
   return { type: "tool", key, id: key, early: null, call: { structured: { output } } } as unknown as ChatItem
 }
 
+const page = (key: string, title: string, sha256: string) => tool(key, { HtmlRender: { title, media: { sha256, bytes: 1 }, bytes: 1 } })
+const viewedImage = (key: string, sha256: string) => tool(key, { Image: { source: { type: "media", media_type: "image/png", sha256, bytes: 1 }, text: "shot.png" } })
 const ITEMS = [
-  tool("1", { HtmlRender: { title: REPORT, media: { sha256: FIRST, bytes: 1 }, bytes: 1 } }),
-  tool("2", { Image: { source: { type: "media", media_type: "image/png", sha256: SECOND, bytes: 1 }, text: "Chart" } }),
-  tool("3", { HtmlRender: { title: REPORT, media: { sha256: THIRD, bytes: 1 }, bytes: 1 } })
+  page("1", REPORT, FIRST),
+  tool("2", { SavedImage: { path: `${ROOT}/chart.png`, text: "Chart", media: { sha256: SECOND, bytes: 1 } } }),
+  page("3", REPORT, THIRD)
 ]
 
 /** Makes `items` the session's one finished turn. */
@@ -132,10 +139,28 @@ async function mount(search: string, items = ITEMS, requests: string[] = []) {
 }
 
 const version = () => document.querySelector<HTMLSelectElement>('select[aria-label="Version"]')
-const buttonNamed = (name: string) => [...document.querySelectorAll("button")].find((button) => button.textContent?.includes(name))
+const buttonNamed = (name: string) =>
+  [...document.querySelectorAll<HTMLElement>('button, [role="menuitem"]')].find((button) => button.textContent?.includes(name) || button.getAttribute("aria-label") === name)
+const titles = () => [...document.querySelectorAll('ul[aria-label="Artifacts"] button')].map((tile) => tile.textContent)
+const position = () => document.querySelector('[data-testid="media-position"]')?.textContent
 
 async function click(name: string) {
   await act(async () => buttonNamed(name)!.click())
+}
+
+async function press(target: Element, key: string) {
+  await act(async () => void target.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true })))
+}
+
+async function type(input: HTMLInputElement, text: string) {
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, text)
+    input.dispatchEvent(new Event("input", { bubbles: true }))
+  })
+}
+
+async function openMenu() {
+  await press(buttonNamed(MORE_ACTIONS)!, "Enter")
 }
 
 async function settled(check: () => boolean) {
@@ -159,24 +184,78 @@ test("a hash link probes again on its new holder even when the checkout is uncha
   ])
 })
 
-test("the panel follows the artifact changed last at its latest version", async () => {
-  await mount("")
-  expect(version()?.value).toBe("1")
-  expect([...version()!.options].map((option) => option.text)).toEqual(["Version 1", "Version 2 (latest)"])
-  expect(buttonNamed(SAVE_TO_PROJECT)).toBeDefined()
-  expect(buttonNamed(ADD_TO_SESSION)).toBeDefined()
-  expect(buttonNamed(SHOW_LATEST)).toBeUndefined()
+test("the panel lands on what the agent made, the artifact changed last first", async () => {
+  const { router } = await mount("")
+  expect(titles()).toEqual([`${REPORT}Page · 2 versions`, "ChartImage"])
+  await click("ChartImage")
+  await settled(() => position() === "2 / 2")
+  expect(router.state.location.search).toMatchObject({ artifact: `media:${SECOND}` })
+  await click(ALL_ARTIFACTS)
+  await settled(() => titles().length === 2)
+  expect(document.activeElement?.textContent).toContain("Chart")
 })
 
-test("inline publications leave an open panel on its current artifact and version", async () => {
-  const { store, router } = await mount("")
-  const revised = tool("4", { HtmlRender: { title: REPORT, display: "inline", media: { sha256: FIRST, bytes: 1 }, bytes: 1 } })
-  const other = tool("5", { SvgRender: { title: REPORT, view_box: [0, 0, 10, 10], display: "inline", media: { sha256: SECOND, bytes: 1 }, bytes: 1 } })
-  await act(async () => showItems(store, [...ITEMS, revised, other]))
+test("an artifact opens at its latest version, with what can be done with it", async () => {
+  await mount(PAGE_CHOICE)
   expect(version()?.value).toBe("1")
-  expect(router.state.location.search).not.toHaveProperty("artifact")
-  await click(SHOW_LATEST)
-  await settled(() => version()?.value === "2")
+  expect([...version()!.options].map((option) => option.text)).toEqual(["Version 1", "Version 2 (latest)"])
+  expect(buttonNamed(ADD_TO_SESSION)).toBeDefined()
+  expect(buttonNamed(SHOW_LATEST)).toBeUndefined()
+  await openMenu()
+  expect(buttonNamed(SAVE_TO_PROJECT)).toBeDefined()
+})
+
+test("a session of viewed files alone says so and offers them", async () => {
+  await mount("", [viewedImage("1", FIRST)])
+  expect(titles()).toEqual([])
+  expect(document.body.textContent).toContain(ONLY_VIEWED)
+  await click(SHOW_VIEWED)
+  expect(titles()).toEqual(["shot.pngImage"])
+})
+
+test("the filter outlasts an artifact, and previous and next keep to what it shows", async () => {
+  await mount("", [...ITEMS, viewedImage("4", FIRST)])
+  await click("ChartImage")
+  await settled(() => position() === "2 / 2")
+  await click(ALL_ARTIFACTS)
+  await settled(() => titles().length === 2)
+  await click("Viewed")
+  await click("Made")
+  expect(titles()).toEqual(["shot.pngImage"])
+  await click("shot.png")
+  await settled(() => titles().length === 0)
+  expect(position()).toBeUndefined()
+  await click(ALL_ARTIFACTS)
+  await settled(() => titles().length > 0)
+  expect(titles()).toEqual(["shot.pngImage"])
+})
+
+test("many artifacts can be searched by title", async () => {
+  await mount("", Array.from({ length: 13 }, (_, index) => page(`p${index}`, `Page ${index}`, index.toString(16).repeat(64))))
+  const search = document.querySelector<HTMLInputElement>(`input[aria-label="${SEARCH_ARTIFACTS}"]`)!
+  await type(search, "page 12")
+  expect(titles()).toEqual(["Page 12Page"])
+  await type(search, "nothing")
+  expect(document.body.textContent).toContain(NONE_MATCH)
+})
+
+test("fullscreen turns to other artifacts with the arrow keys, but not from a field, and closes on the last one shown", async () => {
+  const { router } = await mount(PAGE_CHOICE)
+  await click(FULLSCREEN)
+  const dialog = () => document.querySelector<HTMLElement>('[role="dialog"]')
+  await settled(() => dialog() !== null)
+  await press(dialog()!, "ArrowRight")
+  await settled(() => router.state.location.search.artifact === `media:${SECOND}`)
+  expect(dialog()!.querySelector('[data-testid="media-position"]')?.textContent).toBe("2 / 2")
+  await press(dialog()!, "Home")
+  await settled(() => router.state.location.search.artifact === `page:${REPORT}`)
+  await press(dialog()!.querySelector("select")!, "ArrowRight")
+  expect(router.state.location.search.artifact).toBe(`page:${REPORT}`)
+  await press(dialog()!, "End")
+  await settled(() => router.state.location.search.artifact === `media:${SECOND}`)
+  await click("Close media")
+  await settled(() => dialog() === null)
+  expect(position()).toBe("2 / 2")
 })
 
 test("a chat card's hash pins its version until Show latest", async () => {
@@ -189,7 +268,7 @@ test("a chat card's hash pins its version until Show latest", async () => {
 })
 
 test("a version picked from the menu stays picked when a later version holds the same bytes", async () => {
-  const { router } = await mount("", [sheetCall("1", FIRST), sheetCall("2", SECOND), sheetCall("3", FIRST)])
+  const { router } = await mount(BOOK_CHOICE, [sheetCall("1", FIRST), sheetCall("2", SECOND), sheetCall("3", FIRST)])
   await act(async () => {
     version()!.value = "0"
     version()!.dispatchEvent(new Event("change", { bubbles: true }))
@@ -200,34 +279,26 @@ test("a version picked from the menu stays picked when a later version holds the
   expect(router.state.location.search).toMatchObject({ artifact: `sheet:${BOOK.path}`, origin: "1" })
 })
 
-test("the list names each artifact once and opens the one picked", async () => {
-  const { router } = await mount("")
-  await click(`${ARTIFACTS} (2)`)
-  const rows = [...document.querySelectorAll('ul[aria-label="Artifacts"] button')].map((row) => row.textContent)
-  expect(rows).toEqual([`${REPORT}Page · 2 versions`, "ChartImage"])
-  await click("ChartImage")
-  await settled(() => version() === null)
-  expect(router.state.location.search).toMatchObject({ artifact: `media:${SECOND}` })
-})
-
 test("a workbook attaches the cells its call left, as text", async () => {
-  const { store } = await mount("", [sheetCall("1", FIRST)])
-  expect(buttonNamed(SAVE_TO_PROJECT)).toBeUndefined()
+  const { store } = await mount(BOOK_CHOICE, [sheetCall("1", FIRST)])
   await click(ADD_TO_SESSION)
 
   expect(store.getState().drafts[SESSION]?.attachments).toMatchObject([{ kind: "text", name: BOOK.title, text: previewText(BOOK) }])
+  await openMenu()
+  expect(buttonNamed(SAVE_TO_PROJECT)).toBeUndefined()
 })
 
 const drawingCall = () => tool("1", { Drawing: { action: "add", path: `${ROOT}/${DRAWING}`, media: { sha256: FIRST, bytes: 1 }, text: "" } })
 
-test.each<[string, () => ChatItem, number, string | null]>([
-  ["a drawing over the bound of other files", drawingCall, FILE_BYTES + 1, null],
-  ["a drawing over its own bound", drawingCall, DRAWING_LIMITS.bytes + 1, tooLargeToSave("drawing")],
-  ["a page over the bound of other files", () => ITEMS[0], FILE_BYTES + 1, tooLargeToSave("html")]
-])("Save to project on %s", async (_name, item, bytes, refusal) => {
+test.each<[string, string, () => ChatItem, number, string | null]>([
+  ["a drawing over the bound of other files", DRAWING_CHOICE, drawingCall, FILE_BYTES + 1, null],
+  ["a drawing over its own bound", DRAWING_CHOICE, drawingCall, DRAWING_LIMITS.bytes + 1, tooLargeToSave("drawing")],
+  ["a page over the bound of other files", PAGE_CHOICE, () => ITEMS[0], FILE_BYTES + 1, tooLargeToSave("html")]
+])("Save to project on %s", async (_name, choice, item, bytes, refusal) => {
   const shown = toastsFromNow()
-  await mount("", [item()])
+  await mount(choice, [item()])
   globalThis.fetch = (async () => new Response(new Uint8Array(bytes))) as unknown as typeof fetch
+  await openMenu()
   await click(SAVE_TO_PROJECT)
   await settled(() => shown().length > 0 || document.body.textContent!.includes(SAVE_DIALOG))
 
@@ -238,9 +309,7 @@ test.each<[string, () => ChatItem, number, string | null]>([
  * gives what the draft then holds and the pictures drawn in the drawing's own colours. */
 async function attached(elements: object[], files: object = {}) {
   setTheme("dark")
-  const drawn = tool("1", { Drawing: { action: "add", path: `${ROOT}/${DRAWING}`, media: { sha256: FIRST, bytes: 1 }, text: "" } })
-  const { store } = await mount("", [drawn])
-  expect(buttonNamed(SAVE_TO_PROJECT)).toBeDefined()
+  const { store } = await mount(DRAWING_CHOICE, [drawingCall()])
   globalThis.fetch = (async () => Response.json({ type: "excalidraw", version: 2, elements, files })) as unknown as typeof fetch
   await click(ADD_TO_SESSION)
   const attachments = () => store.getState().drafts[SESSION]?.attachments ?? []
@@ -286,7 +355,7 @@ test("a drawing's attach note counts the images this browser could not decode, a
 
 test("a drawing that does not draw says why it attaches nothing", async () => {
   const shown = toastsFromNow()
-  await mount("", [tool("1", { Drawing: { action: "add", path: `${ROOT}/${DRAWING}`, media: { sha256: FIRST, bytes: 1 }, text: "" } })])
+  await mount(DRAWING_CHOICE, [drawingCall()])
   globalThis.fetch = (async () => Response.json({ type: "excalidraw", version: 2, elements: [{ id: "dots", type: "rectangle", width: 100, height: 60, fillStyle: "dots" }] })) as unknown as typeof fetch
   await click(ADD_TO_SESSION)
   await settled(() => shown().length > 0)
@@ -295,7 +364,7 @@ test("a drawing that does not draw says why it attaches nothing", async () => {
 })
 
 test.each<[string, string, string]>([
-  ["latest version opens its file in the session's worktree", "", FILE_ROUTE],
+  ["latest version opens its file in the session's worktree", BOOK_CHOICE, FILE_ROUTE],
   ["pinned version opens the version its call stored", `&media=${FIRST}`, `/api/n/self/media/${FIRST}/sheet?${SESSION_FIELD}=${SESSION}`]
 ])("a workbook's %s", async (_name, search, workbook) => {
   const requests: string[] = []
@@ -316,7 +385,7 @@ test("a chat card's workbook offers Show latest at its only version, which opens
 })
 
 test("the next version of the workbook the panel follows goes to the view already open", async () => {
-  const { store } = await mount("", [sheetCall("1", FIRST)])
+  const { store } = await mount(BOOK_CHOICE, [sheetCall("1", FIRST)])
   const viewer = () => document.querySelector('[data-testid="sheet-viewer"]')
   await settled(() => viewer() !== null)
   const opened = viewer()

@@ -93,6 +93,33 @@ test("an edit in a Files tab saves to the workbook's file, which opens with it",
   expect(external).toEqual([])
 })
 
+test("a workbook edited in Artifacts keeps its edits into fullscreen and back", async ({ page, context }, info) => {
+  test.skip(info.project.name === "phone", PHONE_READS)
+  const { file, errors, external } = await editBudget(page, context, info, "sheet-fullscreen")
+  const { panel, viewer } = await openInArtifacts(await latestSheet(page))
+  await panel.getByRole("button", { name: "Show latest", exact: true }).click()
+  await expect(status(viewer)).toHaveText(SAVED)
+  await expectCell(viewer, TO_RENT, "B2", String(SHEET_RAISED_RENT))
+  const before = await readFile(file)
+  await enter(viewer, String(TYPED_RENT))
+  await panel.getByRole("button", { name: "Fullscreen", exact: true }).click()
+
+  const dialog = page.getByRole("dialog")
+  const filled = dialog.getByTestId("sheet-viewer")
+  await expect(status(filled)).toHaveText(SAVED)
+  await expectSaved(file, before, "an edit made right before fullscreen reaches the file")
+  await expectCell(filled, TO_RENT, "B2", String(TYPED_RENT))
+  const typed = await readFile(file)
+  await enter(filled, String(SHEET_RENT))
+  await shoot(page, info, SHOTS, "fullscreen")
+  await dialog.getByRole("button", { name: "Close media", exact: true }).click()
+  await expectSaved(file, typed, "an edit made right before closing reaches the file")
+  await expect(status(viewer)).toHaveText(SAVED)
+  await expectCell(viewer, TO_RENT, "B2", String(SHEET_RENT))
+  expect(errors).toEqual([])
+  expect(external).toEqual([])
+})
+
 test("a sheet call that writes the open workbook holds the view read-only with a Stop, and the view edits again once the call ends, while the turn goes on", async ({ page, context }, info) => {
   test.skip(info.project.name === "phone", PHONE_READS)
   const { file, errors, external } = await editBudget(page, context, info, "sheet-agent")

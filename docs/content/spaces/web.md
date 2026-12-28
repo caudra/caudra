@@ -3,42 +3,42 @@ title: "Spaces in the web UI"
 description: "Switch spaces, move or share projects, check access, and set limits and budgets in the web UI."
 ---
 
-Choose a [space](/docs/spaces/) at the top of the [web UI](/docs/serve/web-ui/) sidebar to see its projects and sessions. The pages under `In this space` follow your choice.
+With only `General`, open the pages under `Workspace` in the [web UI](/docs/serve/web-ui/) sidebar. There is no space switcher and the pages show no space names.
 
-With only `General`, the pages appear under `Workspace`. There is no switcher and no form asks for a space. Choose `Settings` > `Spaces`, then `New space` to move selected projects into a space or `Set limits for everything` to set the baseline.
+Choose `Settings` > `Spaces`, then `New space` to move selected projects into a [space](/docs/spaces/) or `Set limits for everything` to set the baseline.
 
 ## Switch spaces
 
-The switcher shows the open space, such as `Acme / Work`. Search by name or choose `All spaces` to see the pages under `In all spaces`.
+Once you have a second space, use the switcher at the top of the sidebar to search by name. It shows the open space, such as `Acme / Work`. The pages under `In this space` follow your choice. Choose `All spaces` to see the pages under `In all spaces`.
 
 | Where you switch | What changes |
 | --- | --- |
 | Chat | The chat stays open in its original space. |
 | Note, computer or app | The page opens the corresponding list in the new space. |
 | [Sessions](/docs/serve/chat/#pick-a-project-or-worktree) | The list includes inner spaces. `Needs you` and `Working` always show sessions from every space with their space names. |
-| Phone | Tap the space name in the page header or open the sidebar. Tap `In this space` to unfold the pages. On a desktop they start open. |
+| Phone | Tap the space name in the page header or open the sidebar. Tap the heading above the pages to unfold them. On a desktop they start open. |
 
 ## Pages of a space
 
-Each list shows what belongs to the space and what other spaces share with it. Links such as `2 in Work` and `4 more in other spaces` open the other lists.
+Each list shows what belongs to the space and what other spaces share with it. Links such as `2 in Work` and `4 more in other spaces` open an inner space or the full list. With only `General`, you already see the full lists.
 
 | Page | What you can do |
 | --- | --- |
-| [`Memory`](/docs/memory/global/#the-memory-page) | Search `Project notes` and `Collections`. |
+| [`Memory`](/docs/memory/global/#the-memory-page) | Search `Project notes` and `Collections`. Choose `All spaces` to switch machines or see the activity of every collection. |
 | [`Agents and topics`](/docs/messaging/web/) | Create agents and topics, check messages and work, and manage `Webhooks`. Choose `All spaces` for `Overview`, `Inbox` and `Map`. |
 | [`Computers`](/docs/computers/) | Start computers on the hub or a linked machine. Choose `All spaces` for `Templates` and `Firewalls`. |
 | [`Apps`](/docs/apps/page/) | Open an app or check its runs and triggers. |
-| [`Secrets`](/docs/secrets/#manage-secrets) | Manage saved secrets and see browser profiles. Variables stay in `Settings` > `Manage` > `Variables`. |
-| [`Limits and budget`](#change-a-limit) | Set what agents may use and spend. The sidebar shows spending beside the page name. |
+| [`Secrets`](/docs/secrets/#manage-secrets) | Manage secrets and move or share [named browser profiles](/docs/serve/browser/#browser-profiles). For variables, open `Settings` > `Manage` > `Variables`. |
+| [`Limits and budget`](#change-a-limit) | Set what agents may use and spend. The sidebar shows spending beside the page name when there is room. |
 | [`Activity`](#see-what-a-space-used-and-blocked) | Check what sessions used, what limits blocked and who changed the space. |
 
-New collections, agents, topics, computers and secrets belong to the open space. Under `All spaces`, choose `Space` in the form. If Caudra cannot tell which space an agent's folder belongs to, [the hub chooses](/docs/messaging/web/#message-agents-as-you) when you create the agent.
+New collections, [agents and topics](/docs/messaging/web/#message-agents-as-you), webhook tokens, computers, secrets and named browser profiles belong to the open space. Under `All spaces`, choose `Space` in the form.
 
 A copy of a computer stays in the original space unless you choose another. A [new chat](/docs/serve/chat/) offers a choice when several spaces can use its folder.
 
 ## Read the tree of spaces
 
-Choose `Manage spaces…` in the switcher, `Settings` > `Spaces`, or `Open Spaces` in the command palette. The overview at `/spaces` lists each space below the one it is in. The first row, `All spaces`, sets the baseline limits for every space.
+Choose `Settings` > `Spaces` or `Open Spaces` in the command palette. Once you have several spaces, `Manage spaces…` in the switcher opens the same overview at `/spaces`. It lists each space below the one it is in. The first row, `All spaces`, sets the baseline limits for every space.
 
 | Part of the row | Meaning |
 | --- | --- |
@@ -46,13 +46,13 @@ Choose `Manage spaces…` in the switcher, `Settings` > `Spaces`, or `Open Space
 | Amount | What the space and the spaces inside it spent of its [budget](/docs/spaces/limits/#set-a-budget). Without a budget, what they spent this month in dollars or, if that is zero, in tokens. |
 | Bar | The spent share of the budget, amber from 80% on and red once the budget is spent |
 | `2 running`, `1 waiting` | Sessions that are working and sessions that wait for you, including those in the spaces inside |
-| `Paused` | You paused this space or one around it |
+| `Paused` or `Paused by Acme` | You paused this space or one around it |
 
 Select a row to open `Limits and budget`. The [page address](/docs/serve/web-ui/#server-pages) keeps the space and an open limit or undo dialog across reloads. You can also manage spaces with [`caudra space`](/docs/cli/spaces/).
 
 ## Create a space on the page
 
-Choose `New space` in the switcher or the overview. Only the name is required.
+Choose `New space` in the overview or, if you have several spaces, in the switcher. Only the name is required.
 
 | Choice | Effect |
 | --- | --- |
@@ -68,7 +68,9 @@ Choose `New space` in the switcher or the overview. Only the name is required.
 
 ## Change a limit
 
-In `Limits and budget`, `New sessions start in` saves the [permission mode](/docs/spaces/#permission-mode-of-a-space) at once. Each limit shows its value here and the limits inherited from spaces around it. Select an inherited limit to open the space that sets it.
+Open `Limits and budget` in the sidebar. With only `General` or with `All spaces` selected, you change the baseline for every space.
+
+In a space you pick by name, `New sessions start in` saves the [permission mode](/docs/spaces/#permission-mode-of-a-space) at once. Each limit shows its value here and the limits inherited from spaces around it. Select an inherited limit to open the space that sets it.
 
 `Change` opens one [limit](/docs/spaces/limits/). For a list of names, choose one of these:
 
@@ -91,11 +93,11 @@ You can also change a limit from a chat, by [allowing what a space blocked](/doc
 
 ### Check access in settings
 
-In `Settings` > `Manage`, an entry such as a provider account shows `Allowed in 3 of 5 spaces`. Expand that line to check each space and the baseline.
+Once you have several spaces, entries in `Settings` > `Manage` show a line such as `Allowed in 3 of 5 spaces`. Expand it to check each space and the baseline. The count excludes the baseline.
 
 | Page | Entries |
 | --- | --- |
-| `Providers` | Provider accounts, decision and embedding models. Expand `Chat models` below a provider's accounts to search by name or ID. |
+| `Providers` | Provider accounts, plus decision and embedding models whose IDs the hub knows. Expand `Chat models` below a provider's accounts to search by name or ID. |
 | `MCP servers` | Each server |
 | `Skills & prompts` | Skills and prompt profiles |
 | `Integrations` | Each saved connection |
@@ -110,10 +112,10 @@ The preview omits sessions on linked machines. If someone changes the same limit
 
 ## Move or share what a space holds
 
-Open the item's row menu on its page. To move or share several items together, open the destination space's row menu in the [overview](#read-the-tree-of-spaces) and select `Add items…`.
+Once you have several spaces, open the item's row menu on its page. For a project, use its [row menu in the sidebar](/docs/serve/projects/#the-projects-list). To move or share several items together, open the destination space's row menu in the [overview](#read-the-tree-of-spaces) and select `Add items…`.
 
 - `Move to another space…` changes where the item belongs. For topics and saved secrets, use `caudra space move`.
-- `Share with another space…` keeps the item here. Use `Stop sharing` to withdraw access.
+- `Share with another space…` keeps the item here. Choose `Stop sharing with Acme` to withdraw access, or `Stop sharing` from the space that received it.
 - `Can use` lets agents of the other space work with it. `Read only` is offered for projects, memory collections and topics.
 - Sharing a project also shares its own browser profile, with every website you are signed in to there. A [named profile](/docs/serve/browser/#browser-profiles) that the project uses needs a share of its own.
 
@@ -121,11 +123,11 @@ Open the item's row menu on its page. To move or share several items together, o
 
 Choose `Pause…` in the overview row menu to [stop work](/docs/spaces/#pause-a-space) in a space and its inner spaces. `Resume` lifts the pause. `Resume Acme` lifts it in the space around this one.
 
-The same menu creates an inner space, renames this one, moves it into another, or deletes it. When you [delete a space](/docs/spaces/#move-or-delete-a-space), choose which space gets its contents. Its limits and budget are gone.
+`New space inside` creates an inner space. Except on `General`, the menu also offers `Rename…`, `Move into another space…` and `Delete…`. When you [delete a space](/docs/spaces/#move-or-delete-a-space), choose which space gets its contents. Its limits and budget are gone.
 
 ## See what a space used and blocked
 
-`Activity` covers sessions on this machine in the open space and its inner spaces. Once you create a second space, set a limit or pause a space, it shows:
+`Activity` covers sessions on this machine in the open space and its inner spaces. With only `General` or with `All spaces` selected, it covers every space.
 
 | Group | Shows |
 | --- | --- |
@@ -155,6 +157,6 @@ Caudra makes no offer in these cases:
 
 ## See who changed a space
 
-`Activity` > `Changes` lists when each change happened and who made it: a browser by its [device](/docs/serve/sign-in/#devices) name, `Command line` or `Terminal`. Choose `All spaces` to see every change. The confirmation message also offers `Undo`.
+`Changes` on the `Activity` page lists when each change happened and who made it: a browser by its [device](/docs/serve/sign-in/#devices) name, `Command line` or `Terminal`. If you have several spaces, choose `All spaces` to see every change. The confirmation message also offers `Undo`.
 
 `Undo` shows what changed and asks for confirmation. It refuses if the same thing changed again. You cannot undo creation, deletion, or changes to topics and saved secrets.

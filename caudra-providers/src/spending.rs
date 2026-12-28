@@ -117,6 +117,15 @@ pub fn held_back(space: &SpaceContext, model: &Model) -> Option<Refusal> {
     refusal(space, model).filter(Refusal::is_temporary)
 }
 
+/// The model that OpenCode hands a request to `spec` on to, which has to be
+/// allowed as well.
+pub fn handed_on(spec: &str) -> Option<String> {
+    match answering(&Model::from_spec(spec).ok()?) {
+        Cow::Owned(answers) => Some(answers.spec()),
+        Cow::Borrowed(_) => None,
+    }
+}
+
 /// Whether the space of `policy` lets no request to the model `spec` out. It
 /// blocks the model or each account that could pay for it, or it has a budget
 /// in dollars and nobody knows the price. By the limits last read.
@@ -127,14 +136,13 @@ pub(crate) fn never_admits(policy: &ModelPolicy, spec: &str) -> bool {
     let limits = view.limits();
     let in_dollars = || limits.budgets().any(|(_, budget)| budget.usd.is_some());
     policy.space_blocks(spec)
+        || handed_on(spec).is_some_and(|answers| !limits.allows(CHAT_MODEL, &answers))
         || Model::from_spec(spec).is_ok_and(|model| {
             let answers = answering(&model);
-            let hands_on = matches!(answers, Cow::Owned(_));
             let providers = BTreeSet::from([&model.provider, &answers.provider]);
-            hands_on && !limits.allows(CHAT_MODEL, &answers.spec())
-                || providers
-                    .into_iter()
-                    .any(|provider| check_provider(provider, limits).is_err())
+            providers
+                .into_iter()
+                .any(|provider| check_provider(provider, limits).is_err())
                 || in_dollars() && price(&model) == Price::Unknown
         })
 }
@@ -574,6 +582,7 @@ mod tests {
 
     #[test_case(r#"{"models":{"chat":{"except":["ollama/*"]}}}"#, LOCAL_SPEC, true; "a_blocked_model")]
     #[test_case(r#"{"models":{"chat":{"except":["baseten/*"]}}}"#, HANDED_ON_SPEC, true; "a_blocked_model_opencode_hands_on_to")]
+    #[test_case(r#"{"models":{"chat":{"only":["opencode/*"]}}}"#, HANDED_ON_SPEC, true; "a_list_without_the_model_opencode_hands_on_to")]
     #[test_case(r#"{"provider_accounts":{"except":["ollama:*"]}}"#, LOCAL_SPEC, true; "blocked_accounts")]
     #[test_case(IN_DOLLARS, UNLISTED_SPEC, true; "a_price_nobody_knows")]
     #[test_case(IN_DOLLARS, SPEC, false; "a_listed_price")]

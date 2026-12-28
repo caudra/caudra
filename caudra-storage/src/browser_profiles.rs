@@ -9,9 +9,10 @@ use rusqlite::{Error as SqliteError, ErrorCode, OptionalExtension, TransactionBe
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
+use crate::id::SpaceId;
 use crate::scope::Scope;
 use crate::sessions::{SessionDatabase, SessionError, from_i64, to_i64};
-use crate::spaces::{self, ItemKind};
+use crate::spaces::{self, ItemKind, SpaceError};
 
 const SPACE_ACTOR: &str = "browser";
 const CREATED_FIELD: &str = "browser_profiles.created_ms";
@@ -83,21 +84,28 @@ impl SessionDatabase {
         Ok(profiles)
     }
 
-    /// Adds profile `name`, filtering with `filter_lists` and loading `extensions`; `false` when
-    /// one by that name exists.
+    /// Adds profile `name` to `space`, filtering with `filter_lists` and loading `extensions`;
+    /// `false` when one by that name exists.
     pub fn create_browser_profile(
         &self,
         name: &str,
         created_ms: u64,
         filter_lists: &[String],
         extensions: &[PathBuf],
-    ) -> Result<bool, SessionError> {
-        let created = self.connection().prepare_cached(CREATE)?.execute(params![
+        space: SpaceId,
+    ) -> Result<bool, SpaceError> {
+        let transaction = Scope::open(self.connection(), TransactionBehavior::Immediate)?;
+        let created = transaction.prepare_cached(CREATE)?.execute(params![
             name,
             to_i64(created_ms, CREATED_FIELD)?,
             to_json(filter_lists, FILTER_LISTS_FIELD)?,
             to_json(extensions, EXTENSIONS_FIELD)?
         ])?;
+        if created > 0 {
+            let kind = ItemKind::BrowserProfile;
+            spaces::place(&transaction, kind, name, space, SPACE_ACTOR)?;
+        }
+        transaction.commit()?;
         Ok(created > 0)
     }
 
@@ -218,7 +226,7 @@ mod tests {
     use super::{BrowserProfile, ProfileRemoval};
     use crate::StateDir;
     use crate::sessions::SessionDatabase;
-    use crate::spaces::{Access, ItemKind};
+    use crate::spaces::{Access, GENERAL, ItemKind};
 
     const WORK: &str = "work";
     const QA: &str = "qa";
@@ -248,17 +256,17 @@ mod tests {
 
         assert!(
             database
-                .create_browser_profile(WORK, CREATED, &[], &[])
+                .create_browser_profile(WORK, CREATED, &[], &[], GENERAL)
                 .unwrap()
         );
         assert!(
             database
-                .create_browser_profile(QA, CREATED, &[], &[])
+                .create_browser_profile(QA, CREATED, &[], &[], GENERAL)
                 .unwrap()
         );
         assert!(
             !database
-                .create_browser_profile(WORK, CREATED, &[], &[])
+                .create_browser_profile(WORK, CREATED, &[], &[], GENERAL)
                 .unwrap(),
             "{TAKEN}"
         );
@@ -281,7 +289,7 @@ mod tests {
         let made_with = [EASYLIST.to_owned()];
         let changed = [LIST_URL.to_owned(), EASYLIST.to_owned()];
         database
-            .create_browser_profile(WORK, CREATED, &made_with, &[])
+            .create_browser_profile(WORK, CREATED, &made_with, &[], GENERAL)
             .unwrap();
         let lists = |database: &SessionDatabase| {
             database.browser_profiles().unwrap()[0].filter_lists.clone()
@@ -306,7 +314,7 @@ mod tests {
         let (_state, database) = database();
         let made_with = [PathBuf::from(EXTENSION)];
         database
-            .create_browser_profile(WORK, CREATED, &[], &made_with)
+            .create_browser_profile(WORK, CREATED, &[], &made_with, GENERAL)
             .unwrap();
         let extensions =
             |database: &SessionDatabase| database.browser_profiles().unwrap()[0].extensions.clone();
@@ -326,10 +334,10 @@ mod tests {
     fn a_project_uses_the_profile_it_was_given_last(then: Option<&str>, expected: Option<&str>) {
         let (_state, database) = database();
         database
-            .create_browser_profile(WORK, CREATED, &[], &[])
+            .create_browser_profile(WORK, CREATED, &[], &[], GENERAL)
             .unwrap();
         database
-            .create_browser_profile(QA, CREATED, &[], &[])
+            .create_browser_profile(QA, CREATED, &[], &[], GENERAL)
             .unwrap();
         database
             .assign_browser_profile(PROJECT, Some(WORK))
@@ -372,7 +380,7 @@ mod tests {
     fn a_profile_in_use_stays_and_an_unknown_one_is_never_used() {
         let (_state, database) = database();
         database
-            .create_browser_profile(WORK, CREATED, &[], &[])
+            .create_browser_profile(WORK, CREATED, &[], &[], GENERAL)
             .unwrap();
         database
             .assign_browser_profile(PROJECT, Some(WORK))
@@ -413,7 +421,7 @@ mod tests {
         let (_state, database) = database();
         let spaces = database.spaces();
         let [home, shared] = ["Release", "Client"].map(|name| spaces.made(name));
-        let make = || database.create_browser_profile(WORK, CREATED, &[], &[]);
+        let make = || database.create_browser_profile(WORK, CREATED, &[], &[], GENERAL);
         let kind = ItemKind::BrowserProfile;
         make().unwrap();
         spaces.set_home(kind, WORK, home, ACTOR).unwrap();

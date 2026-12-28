@@ -18,6 +18,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
+use std::iter;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -35,10 +36,13 @@ use caudra_agent::spaces::owner::{
 };
 use caudra_agent::spaces::{COMPUTERS_ONLY_BLOCKS, open, tool_names};
 use caudra_agent::tools::SHELL_TOOL_NAME;
-use caudra_config::limits::{Allowance, LevelOwner, LimitPart};
+use caudra_config::limits::{Allowance, LevelOwner, LimitPart, ModelUse};
 use caudra_config::mcp::MCP_FILE;
 use caudra_config::spaces::SpaceView;
+use caudra_providers::spending::handed_on;
 use caudra_storage::StateDir;
+use caudra_storage::auth::now_millis;
+use caudra_storage::chains::day_of;
 use caudra_storage::id::SpaceId;
 use caudra_storage::project_identity::ProjectId;
 use caudra_storage::sessions::PermissionMode;
@@ -393,33 +397,37 @@ async fn spaces(State(state): State<Arc<AppState>>, _: Owner) -> Answer {
 }
 
 fn view(state: &StateDir) -> Result<SpacesView, OwnerError> {
-    let database = open(state)?;
-    let spaces = database.spaces();
-    let tree = Arc::new(spaces.tree()?);
-    let mut rows = Vec::new();
-    for (depth, space) in tree.outline() {
-        let view = SpaceView::of(space.id, Arc::clone(&tree));
-        rows.push(SpaceRow {
-            id: space.id,
-            parent: space.parent,
-            name: space.name.clone(),
-            path: tree.path(space.id),
-            depth,
-            limits: space.limits.clone(),
-            default_mode: space.default_mode.clone(),
-            paused: space.paused,
-            revision: space.revision,
-            shell: view.is_ok_and(|view| view.limits().allows(LimitPart::Tool, SHELL_TOOL_NAME)),
-            spent: owner::spent(&spaces, &tree, space.id)?,
-            spent_in: owner::spent_in(&spaces, &tree, space.id)?,
-        });
-    }
-    Ok(SpacesView {
-        revision: tree.revision(),
-        used: tree.is_used(),
-        managed_by: spaces.managed_by()?,
-        spaces: rows,
-    })
+    let today = day_of(now_millis());
+    let view = open(state)?.spaces().at_once(|spaces| {
+        let tree = Arc::new(spaces.tree()?);
+        let mut rows = Vec::new();
+        for (depth, space) in tree.outline() {
+            let view = SpaceView::of(space.id, Arc::clone(&tree));
+            let spent_in = owner::spent_in(spaces, &tree, space.id, today)?;
+            rows.push(SpaceRow {
+                id: space.id,
+                parent: space.parent,
+                name: space.name.clone(),
+                path: tree.path(space.id),
+                depth,
+                limits: space.limits.clone(),
+                default_mode: space.default_mode.clone(),
+                paused: space.paused,
+                revision: space.revision,
+                shell: view
+                    .is_ok_and(|view| view.limits().allows(LimitPart::Tool, SHELL_TOOL_NAME)),
+                spent: spent_in.against(space.limits.budget.as_ref()),
+                spent_in,
+            });
+        }
+        Ok(SpacesView {
+            revision: tree.revision(),
+            used: tree.is_used(),
+            managed_by: spaces.managed_by()?,
+            spaces: rows,
+        })
+    })?;
+    Ok(view)
 }
 
 #[derive(Serialize)]
@@ -592,13 +600,22 @@ async fn access(State(state): State<Arc<AppState>>, _: Owner, body: Bytes) -> An
 }
 
 fn check(state: &StateDir, ToCheck { part, items }: ToCheck) -> Result<Checked, OwnerError> {
+    let answering: Vec<_> = items
+        .iter()
+        .map(|item| match part {
+            LimitPart::Model(ModelUse::Chat) => handed_on(item),
+            _ => None,
+        })
+        .collect();
     let tree = Arc::new(open(state)?.spaces().tree()?);
     let mut blocked: BTreeMap<String, BTreeMap<SpaceId, SpaceId>> = BTreeMap::new();
     for space in tree.spaces() {
         let view = SpaceView::of(space.id, Arc::clone(&tree))
             .map_err(|refusal| OwnerError::Unreadable(refusal.to_string()))?;
-        for item in &items {
-            let refused = view.limits().check(part, item).err();
+        for (item, answers) in items.iter().zip(&answering) {
+            let refused = iter::once(item)
+                .chain(answers)
+                .find_map(|name| view.limits().check(part, name).err());
             if let Some(LevelOwner::Space { id, .. }) = refused.map(|refused| refused.by) {
                 let blocked_in = blocked.entry(item.clone()).or_default();
                 blocked_in.insert(space.id, id);
@@ -781,9 +798,13 @@ async fn undo(
 mod tests {
     use std::array;
     use std::fs;
+    #[cfg(debug_assertions)]
+    use std::io;
 
     use caudra_agent::projects::sync::changed;
     use caudra_config::config_file::CONFIG_FILE;
+    #[cfg(debug_assertions)]
+    use caudra_storage::fault::{self, Fault};
     use caudra_storage::id::SessionId;
     use caudra_storage::project_registry::{
         Binding, BindingState, DecidedBy, Decision, LOCAL_NODE, ProjectKind,
@@ -1299,10 +1320,35 @@ mod tests {
         );
     }
 
+    #[cfg(debug_assertions)]
+    #[test]
+    fn a_charge_while_spending_is_read_shows_in_every_amount_or_in_none() {
+        let browser = Browser::open();
+        let space = browser.space(OUTER, ALL_SPACES);
+        let database = browser.database();
+        let spend = SpaceSpend::new(1.5, 100);
+        fault::at(Fault::SpendRead, move || {
+            let charged = database.spaces().charge(space, spend);
+            charged.map_err(io::Error::other)
+        });
+
+        let view = view(&browser.server.state_dir).unwrap();
+
+        for row in json!(view)["spaces"].as_array().unwrap() {
+            let amount = json!({"usd": row["spent"]["usd"], "tokens": row["spent"]["tokens"]});
+            let amounts = json!({"day": amount, "week": amount, "month": amount});
+            assert_eq!(row["spent_in"], amounts, "{}", row["path"]);
+        }
+        assert_eq!(browser.row(space)["spent"]["tokens"], spend.tokens);
+    }
+
     #[test_case(INNER, json!({"tools": {"except": ["browser"]}}), json!("tool"), ["browser:open", "shell"], &[INNER]; "by_the_space_itself")]
     #[test_case(OUTER, json!({"skills": {"except": ["deploy*"]}}), json!("skill"), ["deploy-site", "typst"], &[OUTER, INNER]; "by_one_around_it")]
     #[test_case(BASELINE, json!({"websites": {"except": ["example.com"]}}), json!("website"), ["docs.example.com", "docs.rs"], &[BASELINE, HOME, OUTER, INNER, OTHER]; "by_the_baseline")]
     #[test_case(OUTER, json!({"models": {"chat": {"except": ["openai/gpt-5.6-sol"]}}}), json!({"model": "chat"}), ["openai/gpt-5.6", "openai/gpt-5.6-terra"], &[OUTER, INNER]; "by_the_other_name_of_a_model")]
+    #[test_case(OUTER, json!({"models": {"chat": {"only": ["opencode/*"]}}}), json!({"model": "chat"}), ["opencode/openai/gpt-5.6-sol", "opencode/gpt-5.6-sol"], &[OUTER, INNER]; "by_the_model_that_answers")]
+    #[test_case(OUTER, json!({"models": {"chat": {"only": ["openai/*"]}}}), json!({"model": "chat"}), ["opencode/openai/gpt-5.6-sol", "openai/gpt-5.6-sol"], &[OUTER, INNER]; "by_the_model_that_hands_on")]
+    #[test_case(OUTER, json!({"models": {"chat": {"only": ["openai/*"]}}}), json!({"model": "chat"}), ["nobody/knows", "openai/nobody-knows"], &[OUTER, INNER]; "by_the_bare_name_of_an_unknown_model")]
     #[test_case(HOME, json!({"mcp_servers": {"only": ["docs"]}}), json!("mcp_server"), ["files", "docs"], &[HOME]; "by_a_list_of_the_only_ones")]
     fn a_blocked_item_names_the_space_that_blocks_it(
         limited: &str,

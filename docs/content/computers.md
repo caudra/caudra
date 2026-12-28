@@ -14,7 +14,7 @@ Choose a host that supports hardware virtualization:
 
 Open `Computers` in the sidebar. The full list at `/hub/computers` includes the `Templates` and `Firewalls` tabs. If you use [spaces](/docs/spaces/web/), choose `All spaces` for the full list or one space for computers in or shared with it.
 
-A new computer belongs to the open space in the web UI or to `General` from the command line. If you chose `All spaces`, the form asks for `Space`. A copy stays in the space of the original unless you choose another. `Move to another space…` in the row menu changes the space. `Move to…` in the selection bar changes the machine.
+A new computer belongs to the open space in the web UI or to `General` from the command line. Under `All spaces`, choose `Space` for a machine that follows the hub's spaces. A copy stays in the space of the original unless you choose another. `Move to another space…` in the row menu changes the space. `Move to…` in the selection bar changes the machine.
 
 The first time, the page asks to download the Linux kernel that computers boot. The kernel is microsandbox's `libkrunfw` build under GPL-2.0, which Caudra does not ship. Caudra downloads it once, checks it against the digest its publisher released, and keeps it for every later computer. `caudra computer install-kernel` does the same from a shell.
 
@@ -58,7 +58,9 @@ You can also use an OCI image for the host's processor, such as `ubuntu:24.04`. 
 
 **New computer** marks each catalog image **On this machine**, with its download size, or **Not available**. An image Caudra has not published yet is not available until an archive of it is loaded. Choose **Load from archive…** and enter the full path of an archive on the machine that runs the computer, such as a `.tar` that `docker save` wrote. The dialog shows the archive's size and the image it holds, and the create loads it first. From a shell, `caudra computer image load ARCHIVE --tag desktop-ubuntu` loads an archive as that catalog image.
 
-The new computer shows in the list as soon as the machine accepts it, with a progress bar, the bytes done, the speed, and the time left while its image downloads, unpacks, and starts. Every web page shows the same progress, and it survives a reload. **Cancel** stops the create and forgets the computer. A create that fails stays in the list with its reason, **Try again** with the same settings, and **Remove**. A download that stopped, whether cancelled, failed, or interrupted, picks up where it stopped the next time you create from the same image. `caudra computer create` and `image load` print the same progress in a terminal, and Ctrl-C during `create` cancels it as **Cancel** does.
+The new computer shows in the list as soon as the machine accepts it, with a progress bar, the bytes done, the speed, and the time left while its image downloads, unpacks, and starts. Progress survives a reload. `Cancel` stops the create and forgets the computer. If creation fails, the computer stays in its space's list with the reason. Choose `Try again` to reuse the settings or `Remove` to dismiss it.
+
+A download that stopped, whether cancelled, failed, or interrupted, picks up where it stopped the next time you create from the same image. `caudra computer create` and `image load` print the same progress in a terminal, and Ctrl-C during `create` cancels it as `Cancel` does.
 
 An independent computer created from an image gets 2 virtual CPUs, 4 GiB of memory, a 16 GiB disk and `public` internet access by default. An image that [recommends more memory](#memory-an-image-recommends) gets that instead. [`[computers]`](/docs/configuration/#computers) changes these defaults. Its `max_running` limits how many computers can run on one machine, 4 by default. Drafts, previews and disposables count too. At the limit, Caudra names the running computers so you can stop one first.
 

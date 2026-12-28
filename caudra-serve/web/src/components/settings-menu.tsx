@@ -33,7 +33,7 @@ import { MigrationRequired } from "@/store/shell"
 export { NOTIFICATIONS }
 export const SETTINGS = "Settings"
 export const SERVER_SETTINGS = "Server settings"
-export const OPEN_ARTIFACTS = "Open new artifacts beside the chat"
+export const OPEN_ARTIFACTS = "Open finished artifacts beside the chat"
 export const RESTART_SERVER = "Restart server…"
 export const RESTARTING = "Restarting the server. This page reconnects once it is back."
 const RESTART_DETAIL = "Sessions stop and resume when it is back. Terminals keep running."

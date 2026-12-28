@@ -1,6 +1,6 @@
 import type { ChatItem } from "@/chat/types"
 import type { Turn } from "@/chat/turns"
-import { HTML_TITLE, isInline, itemMedia, mediaKey, type MediaItem, type PreviewKind } from "./model"
+import { HTML_TITLE, isInline, itemMedia, mediaKey, type MediaItem, type MediaRole, type PreviewKind, type ShownMedia } from "./model"
 
 /** One version of an artifact: the media an item of the transcript showed. */
 export interface ArtifactVersion {
@@ -22,13 +22,14 @@ export interface Artifact {
   id: string
   kind: PreviewKind
   title: string
+  /** The strongest of the roles it was shown in. */
+  role: MediaRole
   versions: ArtifactVersion[]
 }
 
 /** Which artifact and version a panel shows: a `media` hash pins a version, of `artifact` when it
  * names one, and among versions alike the one the card drawn under the scope `origin` showed. An
- * `artifact` id alone follows that artifact's latest version, and neither follows the artifact
- * changed last. */
+ * `artifact` id alone follows that artifact's latest version, and neither shows the gallery. */
 export interface ArtifactChoice {
   artifact?: string
   media?: string
@@ -41,7 +42,12 @@ export interface ArtifactSelection {
   pinned: boolean
 }
 
-/** The media of the last turn seen so far, which tells a new artifact from one a load replayed. */
+export const ARTIFACT_GROUPS = ["made", "attached", "viewed"] as const
+export type ArtifactGroup = (typeof ARTIFACT_GROUPS)[number]
+/** Which artifacts the gallery shows. */
+export type ArtifactFilter = { groups: readonly ArtifactGroup[]; query: string }
+
+/** What the agent made in the last turn so far, which tells a new artifact from one a load replayed. */
 export interface ArtifactWatch {
   session: string
   /** Whether the session's replay was in when the watch was taken. */
@@ -50,16 +56,15 @@ export interface ArtifactWatch {
   seen: ReadonlySet<string>
 }
 
-/** Whether a new artifact opens the panel: while the setting allows, never over a phone's chat,
- * never in place of another panel, never under the reader of the panel or a version they pinned,
- * and not again in a turn whose artifacts they closed. */
+/** Whether a finished artifact opens the panel: while the setting allows, never over a phone's
+ * chat, only while no panel is open, and not again in a session whose artifacts the reader closed. */
 export interface AutoOpen {
   enabled: boolean
   phone: boolean
   panel: string
-  /** The reader has the panel's keyboard focus or pinned a version. */
+  /** A dialog or a fleet page covers the chat. */
   busy: boolean
-  /** The reader closed the panel during the turn the artifact came from. */
+  /** The reader closed the panel in this session and has not opened it since. */
   dismissed: boolean
 }
 
@@ -67,6 +72,7 @@ export const ARTIFACTS_PANEL = "preview"
 /** Spread under a new choice, so that nothing of the address's choice before it stays. */
 export const CLEARED_ARTIFACT_CHOICE: Record<keyof ArtifactChoice, undefined> = { artifact: undefined, media: undefined, origin: undefined }
 const CLOSED_PANEL = "chat"
+const ROLE_RANK: Readonly<Record<MediaRole, number>> = { result: 3, made: 2, attached: 1, viewed: 0 }
 const PAGE_PREFIX = "page:"
 const SVG_PREFIX = "svg:"
 const SHEET_PREFIX = "sheet:"
@@ -119,24 +125,40 @@ export function artifactId(item: MediaItem): string | null {
 export function sessionArtifacts(items: readonly ChatItem[]): Artifact[] {
   const byId = new Map<string, Artifact>()
   const changed = new Map<string, number>()
-  items.forEach((entry, position) => {
-    for (const { media: item, scope } of itemMedia(entry)) {
+  let shown = 0
+  for (const entry of items) {
+    for (const { media: item, scope, role } of itemMedia(entry)) {
       const id = artifactId(item)
       if (id === null) continue
       const hash = item.source?.type === "media" ? item.source.sha256 : null
       const version = { item, hash, origins: [scope] }
       const known = byId.get(id)
       const latest = known?.versions.at(-1)
-      if (!known) byId.set(id, { id, kind: item.kind, title: item.title, versions: [version] })
+      if (!known) byId.set(id, { id, kind: item.kind, title: item.title, role, versions: [version] })
       else if (hash !== null && latest?.hash !== hash) known.versions.push(version)
       else if (latest?.origins.at(-1) !== scope) latest?.origins.push(scope)
-      changed.set(id, position)
+      // A replay repeats the images a tool showed as the user's, so only what the user showed first is attached.
+      if (known && role !== "attached" && ROLE_RANK[role] > ROLE_RANK[known.role]) known.role = role
+      changed.set(id, ++shown)
     }
-  })
+  }
   return [...byId.values()].sort((first, second) => changed.get(second.id)! - changed.get(first.id)!)
 }
 
+/** The group of the gallery `artifact` shows in: what the agent made, finished or not, is one. */
+export function groupOf({ role }: Artifact): ArtifactGroup {
+  return role === "result" ? "made" : role
+}
+
+/** The artifacts in the groups `filter` shows whose title holds its query, in their order. */
+export function filterArtifacts(artifacts: readonly Artifact[], { groups, query }: ArtifactFilter): Artifact[] {
+  const sought = query.trim().toLowerCase()
+  return artifacts.filter((artifact) => groups.includes(groupOf(artifact)) && artifact.title.toLowerCase().includes(sought))
+}
+
+/** The artifact and version a choice names, or null when it names none, as the gallery's does. */
 export function selectArtifact(artifacts: readonly Artifact[], { artifact, media, origin }: ArtifactChoice): ArtifactSelection | null {
+  if (artifact === undefined && media === undefined) return null
   const candidates = artifact === undefined ? artifacts : artifacts.filter((candidate) => candidate.id === artifact)
   if (media === undefined) {
     const chosen = candidates[0]
@@ -164,44 +186,45 @@ export function versionChoice({ id, versions }: Artifact, version: number): Arti
     : { artifact: id, media: hash, origin: origins[0] }
 }
 
-/** The watch after the session's last turn reads as `turn`, and the media its tool calls showed
- * since the watch before. Until the session's replay is in, everything it shows counts as seen, and
- * so does what the step that makes it ready brings: a load hands over its replay in that step. */
+/** The watch after the session's last turn reads as `turn`, the ids of the artifacts its tool calls
+ * made or changed since the watch before, and the choice that opens the last finished result among
+ * them. Until the session's replay is in, everything it shows counts as seen, and so does what the
+ * step that makes it ready brings: a load hands over its replay in that step. */
 export function watchArtifacts(
   watch: ArtifactWatch | null,
   session: string,
   ready: boolean,
   turn: Turn | null,
   entities: Readonly<Record<string, ChatItem>>
-): { watch: ArtifactWatch; fresh: MediaItem[]; choice?: ArtifactChoice } {
-  const shown = new Map<string, { media: MediaItem; scope: string }>()
+): { watch: ArtifactWatch; fresh: string[]; choice?: ArtifactChoice } {
+  const made = new Map<string, ShownMedia>()
   const latest = new Map<string, MediaItem>()
   for (const key of turn?.items ?? []) {
     const entry = entities[key]
     if (entry?.type !== "tool") continue
     for (const publication of itemMedia(entry)) {
-      const { media } = publication
+      const { media, role } = publication
       const id = artifactId(media)
       if (id === null) continue
       latest.set(id, media)
-      if (!isInline(media)) shown.set(mediaKey(media), publication)
+      if (ROLE_RANK[role] >= ROLE_RANK.made) made.set(`${role}:${id}:${mediaKey(media)}`, publication)
     }
   }
-  const next = { session, ready, turn: turn?.id ?? null, seen: new Set(shown.keys()) }
+  const next = { session, ready, turn: turn?.id ?? null, seen: new Set(made.keys()) }
   const known = watch?.session === session && watch.ready && ready ? (watch.turn === next.turn ? watch.seen : new Set<string>()) : null
   if (known === null) return { watch: next, fresh: [] }
-  const fresh = [...shown].filter(([key]) => !known.has(key)).map(([, item]) => item)
-  const last = fresh.at(-1)
-  if (!last) return { watch: next, fresh: [] }
+  const publications = [...made].filter(([key]) => !known.has(key)).map(([, publication]) => publication)
+  const fresh = [...new Set(publications.map(({ media }) => artifactId(media)!))]
+  const last = publications.findLast(({ role }) => role === "result")
+  if (!last) return { watch: next, fresh }
   const id = artifactId(last.media)!
   // An inline revision later in the same update must not replace the deliverable on open.
-  const choice = latest.get(id) === last.media ? { ...CLEARED_ARTIFACT_CHOICE, artifact: id } : shownChoice(last.media, last.scope)
-  return { watch: next, fresh: fresh.map(({ media }) => media), choice }
+  const choice = isInline(latest.get(id)!) ? shownChoice(last.media, last.scope) : { ...CLEARED_ARTIFACT_CHOICE, artifact: id }
+  return { watch: next, fresh, choice }
 }
 
 export function autoOpens({ enabled, phone, panel, busy, dismissed }: AutoOpen): boolean {
-  if (!enabled || phone || dismissed) return false
-  return panel === CLOSED_PANEL || (panel === ARTIFACTS_PANEL && !busy)
+  return enabled && !phone && !busy && !dismissed && panel === CLOSED_PANEL
 }
 
 /** A file name for a copy of `item`, from its title and, for an image, audio or video, the type it

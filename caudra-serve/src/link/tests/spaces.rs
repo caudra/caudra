@@ -91,6 +91,7 @@ const NEVER_HEARD: &str = "the prompt never reached the machine";
 const NEVER_READY: &str = "the machine never got sessions again";
 const NEVER_LOST: &str = "the hub never noticed that the machine's link ended";
 pub(super) const SPACES_FIELD: &str = "spaces";
+const PROJECT_ID_FIELD: &str = "project_id";
 const CONFIRMED_FIELD: &str = "confirmed";
 pub(super) const BLOCKED_FIELD: &str = "blocked";
 const MACHINE: &str = "studio";
@@ -1264,9 +1265,10 @@ fn a_machines_projects_name_only_spaces_the_hub_has() {
     let deleted = made();
     hub.spaces().delete(deleted, GENERAL, ACTOR).unwrap();
     let (known, unknown) = (made(), SpaceId::generate());
+    let [named, unnamed] = [(); 2].map(|()| ProjectId::generate());
     let projects = json!([
-        { SPACES_FIELD: [known, deleted, GENERAL, unknown] },
-        { SPACES_FIELD: [unknown] },
+        { SPACES_FIELD: [known, deleted, GENERAL, unknown], PROJECT_ID_FIELD: named },
+        { SPACES_FIELD: [unknown], PROJECT_ID_FIELD: unnamed },
     ]);
     let linked = Linked::around(rig, TestNode::probing(Probe::listing(projects)));
 
@@ -1275,5 +1277,8 @@ fn a_machines_projects_name_only_spaces_the_hub_has() {
     let tree = &told[PROJECTS_EVENT][TREE_FIELD];
 
     assert_eq!(tree[0][SPACES_FIELD], json!([known, GENERAL]));
-    assert_eq!(tree[1].get(SPACES_FIELD), None);
+    assert_eq!(tree[0][PROJECT_ID_FIELD], json!(named));
+    for field in [SPACES_FIELD, PROJECT_ID_FIELD] {
+        assert_eq!(tree[1].get(field), None, "{field}");
+    }
 }

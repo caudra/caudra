@@ -186,12 +186,12 @@ Sign-in works as on a [headless machine](/docs/mcp/#headless-machines). Open the
 
 ## Node env and secrets
 
-`Variables` edits what shell commands receive, as [`/env`](/docs/cli/#forwarding-more-variables) does. On a linked machine, the tab includes [`Secrets`](/docs/secrets/#manage-secrets). For the hub, open `Secrets` from the sidebar.
+On a linked machine, open `Variables and secrets` to edit what shell commands receive, as [`/env`](/docs/cli/#forwarding-more-variables) does. On the hub, open `Settings` > `Manage` > `Variables` for variables and [`Secrets`](/docs/secrets/#manage-secrets) in the sidebar for secrets.
 
 | Section | Contents and actions |
 | --- | --- |
 | `Lent by the hub` | Read-only [borrowed entries](/docs/secrets/#secrets-from-the-hub) with label, kind, and status. `Active` reaches commands. `Overridden` means the node's own value wins. `Unavailable` means the link is down. `Refused` includes the reason. |
-| `From the lending list` | Replaces `Lent by the hub` on the server. For each [variable name](/docs/serve/hub/#hub-env-and-secrets), choose the entry for server shell commands or `None`, as in `Manage nodes…` under `This hub`. |
+| `From the lending list` | On the server's own `Variables` tab under `Nodes`, this replaces `Lent by the hub`. For each [variable name](/docs/serve/hub/#hub-env-and-secrets), choose the entry for server shell commands or `None`, as in `Manage nodes…` under `This hub`. |
 | `Variables` | `[agent.shell_env]` entries under `set`. `Add variable`, `Edit`, and `Delete` change them. References appear as `{env:}` or `{file:}`. Literal values stay masked until `Reveal`. |
 | `Secrets` | Remembered and per-session secrets by name, scope, and time left. If you use [spaces](/docs/secrets/#secrets-and-spaces), the list includes every space and names each secret's space. Each secret offers `Replace`, `Renew 24 h`, `Move to all sessions`, and `Delete` as applicable. `Move to all sessions` covers sessions in the same space. `Add secret` saves one in the chosen space. |
 | `Forwarded from this machine` | `pass` patterns and node environment variables by name, each with a switch to forward it. |

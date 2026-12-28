@@ -6,6 +6,8 @@ const SESSION_PATH = /\/sessions\/[^/?]+/
 const PICK_STEP_MS = 5_000
 const ADD_TO_SESSION = "Add to session"
 const TOAST = "[data-sonner-toast]"
+const MORE_ACTIONS = "More actions"
+const SAVE_TO_PROJECT = "Save to project"
 const SESSION_SETTINGS = "Session settings"
 const PERMISSIONS_PICKER = "picker-permissions"
 const ASK_MODE = "Ask"
@@ -22,6 +24,12 @@ export function startSession(page: Page, root: string, prompt?: string): Promise
 export function addToSession(scope: Page | Locator, what?: string): Locator {
   const controls = scope.getByRole("group", { name: ADD_TO_SESSION, exact: true }).filter({ visible: true })
   return (what === undefined ? controls : controls.filter({ hasText: `Add ${what} to ` })).getByRole("button").first()
+}
+
+/** Asks to save what the Artifacts `panel` shows to the project. */
+export async function saveToProject(panel: Locator) {
+  await panel.getByRole("button", { name: MORE_ACTIONS, exact: true }).click()
+  await panel.page().getByRole("menuitem", { name: SAVE_TO_PROJECT, exact: true }).click()
 }
 
 /** The toast that says `label` went to a session. */
@@ -107,6 +115,15 @@ export async function expectSessionList(scope: Page | Locator): Promise<void> {
   await expect(scope.getByTestId("scope-switcher")).toHaveAccessibleName(/^Switch project or worktree/)
   await expect(scope.getByTestId("scope-projects")).toBeHidden()
   await expect(scope.getByTestId("session-search")).toBeVisible()
+}
+
+/** Pastes `text` into `input` through a clipboard event, as a paste from the system clipboard arrives. */
+export async function pasteText(input: Locator, text: string) {
+  await input.evaluate((element, text) => {
+    const data = new DataTransfer()
+    data.setData("text/plain", text)
+    element.dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }))
+  }, text)
 }
 
 /** The effects of `type` the page's chat ran so far, as its action log summarized them. */

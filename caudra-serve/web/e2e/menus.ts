@@ -4,6 +4,7 @@ import { APP_MENU, SESSION_MENU } from "../src/lib/menu-labels"
 import { PHONE_LAYOUT_PX } from "../src/lib/breakpoints"
 
 const EDGE_INSET = 4
+const SEARCH = "Search everything"
 const INTERACTIVE = "a, button, input, textarea, select, [role=button], [tabindex]:not([tabindex='-1'])"
 
 /** Clicks the page's button `name`, which a phone keeps in its menu at the end of the tab bar. */
@@ -14,6 +15,15 @@ export async function appAction(page: Page, name: string) {
   if (await menu.count() === 0) return button.click()
   await menu.click()
   await page.getByRole("menuitem", { name, exact: true }).click()
+}
+
+/** Runs `action` from the search over everything. */
+export async function paletteAction(page: Page, action: string) {
+  await appAction(page, SEARCH)
+  const search = page.getByRole("combobox", { name: SEARCH })
+  await search.fill(`>${action}`)
+  await page.getByRole("option", { name: action, exact: true }).click()
+  await expect(search).not.toBeVisible()
 }
 
 /** Clicks the chat's button `testId` at the end of its status strip, which a phone keeps in the session menu. */
