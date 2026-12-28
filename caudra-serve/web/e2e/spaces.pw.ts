@@ -207,6 +207,7 @@ test("spaces keep their chats apart, share a project, and pause with what runs i
       return (root: string) => bar.getByTestId("project-item").filter({ hasText: basename(root) })
     }
     const put = async (project: Locator, way: "move" | "share", into: string, said: string) => {
+      await expect(page.locator('[data-section="working"]'), "the list below has moved up").toHaveCount(0)
       await project.getByTestId("project").hover()
       await project.getByTestId("project-actions").click()
       await page.getByTestId(`item-${way}`).click()
