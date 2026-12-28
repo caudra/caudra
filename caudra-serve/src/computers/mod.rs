@@ -2323,7 +2323,7 @@ mod tests {
 
     /// A request for each way to make a computer in `space`: its path and its body. What they
     /// start from is in General.
-    fn makers(rig: &Rig, space: Option<SpaceId>) -> [(&'static str, Value); 6] {
+    fn makers(rig: &Rig, space: Option<SpaceId>) -> [(&'static str, Value); 7] {
         let hanging = CannedExec {
             hangs: true,
             ..CannedExec::default()
@@ -2403,6 +2403,13 @@ mod tests {
                     "name": "copy", "stop": true, "space": space,
                 }),
             ),
+            (
+                nodes::PATH,
+                json!({
+                    "protocol": nodes::PROTOCOL, "action": "launch", "request": disposable,
+                    "archive_sha256": FAKE_NODE_DIGEST,
+                }),
+            ),
         ]
     }
 
@@ -2410,10 +2417,11 @@ mod tests {
     #[test_case(false; "general_when_it_names_none")]
     fn a_new_computer_belongs_to(named: bool) {
         let rig = Rig::roomy();
+        let device = rig.server.device_token();
         let space = named.then(|| rig.space());
 
         for (path, body) in makers(&rig, space) {
-            let made = rig.as_secret(Method::POST, path, Some(body.clone()));
+            let made = rig.send(Method::POST, path, &device, Some(body.clone()));
 
             assert!(made.status.is_success(), "{body}: {}", made.body);
             let made = json_of(&made);
@@ -2426,6 +2434,7 @@ mod tests {
     #[test_case(ALL_SPACES; "that_only_holds_limits")]
     fn no_computer_is_made_in_a_space(space: SpaceId) {
         let rig = Rig::roomy();
+        let device = rig.server.device_token();
         let makers = makers(&rig, Some(space));
         let count = || {
             let listed = json_of(&rig.as_secret(Method::GET, COMPUTERS_PATH, None));
@@ -2434,7 +2443,7 @@ mod tests {
         let before = count();
 
         for (path, body) in makers {
-            let refused = rig.as_secret(Method::POST, path, Some(body.clone()));
+            let refused = rig.send(Method::POST, path, &device, Some(body.clone()));
 
             assert_eq!(refused.status, StatusCode::NOT_FOUND, "{body}");
             assert_eq!(json_of(&refused)[REASON_FIELD], UNKNOWN_SPACE_KIND);
