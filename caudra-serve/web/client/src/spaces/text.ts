@@ -30,9 +30,10 @@ export const SPACES_DETAIL = "What belongs to each space, what its agents may us
 export const BACK_TO_SPACES = "Back to spaces"
 export const READING_SPACES = "Reading the spaces…"
 export const SPACES_FAILED = "The spaces could not be loaded."
-export const KEEP_WORK_APART = "Keep work apart"
 export const WHAT_SPACES_DO = "A space holds projects, notes and computers that belong together. Agents in it see nothing of other spaces, and you decide what they may use and spend."
-export const LIMIT_EVERYTHING = "Set limits for everything"
+export const everythingIn = (space: string) => `Everything is in ${space} until you create another space`
+/** The limits of all spaces in one line, by their `summary`. `alone` is true while General is the only space. */
+export const inEverySpace = (summary: string, alone: boolean) => `${summary || "Limits you set here hold"} in every space${alone ? ", including new ones" : ""}`
 export const HOLDS_EVERYWHERE = "These limits hold in every space."
 export const CHANGE_ON_HUB = "Change spaces on the hub that manages this machine."
 export const managedBy = (hub: string) => `Managed by ${hub}`
@@ -310,6 +311,12 @@ export function spendText({ spent, limits: { budget } }: SpaceView): string {
     ? [budget.usd !== undefined && `${usd} of ${dollars(budget.usd)}`, budget.tokens !== undefined && `${countText(spent.tokens)} of ${countText(budget.tokens)} tokens`]
     : [spent.usd > 0 || spent.tokens === 0 ? usd : `${formatTokens(spent.tokens)} tokens`]
   return `${amounts.filter(Boolean).join(", ")} ${PERIOD_NOW[spent.per]}`
+}
+
+/** What `space` sets itself, which no space beside it gets. Null when it sets nothing. */
+export function onlyIn(space: SpaceView): string | null {
+  const own = [spaceSummary(space, []), space.limits.budget && spendText(space)].filter(Boolean)
+  return own.length === 0 ? null : `Only in ${space.name}: ${own.join(PLACE_SEPARATOR)}`
 }
 
 /** What a space spent, of its budget where it has one, without the period. */
