@@ -190,6 +190,15 @@ test("a quote from a chat goes to another session picked for it, which shows", a
   await expect(reply).toBeVisible()
   await expect(page.getByTestId("chat").filter({ visible: true })).toHaveAttribute("data-busy", "false")
 
+  const trigger = reply.getByTestId("row-details")
+  await trigger.click()
+  await page.getByRole("menuitem", { name: QUOTE_ELSEWHERE, exact: true }).click()
+  const search = page.getByRole("dialog").getByRole("combobox")
+  await expect(search).toBeVisible()
+  if (!phone) await expect(search).toBeFocused()
+  await page.keyboard.press("Escape")
+  await expect(trigger).toBeFocused()
+
   if (phone) await select(reply, CITE_QUOTE)
   else await reply.getByText(CITE_REPLY).click({ clickCount: 3 })
   await page.getByRole("button", { name: QUOTE_ELSEWHERE, exact: true }).click()
