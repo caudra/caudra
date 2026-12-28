@@ -18,6 +18,7 @@ import { SECRET_SPACE_HINT } from "@/env/text"
 import { nodePrefix, SELF_NODE } from "@/lib/node"
 import { collectionsPath, HUB_MEMORY, type MemoryCollection } from "@/memory/api"
 import { LOCAL_SECTION, NEW_COLLECTION } from "@/memory/text"
+import type { Project } from "@/projects/api"
 import { capabilitiesPath } from "@/settings/api"
 import { GENERAL, SPACE_ITEMS_PATH, type ItemKind, type SpaceId, type SpaceItem } from "@/spaces/api"
 import { isMovable, staysHere } from "@/spaces/model"
@@ -30,8 +31,8 @@ const NODE = "node_hub"
 const NEXT_REVISION = TEST_SPACES.revision + 1
 const PROFILES_PATH = `${nodePrefix(SELF_NODE)}/browser/profiles`
 const MANY = 60
-/** What goes through everything that the spaces hold: the index that the rows use, and the list of browser profiles. */
-const READERS = 2
+/** How often a page of {@link MANY} things may read each. While every row searched through all of them, it was 150 times or more. */
+const READS_EACH = 10
 
 interface Thing {
   name: string
@@ -331,15 +332,16 @@ test("the page of every space waits for nothing, and names the spaces once they 
   expect(rows(COLLECTIONS)[1]).toEqual(["bravo", inAndSharedWith("Client", ["Caudra"])])
 })
 
-test.each(EVERY_KIND)("%s: a page reads what the spaces hold once, and not for each of its rows", async (_, listed) => {
+test.each(EVERY_KIND)("%s: no row of a page searches through everything that the spaces hold", async (_, listed) => {
   const things = Array.from({ length: MANY }, (_, index): Thing => ({ name: `thing${index}`, home: CAUDRA }))
   const { store } = await open(listed, CAUDRA, { things })
   let reads = 0
-  const counted = itemsOf(listed, things).map((known) => Object.defineProperty({ ...known }, "item", { get: () => { reads++; return known.item } }))
-  await act(async () => store.setState({ spaceItems: { revision: NEXT_REVISION, items: counted } }))
+  const counted = <T extends object>(entries: T[], key: keyof T) => entries.map((entry) => Object.defineProperty({ ...entry }, key, { get: () => { reads++; return entry[key] } }))
+  const projects = things.map((thing): Project => ({ id: thing.name, project_id: PROJECT_NOTES.idOf(thing), name: thing.name, root: `/work/${thing.name}`, worktrees: null, sessions: [], spaces: [thing.home] }))
+  await act(async () => store.setState({ spaceItems: { revision: NEXT_REVISION, items: counted(itemsOf(listed, things), "item") }, projectTree: counted(projects, "project_id") }))
 
   expect(testIds(listed.row)).toHaveLength(MANY)
-  expect(reads).toBeLessThanOrEqual(MANY * READERS)
+  expect(reads).toBeLessThanOrEqual(MANY * READS_EACH)
 })
 
 test("a thing that the hub does not place yet counts as one of General, and is asked for once more", async () => {
