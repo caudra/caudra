@@ -1327,7 +1327,7 @@ fn doubt(path: &Path) -> Option<&'static str> {
 /// path by its own text, which is right only when nothing is there.
 fn unfollowed(path: &Path) -> bool {
     path.canonicalize().is_err_and(|error| match error.kind() {
-        ErrorKind::NotFound => false,
+        ErrorKind::NotFound | ErrorKind::NotADirectory => false,
         // A path that is too long, but on Windows a name that no file can have.
         ErrorKind::InvalidFilename => cfg!(unix),
         _ => true,
@@ -1848,12 +1848,13 @@ fn cd_target(arguments: &[&str], current: &Path) -> Option<PathBuf> {
 /// Whether `named`, which leads up from `current` with `..`, surely leads to
 /// `folder`, where its text does. Bash takes `..` out of the text, but follows
 /// the links where a folder in front of one is missing. From then on it knows
-/// the folder it is in by its real path, so `current` has to be one.
+/// the folder it is in by its real path, so `current` has to be one. Where
+/// neither leads anywhere, Bash stays in `current`.
 fn climbs_to(folder: &Path, named: &Path, current: &Path) -> bool {
-    let on_disk = |path: &Path| path.canonicalize().ok();
+    let on_disk = |path: &Path| path.canonicalize().map_err(|error| error.kind());
     canonicalize_clean(current) == current
         && entered_process(named).is_none()
-        && on_disk(named).is_some_and(|reached| on_disk(folder) == Some(reached))
+        && on_disk(named) == on_disk(folder)
 }
 
 /// The paths every argument but the `text` ones can name.
@@ -2852,6 +2853,8 @@ mod tests {
     #[cfg_attr(unix, test_case(|_: &Roots| "cd link && cd ../outside".to_owned() => vec![true, false] ; "such_a_move_in_two_steps"))]
     #[cfg_attr(unix, test_case(|_: &Roots| "cd link/../src".to_owned() => vec![false] ; "a_move_out_of_a_link"))]
     #[test_case(|_: &Roots| "cd src && cd .. && cd src/../src".to_owned() => vec![true; 3] ; "moves_without_a_link")]
+    #[test_case(|_: &Roots| "cd src/../missing && ls".to_owned() => vec![true, true] ; "a_move_to_a_missing_folder")]
+    #[test_case(|_: &Roots| "git show HEAD:notes.md/x".to_owned() => vec![true] ; "a_name_behind_a_file")]
     #[test_case(|_: &Roots| format!("cat ../checkout/{NOTES}") => vec![true] ; "a_file_in_a_sibling_checkout")]
     #[test_case(|_: &Roots| format!("cat ../outside/{NOTES}") => vec![false] ; "a_file_outside_every_root")]
     #[test_case(|_: &Roots| format!("cat missing/../../outside/{NOTES}") => vec![false] ; "a_climb_out_of_a_missing_directory")]
@@ -2977,6 +2980,10 @@ mod tests {
     #[test_case("git grep -efoo -- src && git grep -nefoo && git grep -e '-> Self' src && git grep -e -form"; "git_with_a_pattern_in_a_flag")]
     #[test_case("cd src && cd .. && cd src/../src && cat ../notes.md"; "moves_up_and_down")]
     #[test_case("cd src && cd ../.. && cat open/notes.md"; "a_move_up_by_two")]
+    #[test_case("cd src; ls; cd ../lent; ls"; "moves_that_may_fail")]
+    #[test_case("cd src\nls\ncd ../lent\nls"; "moves_on_lines_of_their_own")]
+    #[test_case("cd ../missing && ls"; "a_move_to_a_missing_folder")]
+    #[test_case("test -f notes.md/x && git show HEAD:notes.md/x && git grep notes.md/x"; "names_behind_a_file")]
     #[test_case("cd .. && ls -ltr"; "beside_a_closed_folder")]
     #[test_case("cd .. && cat open/notes.md && grep needle open/notes.md"; "a_file_named_from_there")]
     #[test_case("cd .. && rg needle open && rg --files open && rg -e needle open"; "ripgrep_from_there")]

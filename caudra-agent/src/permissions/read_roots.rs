@@ -116,9 +116,10 @@ impl ReadRoots {
 /// Whether `path` resolves inside one of `roots`, for a command as for Caudra.
 /// Behind a process each of them finds something else.
 fn holds<'a>(mut roots: impl Iterator<Item = &'a Path>, path: &Path) -> bool {
-    // Resolved ahead, because a name that is not UTF-8 is judged as another.
+    // `inside` judges a name that is not UTF-8 as another, also behind a link.
     entered_process(path).is_none()
-        && incremental_canonicalize(path).is_some_and(|path| roots.any(|root| inside(root, &path)))
+        && incremental_canonicalize(path)
+            .is_some_and(|path| path.to_str().is_some() && roots.any(|root| inside(root, &path)))
 }
 
 fn inside(root: &Path, path: &Path) -> bool {
@@ -217,6 +218,23 @@ mod tests {
         let link = tree.project.join(OsStr::from_bytes(b"odd\xff/link"));
         fs::create_dir(link.parent().unwrap()).unwrap();
         symlink(tree.project.join(".env"), &link).unwrap();
+        assert!(!tree.roots.admits(&link));
+    }
+
+    /// Its text is the name of the folder beside it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_link_into_a_folder_whose_name_is_not_utf8_is_not_admitted() {
+        let tree = tree();
+        let odd = tree.project.join(OsStr::from_bytes(b"odd\xff"));
+        let beside = PathBuf::from(odd.to_string_lossy().into_owned());
+        for folder in [&odd, &beside] {
+            fs::create_dir(folder).unwrap();
+        }
+        fs::write(odd.join(".env"), "").unwrap();
+        symlink(tree.project.join(NOTE), beside.join(".env")).unwrap();
+        let link = tree.project.join("link");
+        symlink(odd.join(".env"), &link).unwrap();
         assert!(!tree.roots.admits(&link));
     }
 
