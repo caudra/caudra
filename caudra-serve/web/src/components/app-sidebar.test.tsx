@@ -72,6 +72,10 @@ const BUSY_SUBAGENTS = MAX_BADGE + 3
 const BUSY_SHELLS = 2
 /** A session the list has not held. */
 const NEW_SESSION = "fresh"
+/** How far above the sidebar's list a row lies that it scrolled past. */
+const ABOVE_PX = 120
+/** How high the groups are that the sidebar lists above its switcher. */
+const GROUPS_PX = 200
 const SHELL: Shell = {
   openPalette: mock(),
   newSession: mock(),
@@ -165,6 +169,26 @@ function mountSidebar(store: AppStore, open = true, beside: ReactNode = null, mo
   void store.getState().refreshSessions()
   return container
 }
+
+/** A sidebar that `show` opens, or folds to its rail. */
+function foldable(store: AppStore) {
+  const container = document.createElement("div")
+  document.body.append(container)
+  const root = createRoot(container)
+  mounted.push(root)
+  return { container, show: (open: boolean) => act(() => root.render(sidebar(store, open))) }
+}
+
+/** The sidebar's list, with groups of {@link GROUPS_PX} above its switcher. */
+function listIn(container: HTMLElement) {
+  Object.defineProperty(container.querySelector(SWITCHER)!.closest(".sticky")!.previousElementSibling, "offsetHeight", { value: GROUPS_PX })
+  return container.querySelector<HTMLElement>(SIDEBAR_CONTENT)!
+}
+
+const scrollTo = (list: HTMLElement, top: number) => act(() => {
+  list.scrollTop = top
+  list.dispatchEvent(new Event("scroll"))
+})
 
 function click(container: HTMLElement, selector: string) {
   const element = container.querySelector(selector)
@@ -345,11 +369,7 @@ const subagent = (index: number) => ({ id: `task-${index}`, name: `subagent ${in
 
 test("the search box keeps its words while the projects show, and those of a search while the sidebar is a rail", async () => {
   const store = onlineStore("open", async (path) => Response.json(path.startsWith(searchPath()) ? { matches: [], indexing: false } : []))
-  const container = document.createElement("div")
-  document.body.append(container)
-  const root = createRoot(container)
-  mounted.push(root)
-  const show = (open: boolean) => act(() => root.render(sidebar(store, open)))
+  const { container, show } = foldable(store)
   const box = () => container.querySelector<HTMLInputElement>(SESSION_SEARCH)!
   show(true)
   await type(box(), "build")
@@ -363,32 +383,67 @@ test("the search box keeps its words while the projects show, and those of a sea
   expect(box().value).toBe("build")
 })
 
-test("the sessions and the projects come back to where they were in the list they share, also from the rail", async () => {
-  const store = onlineStore()
-  const container = document.createElement("div")
-  document.body.append(container)
-  const root = createRoot(container)
-  mounted.push(root)
-  const show = (open: boolean) => act(() => root.render(sidebar(store, open)))
+test("the switcher and the search box stay where they are while what shows below them changes, and the sessions come back to where they were", async () => {
+  const store = onlineStore("open", async (path) => Response.json(path.startsWith(searchPath()) ? { matches: [], indexing: false } : []))
+  store.setState({ listSessions: paged([LISTED]), projectTree: [PROJECT], pickProject: (group) => store.setState({ group }) })
+  const { container, show } = foldable(store)
   show(true)
-  const list = container.querySelector<HTMLElement>(SIDEBAR_CONTENT)!
-  const scrollTo = (top: number) => act(() => {
-    list.scrollTop = top
-    list.dispatchEvent(new Event("scroll"))
-  })
+  const list = listIn(container)
 
-  scrollTo(300)
+  scrollTo(list, 300)
   click(container, SWITCHER)
-  expect(list.scrollTop).toBe(0)
-  scrollTo(40)
+  expect(list.scrollTop).toBe(GROUPS_PX)
+  scrollTo(list, 120)
   click(container, SWITCHER)
   expect(list.scrollTop).toBe(300)
   show(false)
-  scrollTo(0)
+  scrollTo(list, 0)
   show(true)
   expect(list.scrollTop).toBe(300)
+
+  const box = container.querySelector<HTMLInputElement>(SESSION_SEARCH)!
+  for (const words of ["build", "test", ""]) {
+    await type(box, words)
+    scrollTo(list, 300)
+    await act(async () => box.form!.requestSubmit())
+    expect(list.scrollTop).toBe(GROUPS_PX)
+  }
+
+  scrollTo(list, 120)
   click(container, SWITCHER)
-  expect(list.scrollTop).toBe(40)
+  expect(list.scrollTop).toBe(120)
+  scrollTo(list, 160)
+  click(container, `${SCOPE_PROJECTS} [data-testid="project"]`)
+  expect(list.scrollTop).toBe(160)
+})
+
+test("the sidebar opens from its rail where it was, or where a session opened meanwhile shows", async () => {
+  const busy = listedIn("busy", 0)
+  const pinned = { ...listedIn("pinned", 0), pinned: true, pinOrder: 1 }
+  const store = onlineStore()
+  store.setState({ listSessions: paged([busy, pinned]), statuses: { [busy.id]: statusOf(busy.id, "working") }, activeSessionId: busy.id })
+  const { container, show } = foldable(store)
+  show(true)
+  await act(() => store.getState().refreshSessions())
+  const list = listIn(container)
+  list.style.overflowY = "auto"
+  Object.defineProperty(list, "scrollHeight", { value: 900 })
+  const boxes = spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+    return new DOMRect(0, this.matches(SESSION_ROW) ? -ABOVE_PX : 0, 200, 28)
+  })
+
+  try {
+    scrollTo(list, 300)
+    show(false)
+    show(true)
+    expect(list.scrollTop).toBe(300)
+    show(false)
+    act(() => store.setState({ activeSessionId: pinned.id }))
+    show(true)
+    expect(list.scrollTop).toBe(300 - ABOVE_PX)
+  } finally {
+    boxes.mockRestore()
+  }
 })
 
 test("the rail marks what needs you, what works, the pins and what finished unseen, and opens a session", async () => {

@@ -22,6 +22,7 @@ import {
   ARCHIVE,
   HoldInPlaceContext,
   PIN_DRAG_TYPE,
+  revealRow,
   rowAfter,
   SessionRow,
   visibleRows,
@@ -31,7 +32,7 @@ import { useOrganized } from "@/sessions/use-organized"
 import { SpaceLine } from "#web/spaces/space-line"
 import { usePageShown } from "#web/spaces/space-pages"
 import { pickedName, useListedPlace } from "@/spaces/place"
-import { useApp } from "@/store"
+import { StoreContext, useApp, type AppState } from "@/store"
 
 const ArchivedRows = lazy(() => import("#web/sessions/archived"))
 
@@ -52,6 +53,9 @@ export const INDEXING = "Indexing messages…"
 const LISTING = "Listing sessions…"
 
 export const noSessionsIn = (space: string) => `No sessions in ${space} yet.`
+
+/** Names what the list holds: what a search found, or the sessions of the picked scope. */
+const shownList = ({ search, group, space }: AppState): string => search ? `search ${search.words}` : group?.sessions ?? space ?? "all"
 
 export function noMatches(words: string): string {
   return `No sessions match “${words}”.`
@@ -319,9 +323,19 @@ export const useSections = (): Organized => useContext(OrganizedContext)!
  * move between their rows, and rows picked with Shift or Mod archive
  * together. A row whose menu is open or whose title is edited keeps its
  * place, so the menu or the title stays under the user while its session
- * starts or stops working. The sessions, the projects and the rail take
- * turns as its `view`, and each comes back to where it was. */
-export function SidebarScroller({ className, view = "sessions", children }: { className?: string; view?: "sessions" | "projects" | "rail"; children: ReactNode }) {
+ * starts or stops working.
+ *
+ * The sessions, the projects and the rail take turns as its `view`, below the
+ * rows `above` and a `bar` that stays at the top. The same sessions come back
+ * to where they were, or where one opened meanwhile shows. Other sessions, what
+ * a search found and the projects start below the bar, which does not move. */
+export function SidebarScroller({ className, view = "sessions", above, bar, children }: {
+  className?: string
+  view?: "sessions" | "projects" | "rail"
+  above?: ReactNode
+  bar?: ReactNode
+  children: ReactNode
+}) {
   const [places, setPlaces] = useState(NONE_HELD)
   const organized = heldInPlace(useOrganized(), places)
   const shownNow = useRef(organized)
@@ -341,10 +355,39 @@ export function SidebarScroller({ className, view = "sessions", children }: { cl
   const [selected, setSelected] = useState(NOTHING)
   const anchor = useRef<string | null>(null)
   const scroller = useRef<HTMLDivElement>(null)
-  const tops = useRef({ sessions: 0, projects: 0, rail: 0 })
+  const content = useRef<HTMLDivElement>(null)
+  const head = useRef<HTMLDivElement>(null)
+  const sticky = useRef<HTMLDivElement>(null)
   useLayoutEffect(() => {
-    scroller.current!.scrollTop = tops.current[view]
+    const element = sticky.current
+    if (element === null) return
+    const measure = () => scroller.current!.style.setProperty("--list-top", `${element.offsetHeight}px`)
+    measure()
+    const observer = new ResizeObserver(measure)
+    observer.observe(element)
+    return () => observer.disconnect()
   }, [view])
+  const store = useContext(StoreContext)!
+  const shown = useApp(shownList)
+  const top = useRef(0)
+  const left = useRef<{ shown: string; active: string | null; top: number } | null>(null)
+  useLayoutEffect(() => {
+    if (view === "rail") return
+    const list = scroller.current!
+    const openNow = () => store.getState().activeSessionId
+    const before = left.current
+    const start = head.current!.offsetHeight
+    const to = view === "sessions" && before?.shown === shown ? before.top : Math.min(top.current, start)
+    // Even a short list has the room to stand there.
+    content.current!.style.minHeight = `calc(100% + ${Math.min(to, start)}px)`
+    list.scrollTop = top.current = to
+    if (view === "projects") return
+    const opened = before?.active !== openNow() && visibleRows(list).find((row) => row.dataset.sessionId === openNow())
+    if (opened) revealRow(opened)
+    return () => {
+      left.current = { shown, active: openNow(), top: top.current }
+    }
+  }, [store, view, shown])
   const clear = () => {
     anchor.current = null
     setSelected(NOTHING)
@@ -367,7 +410,7 @@ export function SidebarScroller({ className, view = "sessions", children }: { cl
             ref={scroller}
             className={className}
             onScroll={(event) => {
-              tops.current[view] = event.currentTarget.scrollTop
+              top.current = event.currentTarget.scrollTop
             }}
             onKeyDown={(event) => {
               if (!event.currentTarget.contains(event.target as Node)) return
@@ -376,7 +419,11 @@ export function SidebarScroller({ className, view = "sessions", children }: { cl
             }}
             data-testid="sidebar-scroller"
           >
-            {children}
+            <div ref={content}>
+              <div ref={head} hidden={view === "rail"}>{above}</div>
+              {bar && <div ref={sticky} className="sticky top-0 z-2 border-t bg-sidebar">{bar}</div>}
+              {children}
+            </div>
           </div>
         </HoldInPlaceContext.Provider>
       </SelectionContext.Provider>
@@ -521,7 +568,7 @@ function ArchivedSessions() {
  * not be the last, so the list is empty only once no page is left. */
 export function SessionList() {
   const listed = useApp((state) => state.listed)
-  const scope = useApp((state) => state.group?.sessions ?? state.space ?? "all")
+  const shown = useApp(shownList)
   const space = useApp(pickedName)
   const searching = useApp((state) => state.search !== null)
   const listError = useApp((state) => state.listError)
@@ -543,7 +590,7 @@ export function SessionList() {
         )}
         {!searching && (
           <SelectionContext.Provider value={null}>
-            <ArchivedSessions key={scope} />
+            <ArchivedSessions key={shown} />
           </SelectionContext.Provider>
         )}
       </SidebarGroupContent>

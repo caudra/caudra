@@ -8,11 +8,14 @@ import { PHONE_LAYOUT_PX } from "../src/lib/breakpoints"
 import { SMOKE_PROMPT, SMOKE_REPLY } from "./model"
 import { appAction } from "./menus"
 import { expectSessionList, showProjectList, startSession } from "./actions"
+import { sidebar as openSidebar } from "./settings"
 import { expectTabCount } from "./tabs"
 
 const exec = promisify(execFile)
 const FILE = "notes.txt"
 const SEARCH_WORD = "heliotrope"
+/** So low that the sidebar's list scrolls. */
+const LOW_WINDOW_PX = 420
 
 async function repository(root: string, env: NodeJS.ProcessEnv) {
   await mkdir(root)
@@ -154,4 +157,35 @@ test("the project switcher goes back to sessions by keyboard and starts closed a
   sidebar = await showSidebar()
   await expectSessionList(sidebar)
   expect(errors).toEqual([])
+})
+
+test("the project switcher and the search box stay where they are while what shows below them changes", async ({ page }) => {
+  const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
+  const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
+  await page.setViewportSize({ width: page.viewportSize()!.width, height: LOW_WINDOW_PX })
+  await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
+  await expect(page.getByTestId("new-session-flow").filter({ visible: true })).toBeVisible()
+  const sidebar = await openSidebar(page)
+  const pages = sidebar.getByTestId("space-pages-fold")
+  if ((await pages.getAttribute("aria-expanded")) !== "true") await pages.click()
+  await expectSessionList(sidebar)
+  const switcher = sidebar.getByTestId("scope-switcher")
+  const search = sidebar.getByTestId("session-search")
+  const tops = () => Promise.all([switcher, search].map(async (shown) => Math.round((await shown.boundingBox())!.y)))
+  const scrolled = await sidebar.getByTestId("sidebar-scroller").evaluate((list) => {
+    list.scrollTo(0, list.scrollHeight)
+    return list.scrollTop
+  })
+  expect(scrolled).toBeGreaterThan(0)
+  const before = await tops()
+
+  await showProjectList(sidebar)
+  expect(Math.round((await switcher.boundingBox())!.y)).toBe(before[0]!)
+  await switcher.click()
+  await expectSessionList(sidebar)
+  expect(await tops()).toEqual(before)
+  await search.fill(SEARCH_WORD)
+  await search.press("Enter")
+  await expect(sidebar.getByTestId("clear-search")).toBeVisible()
+  expect(await tops()).toEqual(before)
 })

@@ -103,13 +103,6 @@ export function AppSidebar(props: ComponentProps<typeof Sidebar>) {
   }
   const tip = railed ? "right" : "bottom"
   const scope = <Scope rail={railed} switcher={switcher} projectsId={projectsId} browsing={browsing} toggle={browsing ? showSessions : showProjects} />
-  /** Tells the headings below how high the rows are that stay at the top. */
-  const measureTop = (element: HTMLElement | null) => {
-    if (element === null) return
-    const observer = new ResizeObserver(() => element.parentElement?.style.setProperty("--list-top", `${element.offsetHeight}px`))
-    observer.observe(element)
-    return () => observer.disconnect()
-  }
   const hover = useHoverCards()
   const online = useApp((state) => state.connection === "online")
   useListedSessions(online)
@@ -144,21 +137,28 @@ export function AppSidebar(props: ComponentProps<typeof Sidebar>) {
       )}
       <HoverCardsContext.Provider value={hover.cards}>
         <div className="relative flex min-h-0 flex-1 flex-col" {...hover.list}>
-          <SidebarScroller view={railed ? "rail" : browsing ? "projects" : "sessions"} className={cn("project-nav session-nav min-h-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain [scrollbar-gutter:stable] md:pointer-fine:[scrollbar-width:thin]", railed && "invisible")}>
-            {!railed && (
+          <SidebarScroller
+            view={railed ? "rail" : browsing ? "projects" : "sessions"}
+            className={cn("project-nav session-nav min-h-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain [scrollbar-gutter:stable] md:pointer-fine:[scrollbar-width:thin]", railed && "invisible")}
+            above={
               <>
                 <NeedsYou />
                 <WorkingEverywhere />
-                <PageGroup rail={false} />
-                <div className="sticky top-0 z-2 border-t bg-sidebar" ref={measureTop}>
-                  {scope}
-                  <div hidden={browsing} className="px-2 pb-1"><SearchBox /></div>
-                  <SelectionBar />
-                </div>
-                <ScopePickedContext.Provider value={showSessions}>
-                  <Projects id={projectsId} active={browsing} />
-                </ScopePickedContext.Provider>
+                {!railed && <PageGroup rail={false} />}
               </>
+            }
+            bar={!railed && (
+              <>
+                {scope}
+                <div hidden={browsing} className="px-2 pb-1"><SearchBox /></div>
+                <SelectionBar />
+              </>
+            )}
+          >
+            {!railed && (
+              <ScopePickedContext.Provider value={showSessions}>
+                <Projects id={projectsId} active={browsing} />
+              </ScopePickedContext.Provider>
             )}
             <div hidden={browsing}><SessionList /></div>
           </SidebarScroller>
