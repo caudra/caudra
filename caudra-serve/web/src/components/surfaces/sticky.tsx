@@ -4,6 +4,7 @@ import { cn } from "cn"
 const STUCK = "data-stuck"
 const SCROLLS = /auto|scroll/
 const EDGE = "0px"
+const HEADER = "[data-slot=sticky]"
 /** Sticks to the top of the nearest scroll area, over what scrolls under it, and draws its hairline only while stuck. */
 const STICKY =
   "sticky z-(--sticky-layer) border-b border-transparent bg-[var(--sticky-surface,var(--background))] transition-[border-color] duration-150 data-stuck:border-border motion-reduce:transition-none"
@@ -20,17 +21,33 @@ const StickyTop = createContext(EDGE)
  * parent ends. */
 const StickyLevel = createContext(0)
 
-/** Where each sticky header of each scroll area ends, below the area's top edge, in pixels. */
-const headerEnds = new WeakMap<HTMLElement, Map<HTMLElement, number>>()
+/** Where a sticky header sticks and where it then ends, below the top edge of its scroll area, in pixels. */
+interface Place {
+  line: number
+  end: number
+}
+
+/** The sticky headers of each scroll area. */
+const headerPlaces = new WeakMap<HTMLElement, Map<HTMLElement, Place>>()
+
+function placesIn(area: HTMLElement) {
+  const known = headerPlaces.get(area)
+  if (known !== undefined) return known
+  const places = new Map<HTMLElement, Place>()
+  headerPlaces.set(area, places)
+  area.addEventListener("focusin", (event) => pad(area, places, event.target))
+  area.addEventListener("focusout", (event) => pad(area, places, event.relatedTarget))
+  return places
+}
 
 /** Keeps `area`'s scroll padding at the lowest edge of its sticky headers, so a control focused under them scrolls
- * into sight below them. A null `end` lets `header` go. */
-function reserve(area: HTMLElement, header: HTMLElement, end: number | null) {
-  const ends = headerEnds.get(area) ?? new Map<HTMLElement, number>()
-  headerEnds.set(area, ends)
-  if (end === null) ends.delete(header)
-  else ends.set(header, end)
-  area.style.scrollPaddingTop = ends.size === 0 ? "" : `${Math.max(...ends.values())}px`
+ * into sight below them. While `focused` is in one of them, the padding ends where that header sticks: at each key the
+ * browser brings the cursor below the padding, so typing into a stuck search would scroll the list under it. */
+function pad(area: HTMLElement, places: ReadonlyMap<HTMLElement, Place>, focused: EventTarget | null) {
+  const header = focused instanceof Element ? focused.closest<HTMLElement>(HEADER) : null
+  const own = header === null ? undefined : places.get(header)
+  const end = own === undefined ? Math.max(...[...places.values()].map((place) => place.end)) : Math.max(0, own.line)
+  area.style.scrollPaddingTop = places.size === 0 ? "" : `${end}px`
 }
 
 /** Where a header with `top` above it sticks. A scroll area with top padding sets `--sticky-inset` to minus that
@@ -71,7 +88,12 @@ function useStuck(element: RefObject<HTMLElement | null>, placement: string | nu
     const area = root ?? document.documentElement
     const line = (parseFloat(getComputedStyle(header).top) || 0) + (root === null ? 0 : parseFloat(getComputedStyle(root).paddingTop) || 0)
     const sticks = () => getComputedStyle(header).position === "sticky"
-    const keep = () => reserve(area, header, sticks() ? line + header.offsetHeight : null)
+    const places = placesIn(area)
+    const keep = () => {
+      if (sticks()) places.set(header, { line, end: line + header.offsetHeight })
+      else places.delete(header)
+      pad(area, places, document.activeElement)
+    }
     keep()
     const resizes = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(keep)
     resizes?.observe(header)
@@ -87,7 +109,8 @@ function useStuck(element: RefObject<HTMLElement | null>, placement: string | nu
     return () => {
       observer?.disconnect()
       resizes?.disconnect()
-      reserve(area, header, null)
+      places.delete(header)
+      pad(area, places, document.activeElement)
     }
   }, [element, placement])
 }
