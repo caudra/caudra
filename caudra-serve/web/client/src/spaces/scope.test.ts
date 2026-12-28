@@ -3,7 +3,7 @@ import { expect, mock, test } from "bun:test"
 import { activeTab, chatTab, focusedSession, HOME, tabId, type CenterTab } from "@/center/model"
 import type { SessionStatus } from "@/events/stream"
 import { SELF_NODE, type NodeId } from "@/lib/node"
-import { projectGroup, type Project } from "@/projects/api"
+import { projectGroup, type Project, type SessionGroup } from "@/projects/api"
 import { heldPath, searchPath, type ListedSession, type SessionPage } from "@/sessions/api"
 import { GENERAL, SPACES_PATH, type SpaceId, type SpacesView } from "@/spaces/api"
 import { askedSpace, inPickedSpace, projectInPickedSpace, sessionSpace } from "@/spaces/scope"
@@ -123,6 +123,50 @@ test.each<[string, CenterTab[], string]>([
   }
 })
 
+test("a picked project that moves out of the picked space gives way to all of that space, and the open chat stays", async () => {
+  const { store } = load(browser().storage)
+  await store.getState().refreshSpaces()
+  store.getState().hearProjects(SELF_NODE, [PORTAL])
+  store.getState().pickSpace(CLIENT)
+  store.getState().pickProject(PORTAL_ROW)
+  store.getState().openCenterTab(CHAT, { focus: true })
+  expect(pickedIn(store)).toEqual([PORTAL_ROW, CLIENT])
+
+  store.getState().hearProjects(SELF_NODE, [{ ...PORTAL, spaces: [GENERAL] }])
+  expect([...pickedIn(store), focusedSession(store.getState().center)]).toEqual([null, CLIENT, ID])
+})
+
+const RELOADS: [string, SpaceId, SpacesView, Project[], (SessionGroup | SpaceId | null)[]][] = [
+  ["come back together", CLIENT, TEST_SPACES, [PORTAL], [PORTAL_ROW, CLIENT]],
+  ["come back together where a space in the picked one has the project", CAUDRA, TEST_SPACES, [PORTAL], [PORTAL_ROW, CAUDRA]],
+  ["leave the space alone picked where the project is not in it any more", GENERAL, TEST_SPACES, [PORTAL], [null, GENERAL]],
+  ["leave the space alone picked where nobody lists the project any more", CLIENT, TEST_SPACES, [], [null, CLIENT]],
+  ["leave the project alone picked where the space is gone", CAUDRA, WITHOUT_CAUDRA, [PORTAL], [PORTAL_ROW, null]],
+  ["leave the project alone picked where only General is left", GENERAL, ONLY_GENERAL, [{ ...PORTAL, spaces: undefined }], [PORTAL_ROW, null]],
+]
+test.each(RELOADS.flatMap((reload) => (["spaces", "projects"] as const).map((first) => [...reload, first] as const)))("a project and a space picked before the page loads %s", async (_, space, view, projects, expected, first) => {
+  const { picked, storage } = browser({ [GROUP_KEY]: JSON.stringify(PORTAL_ROW), [SPACE_KEY]: JSON.stringify(space) })
+  const { store } = load(storage, view)
+  expect(pickedIn(store)).toEqual([PORTAL_ROW, space])
+  const land = { spaces: () => store.getState().refreshSpaces(), projects: () => store.getState().hearProjects(SELF_NODE, projects) }
+
+  await land[first]()
+  await land[first === "spaces" ? "projects" : "spaces"]()
+  expect([pickedIn(store), picked()]).toEqual([expected, expected])
+})
+
+test("the list of a project in a picked space waits for the spaces in it, whose sessions it has too", async () => {
+  const { hub, store } = load(browser({ [GROUP_KEY]: JSON.stringify(ROW), [SPACE_KEY]: JSON.stringify(CAUDRA) }).storage)
+  const spaces = Promise.withResolvers<SpacesView>()
+  hub.answers = { ...hub.answers, [SPACES_PATH]: spaces.promise, [ROW.sessions]: { sessions: [LISTED, { ...LISTED, id: "s2", space: CLIENT }], nextCursor: null } }
+  const listing = store.getState().refreshSessions()
+  await settled()
+
+  spaces.resolve(TEST_SPACES)
+  await listing
+  expect(store.getState().listed?.map(({ id }) => id)).toEqual([ID])
+})
+
 test("a page that loads again lists the space picked before it, and reads the spaces to tell whether it is still there", async () => {
   const { hub, listSessions, store } = load(browser({ [SPACE_KEY]: JSON.stringify(CAUDRA) }).storage)
 
@@ -202,10 +246,15 @@ test("a page without a picked space reads no spaces to list the sessions", async
   expect(hub.read).not.toContain(SPACES_PATH)
 })
 
-test.each<[string, SpacesView]>([["it is deleted", WITHOUT_CAUDRA], ["General alone is left", ONLY_GENERAL]])("a picked space gives way to every project once %s", async (_, view) => {
-  const { picked, storage } = browser({ [SPACE_KEY]: JSON.stringify(CAUDRA) })
+test.each<[string, SpaceId, SpacesView]>([
+  ["it is deleted", CAUDRA, WITHOUT_CAUDRA],
+  ["General alone is left", CAUDRA, ONLY_GENERAL],
+  ["it is General, and alone", GENERAL, ONLY_GENERAL],
+])("a picked space gives way to every project once %s", async (_, space, view) => {
+  const { picked, storage } = browser({ [SPACE_KEY]: JSON.stringify(space) })
   const { listSessions, store } = load(storage, view)
 
+  await store.getState().refreshSpaces()
   await store.getState().refreshSpaces()
 
   expect(store.getState().space).toBeNull()

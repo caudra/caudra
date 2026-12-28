@@ -120,7 +120,7 @@ export function createProjectsSlice(
       if (previous !== null) get().reconcileCenterTabs(goneTabs(node, previous, tree, cwdOf), [])
       const listed = new Set(tree.flatMap((project) => [projectGroup(project), ...(project.worktrees ?? []).map(worktreeGroup)]).map(scopeKey))
       get().dropScopes((scope) => nodeOf(scope) === node && !listed.has(scopeKey(scope)))
-      get().projectsListed(node)
+      get().checkPicked()
     }
 
     /** A linked node's projects. A failure leaves what was listed, as the

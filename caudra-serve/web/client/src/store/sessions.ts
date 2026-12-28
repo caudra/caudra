@@ -7,7 +7,7 @@ import { canonicalNodePath, nodeIdSchema, nodeOf, SELF_NODE, type NodeId } from 
 import { offerUndo, type Notifier } from "@/lib/notifier"
 import { within } from "@/lib/paths"
 import { shared, sharedBy } from "@/lib/share"
-import { groupHolds, groupProject, groupsHolding, projectGroup, worktreeGroup, type SessionGroup } from "@/projects/api"
+import { groupHolds, groupProject, groupsHolding, type SessionGroup } from "@/projects/api"
 import {
   sessionsApi,
   type HeldSession,
@@ -20,6 +20,7 @@ import {
 import { pinOrder } from "@/sessions/organization"
 import { renameSession } from "@/sessions/rename"
 import type { SpaceId } from "@/spaces/api"
+import { divided, spaceOf } from "@/spaces/model"
 import { inPickedSpace, projectInPickedSpace } from "@/spaces/scope"
 import type { AppState } from "@/store"
 import { projectsOf } from "@/store/projects"
@@ -132,9 +133,9 @@ export interface SessionsState {
   /** Picks a row that lists `cwd` on `node`, as {@link pickScopeOf} does,
    * when the row picked does not. */
   pickScopeAt: (node: NodeId, cwd: string) => void
-  /** Lists every project when the row picked on an earlier load is not
-   * among those `node` now lists. */
-  projectsListed: (node: NodeId) => void
+  /** Lets go of what cannot stay picked now that the spaces or the projects changed: a space that is gone or that is General
+   * without another, a row outside the picked space, and a row of an earlier load that its machine lists no more. */
+  checkPicked: () => void
   refreshSessions: () => Promise<void>
   /** Lists the sessions again, once the burst of changes `node` told of
    * settled and no list is on its way, when the sidebar lists them. */
@@ -196,7 +197,6 @@ export function createSessionsSlice({ fetch, storage, tabStorage = storage, setT
     /** The row picked on an earlier load, until its node lists its projects
      * or the user picks another. */
     let restored = storedGroup(tabStorage, storage)
-    const space = restored === null ? stored(SPACE_KEY, spaceSchema, tabStorage, storage) : null
     let mutation: Promise<unknown> = Promise.resolve()
     function serialize<T>(run: () => Promise<T>): Promise<T> {
       const next = mutation
@@ -367,12 +367,14 @@ export function createSessionsSlice({ fetch, storage, tabStorage = storage, setT
     }
 
     /** The sessions the picked row groups, else those of the picked space, else every session. */
-    function listPage(cursor?: string, archived = false): Promise<SessionPage> {
+    async function listPage(cursor?: string, archived = false): Promise<SessionPage> {
       const { group, space } = get()
-      if (group !== null)
-        return api(group)
-          .grouped(group.sessions, cursor, archived)
-          .then((page) => ({ ...page, sessions: page.sessions.filter((row) => inPickedSpace(get(), row)) }))
+      if (group !== null) {
+        const page = await api(group).grouped(group.sessions, cursor, archived)
+        // The list also has the sessions of the spaces in the picked one, which are known once the spaces are read.
+        if (space !== null && get().spaces === null) await get().refreshSpaces()
+        return { ...page, sessions: page.sessions.filter((row) => inPickedSpace(get(), row)) }
+      }
       if (space !== null) return get().listSessions(cursor, archived, undefined, space)
       return archived ? get().listSessions(cursor, true) : get().listSessions(cursor)
     }
@@ -472,7 +474,7 @@ export function createSessionsSlice({ fetch, storage, tabStorage = storage, setT
 
     /** Lists the sessions of `group`, else those of `space`, else every one. The tabs `kept` stay open, the last in front. */
     function pick(group: SessionGroup | null, space: SpaceId | null, kept?: CenterTab[]) {
-      restored = null
+      if (group !== restored) restored = null
       get().showScope(group, kept)
       keep(GROUP_KEY, group)
       keep(SPACE_KEY, space)
@@ -498,13 +500,6 @@ export function createSessionsSlice({ fetch, storage, tabStorage = storage, setT
     function holdsRow(space: SpaceId, group: SessionGroup): boolean {
       const project = groupProject(group, projectsOf(get(), nodeOf(group)) ?? [])
       return project !== undefined && projectInPickedSpace({ space, spaces: get().spaces }, project)
-    }
-
-    /** The picked space, unless it is gone or `group` is a row outside it. */
-    function keptSpace(group: SessionGroup | null): SpaceId | null {
-      const { space, spaces } = get()
-      if (space === null || (spaces !== null && !spaces.spaces.some(({ id }) => id === space))) return null
-      return group === null || holdsRow(space, group) ? space : null
     }
 
     /** Lists all of `space`, which does not hold the picked row. The open chat and the tab in front stay. */
@@ -616,7 +611,7 @@ export function createSessionsSlice({ fetch, storage, tabStorage = storage, setT
           offerUndo(notify, "Pinned sessions reordered", () => serialize(restore))
         }),
       group: restored,
-      space,
+      space: stored(SPACE_KEY, spaceSchema, tabStorage, storage),
       listed: null,
       nextCursor: null,
       held: {},
@@ -624,17 +619,21 @@ export function createSessionsSlice({ fetch, storage, tabStorage = storage, setT
       search: null,
       known: {},
       learnSessions,
-      projectsListed: (node) => {
-        if (restored === null || nodeOf(restored) !== node) return
-        const { sessions } = restored
-        restored = null
-        const rows = (projectsOf(get(), node) ?? []).flatMap((project) => [
-          projectGroup(project),
-          ...(project.worktrees ?? []).map(worktreeGroup),
-        ])
-        if (!rows.some((row) => row.sessions === sessions)) get().pickProject(null)
+      checkPicked: () => {
+        const { group, space, spaces } = get()
+        const kept = space === null || spaces === null || (divided(spaces) && spaceOf(spaces, space)) ? space : null
+        const projects = group && projectsOf(get(), nodeOf(group))
+        const isListed = group !== null && projects !== null && groupProject(group, projects) !== undefined
+        const isGone = projects !== null && group === restored && !isListed
+        if (projects !== null) restored = null
+        if (isGone) pick(null, kept)
+        else if (isListed && kept !== null && spaces !== null && !holdsRow(kept, group)) pickAllOf(kept)
+        else if (kept !== space) pick(group, kept)
       },
-      pickProject: (group) => pick(group, keptSpace(group)),
+      pickProject: (group) => {
+        const { space } = get()
+        pick(group, space === null || group === null || holdsRow(space, group) ? space : null)
+      },
       pickSpace: (space) => {
         const { group, space: picked } = get()
         if (space === picked) return
