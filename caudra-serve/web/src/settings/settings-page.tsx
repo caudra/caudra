@@ -254,12 +254,12 @@ function TableCard({ table, form, settings, project, apply }: Omit<SectionProps,
   const path = table.path.length > 0 ? `[${table.path.join(".")}]` : null
   return (
     <Card size="sm" aria-label={title} role="group" className="overflow-clip [--sticky-surface:var(--card)]" data-testid={`settings-table-${table.path.join(".") || "top"}`}>
-      <Sticky className="-mt-2 -mb-3 flex items-start gap-1 px-3 pt-2 pb-0.75 data-stuck:overflow-clip">
+      <Sticky className="-mt-2 -mb-3 flex items-center gap-1 px-3 pt-2 pb-0.75">
         <CardTitle className="flex flex-1 flex-wrap items-baseline gap-x-2">
           {title}
           {path && <code className="text-xs font-normal text-muted-foreground">{path}</code>}
         </CardTitle>
-        {table.docs && <HelpButton address={table.docs} label={title} className="-mb-2.25 pointer-coarse:-my-3.25 pointer-coarse:size-11" />}
+        {table.docs && <HelpButton address={table.docs} label={title} className="-mt-1.25 -mb-0.75" />}
       </Sticky>
       <CardDescription className="border-b px-3 pb-3">{table.summary}</CardDescription>
       <CardContent className="flex flex-col divide-y">
