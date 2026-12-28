@@ -243,7 +243,7 @@ use caudra_agent::{
     AgentEvent, AgentInput, AgentMode, CommitRef, DoneReason, Envelope, GoalStatus, GoalVerdict,
     ImageSource, McpConfigErrors, McpSnapshotReader, Mention, PromptAdmission, QueueItemId,
     SharedHistory, SubagentHistorySnapshot, SubagentHistoryStore, SubagentInfo, ToolOutput,
-    project_for_inspection, record_tool_call,
+    project_for_inspection, record_subagent_history, record_tool_call,
 };
 use caudra_config::models::ModelsConfig;
 use caudra_config::providers::ProvidersConfig;
@@ -5668,32 +5668,13 @@ impl App {
                 return vec![];
             }
             self.subagent_controls.remove(task_id);
-            let items = crate::history_items(messages);
-            if parent_tool_use_id == task_id {
-                self.state
-                    .session_mut()
-                    .set_subagent_history(task_id.clone(), items, spec.clone());
-            } else {
-                if let Some(previous) = self.state.session.subagent_messages().get(task_id).cloned()
-                {
-                    self.state.session_mut().set_subagent_history(
-                        task_id.clone(),
-                        previous.as_ref().clone(),
-                        spec.clone(),
-                    );
-                } else {
-                    self.state.session_mut().set_subagent_history(
-                        task_id.clone(),
-                        items.clone(),
-                        spec.clone(),
-                    );
-                }
-                self.state.session_mut().set_subagent_history(
-                    parent_tool_use_id.clone(),
-                    items,
-                    Some(caudra_storage::sessions::StoredSubagentTaskSpec::version()),
-                );
-            }
+            record_subagent_history(
+                self.state.session_mut(),
+                task_id,
+                parent_tool_use_id,
+                messages,
+                spec.as_ref(),
+            );
             if session_owned || envelope.run_id == self.run_id {
                 let sub_idx = self
                     .chat_index

@@ -164,7 +164,7 @@ pub struct RevertTarget {
 
 impl RevertTarget {
     /// A target that keeps `head` and everything before it.
-    fn kept(head: ItemId) -> Self {
+    pub fn kept(head: ItemId) -> Self {
         Self {
             head: Some(head),
             boundary: Some(head),

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react"
+import { useCallback, useEffect, useRef, useState } from "react"
 
 import type { NodeId } from "@/lib/node"
 import type { AvailableImages, ImageModelsReply } from "@/models/api"
@@ -18,6 +18,7 @@ export function useImageModels(node: NodeId, enabled: boolean) {
   const [found, setFound] = useState<FoundImages>({ state: "idle" })
   const [failure, setFailure] = useState<string | null>(null)
   const [generation, setGeneration] = useState(0)
+  const writes = useRef(Promise.resolve())
 
   useEffect(() => {
     if (!enabled) return
@@ -47,13 +48,16 @@ export function useImageModels(node: NodeId, enabled: boolean) {
   }
 
   /** Picks `model`, or the default when null, and shows what the node then uses. */
-  const pick = async (model: string | null) => {
-    setFailure(null)
-    try {
-      setView({ state: "ready", reply: await client.pickImage(node, model) })
-    } catch (error) {
-      setFailure(refusalOf(error))
-    }
+  const pick = (model: string | null) => {
+    writes.current = writes.current.then(async () => {
+      setFailure(null)
+      try {
+        setView({ state: "ready", reply: await client.pickImage(node, model) })
+      } catch (error) {
+        setFailure(refusalOf(error))
+      }
+    })
+    return writes.current
   }
 
   return { view, found, failure, find, pick, reread }

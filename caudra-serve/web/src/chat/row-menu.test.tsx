@@ -18,6 +18,7 @@ import { update } from "@/chat/machine/update"
 import type { MessageItem, ToolItem } from "@/chat/types"
 import { FORK_METHOD } from "@/sessions/rename"
 import { forkBeforeSchema } from "@/sessions/meta"
+import { invoker } from "#web/hooks/use-focus-return"
 import ControlsPanel from "#web/controls/panel"
 import { renderToStaticMarkup } from "react-dom/server"
 import { couldNotCopy } from "#web/lib/clipboard"
@@ -284,6 +285,14 @@ test.each(ANCHORS)("fork and revert send the same anchor for %o", async (item, a
   expect(agent.requests(FORK_METHOD)[0]).not.toHaveProperty("messageId")
   await store.getState().revert(SESSION, rowAnchor(item)!, "conversation")
   expect(agent.requests(SESSION_REVERT)).toEqual([{ sessionId: SESSION, at: anchor, mode: "conversation" }])
+})
+
+test("the row's button, not its menu heading, opened the quote picker", async () => {
+  const [store] = await opened(listing(FEATURES))
+  const container = await mount(store, REPLY)
+  const quote = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((item) => item.textContent === QUOTE_ELSEWHERE)!
+  await act(async () => quote.focus())
+  expect(invoker() === container.querySelector('[data-testid="row-details"]')).toBe(true)
 })
 
 test("Fork gives no focus back to its row, whose pane would then take the fork's place", async () => {

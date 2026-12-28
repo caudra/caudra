@@ -2055,14 +2055,15 @@ fn fork_at_unfinished_tool_is_inclusive_and_does_not_continue_automatically() {
 
 const FORK_RUNNING_PROMPT: &str = "running prompt";
 
-#[test]
-fn fork_command_leaves_the_running_turn_behind() {
+#[test_case(fork_call() ; "ending_on_a_call")]
+#[test_case(todo_reminder() ; "ending_on_a_todo_reminder")]
+fn fork_command_leaves_the_running_turn_behind(last: Message) {
     let (_temp, _, _, mut app) = tempdir_app();
     let items = crate::history_items(&[
         Message::user(FORK_FIRST_PROMPT.into()),
         fork_reply(FORK_FIRST_REPLY),
         Message::user(FORK_RUNNING_PROMPT.into()),
-        fork_call(),
+        last,
     ]);
     app.state.session_mut().replace_messages(items.clone());
     let head = crate::session_history_head(&app.state.session);

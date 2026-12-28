@@ -1168,12 +1168,29 @@ fn ending_on_tool_result() -> Vec<Message> {
     ]
 }
 
-#[test_case(ending_on_reply ; "assistant_text")]
-#[test_case(ending_on_tool_result ; "tool_result")]
-fn fork_command_copies_the_whole_conversation_when_idle(history: fn() -> Vec<Message>) {
+fn compacted_with_open_todos() -> Vec<Message> {
+    let mut summary = fork_reply(FORK_FIRST_REPLY);
+    summary.is_compaction_summary = true;
+    vec![
+        Message::synthetic(COMPACTION_ANCHOR.into()),
+        summary,
+        todo_reminder(),
+    ]
+}
+
+#[test_case(ending_on_reply, Status::Idle ; "assistant_text")]
+#[test_case(ending_on_tool_result, Status::Idle ; "tool_result")]
+#[test_case(|| vec![Message::user(FORK_FIRST_PROMPT.into())], Status::Idle ; "unanswered_prompt")]
+#[test_case(compacted_with_open_todos, Status::Idle ; "todo_list_after_a_compaction")]
+#[test_case(compacted_with_open_todos, Status::Streaming ; "run_whose_prompt_was_summarized")]
+fn fork_command_copies_the_whole_conversation_without_a_running_prompt(
+    history: fn() -> Vec<Message>,
+    status: Status,
+) {
     let (_temp, _, _, mut app) = tempdir_app();
     let items = crate::history_items(&history());
     app.state.session_mut().replace_messages(items.clone());
+    app.status = status;
 
     let forked = forked_by_command(&mut app);
 
