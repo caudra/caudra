@@ -2603,6 +2603,8 @@ mod tests {
         assert_eq!(failed[0]["name"], NAME, "{failed}");
         assert_eq!(failed[0]["image"], IMAGE, "{failed}");
         assert_eq!(failed[0]["downloaded"], false, "{failed}");
+        assert_eq!(failed[0]["space"], json!(space), "{failed}");
+        assert_eq!(again[0].get("space"), None, "{again}");
         assert!(
             failed[0]["error"].as_str().unwrap().contains(FAILED_CREATE),
             "{failed}"

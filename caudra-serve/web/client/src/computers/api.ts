@@ -171,6 +171,8 @@ const failedCreateSchema = z.object({
   image: z.string(),
   /** The file name of the archive the image was to load from. */
   archive: z.string().optional(),
+  /** The space it was to belong to, General when absent. */
+  space: z.string().optional(),
   error: z.string(),
   /** Whether it downloaded any of the image, which trying again keeps. */
   downloaded: z.boolean(),
