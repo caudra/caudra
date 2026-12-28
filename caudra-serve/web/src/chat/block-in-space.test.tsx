@@ -3,6 +3,7 @@ import { afterEach, expect, test } from "bun:test"
 
 import { LimitQuestionHost } from "#web/App"
 import { AttentionSeat } from "#web/chat/attention-seat"
+import "#web/spaces/refusal-card"
 import { SEAT_SESSION, seatSession } from "#web/test/seat"
 import { buttonNamed, click, flush, mount, press, saveButton, shows, testId, testIds, toastsSaid, unmount } from "#web/test/spaces"
 import type { AskAnswer } from "@/acp/connection"
