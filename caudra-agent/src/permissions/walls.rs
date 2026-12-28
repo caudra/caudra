@@ -11,6 +11,7 @@ use std::cell::{LazyCell, OnceCell};
 use std::collections::HashMap;
 use std::fs;
 use std::io;
+use std::iter;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
@@ -236,23 +237,31 @@ impl Directories {
         }
     }
 
-    /// The directories, and what is in them for more agents than the rest,
-    /// each with what an agent may do there, which `general` tells of what is
-    /// General's. Of two that are the same, the later one counts.
-    fn holders(&self, general: Option<Access>) -> Vec<Holder> {
-        let configuration = CONFIG_FILES
+    /// What Caudra reads its settings from, and where each that is a link leads.
+    fn configuration(&self) -> impl Iterator<Item = PathBuf> {
+        CONFIG_FILES
             .iter()
             .map(|file| file.name)
             .chain(OTHER_CONFIGURATION)
             .map(|name| self.config.join(name))
             .chain(self.library().profile_dir())
-            .chain([file_path(&self.logs, 0)]);
+            .flat_map(|entry| {
+                let target = entry.is_symlink().then(|| resolved(&entry));
+                iter::once(entry).chain(target)
+            })
+    }
+
+    /// The directories, and what is in them for more agents than the rest,
+    /// each with what an agent may do there, which `general` tells of what is
+    /// General's. Of two that are the same, the later one counts.
+    fn holders(&self, general: Option<Access>) -> Vec<Holder> {
+        let files = self.configuration().chain([file_path(&self.logs, 0)]);
         let worktrees = (self.data.join(WORKTREES_DIR), Some(Access::Use));
         [&self.config, &self.logs, &self.scratch]
             .map(|root| (root.clone(), general))
             .into_iter()
             .chain([&self.state, &self.data, &self.cache].map(|root| (root.clone(), None)))
-            .chain(configuration.map(|file| (file, general)))
+            .chain(files.map(|file| (file, general)))
             .chain([worktrees])
             .collect()
     }
@@ -737,6 +746,24 @@ mod tests {
             Walls::around(&context, &self.base.join(folder))
                 .unwrap()
                 .unwrap()
+        }
+
+        /// The walls on Windows, where Caudra keeps its configuration, state,
+        /// data and logs in the one directory `root`.
+        fn walls_in_one_directory(&self, root: &Path, space: SpaceId) -> Walls {
+            let directories = Directories {
+                config: root.to_path_buf(),
+                state: root.to_path_buf(),
+                data: root.to_path_buf(),
+                cache: root.join("cache"),
+                logs: root.to_path_buf(),
+                scratch: self.scratch.clone(),
+            };
+            Walls {
+                caudras: directories.holders((space == GENERAL).then_some(Access::Home)),
+                offered: directories.offered(),
+                ..self.walls(space)
+            }
         }
 
         /// Whether an agent of `space` may search every folder git opens in `folder`.
@@ -1517,8 +1544,7 @@ mod tests {
         ));
     }
 
-    /// What `[Caudra, General]` may read on Windows, where Caudra keeps its
-    /// configuration, state, data and logs in one directory.
+    /// What `[Caudra, General]` may read.
     #[test_case(CONFIG_FILES[0].name => [false, true]; "a_configuration_file")]
     #[test_case(OTHER_CONFIGURATION[5] => [false, true]; "the_themes")]
     #[test_case("caudra.db" => [false, false]; "the_database")]
@@ -1529,21 +1555,36 @@ mod tests {
         let fixture = Fixture::new();
         let root = fixture.base.join("AppData");
         [fixture.caudra, GENERAL].map(|space| {
-            let directories = Directories {
-                config: root.clone(),
-                state: root.clone(),
-                data: root.clone(),
-                cache: root.join("cache"),
-                logs: root.clone(),
-                scratch: fixture.scratch.clone(),
-            };
-            let walls = Walls {
-                caudras: directories.holders((space == GENERAL).then_some(Access::Home)),
-                offered: directories.offered(),
-                ..fixture.walls(space)
-            };
+            let walls = fixture.walls_in_one_directory(&root, space);
             read(&walls, &root.join(entry)).is_ok()
         })
+    }
+
+    /// Whether `[Caudra, General]` may read and write a setting by its own name
+    /// and by the one it leads to.
+    #[cfg(unix)]
+    #[test_case("mcp.toml"; "a_file")]
+    #[test_case("providers/own.toml"; "a_file_in_a_folder")]
+    fn a_setting_that_is_a_link_is_generals_by_either_name(file: &str) {
+        let fixture = Fixture::new();
+        let [config, dotfiles] = ["config", "dotfiles"].map(|folder| fixture.base.join(folder));
+        fs::create_dir(&config).unwrap();
+        fs::create_dir_all(dotfiles.join(file).parent().unwrap()).unwrap();
+        fs::write(dotfiles.join(file), "").unwrap();
+        let entry = Path::new(file).iter().next().unwrap();
+        symlink(dotfiles.join(entry), config.join(entry)).unwrap();
+        let open = |space| {
+            let walls = fixture.walls_in_one_directory(&config, space);
+            write(&walls, &dotfiles.join(NOTE)).unwrap();
+            [&config, &dotfiles].map(|folder| {
+                [read, write].map(|attempt| attempt(&walls, &folder.join(file)).is_ok())
+            })
+        };
+
+        assert_eq!(
+            [fixture.caudra, GENERAL].map(open),
+            [[[false; 2]; 2], [[true; 2]; 2]]
+        );
     }
 
     #[cfg(unix)]
