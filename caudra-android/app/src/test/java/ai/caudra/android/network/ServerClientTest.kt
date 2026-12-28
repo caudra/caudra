@@ -599,6 +599,33 @@ class ServerClientTest {
         assertEquals("refused", runCatching { reach("refused", "refused") }.exceptionOrNull()?.message)
     }
 
+    @Test fun aSlowAddressIsNotReplacedOnceItWasFound() = runTest {
+        val tried = mutableListOf<String>()
+        val found = firstToAnswer(listOf("slow", "other"), headStart = null) {
+            tried += it
+            delay(5_000)
+            it
+        }
+        assertEquals("slow", found)
+        assertEquals(listOf("slow"), tried)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun aLinkedMachineThatDidNotAnswerIsAskedAgainWithoutAnEvent() = runTest {
+        val states = SessionStates()
+        val row = Session("s", "node", "Linked", "", "", "idle", 0)
+        val feeds = mutableListOf<SessionFeed>()
+        var lists = 0
+        backgroundScope.launch {
+            states.watch({ if (++lists < 3) SessionListing(emptyList(), silent = setOf("node")) else SessionListing(listOf(row)) }, feeds::add)
+        }
+        advanceTimeBy(5_000)
+        assertEquals(3, lists)
+        assertEquals("Linked", feeds.last().rows?.single()?.title)
+        advanceTimeBy(300_000)
+        assertEquals(3, lists)
+    }
+
     @Test fun aProvedConnectionIsUsedAgainForReadsButNeverForChanges() = runBlocking {
         client.pair(link)
         var taken = 0

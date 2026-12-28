@@ -1,5 +1,6 @@
 package ai.caudra.android.chat
 
+import ai.caudra.android.network.Session
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceUntilIdle
@@ -80,15 +81,23 @@ class RecentChatsTest {
         assertEquals(listOf(said(1)), chats[CHAT])
     }
 
-    @Test fun aChatTheHubNoLongerListsIsDropped() = runTest {
+    @Test fun aChatTheHubNoLongerListsIsDroppedUnlessItsMachineListsNothing() = runTest {
         val chats = opened()
-        chats.keep(CHAT, listOf(said(1)))
-        chats.keep("self/gone", listOf(said(1)))
-        chats.retain(setOf(CHAT))
+        for (chat in listOf(CHAT, "self/gone", "asleep/session")) chats.keep(chat, listOf(said(1)))
+        chats.retain(listOf(Session("session", "self", "", "", "", "idle", 0)))
         advanceUntilIdle()
         assertNull(chats["self/gone"])
         assertFalse("self/gone" in disk.text.orEmpty())
         assertEquals(listOf(said(1)), opened().find(CHAT))
+        assertEquals(listOf(said(1)), chats["asleep/session"])
+    }
+
+    @Test fun aChatThatWasEmptiedIsDropped() = runTest {
+        val chats = opened()
+        chats.keep(CHAT, listOf(said(1)))
+        chats.keep(CHAT, emptyList())
+        advanceUntilIdle()
+        assertNull(opened().find(CHAT))
     }
 
     @Test fun forgettingErasesTheChatsAndIgnoresLateOnes() = runTest {

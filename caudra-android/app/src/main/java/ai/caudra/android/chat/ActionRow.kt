@@ -81,7 +81,7 @@ private val WINDOW_MARGIN = 48.dp
 /** A row of a conversation. A swipe to the left pulls in the panel with its actions, and one to the right quotes it. */
 @Composable
 internal fun ActionRow(
-    label: String?, details: Pair<String, () -> Unit>?, quote: (() -> Unit)?, inPager: Boolean,
+    label: String?, details: (() -> Unit)?, quote: (() -> Unit)?, inPager: Boolean,
     actions: @Composable ColumnScope.(close: () -> Unit) -> Unit, content: @Composable () -> Unit,
 ) {
     val row = rememberSlide()
@@ -111,7 +111,7 @@ internal fun ActionRow(
         customActions = buildList {
             add(CustomAccessibilityAction("$label actions", ::show))
             quote?.let { add(CustomAccessibilityAction(CITE) { it(); true }) }
-            details?.let { (name, run) -> add(CustomAccessibilityAction(name) { run(); true }) }
+            details?.let { add(CustomAccessibilityAction(EXECUTION_DETAILS) { it(); true }) }
         }
     }.onKeyEvent {
         it.type == KeyEventType.KeyDown && (it.key == Key.Menu || (it.isShiftPressed && it.key == Key.F10)) && show()

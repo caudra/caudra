@@ -116,6 +116,7 @@ import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -289,12 +290,11 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server, spaces: 
         }
     }
     var forked by remember { mutableStateOf<Session?>(null) }
-    val conversation = remember(selected, state.sessions == null, pending == null) {
-        selected?.let { route ->
-            if (route.isEmpty()) Conversation(null)
-            else (state.sessions?.find { it.key == route } ?: held.find { it.key == route } ?: forked?.takeIf { it.key == route })?.let(::Conversation)
-        }
-    }
+    val opened = remember(selected, state.sessions == null, pending == null) { arrayOfNulls<Conversation>(1) }
+    val conversation = opened[0] ?: selected?.let { route ->
+        if (route.isEmpty()) Conversation(null)
+        else (state.sessions?.find { it.key == route } ?: held.find { it.key == route } ?: forked?.takeIf { it.key == route })?.let(::Conversation)
+    }.also { opened[0] = it }
     var overlay by rememberSaveable { mutableStateOf<Overlay?>(null) }
     var fromInbox by rememberSaveable { mutableStateOf(false) }
     var archiving by remember { mutableStateOf(emptySet<String>()) }
@@ -323,7 +323,6 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server, spaces: 
     val changing = remember { Mutex() }
     fun change(row: Session, action: SessionChange, undo: Boolean = false) {
         if (state.offline) return
-        snackbar.currentSnackbarData?.dismiss()
         if (action == SessionChange.Archive) archiving = if (undo) archiving - row.key else archiving + row.key
         scope.launch { changing.withLock {
             try {
@@ -333,12 +332,17 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server, spaces: 
                         if (row.pinned) "Session unpinned" else "Session pinned"
                     }
                     SessionChange.Archive -> {
+                        if (!undo) {
+                            val now = model.state.first { it.live || it.offline || it.overdue }
+                            check(now.live && now.sessions?.find { it.key == row.key }?.archivable != false)
+                        }
                         actions.archive(row, !undo)
                         if (!undo && selected == row.key) selected = null
                         "Session archived"
                     }
                 }
                 model.refresh()
+                snackbar.currentSnackbarData?.dismiss()
                 if (!undo) scope.launch {
                     if (snackbar.showSnackbar(label, "Undo", duration = SnackbarDuration.Long) == SnackbarResult.ActionPerformed) {
                         change(row, action, undo = true)

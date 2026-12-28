@@ -297,7 +297,7 @@ internal enum class SessionChange { Pin, Archive }
 
 internal fun openingFilter(sessions: List<Session>) = if (sessions.any { it.group == Filter.Waiting }) Filter.Waiting else Filter.All
 
-private val Session.archivable get() = status == "idle" || status == "finished" || status == "failed"
+internal val Session.archivable get() = status == "idle" || status == "finished" || status == "failed"
 private val Session.pinLabel get() = if (pinned) UNPIN else PIN
 
 private fun Modifier.sessionClicks(open: () -> Unit, menu: MutableState<Boolean>?) =

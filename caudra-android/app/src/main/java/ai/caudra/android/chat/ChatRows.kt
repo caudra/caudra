@@ -79,7 +79,7 @@ private const val STOPPING = "Stopping…"
 private const val MAX_CODE_COLUMNS = 2048
 private const val MAX_ACTION_CHARS = 128 * 1024
 private const val ACTION_TOO_LARGE = "This message is too long. Select a shorter passage instead."
-private const val EXECUTION_DETAILS = "Execution details"
+internal const val EXECUTION_DETAILS = "Execution details"
 
 @Composable
 internal fun EntryRow(
@@ -119,7 +119,7 @@ internal fun EntryRow(
     val copy = copyText()
     val streamed = remember(entry.key) { booleanArrayOf(false) }
     if (streaming && entry is Message) streamed[0] = true
-    ActionRow(label, details?.let { EXECUTION_DETAILS to it }, quote, inPager, { close -> RowActions(entry, sources, enabled, quote, review, copy, details, close, copyOnly, changes) }) {
+    ActionRow(label, details, quote, inPager, { close -> RowActions(entry, sources, enabled, quote, review, copy, details, close, copyOnly, changes) }) {
         Box((if (streamed[0]) Modifier.growsInPlace() else Modifier).fillMaxWidth().heightIn(min = 48.dp).findRow(find), contentAlignment = if (user) Alignment.CenterEnd else Alignment.CenterStart) {
             CompositionLocalProvider(LocalFindHighlight provides find) {
                 when (entry) {

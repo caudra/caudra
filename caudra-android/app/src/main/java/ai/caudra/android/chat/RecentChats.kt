@@ -1,5 +1,8 @@
 package ai.caudra.android.chat
 
+import ai.caudra.android.key
+import ai.caudra.android.network.Session
+import android.content.Context
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -34,16 +37,18 @@ internal class RecentChats(private val file: RowFile, private val saves: () -> B
     }
 
     fun keep(chat: String, entries: List<Entry>) {
-        if (entries.isEmpty()) return
         val tail = entries.takeLast(MAX_ROWS).map(Entry::withoutBytes)
-        chats.update { (it - chat + (chat to tail)).newest() }
+        chats.update { if (tail.isEmpty()) it - chat else (it - chat + (chat to tail)).newest() }
         save()
     }
 
-    fun retain(listed: Set<String>) {
+    /** Drops the chats that are gone from [listed]. A machine that lists nothing may only be asleep, so its chats stay. */
+    fun retain(listed: List<Session>) {
+        val rows = listed.mapTo(HashSet()) { it.key }
+        val nodes = listed.map { it.node }.toSet()
         scope.launch {
             val before = chats.value
-            chats.update { it.filterKeys(listed::contains) }
+            chats.update { all -> all.filterKeys { it in rows || it.substringBefore('/') !in nodes } }
             if (chats.value.size < before.size) save()
         }
     }
@@ -62,6 +67,18 @@ internal class RecentChats(private val file: RowFile, private val saves: () -> B
         scope.cancel()
         chats.value = emptyMap()
         synchronized(file) { file.erase() }
+    }
+
+    companion object {
+        private val open = mutableMapOf<String, RecentChats>()
+
+        @Synchronized fun of(context: Context, server: String, saves: () -> Boolean) = open.getOrPut(server) { RecentChats(file(context, server), saves) }
+
+        @Synchronized fun forget(context: Context, server: String) {
+            open.remove(server)?.forget() ?: file(context, server).erase()
+        }
+
+        private fun file(context: Context, server: String) = SealedRows(context.applicationContext, "chats-$server.v1")
     }
 }
 

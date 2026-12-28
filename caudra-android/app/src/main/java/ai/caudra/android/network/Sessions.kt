@@ -68,6 +68,9 @@ private const val LIST_FAILED = "Could not read the session list."
 private const val LIST_COALESCE_MS = 100L
 private const val FIRST_RETRY_MS = 500L
 private const val LIST_RETRY_MS = 5_000L
+
+/** The longest wait before linked machines that did not answer are asked again. No event tells when one is back. */
+private const val SILENT_RETRY_MS = 60_000L
 private const val EVENT_LIMIT = 4L * 1024 * 1024
 private const val LIST_TIMEOUT_MS = 30_000L
 private const val LINKED_BUDGET_MS = 2_000L
@@ -421,12 +424,17 @@ internal class SessionStates(before: List<Session> = emptyList(), private val no
                 val result = try { list(::hub) } catch (_: IOException) { null }
                 listed(result)
                 if (result == null) {
-                    delay(retry)
-                    retry = (retry * 2).coerceAtMost(LIST_RETRY_MS)
+                    delay(retry.coerceAtMost(LIST_RETRY_MS))
+                    retry = (retry * 2).coerceAtMost(SILENT_RETRY_MS)
                     continue
                 }
-                retry = FIRST_RETRY_MS
-                requests.first { it != request }
+                if (result.silent?.isEmpty() == true) {
+                    retry = FIRST_RETRY_MS
+                    requests.first { it != request }
+                } else {
+                    withTimeoutOrNull(retry) { requests.first { it != request } }
+                    retry = (retry * 2).coerceAtMost(SILENT_RETRY_MS)
+                }
                 delay(LIST_COALESCE_MS)
             }
         }

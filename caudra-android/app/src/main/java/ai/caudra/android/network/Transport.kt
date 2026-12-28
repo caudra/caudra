@@ -30,7 +30,7 @@ private const val CONTROL_LIMIT = 64L * 1024
 private const val CONFLICT_LIMIT = 1024L * 1024
 private const val RESPONSE_LIMIT = 16L * 1024 * 1024
 private const val SPARE_ROUTES = 4
-private const val HEAD_START_MS = 500L
+internal const val HEAD_START_MS = 500L
 private val ROUTE_LIFETIME = TimeUnit.SECONDS.toNanos(30)
 
 class ServerError(val status: Int, val body: String) : IOException(when (status) {
@@ -125,9 +125,9 @@ internal class Routes {
     }
 }
 
-/** Tries `origins` in order, each a little after the one before or as soon as that failed, until one answers. */
+/** Tries `origins` in order until one answers. The next one starts once the one before failed, or after [headStart] while that still runs. */
 @OptIn(ExperimentalCoroutinesApi::class)
-internal suspend fun <T> firstToAnswer(origins: List<String>, attempt: suspend (String) -> T): T = coroutineScope {
+internal suspend fun <T> firstToAnswer(origins: List<String>, headStart: Long? = HEAD_START_MS, attempt: suspend (String) -> T): T = coroutineScope {
     val answers = Channel<Result<T>>(Channel.UNLIMITED)
     val waiting = ArrayDeque(origins)
     var running = 0
@@ -139,7 +139,7 @@ internal suspend fun <T> firstToAnswer(origins: List<String>, attempt: suspend (
         }
         val answer = select<Result<T>?> {
             answers.onReceive { it }
-            if (waiting.isNotEmpty()) onTimeout(HEAD_START_MS) { null }
+            if (waiting.isNotEmpty() && headStart != null) onTimeout(headStart) { null }
         } ?: continue
         running--
         answer.onSuccess {

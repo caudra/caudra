@@ -286,7 +286,7 @@ private fun TerminalSize(size: Int, change: (Int) -> Unit) {
 private fun OfflinePreviews(hub: String, enabled: Boolean, keep: (Boolean) -> Unit) {
     var confirm by remember { mutableStateOf(false) }
     Preference("Keep offline previews", enabled) { if (it) keep(true) else confirm = true }
-    Text("Save the session list and the last messages of the chats you opened recently on this phone. They show at once when you open the app, and you can read them offline.")
+    Text("Save the session list and the last messages of the chats you opened recently on this phone. They show at once while the app connects.")
     if (confirm) ConfirmSetting("Remove offline previews?", "This removes the saved session list and messages of $hub from this phone. Your chats on the hub and your queued messages stay where they are.",
         "Remove", { confirm = false }) { keep(false) }
 }

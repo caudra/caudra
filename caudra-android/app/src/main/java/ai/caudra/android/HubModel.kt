@@ -9,7 +9,6 @@ import ai.caudra.android.chat.Outbox
 import ai.caudra.android.chat.PrivateChat
 import ai.caudra.android.chat.PrivateStart
 import ai.caudra.android.chat.RecentChats
-import ai.caudra.android.chat.SealedRows
 import ai.caudra.android.chat.StartChoices
 import ai.caudra.android.computers.ComputersApi
 import ai.caudra.android.computers.ComputersModel
@@ -213,7 +212,7 @@ internal class HubModel(app: Application) : AndroidViewModel(app) {
 
     fun drafts(server: Server) = drafts.getOrPut(server.id) {
         val app = getApplication<Application>()
-        ChatDrafts(DraftStores.of(app, server.id), RecentChats(SealedRows(app, "chats-${server.id}.v1"), { cache.enabled(server) }))
+        ChatDrafts(DraftStores.of(app, server.id), RecentChats.of(app, server.id) { cache.enabled(server) })
     }
 
     fun openPrivate(start: PrivateStart? = null) {
@@ -329,7 +328,7 @@ internal class HubModel(app: Application) : AndroidViewModel(app) {
             held.clear()
             withContext(Dispatchers.IO) {
                 DraftStores.forget(getApplication<Application>(), server.id)
-                held.chats.forget()
+                RecentChats.forget(getApplication<Application>(), server.id)
                 cache.remove(server)
             }
             getApplication<Application>().vault.access.first { !it.locked }
@@ -388,17 +387,18 @@ internal class HubModel(app: Application) : AndroidViewModel(app) {
                 val copy = withContext(Dispatchers.IO) { cache.read(server) }
                 mutable.update { if (it.keepPreviews) it.copy(saved = copy, sessions = it.sessions ?: copy?.rows) else it }
             }
-            var reached = false
+            val reached = MutableStateFlow<Boolean?>(null)
             launch {
                 state.map { it.live }.distinctUntilChanged().collectLatest { live ->
                     if (live) return@collectLatest
                     delay(PATIENCE_MS)
-                    mutable.update { it.copy(offline = !reached, overdue = true, refreshing = false, sessions = it.sessions?.map(Session::unavailable)) }
+                    val answered = reached.filterNotNull().first()
+                    mutable.update { it.copy(offline = !answered, overdue = true, refreshing = false, sessions = it.sessions?.map(Session::unavailable)) }
                 }
             }
             var revision = 0L
-            client.updates(server, state.value.sessions.orEmpty()).catch { reached = false }.collect { feed ->
-                reached = feed.rows != null
+            client.updates(server, state.value.sessions.orEmpty()).catch { reached.value = false }.collect { feed ->
+                reached.value = feed.rows != null
                 val rows = feed.rows ?: return@collect mutable.update { it.copy(live = false, offline = it.offline || it.overdue) }
                 if (state.value.offline) push.sync()
                 mutable.update {
@@ -410,7 +410,7 @@ internal class HubModel(app: Application) : AndroidViewModel(app) {
                 launch {
                     if (!launches(server).linkSaved(rows)) mutable.update { it.copy(problem = "Couldn’t link a session to its board card.") }
                 }
-                if (feed.live) drafts(server).chats.retain(rows.mapTo(HashSet()) { it.key })
+                if (feed.live) drafts(server).chats.retain(rows)
                 if (!state.value.keepPreviews) return@collect
                 val copy = SavedSessions(System.currentTimeMillis(), rows)
                 mutable.update { it.copy(saved = copy) }

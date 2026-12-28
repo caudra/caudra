@@ -1374,7 +1374,10 @@ internal class ChatController(
 
     private fun drop() {
         val connection = current ?: return
-        if (state.value.phase == Phase.Ready) row()?.let { chats?.keep(it, state.value.entries) }
+        if (state.value.phase == Phase.Ready) {
+            flush()
+            row()?.let { chats?.keep(it, state.value.entries) }
+        }
         current = null
         children.detach()
         side.disconnect()

@@ -243,13 +243,13 @@ class ServerClient internal constructor(private val store: ServerStore, private 
             }
             reach.routes.shared(credentials(pair.server).last)?.let { return it }
         }
-        return search(epoch, pair.server)
+        return search(epoch, pair.server, null)
     }
 
-    private suspend fun search(epoch: Generation, server: Server): VerifiedRoute {
+    private suspend fun search(epoch: Generation, server: Server, headStart: Long? = HEAD_START_MS): VerifiedRoute {
         epoch.checkActive()
         val pair = credentials(server)
-        return firstToAnswer((listOf(pair.last) + pair.addresses).distinct()) { epoch.http.verify(pair, it) }
+        return firstToAnswer((listOf(pair.last) + pair.addresses).distinct(), headStart) { epoch.http.verify(pair, it) }
             .also { settle(epoch, server, it.origin) }
     }
 
@@ -306,7 +306,7 @@ class ServerClient internal constructor(private val store: ServerStore, private 
                 throw error
             }.also { if (!stream) routes.keep(route) }
         }
-        val kept = if (repeatable(method, path)) routes.take(expectedOrigin ?: pair.last) else null
+        val kept = if (repeatable(method, path) && (expectedOrigin == null || expectedOrigin == pair.last)) routes.take(pair.last) else null
         if (kept != null) try {
             return@withContext send(kept)
         } catch (error: IOException) {
