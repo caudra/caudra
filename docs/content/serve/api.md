@@ -605,6 +605,7 @@ The requests in this table can name the space in which they create something, by
 
 - A copy of a computer goes to the space of its original unless the request names another one.
 - An agent whose request names no space goes to the space of the project that its folder belongs to.
+- A topic in `General` takes no prefix, so its `name` is `ci.failures`.
 - When the machine does not know the space, it creates nothing and answers `404 Not Found`. The answer has `unknown_space` as its `kind` for a memory collection or a secret, and as its `reason` for anything else. A linked machine knows the spaces of the hub that [manages](/docs/serve/nodes/#manage-a-node) it.
 - The baseline of all spaces only holds limits, so it gets the same answer.
 
