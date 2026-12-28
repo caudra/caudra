@@ -7,7 +7,7 @@ import { ConfirmAction } from "#web/components/surfaces/confirm-action"
 import { RowMenu, type RowAction } from "#web/components/surfaces/list-card"
 import { Notice } from "#web/components/surfaces/notice"
 import { StatusPill, type PillTone } from "#web/components/surfaces/status-pill"
-import { Sticky } from "#web/components/surfaces/sticky"
+import { StickyStack } from "#web/components/surfaces/sticky"
 import { Button } from "#web/components/ui/button"
 import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "#web/components/ui/dialog"
 import { Input } from "#web/components/ui/input"
@@ -100,12 +100,10 @@ const NAME_TEXT = "font-mono text-sm break-all"
 export function Section({ title, detail, actions, testId, children, ...props }: { title: string; detail?: string; actions?: ReactNode; testId: string; children: ReactNode } & ComponentProps<"section">) {
   return (
     <section id={testId} aria-label={title} className="flex scroll-mt-4 flex-col gap-1 outline-none" data-testid={testId} {...props}>
-      <Sticky className="-mx-4 flex flex-wrap items-center gap-2 bg-background px-4 py-1.5">
-        <h2 className="flex-1 font-medium">{title}</h2>
-        {actions}
-      </Sticky>
-      {detail && <p className="text-xs text-muted-foreground">{detail}</p>}
-      {children}
+      <StickyStack header={<><h2 className="flex-1 font-medium">{title}</h2>{actions}</>} className="-mx-4 flex flex-wrap items-center gap-2 px-4 py-1.5">
+        {detail && <p className="text-xs text-muted-foreground">{detail}</p>}
+        {children}
+      </StickyStack>
     </section>
   )
 }

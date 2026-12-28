@@ -2,6 +2,7 @@ import * as React from "react"
 import { cn } from "cn"
 import { Popover as PopoverPrimitive } from "radix-ui"
 
+import { StickyScope } from "#web/components/surfaces/sticky"
 import { Button } from "#web/components/ui/button"
 import { keepKeyboardDown } from "#web/lib/soft-keyboard"
 import { XIcon } from "lucide-react"
@@ -89,13 +90,15 @@ function PopoverHeader({ className, ...props }: React.ComponentProps<"div">) {
   )
 }
 
-function PopoverBody({ className, ...props }: React.ComponentProps<"div">) {
+function PopoverBody({ className, children, ...props }: React.ComponentProps<"div">) {
   return (
     <div
       data-slot="popover-body"
-      className={cn("-mx-2.5 -my-1 min-h-0 flex-1 overflow-y-auto px-2.5 py-1", className)}
+      className={cn("-mx-2.5 -my-1 min-h-0 flex-1 overflow-y-auto px-2.5 py-1 [--sticky-inset:-0.25rem] [--sticky-surface:var(--popover)]", className)}
       {...props}
-    />
+    >
+      <StickyScope>{children}</StickyScope>
+    </div>
   )
 }
 
