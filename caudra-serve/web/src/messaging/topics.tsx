@@ -18,6 +18,9 @@ function category(topic: Topic) {
   return topic.archived ? "Archived" : topic.revision ? "Managed" : "Observed"
 }
 
+/** Whether the hub knows `topic`. It refuses to share one that only a subscription names. */
+const isKnown = ({ revision, count, also }: Topic) => revision > 0 || count > 0 || also !== undefined
+
 /** What each participant takes of `topic`, in its own space and in each it is shared with. */
 function subscriptions(data: Snapshot, topic: Topic) {
   const spaces = namesOf(topic).map(name => splitName(name).space)
@@ -193,7 +196,7 @@ export function Topics(props: MessagingProps) {
     if (held.sharedIn("topic", topic.name)) return inSpaces.actions("topic", topic.name)
     return [
       { label: "Edit description…", icon: PencilIcon, movesFocus: true, onSelect: () => setEdit({ original: topic, toggle: false }), testId: "topic-edit" },
-      ...inSpaces.actions("topic", topic.name),
+      ...(isKnown(topic) ? inSpaces.actions("topic", topic.name) : []),
       { label: topic.archived ? "Restore…" : "Archive…", icon: topic.archived ? ArchiveRestoreIcon : ArchiveIcon, movesFocus: true, onSelect: () => setEdit({ original: topic, toggle: true }), testId: "topic-archive" },
     ]
   }

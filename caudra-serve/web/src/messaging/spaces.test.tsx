@@ -7,14 +7,14 @@ import { ownedBy } from "#web/messaging/participants"
 import { MESSAGING_PATH, SPACE_VIEWS } from "#web/messaging/search"
 import { BROADCAST_SPACE, GROUP_SPACE } from "#web/messaging/space-field"
 import { pageAddress, pageNamed } from "#web/spaces/space-pages"
-import { choose, click, cutAfter, flush, htmlWith, mount, offeredBy, shows, testId, testIds, type, unmount } from "#web/test/spaces"
+import { choose, click, cutAfter, flush, htmlWith, menuOf, mount, offeredBy, shows, testId, testIds, type, unmount } from "#web/test/spaces"
 import type { SessionStatus } from "@/events/stream"
 import { COMMISSIONS_PATH, type CommissionView } from "@/inbox/api"
 import { GENERAL, type SpaceId, type SpaceItem, type SpacesView } from "@/spaces/api"
 import { scopedName } from "@/spaces/names"
-import { fromSpace } from "@/spaces/text"
+import { fromSpace, inAndSharedWith, SHARE_ITEM, sharedWith, STOP_SHARING, stopSharingWith } from "@/spaces/text"
 import type { AppStore } from "@/store"
-import type { Activity, AgentView, Participant, Snapshot, WorkGroup } from "@/store/messaging"
+import type { Activity, AgentView, Participant, Snapshot, Topic, WorkGroup } from "@/store/messaging"
 import { CAUDRA, CLIENT, NEW_SPACE, ONLY_GENERAL, RELEASE, spacesHub, TEST_SPACES, testItem, testStatus, TWO_RELEASES, type SentEdit } from "@/test/spaces"
 
 const TOPIC = "ci.failures"
@@ -123,7 +123,7 @@ function open(search: Record<string, string>, ...spaces: SpaceId[]) {
     agents: [agent("agt_docs", "docs"), ...(space ? [agent("agt_qa", "qa", space)] : [])],
     topics: named(TOPIC, [GENERAL, ...spaces]),
     groups: named(JOBS, [GENERAL, ...spaces]),
-    items: [testItem("agent", "agt_docs", "docs"), ...(space ? [testItem("agent", "agt_qa", "qa", { home: space })] : []), SHARED_TOPIC],
+    items: [testItem("agent", "agt_docs", "docs"), ...(space ? [testItem("agent", "agt_qa", "qa", { home: space })] : [])],
     statuses: space ? { "s-writer": status("s-writer"), "s-builder": status("s-builder", space) } : {},
   })
 }
@@ -232,8 +232,9 @@ test("a topic counts the subscribers and groups of its own space alone, and remo
 })
 
 test.each([RELEASES, "**"])("a topic counts who subscribes to %p in a space it is shared with, which has no topic of that name", async (pattern) => {
-  const { sent, store } = await open({ view: "topics", topic: RELEASES }, CLIENT)
-  await lists(store, { topics: [topic(RELEASES)], agents: [], participants: [{ ...live("s-builder", "Builder"), topics: [pattern] }] })
+  const { sent } = await openPage(null, { view: "topics", topic: RELEASES }, {
+    participants: [{ ...live("s-builder", "Builder"), topics: [pattern] }], topics: [RELEASES], items: [SHARED_TOPIC], statuses: { "s-builder": status("s-builder", CLIENT) },
+  })
   expect(topicsListed()).toEqual([[RELEASES, "General, shared with Client"]])
 
   await click(field("Select Builder on Laptop"))
@@ -278,6 +279,28 @@ test("a topic that only a subscription names is listed in the space of its subsc
   await lists(store, { topics: [] })
 
   expect(topicsListed()).toEqual([[TOPIC, "General"], [TOPIC, "Client"]])
+})
+
+test.each<[string, SpaceId | null, string, string[]]>([
+  ["every space", null, inAndSharedWith("General", ["Client"]), ["Edit description…", SHARE_ITEM, stopSharingWith("Client"), "Archive…"]],
+  ["its own space", GENERAL, sharedWith(["Client"]), ["Edit description…", SHARE_ITEM, stopSharingWith("Client"), "Archive…"]],
+  ["the space it is shared with", CLIENT, fromSpace("General", "read"), [STOP_SHARING]],
+])("a shared topic that has no post and no subscriber is listed on the page of %s, where the share can end", async (_, page, place, offered) => {
+  await openPage(page, { view: "topics" }, { items: [SHARED_TOPIC] })
+
+  expect(topicsListed()).toEqual([[RELEASES, place]])
+  expect(await menuOf(testId("topic-menu"))).toEqual(offered)
+})
+
+test.each<[string, Partial<Topic>, string[]]>([
+  ["a subscription alone names", { revision: 0 }, []],
+  ["has a post", { revision: 0, count: 1 }, [SHARE_ITEM]],
+  ["has a description", {}, [SHARE_ITEM]],
+])("a topic that %s can be shared once the hub knows it", async (_, change, offered) => {
+  const { store } = await open({ view: "topics" }, CLIENT)
+  await lists(store, { topics: [{ ...topic(TOPIC), ...change }] })
+
+  expect(await menuOf(testId("topic-menu"))).toEqual(["Edit description…", ...offered, "Archive…"])
 })
 
 test("an agent names its topics after its space, and the hub gets them and its groups back bare", async () => {

@@ -55,8 +55,8 @@ function participantSpaces(state: AppState, { agents, participants }: Snapshot):
 }
 
 /** `data` with each participant in the space that `spaces` has for it, with the names that the shares in `items` give a
- * topic, and with the topics that only a subscription names. It leaves out a participant whose space is not known, as its
- * topics would read as those of General. */
+ * topic, and with the topics that only a share or a subscription names. It leaves out a participant whose space is not
+ * known, as its topics would read as those of General. */
 function inSpaces(data: Snapshot, spaces: (SpaceId | null)[], items: SpaceItem[]): Snapshot {
   const participants = data.participants.flatMap((peer, index) => {
     const space = spaces[index]!
@@ -66,8 +66,8 @@ function inSpaces(data: Snapshot, spaces: (SpaceId | null)[], items: SpaceItem[]
   const also = new Map(shares.map(({ item, shared }) => [item, shared.map(({ space }) => scopedName(space, splitName(item).name))]))
   const meant = new Map([...also].flatMap(([topic, names]) => names.map(name => [name, topic])))
   const topics = new Map(data.topics.map(topic => [topic.name, { ...topic, also: also.get(topic.name) }]))
-  for (const subscribed of [...participants.map(peer => peer.topics), ...data.agents.map(agent => agent.revision?.definition.topics ?? [])].flat()) {
-    const name = meant.get(subscribed) ?? subscribed
+  for (const mentioned of [[...also.keys()], ...participants.map(peer => peer.topics), ...data.agents.map(agent => agent.revision?.definition.topics ?? [])].flat()) {
+    const name = meant.get(mentioned) ?? mentioned
     if (!name.includes("*") && !topics.has(name)) topics.set(name, { name, description: "", archived: false, revision: 0, count: 0, latest_ms: null, also: also.get(name) })
   }
   return { ...data, participants, topics: [...topics.values()] }
