@@ -95,6 +95,7 @@ struct Failure {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Pick {
+    #[serde(deserialize_with = "Option::deserialize")]
     model: Option<ImageSpec>,
 }
 
@@ -302,6 +303,8 @@ mod tests {
         let (_, listed) = node.write(Method::POST, AVAILABLE_PATH, None, None);
         let (refused, refusal) = pick(json!(ELSEWHERE));
         let (_, picked) = pick(json!(DISCOVERED));
+        let (missing, error) = node.write(Method::PUT, IMAGES_PATH, None, Some(json!({})));
+        let (_, unchanged) = node.write(Method::GET, IMAGES_PATH, None, None);
         let (_, cleared) = pick(Value::Null);
 
         assert_eq!(models(&before), [DECLARED]);
@@ -319,6 +322,9 @@ mod tests {
             picked["in_use"],
             json!({ "model": DISCOVERED, "source": "picked" })
         );
+        assert_eq!(missing.status, StatusCode::BAD_REQUEST);
+        assert_eq!(error[KIND_FIELD], INVALID_BODY_KIND);
+        assert_eq!(unchanged["picked"], DISCOVERED);
         assert_eq!(cleared["picked"], Value::Null);
         println!("{OWN_CONFIG_DONE}");
     }
