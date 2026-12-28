@@ -23,7 +23,7 @@ pub use self::retention::Retention;
 use self::retention::{RetentionPlan, rank_tool_results};
 use super::budget::RequestSpend;
 use super::call_ids::CallIds;
-use super::history::{History, is_user_turn, remove_orphaned_tool_results, repair_tool_pairs};
+use super::history::{History, is_user_turn, repair_tool_pairs};
 use super::requirements::{
     self, REQUIREMENTS_MARKER, REQUIREMENTS_OUTPUT_TOKENS, RequirementsInput,
 };
@@ -67,6 +67,8 @@ const SUMMARY_FRACTION: u32 = 16;
 /// What a word of a summary costs. Plain prose stays below it, but the paths
 /// and identifiers a summary is full of come close to it.
 const SUMMARY_TOKENS_PER_WORD: u32 = 2;
+/// The share of a request that did not fit to drop before sending it again.
+const RETRY_CUT_FRACTION: u32 = 4;
 /// The window divided by this caps what the reply allowance adds to the
 /// compaction reserve. An allowance past half the window is a provider
 /// fallback that does not fit the model, such as a 16k output cap on an 8k
@@ -474,8 +476,10 @@ pub async fn prepare_compaction(
                 Err(StreamError::Other(e))
                     if e.is_context_overflow() && attempt < max_attempts - 1 =>
                 {
+                    if !drop_oldest_messages(&mut compaction_history) {
+                        return Err(e);
+                    }
                     last_error = Some(e);
-                    drop_oldest_rounds(&mut compaction_history);
                 }
                 Err(e) => return Err(AgentError::from(e)),
             }
@@ -1179,53 +1183,28 @@ fn utf8_suffix_start(text: &str, max_bytes: usize) -> usize {
     start
 }
 
-/// Shortens a request that did not fit. An earlier summary and its anchor stay, since nothing
-/// else in the request tells what they cover. The oldest rounds after them go until as much is
-/// freed as the two take.
-fn drop_oldest_rounds(messages: &mut Vec<Message>) {
-    let Some(summary) = messages
+/// Drops the oldest messages of a request that did not fit until a quarter of its tokens is
+/// gone, and returns whether any went. An earlier summary stays, since nothing else tells what
+/// it covers, and so does the last message before the instructions. A user message has to
+/// follow that summary or open the request, so the oldest one goes only after its replies.
+fn drop_oldest_messages(messages: &mut Vec<Message>) -> bool {
+    let first = messages
         .iter()
         .position(|message| message.is_compaction_summary)
-    else {
-        return truncate_oldest_round(messages);
-    };
-    let first = summary + 1;
-    let mut wanted = estimate_message_tokens(&messages[..first]);
-    while wanted > 0 && messages.len() > first + 1 {
-        // A user message has to follow the summary, so the first one goes after its replies.
-        let oldest = first + usize::from(matches!(messages[first + 1].role, Role::Assistant));
-        let dropped = messages.remove(oldest);
-        wanted = wanted.saturating_sub(estimate_message_tokens(slice::from_ref(&dropped)));
-        remove_orphaned_tool_results(messages);
+        .map_or(0, |summary| summary + 1);
+    let sent = messages.len();
+    let mut wanted = estimate_message_tokens(messages) / RETRY_CUT_FRACTION;
+    while wanted > 0 && messages.len() > first + 2 {
+        let oldest = first + usize::from(!is_user_turn(&messages[first + 1]));
+        // Results go with the call they answer.
+        let end = oldest + 1 + usize::from(messages[oldest].has_tool_calls());
+        if end + 2 > messages.len() {
+            break;
+        }
+        wanted = wanted.saturating_sub(estimate_message_tokens(&messages[oldest..end]));
+        messages.drain(oldest..end);
     }
-}
-
-fn truncate_oldest_round(messages: &mut Vec<Message>) {
-    if messages.len() <= 1 {
-        return;
-    }
-
-    let removed_user = matches!(messages.remove(0).role, Role::User);
-    if removed_user
-        && messages.len() > 1
-        && matches!(
-            messages.first().map(|message| &message.role),
-            Some(Role::Assistant)
-        )
-    {
-        messages.remove(0);
-    }
-    remove_orphaned_tool_results(messages);
-
-    while messages.len() > 1
-        && matches!(
-            messages.first().map(|message| &message.role),
-            Some(Role::Assistant)
-        )
-    {
-        messages.remove(0);
-        remove_orphaned_tool_results(messages);
-    }
+    messages.len() < sent
 }
 
 pub fn auto_compact_enabled() -> bool {
@@ -1252,6 +1231,7 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+    use crate::agent::history::remove_orphaned_tool_results;
     use crate::mcp::code::catalog::Helpers;
     use crate::session_fork::{ForkTarget, fork_stored_session};
     use crate::tools::TODOWRITE_TOOL_NAME;
@@ -2932,24 +2912,6 @@ mod tests {
         );
     }
 
-    #[track_caller]
-    fn assert_tool_results_have_calls(messages: &[Message]) {
-        for (index, message) in messages.iter().enumerate() {
-            for block in &message.content {
-                let ContentBlock::ToolResult { tool_use_id, .. } = block else {
-                    continue;
-                };
-                assert!(matches!(message.role, Role::User));
-                assert!(index > 0);
-                assert!(
-                    messages[index - 1]
-                        .tool_uses()
-                        .any(|(id, _, _)| id == tool_use_id)
-                );
-            }
-        }
-    }
-
     #[test]
     fn compact_history_retries_without_reproduced_orphan() {
         smol::block_on(async {
@@ -2967,6 +2929,7 @@ mod tests {
                     content: vec![tool_result(TOOL_USE_ID)],
                     ..Default::default()
                 },
+                assistant_text("reply"),
                 Message::user("prompt".into()),
             ]);
             let (raw_tx, _rx) = flume::unbounded();
@@ -3009,11 +2972,10 @@ mod tests {
     /// Small enough that no round below stays outside the summarized head.
     const CRAMPED_WINDOW: u32 = 16_000;
     const ROUNDS: usize = 4;
+    /// Makes a quarter of a request more than one round and less than two.
     const ROUND_WORDS: usize = 2_500;
-    /// More than one round and less than two.
-    const EARLIER_SUMMARY_WORDS: usize = 4_000;
-    const ROUNDS_LEFT_BY_A_RETRY: usize = ROUNDS - 2;
-    const SUMMARY_LEADS: &str = "every request opens with the anchor and the earlier summary";
+    const EARLIER_SUMMARY_WORDS: usize = 400;
+    const NEWER_REPLY_WORDS: usize = 100;
 
     fn words(count: usize) -> String {
         "word ".repeat(count)
@@ -3036,55 +2998,67 @@ mod tests {
             .flat_map(|round| {
                 [
                     Message::user(round.to_string()),
-                    assistant_text(&words(ROUND_WORDS)),
+                    assistant_text(&format!("{round} {}", words(ROUND_WORDS))),
                 ]
             })
             .collect()
     }
 
-    fn rounds_of_one_run() -> Vec<Message> {
-        let mut messages = vec![Message::synthetic(CONTINUE_OPENING.into())];
+    /// A run hears of its background work between its rounds.
+    fn one_run(opening: Message, reply: &str, result: &str) -> Vec<Message> {
+        let mut messages = vec![opening];
         for round in 0..ROUNDS {
             let id = round.to_string();
             let mut call = tool_use(&id);
-            call.content.insert(
-                0,
-                ContentBlock::Text {
-                    text: words(ROUND_WORDS),
+            call.content
+                .insert(0, ContentBlock::Text { text: reply.into() });
+            messages.extend([
+                call,
+                Message {
+                    role: Role::User,
+                    content: vec![ContentBlock::ToolResult {
+                        tool_use_id: id,
+                        content: result.into(),
+                        is_error: false,
+                        output_ref: None,
+                    }],
+                    ..Default::default()
                 },
-            );
-            messages.extend([call, tool_result_carrier(&id)]);
+                Message::observation(format!("[monitor] {round} failed")),
+            ]);
         }
         messages
     }
 
-    /// Some providers take no two replies in a row, so a user message has to follow the summary.
-    fn opens_with_the_summary(request: &[Message]) -> bool {
-        matches!(
-            request,
-            [anchor, summary, next, ..]
-                if anchor.first_text_content() == Some(COMPACTION_ANCHOR)
-                    && summary.is_compaction_summary
-                    && matches!(next.role, Role::User)
-        )
+    fn large_results_before_a_reply() -> Vec<Message> {
+        let mut messages = one_run(Message::user("work".into()), "look", &words(ROUND_WORDS));
+        messages.push(assistant_text(&words(NEWER_REPLY_WORDS)));
+        messages
     }
 
-    fn rounds(request: &[Message]) -> usize {
+    /// Where each message of `request` stood in the request before it.
+    fn positions(request: &[Message], before: &[Message]) -> Vec<usize> {
+        let content = |message: &Message| serde_json::to_value(&message.content).unwrap();
         request
             .iter()
-            .filter(|message| {
-                matches!(message.role, Role::Assistant) && !message.is_compaction_summary
+            .map(|kept| {
+                before
+                    .iter()
+                    .position(|sent| content(sent) == content(kept))
+                    .unwrap()
             })
-            .count()
+            .collect()
     }
 
-    #[test_case(prompted_rounds() ; "rounds_with_prompts")]
-    #[test_case(rounds_of_one_run() ; "a_run_without_prompts")]
-    fn a_retry_drops_the_oldest_rounds_after_the_earlier_summary(later: Vec<Message>) {
+    #[test_case(History::new(prompted_rounds()), &[2, 4, 5, 6, 7, 8] ; "of_several_prompts")]
+    #[test_case(History::new(one_run(Message::user("work".into()), &words(ROUND_WORDS), "output")), &[0, 6, 7, 8, 9, 10, 11, 12, 13] ; "of_one_prompt_which_stays")]
+    #[test_case(summarized_before(prompted_rounds()), &[0, 1, 4, 6, 7, 8, 9, 10] ; "after_an_earlier_summary")]
+    #[test_case(summarized_before(one_run(Message::synthetic(CONTINUE_OPENING.into()), &words(ROUND_WORDS), "output")), &[0, 1, 2, 8, 9, 10, 11, 12, 13, 14, 15] ; "after_an_earlier_summary_without_a_prompt")]
+    #[test_case(summarized_before(large_results_before_a_reply()), &[0, 1, 2, 11, 12, 13, 14, 15, 16] ; "counting_the_results_that_go_with_a_call")]
+    fn a_retry_drops_the_oldest_quarter(mut history: History, kept: &[usize]) {
         smol::block_on(async {
             let provider =
                 MockProvider::new(vec![refused(), Ok(text_response(StopReason::EndTurn))]);
-            let mut history = summarized_before(later);
             let (raw_tx, _rx) = flume::unbounded();
 
             compact(
@@ -3099,34 +3073,26 @@ mod tests {
             .unwrap();
 
             let requests = provider.requests.lock().unwrap();
-            assert!(
-                requests
-                    .iter()
-                    .all(|request| opens_with_the_summary(request)),
-                "{SUMMARY_LEADS}"
-            );
-            assert_eq!(
-                requests
-                    .iter()
-                    .map(|request| rounds(request))
-                    .collect::<Vec<_>>(),
-                [ROUNDS, ROUNDS_LEFT_BY_A_RETRY]
-            );
-            assert_tool_results_have_calls(&requests[1]);
+            assert_eq!(positions(&requests[1], &requests[0]), kept);
         });
     }
 
-    #[test]
-    fn an_earlier_summary_that_never_fits_fails_the_compaction() {
+    #[test_case(summarized_before(vec![Message::user("go on".into())]), &[3] ; "with_only_an_earlier_summary")]
+    #[test_case(History::new(vec![Message::user("work".into()), assistant_text("reply")]), &[3] ; "with_only_a_prompt_and_its_reply")]
+    #[test_case(History::new(vec![Message::user("work".into()), tool_use("call"), tool_result_carrier("call")]), &[4] ; "with_only_a_prompt_and_its_call")]
+    #[test_case(History::new(prompted_rounds()), &[9, 6, 4] ; "after_every_retry")]
+    fn a_request_that_never_fits_fails_the_compaction(
+        mut history: History,
+        messages_sent: &[usize],
+    ) {
         smol::block_on(async {
             let provider = MockProvider::new(vec![refused(), refused(), refused()]);
-            let mut history = summarized_before(vec![Message::user("go on".into())]);
             let before = (history.len(), history.epoch(), history.item_head());
             let (raw_tx, _rx) = flume::unbounded();
 
             let error = compact(
                 &provider,
-                &default_model(),
+                &small_context_model(CRAMPED_WINDOW),
                 &mut history,
                 &EventSender::new(raw_tx, 0),
                 &AgentConfig::default(),
@@ -3140,14 +3106,10 @@ mod tests {
                 (history.len(), history.epoch(), history.item_head()),
                 before
             );
-            assert!(
-                provider
-                    .requests
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .all(|request| opens_with_the_summary(request)),
-                "{SUMMARY_LEADS}"
+            let requests = provider.requests.lock().unwrap();
+            assert_eq!(
+                requests.iter().map(Vec::len).collect::<Vec<_>>(),
+                messages_sent
             );
         });
     }
@@ -3192,157 +3154,6 @@ mod tests {
             assert!(requests[0][0].is_observation());
             assert!(matches!(requests[0][1].role, Role::Assistant));
         });
-    }
-
-    #[test]
-    fn truncate_oldest_round_preserves_text_beside_orphan() {
-        let mut messages = vec![
-            Message::user("request".into()),
-            tool_use("expected"),
-            Message {
-                role: Role::User,
-                content: vec![
-                    tool_result("mismatched"),
-                    ContentBlock::Text {
-                        text: "keep me".into(),
-                    },
-                ],
-                ..Default::default()
-            },
-            Message::user("prompt".into()),
-        ];
-
-        truncate_oldest_round(&mut messages);
-        assert_tool_results_have_calls(&messages);
-
-        assert_eq!(messages.len(), 2);
-        assert!(
-            matches!(&messages[0].content[..], [ContentBlock::Text { text }] if text == "keep me")
-        );
-        assert_tool_results_have_calls(&messages);
-    }
-
-    #[test]
-    fn truncate_oldest_round_removes_single_user_message() {
-        let mut messages = vec![
-            Message::user("first".into()),
-            Message::user("second".into()),
-        ];
-        truncate_oldest_round(&mut messages);
-        assert_tool_results_have_calls(&messages);
-        assert_eq!(messages.len(), 1);
-        assert!(matches!(&messages[0].content[0], ContentBlock::Text { text } if text == "second"));
-    }
-
-    #[test]
-    fn truncate_oldest_round_removes_assistant_tool_pair() {
-        let mut messages = vec![
-            Message {
-                role: Role::Assistant,
-                content: vec![ContentBlock::tool_use("t1", "bash", serde_json::json!({}))],
-                ..Default::default()
-            },
-            Message {
-                role: Role::User,
-                content: vec![ContentBlock::ToolResult {
-                    tool_use_id: "t1".into(),
-                    content: "output".into(),
-                    is_error: false,
-                    output_ref: None,
-                }],
-                ..Default::default()
-            },
-            Message::user("keep me".into()),
-        ];
-        truncate_oldest_round(&mut messages);
-        assert_tool_results_have_calls(&messages);
-        assert_eq!(messages.len(), 1);
-        assert!(
-            matches!(&messages[0].content[0], ContentBlock::Text { text } if text == "keep me")
-        );
-    }
-
-    #[test]
-    fn truncate_oldest_round_removes_assistant_without_matching_tool_result() {
-        let mut messages = vec![
-            Message {
-                role: Role::Assistant,
-                content: vec![ContentBlock::tool_use("t1", "bash", serde_json::json!({}))],
-                ..Default::default()
-            },
-            Message::user("no tool result".into()),
-        ];
-        truncate_oldest_round(&mut messages);
-        assert_tool_results_have_calls(&messages);
-        assert_eq!(messages.len(), 1);
-        assert!(
-            matches!(&messages[0].content[0], ContentBlock::Text { text } if text == "no tool result")
-        );
-    }
-
-    #[test]
-    fn truncate_oldest_round_noop_on_single_message() {
-        let mut messages = vec![Message::user("only".into())];
-        truncate_oldest_round(&mut messages);
-        assert_tool_results_have_calls(&messages);
-        assert_eq!(messages.len(), 1);
-    }
-
-    #[test]
-    fn truncate_oldest_round_removes_plain_assistant() {
-        let mut messages = vec![
-            Message {
-                role: Role::Assistant,
-                content: vec![ContentBlock::Text {
-                    text: "reply".into(),
-                }],
-                ..Default::default()
-            },
-            Message::user("keep me".into()),
-        ];
-        truncate_oldest_round(&mut messages);
-        assert_tool_results_have_calls(&messages);
-        assert_eq!(messages.len(), 1);
-        assert!(
-            matches!(&messages[0].content[0], ContentBlock::Text { text } if text == "keep me")
-        );
-    }
-
-    #[test]
-    fn truncate_oldest_round_consecutive_assistants_drains_until_user() {
-        // [User, Assistant(no tools), Assistant(tools), User(results)] drains 2,
-        // leaving Assistant-first — keep draining until first is User.
-        let mut messages = vec![
-            Message {
-                role: Role::Assistant,
-                content: vec![ContentBlock::Text {
-                    text: "plain reply".into(),
-                }],
-                ..Default::default()
-            },
-            Message {
-                role: Role::Assistant,
-                content: vec![ContentBlock::tool_use("t1", "bash", serde_json::json!({}))],
-                ..Default::default()
-            },
-            Message {
-                role: Role::User,
-                content: vec![ContentBlock::ToolResult {
-                    tool_use_id: "t1".into(),
-                    content: "output".into(),
-                    is_error: false,
-                    output_ref: None,
-                }],
-                ..Default::default()
-            },
-            Message::user("keep me".into()),
-        ];
-        truncate_oldest_round(&mut messages);
-        assert_tool_results_have_calls(&messages);
-        assert_eq!(messages.len(), 1);
-        assert!(
-            matches!(&messages[0].content[..], [ContentBlock::Text { text }] if text == "keep me")
-        );
     }
 
     fn caching_model() -> Model {
