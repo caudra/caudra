@@ -8,7 +8,6 @@ import { useAppsListing } from "@/headless/use-apps"
 import { useApp } from "@/store"
 import { EmptyState } from "#web/components/surfaces/empty-state"
 import { ListCard, RowMenu, type RowAction } from "#web/components/surfaces/list-card"
-import { Notice } from "#web/components/surfaces/notice"
 import { StatusPill } from "#web/components/surfaces/status-pill"
 import { Button } from "#web/components/ui/button"
 import { useDocsNavigation } from "#web/docs/navigation"
@@ -17,6 +16,7 @@ import { docsAddress } from "@/docs/address"
 import { PageHeader } from "#web/fleet/layout"
 import { useLeaveFleet } from "#web/router"
 import { ItemPlace, PageFoot, ScopedPage, useHeld, useItemMenu, useSpacesOf } from "#web/spaces/page-scope"
+import { LoadFailed } from "#web/spaces/parts"
 import { HealthPill, When } from "./parts"
 
 export const APPS_TITLE = "Apps"
@@ -107,6 +107,7 @@ function AppCard({ app, inSpaces }: { app: AppSummary; inSpaces: RowAction[] }) 
 /** The apps the server runs, on the page of a space those it has: how each is doing, its last run and its next trigger. */
 export function AppsPage() {
   const { listing: every, error } = useAppsListing(!useAttention().connected)
+  const reread = useApp((state) => state.refreshApps)
   const { pick } = useHeld()
   const { actions, dialogs, keepFocus } = useItemMenu()
   const rows = useSpacesOf("app", (every ?? NONE).map(nameOf))
@@ -114,7 +115,7 @@ export function AppsPage() {
   return (
     <ScopedPage id="apps">
       <PageHeader title={APPS_TITLE} topic="apps-page" description={APPS_DETAIL} />
-      {error && <Notice tone="danger" role="alert">{error}</Notice>}
+      {error && <LoadFailed retry={() => void reread()} data-testid="apps-failed">{error}</LoadFailed>}
       {listing === null && !error && <p role="status" className="text-sm text-muted-foreground">{LOADING_APPS}</p>}
       {listing && (
         <section aria-label={APPS_TITLE} tabIndex={-1} onFocus={keepFocus} className="outline-none">

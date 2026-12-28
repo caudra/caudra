@@ -14,6 +14,7 @@ import { Input } from "#web/components/ui/input"
 import { Switch } from "#web/components/ui/switch"
 import { useNow } from "#web/lib/countdown"
 import { ItemPlace, useHeld, useItemMenu, useNewHome } from "#web/spaces/page-scope"
+import { LoadFailed } from "#web/spaces/parts"
 import type { EnvReply, HostRow, LentRow, LentStatus, SecretScope, SetRow } from "@/env/api"
 import {
   ACTIONS_FOR,
@@ -540,7 +541,7 @@ export function EnvState({ env, loading = LOADING_ENV, children }: { env: NodeEn
       {view.state === "ready" && !env.canWrite && <Notice tone="info" data-testid="env-read-only">{READ_ONLY}</Notice>}
       {view.state === "loading" && <p role="status" className="text-sm text-muted-foreground">{loading}</p>}
       {view.state === "unsupported" && <Notice tone="info" data-testid="env-unsupported">{ENV_UNSUPPORTED}</Notice>}
-      {view.state === "failed" && <Notice tone="danger" role="alert" data-testid="env-unreadable">{view.message}</Notice>}
+      {view.state === "failed" && <LoadFailed retry={env.reread} data-testid="env-unreadable">{view.message}</LoadFailed>}
       {view.state === "ready" && children(view.reply)}
     </>
   )

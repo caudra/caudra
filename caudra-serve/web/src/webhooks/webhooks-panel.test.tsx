@@ -6,7 +6,7 @@ import { createAppStore, DEVICE_TOKEN, StoreContext, webhooksOn, type AppStore }
 import { inSpace } from "@/env/text"
 import { GENERAL } from "@/spaces/api"
 import { spaceOf } from "@/spaces/model"
-import { moreElsewhere, SPACE_GONE } from "@/spaces/text"
+import { moreElsewhere, SPACE_GONE, TRY_AGAIN } from "@/spaces/text"
 import { CLIENT, RELEASE, spacesHub, TEST_SPACES, WITHOUT_CLIENT, type SpacesHub } from "@/test/spaces"
 import { INVALID_TOKEN, REFUSED_SETTINGS, tokenPath, TOKENS_PATH, type MailToken, type NewMailToken } from "@/webhooks/api"
 import { DEFAULT_SETTINGS, LABEL_REQUIRED, SCOPE_REQUIRED } from "#web/webhooks/model"
@@ -16,7 +16,7 @@ import { pageAddress, pageNamed } from "#web/spaces/space-pages"
 import type { AppRouter } from "#web/router"
 import { pathText } from "#web/spaces/switch"
 import { Routed } from "#web/test/router"
-import { changeElsewhere, choose as pick, mount as mountPage, saidOfNewHome, unmount } from "#web/test/spaces"
+import { buttonNamed, changeElsewhere, choose as pick, mount as mountPage, saidOfNewHome, unmount } from "#web/test/spaces"
 
 const SECRET = "secret-0123456789abcdef"
 const SIGNING_KEY = "signing-key-fedcba9876543210"
@@ -27,6 +27,7 @@ const CREATED = 201
 const NO_CONTENT = 204
 const BAD_REQUEST = 400
 const NOT_FOUND = 404
+const SERVER_ERROR = 500
 const UNAVAILABLE = 503
 const USED = Date.UTC(2026, 10, 1, 12)
 const CARD = '[data-testid="webhook-card"]'
@@ -175,6 +176,25 @@ test.each([
   expect(webhooksOn(store.getState())).toBe(false)
   expect(document.body.textContent).toContain(MESSAGING_UNAVAILABLE)
   expect(byTestId("webhooks-error")).toBeNull()
+})
+
+test("tokens that could not be listed are listed again when asked, which a refused revocation does not offer", async () => {
+  const hub = fakeHub([TOKEN])
+  let isDown = true
+  const store = hubStore(async (path, init) => (isDown ? new Response("down", { status: SERVER_ERROR }) : hub.fetch(path, init)))
+  mount(store, <WebhookList />)
+  await act(() => store.getState().refreshWebhooks())
+  const shown = () => [byTestId("webhooks-error") !== null, buttonNamed(TRY_AGAIN) !== null, document.querySelectorAll(CARD).length]
+  expect(shown()).toEqual([true, true, 0])
+
+  isDown = false
+  await click(buttonNamed(TRY_AGAIN))
+  expect(shown()).toEqual([false, false, 1])
+
+  isDown = true
+  await choose(document.querySelector(CARD)!, "revoke-webhook")
+  await click(byTestId("confirm-revoke-webhook"))
+  expect(shown()).toEqual([true, false, 1])
 })
 
 test("going online asks the hub for its tokens, so the menu knows whether to offer webhooks", async () => {

@@ -107,6 +107,15 @@ test("a space has its secrets and browser profiles, those shared with it, and th
   expect([secrets(), profiles()]).toEqual([[["RELEASE_KEY", ""], ["SHIP_KEY", "s-release"]], [["release", ""]]])
 })
 
+test("secrets that could not be read are read again when asked", async () => {
+  const { hub } = await open(CLIENT, { down: [ENV_PATH], env: { space_secrets: [{ name: TOKEN, space: CLIENT, path: "Client" }] } })
+  expect([shows("env-unreadable"), secrets()]).toEqual([true, []])
+
+  hub.down = []
+  await click(buttonNamed(TRY_AGAIN))
+  expect([shows("env-unreadable"), secrets()]).toEqual([false, [[TOKEN, ""]]])
+})
+
 test("browser profiles say that they load and that this failed, and are read again when asked", async () => {
   const slow = Promise.withResolvers<void>()
   let answer = () => slow.promise.then(() => new Response("down", { status: SERVER_ERROR }))

@@ -30,6 +30,7 @@ import { formatTime } from "@/devices/text"
 import { useFocusReturn } from "#web/hooks/use-focus-return"
 import { TOKEN_SPACE } from "#web/messaging/space-field"
 import { LINK, useHeld, useNewHome, type NewHome } from "#web/spaces/page-scope"
+import { LoadFailed } from "#web/spaces/parts"
 import { usePageSpace } from "#web/spaces/space-pages"
 import { GENERAL } from "@/spaces/api"
 import { spaceOf } from "@/spaces/model"
@@ -394,6 +395,7 @@ function TokenCards({ tokens, onDetails }: { tokens: MailToken[]; onDetails: (id
 export function WebhookList() {
   const listing = useApp((state) => state.webhookListing)
   const error = useApp((state) => state.webhooksError)
+  const relist = useApp((state) => state.refreshWebhooks)
   const [shown, setShown] = useState<string | null>(null)
   const { space } = useHeld()
   const all = listing?.kind === "listed" ? listing.tokens : []
@@ -405,7 +407,9 @@ export function WebhookList() {
   const revoked = tokens.filter((token) => token.revoked_ms !== null)
   return (
     <SheetBody className="flex flex-col gap-3">
-      {error && <Notice tone="danger" role="alert" data-testid="webhooks-error">{error}</Notice>}
+      {error && (listing === null
+        ? <LoadFailed retry={() => void relist()} data-testid="webhooks-error">{error}</LoadFailed>
+        : <Notice tone="danger" role="alert" data-testid="webhooks-error">{error}</Notice>)}
       {listing?.kind === "unavailable" && <EmptyState icon={WebhookIcon}>{MESSAGING_UNAVAILABLE}</EmptyState>}
       {listing?.kind === "listed" && live.length === 0 && <EmptyState icon={WebhookIcon}>{NO_WEBHOOKS}</EmptyState>}
       {live.length > 0 && <TokenCards tokens={live} onDetails={setShown} />}
