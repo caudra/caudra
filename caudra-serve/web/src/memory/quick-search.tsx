@@ -2,6 +2,7 @@ import { useEffect, useId, useRef, useState, type KeyboardEvent, type ReactNode,
 import { FileTextIcon, FolderIcon, LoaderCircleIcon, SearchIcon, XIcon } from "lucide-react"
 import { cn } from "cn"
 
+import { Sticky, StickyScope } from "#web/components/surfaces/sticky"
 import { Button } from "#web/components/ui/button"
 import { Input } from "#web/components/ui/input"
 import { NodePicker, useListedNodes } from "#web/fleet/node-picker"
@@ -185,7 +186,7 @@ export function MemoryQuickSearch({ owner, collections, at, className }: QuickSe
     if (rows.length === 0) return null
     return (
       <div role="group" aria-labelledby={`${id}-${kind}`} className="flex flex-col">
-        <div id={`${id}-${kind}`} role="presentation" className="px-2 pt-1.5 pb-1 text-xs font-medium text-muted-foreground">{label}</div>
+        <Sticky id={`${id}-${kind}`} role="presentation" className="-mx-1 -mb-px px-3 pt-1.5 pb-1 text-xs font-medium text-muted-foreground">{label}</Sticky>
         {rows.map(({ result, index }) => (
           <div
             key={resultKey(result)}
@@ -245,11 +246,13 @@ export function MemoryQuickSearch({ owner, collections, at, className }: QuickSe
         )}
       </span>
       {shown && (
-        <div className="absolute inset-x-0 top-full z-50 mt-1 flex max-h-[min(28rem,60dvh)] flex-col overflow-y-auto overscroll-contain rounded-lg bg-popover p-1 text-popover-foreground shadow-md ring-1 ring-foreground/10" data-testid="memory-search-results">
+        <div className="absolute inset-x-0 top-full z-50 mt-1 flex max-h-[min(28rem,60dvh)] flex-col overflow-y-auto overscroll-contain rounded-lg bg-popover p-1 text-popover-foreground shadow-md ring-1 ring-foreground/10 [--sticky-inset:-0.25rem] [--sticky-surface:var(--popover)]" data-testid="memory-search-results">
           <SearchState search={search} space={space?.name} />
           <div id={`${id}-results`} role="listbox" aria-label={SEARCH_MEMORY} aria-busy={!fresh} className={cn("flex flex-col transition-opacity", !fresh && "opacity-60")}>
-            {group(COLLECTIONS_GROUP, "collection")}
-            {group(NOTES_GROUP, "note")}
+            <StickyScope>
+              {group(COLLECTIONS_GROUP, "collection")}
+              {group(NOTES_GROUP, "note")}
+            </StickyScope>
           </div>
           {reply?.truncated && <p className="px-2 pt-1.5 pb-1 text-xs text-muted-foreground" data-testid="memory-search-limited">{RESULTS_LIMITED}</p>}
         </div>

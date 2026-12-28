@@ -7,6 +7,7 @@ import { EmptyState } from "#web/components/surfaces/empty-state"
 import { RowMenu, type RowAction } from "#web/components/surfaces/list-card"
 import { Notice } from "#web/components/surfaces/notice"
 import { StatusPill } from "#web/components/surfaces/status-pill"
+import { Sticky } from "#web/components/surfaces/sticky"
 import { Button } from "#web/components/ui/button"
 import { Checkbox } from "#web/components/ui/checkbox"
 import { Input } from "#web/components/ui/input"
@@ -187,21 +188,27 @@ function Notes({ owner, page, bulk }: { owner: MemoryOwner; page: MemoryCollecti
       {bulk.failure && <Notice tone="danger" role="alert" data-testid="memory-bulk-failed">{bulk.failure}</Notice>}
       {detail.notes.length === 0 ? <EmptyState compact>{NO_NOTES}</EmptyState> : (
         <>
-          <div className="flex flex-wrap gap-2">
-            <div className="relative min-w-48 flex-1">
+          <Sticky className="-mx-4 -mt-1 -mb-1.25 flex flex-wrap items-center gap-2 px-4 py-1">
+            {page.canWrite && (
+              <>
+                <Checkbox id={`${id}-all`} disabled={shown.length === 0} checked={chosenShown === 0 ? false : chosenShown === shown.length ? true : "indeterminate"} onCheckedChange={() => bulk.choose(shown.map(({ note }) => note.name), chosenShown < shown.length)} aria-label={selectAllNotes} className="pointer-coarse:size-5" data-testid="memory-note-select-all" />
+                <Label htmlFor={`${id}-all`} className="sr-only">{selectAllNotes}</Label>
+              </>
+            )}
+            <div className="relative min-w-40 flex-1">
               <SearchIcon aria-hidden className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
               <Input type="search" aria-label={SEARCH_NOTES} placeholder={search.state === "unsupported" ? FILTER_NOTES_HINT : SEARCH_NOTES_HINT} maxLength={MAX_SEARCH_QUERY} value={query} onChange={(event) => setQuery(event.target.value)} className="pl-8 pointer-coarse:min-h-11" data-testid="memory-note-filter" />
               {searching && <LoaderCircleIcon aria-hidden className="pointer-events-none absolute top-1/2 right-8 size-4 -translate-y-1/2 animate-spin text-muted-foreground motion-reduce:animate-none" />}
             </div>
             <Select value={order} onValueChange={(picked) => setOrder(picked as NoteOrder)}>
-              <SelectTrigger aria-label={SORT_NOTES} className="w-40 pointer-coarse:min-h-11" data-testid="memory-note-sort">
+              <SelectTrigger aria-label={SORT_NOTES} className="w-40 max-sm:w-32 pointer-coarse:min-h-11" data-testid="memory-note-sort">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
                 {Object.entries(NOTE_ORDERS).map(([value, label]) => <SelectItem key={value} value={value}>{label}</SelectItem>)}
               </SelectContent>
             </Select>
-          </div>
+          </Sticky>
           {search.state === "failed" && <Notice tone="warning" data-testid="memory-note-search-failed">{search.message}</Notice>}
           {reply?.truncated && <p className="text-xs text-muted-foreground" data-testid="memory-note-search-limited">{TEXT_MATCHES_LIMITED}</p>}
           {shown.length === 0 ? <p role="status" className="text-sm text-muted-foreground" data-testid="memory-note-none">{searching ? SEARCHING_TEXT : NO_MATCH}</p> : (
@@ -209,12 +216,7 @@ function Notes({ owner, page, bulk }: { owner: MemoryOwner; page: MemoryCollecti
               <table className="w-full text-sm">
                 <thead className="text-left text-xs text-muted-foreground">
                   <tr className="border-b">
-                    {page.canWrite && (
-                      <th className="w-8 py-1.5 font-normal pointer-coarse:w-11 pointer-coarse:py-3">
-                        <Checkbox id={`${id}-all`} checked={chosenShown === 0 ? false : chosenShown === shown.length ? true : "indeterminate"} onCheckedChange={() => bulk.choose(shown.map(({ note }) => note.name), chosenShown < shown.length)} aria-label={selectAllNotes} className="pointer-coarse:size-5" data-testid="memory-note-select-all" />
-                        <Label htmlFor={`${id}-all`} className="sr-only">{selectAllNotes}</Label>
-                      </th>
-                    )}
+                    {page.canWrite && <td className="w-8 pointer-coarse:w-11" />}
                     <th className="py-1.5 pr-3 font-normal">{NOTE_COLUMNS.name}</th>
                     <th className="py-1.5 pr-3 font-normal max-sm:hidden">{NOTE_COLUMNS.tokens}</th>
                     <th className="py-1.5 pr-3 font-normal">{NOTE_COLUMNS.updated}</th>
