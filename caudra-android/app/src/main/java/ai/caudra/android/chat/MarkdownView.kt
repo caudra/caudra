@@ -1,8 +1,8 @@
 package ai.caudra.android.chat
 
+import ai.caudra.android.sideScroll
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -327,7 +327,7 @@ private fun MarkdownTable(table: Block.Table, ink: Ink) {
                 }
             }
         },
-        modifier = Modifier.blockReveal().horizontalScroll(rememberScrollState()),
+        modifier = Modifier.blockReveal().sideScroll(),
     ) { cells, _ ->
         val rows = cells.size / columns
         val minWidth = MIN_CELL_WIDTH.roundToPx()

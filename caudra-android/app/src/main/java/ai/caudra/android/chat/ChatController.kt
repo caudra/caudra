@@ -194,6 +194,7 @@ internal class ChatController(
     private val worker: CoroutineDispatcher = Dispatchers.Default,
     val side: SideConversation = SideConversation(),
     private val choices: StartChoices = StartChoices({ null }, { _, _ -> }),
+    private val chats: RecentChats? = null,
     private val newId: () -> String = { UUID.randomUUID().toString() },
 ) {
     private val scope = CoroutineScope(SupervisorJob() + dispatcher)
@@ -213,6 +214,7 @@ internal class ChatController(
         private set
     private var complete = true
     private val mutableState = MutableStateFlow(ChatState(sessionId = sessionId, title = opening?.title?.takeIf { it.isNotBlank() } ?: NEW_TITLE,
+        entries = row()?.let { chats?.get(it) }.orEmpty(),
         fresh = initialFresh.takeIf { handoff == null || handoff.destination == handoff.shown.item.place.key },
         source = handoff?.shown.takeIf { opening == null }, changedSource = handoff?.changed))
 
@@ -225,6 +227,10 @@ internal class ChatController(
     fun start() {
         if (connecting?.isActive == true || current != null) return
         reconnect()
+        row()?.takeIf { state.value.entries.isEmpty() }?.let { row -> scope.launch {
+            val entries = chats?.find(row) ?: return@launch
+            mutableState.update { if (it.entries.isEmpty() && it.phase != Phase.Ready) it.copy(entries = entries) else it }
+        } }
     }
 
     fun resume() {
@@ -1364,8 +1370,14 @@ internal class ChatController(
         }
     }
 
+    private fun row() = sessionId?.let { "$node/$it" }
+
     private fun drop() {
         val connection = current ?: return
+        if (state.value.phase == Phase.Ready) {
+            flush()
+            row()?.let { chats?.keep(it, state.value.entries) }
+        }
         current = null
         children.detach()
         side.disconnect()
