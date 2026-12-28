@@ -10,7 +10,7 @@ import { SpaceSelect } from "#web/spaces/parts"
 import { problemAt, ReviewedDialog, useReviewedEdit } from "#web/spaces/reviewed-edit"
 import { useSaidSaved, useSaveNow } from "#web/spaces/saved"
 import { ALL_SPACES, type SpaceId, type SpacesView, type SpaceView } from "@/spaces/api"
-import { ancestors, isFixed, pausedBy, within } from "@/spaces/model"
+import { ancestors, divided, isFixed, pausedBy, within } from "@/spaces/model"
 import {
   DELETE,
   MOVE,
@@ -86,8 +86,8 @@ export function MoveDialog({ view, space, close }: DialogProps) {
   )
 }
 
-/** The button that pauses `space` or resumes the one that holds it, and the menu of what else to do with it. `remove` asks
- * before it deletes. */
+/** The button that pauses `space` or resumes the one that holds it, and the menu of what else to do with it once there are
+ * several. `remove` asks before it deletes. */
 export function SpaceMenu({ view, space, create, remove }: { view: SpacesView; space: SpaceView; create: (parent: SpaceId) => void; remove: () => void }) {
   const { saving, saveNow } = useSaveNow()
   const [open, setOpen] = useState<"pause" | "rename" | "move" | null>(null)
@@ -110,18 +110,20 @@ export function SpaceMenu({ view, space, create, remove }: { view: SpacesView; s
           {PAUSE}
         </Button>
       )}
-      <RowMenu
-        label={moreFor(space.name)}
-        testId="space-more"
-        actions={[
-          { label: NEW_SPACE_INSIDE, icon: PlusIcon, movesFocus: true, onSelect: () => create(space.id) },
-          ...(isFixed(space.id) ? [] : [
-            { label: RENAME, icon: PencilIcon, movesFocus: true, onSelect: () => setOpen("rename") },
-            { label: MOVE_SPACE, icon: FolderInputIcon, movesFocus: true, onSelect: () => setOpen("move") },
-            { label: DELETE, icon: Trash2Icon, destructive: true, movesFocus: true, onSelect: remove },
-          ]),
-        ]}
-      />
+      {divided(view) && (
+        <RowMenu
+          label={moreFor(space.name)}
+          testId="space-more"
+          actions={[
+            { label: NEW_SPACE_INSIDE, icon: PlusIcon, movesFocus: true, onSelect: () => create(space.id) },
+            ...(isFixed(space.id) ? [] : [
+              { label: RENAME, icon: PencilIcon, movesFocus: true, onSelect: () => setOpen("rename") },
+              { label: MOVE_SPACE, icon: FolderInputIcon, movesFocus: true, onSelect: () => setOpen("move") },
+              { label: DELETE, icon: Trash2Icon, destructive: true, movesFocus: true, onSelect: remove },
+            ]),
+          ]}
+        />
+      )}
       {open === "pause" && <PauseDialog {...dialog} />}
       {open === "rename" && <RenameDialog {...dialog} />}
       {open === "move" && <MoveDialog {...dialog} />}

@@ -10,7 +10,6 @@ import { pageNamed } from "#web/spaces/space-pages"
 import { MachineNotes, ManagedNotice, SpentHere, useSpaceShown } from "#web/spaces/space-shown"
 import { useOpenSpace } from "#web/spaces/switch"
 import type { SpaceId } from "@/spaces/api"
-import { divided } from "@/spaces/model"
 
 const { label: TITLE } = pageNamed("limits")
 
@@ -25,7 +24,7 @@ export function LimitsPage() {
   const changeable = view.managed_by === null
   return (
     <div className="flex flex-col gap-4 text-sm" data-testid="limits-page" data-space={space.id}>
-      <PageHeader title={TITLE} topic="spaces" actions={changeable && divided(view) && <SpaceMenu view={view} space={space} create={setParent} remove={() => askToDelete(space)} />} />
+      <PageHeader title={TITLE} topic="spaces" actions={changeable && <SpaceMenu view={view} space={space} create={setParent} remove={() => askToDelete(space)} />} />
       <ManagedNotice />
       <MachineNotes view={view} id={space.id} />
       <SpentHere space={space} />

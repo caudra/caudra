@@ -12,7 +12,7 @@ import { BusyIcon } from "#web/memory/busy-icon"
 import { editFailure } from "#web/spaces/saved"
 import { Refused } from "@/lib/api"
 import { GONE, refusedField, STALE, type SpaceEdit, type Written } from "@/spaces/api"
-import { spaceOf } from "@/spaces/model"
+import { divided, spaceOf } from "@/spaces/model"
 import { affectedText, andMore, CANCEL, LINKED_SESSIONS, MACHINES_STOP, removesEntry, SPACE_CHANGED, TRY_AGAIN, WHO_THIS_AFFECTS } from "@/spaces/text"
 import { remoteMachines, SIGNED_OUT, useApp } from "@/store"
 
@@ -169,7 +169,7 @@ export function ReviewedChanges({ review: { written, busy }, quiet, harmless = f
           {affected.length > 0 && (
             <ul className="flex max-h-36 flex-col gap-1 overflow-y-auto rounded-lg border px-2.5 py-2" data-testid="space-review-affected">
               {affected.slice(0, MOST_AFFECTED).map((session) => (
-                <li key={session.session} className="wrap-anywhere">{affectedText(session, view === null ? undefined : spaceOf(view, session.space)?.path)}</li>
+                <li key={session.session} className="wrap-anywhere">{affectedText(session, view !== null && divided(view) ? spaceOf(view, session.space)?.path : undefined)}</li>
               ))}
               {affected.length > MOST_AFFECTED && <li className="text-muted-foreground">{andMore(affected.length - MOST_AFFECTED)}</li>}
             </ul>
