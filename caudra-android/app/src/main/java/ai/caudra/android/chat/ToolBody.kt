@@ -240,9 +240,11 @@ private fun fallback(value: Any?): ToolBody? = when (value) {
 private fun outputRefusal(output: JSONObject?): SpaceBlock? =
     spaceBlock(output?.optJSONObject("Plain")?.takeIf { it.isNull("lua_provenance") }?.optJSONObject("state")?.optJSONObject("refusal"))
 
-/** Everything spaces blocked in a call, each thing once. A deferred output lists it, also for the calls inside it. */
+/** Everything spaces blocked in a call, each thing once. A deferred output lists it, also for the calls inside it.
+ * Of several refused commands, one that only reads stays, because it offers more to allow. */
 internal fun outputRefusals(output: JSONObject): List<SpaceBlock> =
-    if (output.opt("deferred") == true) output.firstObjects("refusals").mapNotNull { spaceBlock(it.optJSONObject("refusal")) }.distinct()
+    if (output.opt("deferred") == true) output.firstObjects("refusals").mapNotNull { spaceBlock(it.optJSONObject("refusal")) }
+        .sortedByDescending { it.reads }.distinctBy { it.copy(reads = false) }
     else listOfNotNull(outputRefusal(output))
 
 internal fun previewBody(preview: JSONObject): ToolBody? {

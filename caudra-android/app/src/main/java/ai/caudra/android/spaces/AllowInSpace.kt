@@ -11,6 +11,7 @@ import ai.caudra.android.review.value
 import android.widget.Toast
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.foundation.verticalScroll
@@ -35,25 +36,34 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
 
 private const val CHECKING = "Checking what this changes…"
+private const val NOT_SANDBOXED = "Caudra checks each command before it runs, but does not sandbox it. " +
+    "Agents here can also change files on this machine, so they can still get around this limit."
 
 /** Asks whether a space may allow what it blocks. */
 internal val LocalAllowInSpace = compositionLocalOf<(Space, SpaceBlock) -> Unit> { { _, _ -> } }
 
-/** The button of a card about something a space blocked, as long as the open hub has that space.
- * `named` puts that thing on it, for a card that does not say what it was. */
+/** The buttons of a card about something a space blocked, as long as the open hub has that space.
+ * `named` puts that thing on its button, for a card that does not say what it was. */
 @Composable
 internal fun AllowInSpace(block: SpaceBlock, named: Boolean = false) {
     val space = LocalSpaces.current?.get(block.space) ?: return
     val ask = LocalAllowInSpace.current
-    val item = if (named) "${oneLine(block.item)} " else ""
-    DisableSelection { OutlinedButton({ ask(space, block) }) { Text("Allow ${item}in ${space.name}") } }
+    DisableSelection {
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            for (offer in block.offers) {
+                val item = if (named || offer != block) "${oneLine(offer.item)} " else ""
+                OutlinedButton({ ask(space, offer) }) { Text("Allow ${item}in ${space.name}") }
+            }
+        }
+    }
 }
 
-/** What allowing `block` means, with the other entries that go for it. */
-internal fun allowLines(block: SpaceBlock, removed: List<String>): List<String> = buildList {
+/** What allowing `block` in `space` means, with the other entries that go for it. */
+internal fun allowLines(space: Space, block: SpaceBlock, removed: List<String>): List<String> = buildList {
     add("This changes the limits for every session in this space and its inner spaces.")
     removed.filter { it != block.item }.mapTo(this) { "Removes the entry $it." }
     if (block.shell) add("An agent with shell on this machine runs as you and can get around a space.")
+    else if (block.reads && space.writes) add(NOT_SANDBOXED)
 }
 
 internal fun allowedText(space: Space, block: SpaceBlock, written: Written): String =
@@ -82,7 +92,7 @@ internal fun AllowDialog(spaces: SpacesModel, asked: Space, block: SpaceBlock, c
         when (val seen = preview) {
             Load.Loading -> Loading(CHECKING)
             is Load.Failed -> Notice(seen.message, tone = Tone.Danger) { scope.launch { check() } }
-            is Load.Done -> allowLines(block, seen.value.removed).forEach { Text(it) }
+            is Load.Done -> allowLines(space, block, seen.value.removed).forEach { Text(it) }
         }
     }
 }

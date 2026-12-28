@@ -96,9 +96,14 @@ class ToolBodyTest {
         val listed = deferred.getJSONArray("refusals")
             .put(JSONObject("""{"path":[3],"refusal":{"refusal":"later",$by}}"""))
             .put(JSONObject("""{"path":[],"refusal":{"refusal":"blocked","part":"tool","item":"batch",$by}}"""))
+            .put(JSONObject("""{"path":[4],"refusal":{"refusal":"blocked","part":"tool","item":"shell",$by}}"""))
+        val shell = listed.getJSONObject(0).getJSONObject("refusal")
+        listed.put(JSONObject().put("path", JSONArray("[5]")).put("refusal", JSONObject(shell.toString()).put("reads", true)))
         transcript.apply(update("completed", JSONObject().put("output", deferred)))
-        assertEquals(5, listed.length())
-        assertEquals(listOf("shell", "sheet:set", "batch"), call().refusals.map { it.item })
+        assertEquals(7, listed.length())
+        val blocks = call().refusals
+        assertEquals(listOf("shell" to true, "sheet:set" to false, "batch" to false, "shell" to false), blocks.map { it.item to it.reads })
+        assertEquals("spc_1", blocks.last().space)
         assertTrue(call().opensByDefault())
     }
 
