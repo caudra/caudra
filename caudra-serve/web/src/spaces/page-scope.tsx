@@ -14,7 +14,6 @@ import { pathText } from "#web/spaces/switch"
 import { useKeptFocus } from "#web/spaces/use-kept-focus"
 import { inSpace } from "@/env/text"
 import { SELF_NODE, type NodeId } from "@/lib/node"
-import type { LinkedNode } from "@/nodes/api"
 import { ALL_SPACES, GENERAL, type ItemKind, type ItemRef, type SpaceId, type SpaceItem, type SpacesView, type SpaceView } from "@/spaces/api"
 import { divided, isMovable, spaceOf, staysHere, within } from "@/spaces/model"
 import { splitName } from "@/spaces/names"
@@ -41,13 +40,10 @@ export function ScopedPage({ id, children }: { id: SpacePageId; children: ReactN
   )
 }
 
-/** Whether a machine has the spaces of this server, as it last said. It keeps them while it is offline. */
-const hasTheseSpaces = ({ spaces }: LinkedNode) => spaces != null && spaces.blocked === null && spaces.confirmed !== null
-
 /** What the hub lists of a thing, and the spaces whose pages have it: its own first, then those it is shared with. The name
  * of a topic or secret tells its space, also where the hub lists none. The hub knows a computer of a linked machine only
  * once it was moved or shared, and then by its ID alone. So the machine tells its name, and one that the hub does not know
- * is in General if its machine has these spaces. */
+ * is in General once its machine took these spaces. While a machine does not follow them, its computers are in none. */
 function useItems(): Pick<Held, "itemOf" | "spacesOf"> {
   const items = useApp((state) => state.spaceItems?.items)
   const machines = useApp(useShallow(remoteMachines))
@@ -66,9 +62,9 @@ function useItems(): Pick<Held, "itemOf" | "spacesOf"> {
     }
     const computer = linked(kind, id)
     if (computer === null) return item
-    const named = { name: computer.name, detail: computer.machine.label }
-    if (item) return { ...item, ...named }
-    return hasTheseSpaces(computer.machine) ? { kind, item: id, ...named, home: GENERAL, shared: [] } : undefined
+    const { name, machine: { label, spaces } } = computer
+    if (spaces?.blocked || (!item && spaces?.confirmed == null)) return undefined
+    return { ...(item ?? { kind, item: id, home: GENERAL, shared: [] }), name, detail: label }
   }
   const spacesOf = (kind: ItemKind, id: string): SpaceId[] => {
     const item = itemOf(kind, id)

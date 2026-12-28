@@ -107,12 +107,25 @@ test.each<[string, SpaceId | null, ReturnType<typeof sections>, string | undefin
   expect([sections(), testId("page-foot")?.textContent]).toEqual([machines, foot])
 })
 
-test("a linked machine that goes offline keeps its computers in their spaces", async () => {
-  const { store } = await openLinked(GENERAL)
-  await act(async () => store.setState({ nodeListing: { kind: "listed", nodes: [{ ...GPU, online: false }, APART] } }))
+test.each<[string, SpaceId, LinkedNode["spaces"], string]>([
+  ["", GENERAL, GPU.spaces, RUNNER.name],
+  [", and is not back since the hub restarted,", RELEASE, { confirmed: null, blocked: null }, TRAINER.name],
+])("a linked machine that goes offline%s keeps its computers in their spaces", async (_, space, spaces, kept) => {
+  const { store } = await openLinked(space)
+  await act(async () => store.setState({ nodeListing: { kind: "listed", nodes: [{ ...GPU, online: false, spaces }, APART] } }))
   await flush()
 
-  expect([sections(), testId("computers-offline")?.textContent]).toEqual([[[SELF_NODE], [GPU.id, ["runner", undefined]]], OFFLINE_LISTED])
+  expect([sections(), testId("computers-offline")?.textContent]).toEqual([[[SELF_NODE], [GPU.id, [kept, undefined]]], OFFLINE_LISTED])
+})
+
+test("a computer that was put in a space before its machine left these spaces is in none of them, and does not move", async () => {
+  const placed = testItem("computer", BUILDER.id, "", { home: CLIENT })
+  const { router } = await openLinked(CLIENT, { items: { revision: TEST_SPACES.revision, items: [...ITEMS, placed] } })
+  expect([sections(), shows("computers-away"), testId("page-foot")?.textContent]).toEqual([[[SELF_NODE], [GPU.id]], false, moreElsewhere(4)])
+
+  await act(() => router.navigate({ to: pageAddress(PAGE, null), search: {} }))
+  expect(sections().at(-1)).toEqual([APART.id, ["builder", undefined]])
+  expect(await menuOf(testId("computer-menu", testIds("computer-row").at(-1)))).not.toContain(MOVE_ITEM)
 })
 
 test.each<[string, Computer[] | null, string[], boolean]>([
