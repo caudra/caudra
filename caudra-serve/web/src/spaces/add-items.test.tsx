@@ -1,12 +1,12 @@
 import { afterEach, expect, test } from "bun:test"
 import { act } from "react"
 
-import { buttonNamed, changeElsewhere, click, openPage, pause, pickFromMenu, saveButton, shows, testId, testIds, toastsSaid, unmount } from "#web/test/spaces"
+import { buttonNamed, changeElsewhere, click, openPage, pause, pickFromMenu, saveButton, shows, testId, testIds, toastsSaid, type, unmount } from "#web/test/spaces"
 import { computersPath, type Computer } from "@/computers/api"
 import type { LinkedNode } from "@/nodes/api"
-import { SPACE_ITEMS_PATH, SPACES_PATH, type SpaceItem } from "@/spaces/api"
+import { SPACE_ITEMS_PATH, SPACES_PATH, type ItemKind, type SpaceItem } from "@/spaces/api"
 import { itemKey } from "@/spaces/model"
-import { ADD_ITEMS, addTitle, CONTENTS_FAILED, movedItems, NOTHING_TO_ADD, notReadOnly, READING_CONTENTS, sharedItems, SHARES_BROWSER, THEIR_SESSIONS_COME, TRY_AGAIN } from "@/spaces/text"
+import { ADD_ITEMS, addTitle, CONTENTS_FAILED, movedItems, NO_ITEM, NOTHING_TO_ADD, notReadOnly, READING_CONTENTS, sharedItems, SHARES_BROWSER, THEIR_SESSIONS_COME, TRY_AGAIN } from "@/spaces/text"
 import { NO_COMPUTERS } from "@/store/computers"
 import { testNodeId } from "@/test/ids"
 import { CAUDRA, CLIENT, RELEASE, saves, spacesHub, TEST_SPACES, testItem, testMachine, withSpace, type SpacesHub } from "@/test/spaces"
@@ -29,6 +29,8 @@ async function openAdd(hub: SpacesHub, nodes?: LinkedNode[]) {
   return opened
 }
 const box = (item: SpaceItem) => document.querySelector<HTMLButtonElement>(`[data-testid="space-item-check"][data-item="${itemKey(item)}"]`)
+const kindBox = (kind: ItemKind) => document.querySelector<HTMLButtonElement>(`[data-testid="space-kind-check"][data-kind="${kind}"]`)
+const ticked = (...boxes: (HTMLElement | null)[]) => boxes.map((box) => box?.getAttribute("aria-checked"))
 const offered = () => testIds("space-item-check").map(({ dataset }) => dataset.item)
 const lines = () => testIds("space-item-check").map((check) => check.closest("label")?.textContent)
 
@@ -110,6 +112,54 @@ test("what can be added stands by name, and two projects of one name in one spac
   expect(lines()).toEqual(["docsClient", "website~/prj_1Client", "websiteCaudra", "website~/prj_4Client"])
 })
 
+test("the box of a kind ticks and clears what the search shows of it, and the search itself changes no tick", async () => {
+  const docs = testItem("project", "prj_3", "docs", { home: CLIENT })
+  const hub = holding([WEBSITE, docs, BUILDER])
+  await openAdd(hub)
+  await click(box(BUILDER))
+  await click(kindBox("project"))
+  expect(ticked(kindBox("project"), kindBox("computer"), box(docs), box(WEBSITE))).toEqual(["true", "true", "true", "true"])
+
+  await type(testId("space-add-search"), "docs")
+  expect([offered(), ticked(kindBox("project"))]).toEqual([[itemKey(docs)], ["true"]])
+  await click(kindBox("project"))
+  await type(testId("space-add-search"), "")
+  expect(ticked(kindBox("project"), kindBox("computer"), box(docs), box(WEBSITE))).toEqual(["mixed", "true", "false", "true"])
+  await pause()
+  expect(hub.sent.at(-1)?.body).toEqual({ items: [{ kind: "computer", item: "cmp_1" }, { kind: "project", item: "prj_2" }], access: "home" })
+})
+
+test("a kind that cannot be shared read only has no box to tick, and gets its ticks back", async () => {
+  await openAdd(holding([WEBSITE, BUILDER]))
+  await click(testId("space-add-way-share"))
+  await click(testId("space-item-access-read"))
+  await click(testId("space-add-way-move"))
+  await click(kindBox("computer"))
+  await click(testId("space-add-way-share"))
+  expect([kindBox("computer")?.disabled, ...ticked(kindBox("computer"), box(BUILDER))]).toEqual([true, "false", "false"])
+  await click(testId("space-item-access-use"))
+  expect([kindBox("computer")?.disabled, ...ticked(kindBox("computer"), box(BUILDER))]).toEqual([false, "true", "true"])
+})
+
+test("the search finds a name, a detail, a kind and the space a thing is in, and Enter in it adds nothing", async () => {
+  const folder = testItem("project", "prj_3", "docs", { home: CAUDRA, detail: "~/work/handbook" })
+  const hub = holding([WEBSITE, folder, BUILDER, NOTES])
+  await openAdd(hub)
+  const found = async (words: string) => {
+    await type(testId("space-add-search"), words)
+    return offered()
+  }
+  expect([await found("SITE"), await found("handbook"), await found("computers"), await found("project client")]).toEqual([[itemKey(WEBSITE)], [itemKey(folder)], [itemKey(BUILDER)], [itemKey(WEBSITE)]])
+  expect([await found("nothing like it"), testId("space-add")?.textContent?.includes(NO_ITEM)]).toEqual([[], true])
+
+  await found("")
+  await click(box(WEBSITE))
+  await pause()
+  const enter = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true })
+  testId("space-add-search")!.dispatchEvent(enter)
+  expect([enter.defaultPrevented, saveButton().disabled]).toEqual([true, false])
+})
+
 test("notes are proposed to be only read", async () => {
   const notes = { ...NOTES, shared: [] }
   await openAdd(holding([notes]))
@@ -122,6 +172,7 @@ test("notes are proposed to be only read", async () => {
 test("a space that has everything says that there is nothing to add", async () => {
   await openAdd(holding([OWN]))
   expect(testId("space-add")?.textContent).toContain(NOTHING_TO_ADD.move)
+  expect(shows("space-add-search")).toBe(false)
   await click(testId("space-add-way-share"))
   expect(testId("space-add")?.textContent).toContain(NOTHING_TO_ADD.share)
 })
