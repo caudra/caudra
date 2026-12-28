@@ -28,7 +28,7 @@ export const OVERVIEW = "/spaces"
 export const OVERVIEW_NAME = "Spaces"
 
 /** What an address shows: a page of one space, of all of them (`space` is null), or the overview of the spaces (`page` is null). */
-export interface SpaceAddress {
+interface SpaceAddress {
   page: SpacePage | null
   space: SpaceId | null
   /** False on the page of one thing, such as a note or a computer. */

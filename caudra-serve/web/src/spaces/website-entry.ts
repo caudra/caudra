@@ -19,7 +19,7 @@ export function siteOfLink(text: string): string | null {
   }
 }
 
-export interface SiteContext {
+interface SiteContext {
   /** Whether the list says what is allowed. Else it says what is blocked. */
   only: boolean
   names: string[]

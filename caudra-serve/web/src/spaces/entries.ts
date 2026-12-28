@@ -8,7 +8,7 @@ import { ACCESS_PARTS } from "@/spaces/model"
 import { sessionsText, spaceLabel } from "@/spaces/text"
 import { StoreContext, useApp } from "@/store"
 
-export const USED_HERE = "Used here"
+const USED_HERE = "Used here"
 const NO_CHOICES: ChoiceGroup[] = []
 
 type Activity = SpaceActivity | null | undefined
