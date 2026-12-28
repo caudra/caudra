@@ -7,6 +7,7 @@
 //! Deciding what a word means from its raw text is what leaked `$HOME`, then a
 //! brace expansion, so the decoding is not repeated here.
 
+use std::iter;
 use std::path::{Component, Path, PathBuf};
 
 use caudra_agent::permissions::{
@@ -94,6 +95,9 @@ const GIT_CAT_FILE_FLAGS: &[&str] = &["-p", "-t", "-s", "-e"];
 /// Short flags whose value travels glued to them, as in `-U5`, `-M50%`, and
 /// `-Sneedle`.
 const GIT_GLUED_FLAGS: &[&str] = &["-U", "-M", "-C", "-B", "-S", "-G", "-n"];
+/// Subcommands with a short flag whose value is a file they read. Git prints
+/// lines of either file, in its matches or its errors.
+const GIT_FILE_FLAGS: &[(&str, &str)] = &[("blame", "-S"), ("grep", PATTERN_FILE_FLAG)];
 const GIT_READ_FLAGS: &[&str] = &[
     "--oneline",
     "--short",
@@ -247,6 +251,7 @@ const GIT_SIGNATURE_PLACEHOLDER: &str = "%G";
 const GIT_LIST_FLAGS: &[&str] = &["--list", "-l", "--no-color", "--color=never"];
 const GIT_BRANCH_FLAGS: &[&str] = &["--all", "-a", "--remotes", "-r", "--verbose", "-v", "-vv"];
 const RG: &str = "rg";
+const PATTERN_FILE_FLAG: &str = "-f";
 /// Flags that read past what a rule reviewed, beside those that run a command,
 /// which `command_flag` finds.
 const RG_DENIED_FLAGS: &[&str] = &["--pre-glob", "--search-zip", "--follow", "-L", "-z"];
@@ -433,6 +438,7 @@ const UNPARSED_REFUSAL: &str = "Caudra couldn't read it. Run each command on its
 const URL_SCHEME_END: &str = "://";
 const URL_SCHEME_PUNCTUATION: &str = "+.-";
 const HOME_PREFIX: char = '~';
+const PART_SEPARATORS: [char; 2] = ['=', ':'];
 const CD: &str = "cd";
 const UNSET: &str = "unset";
 const SET: &str = "set";
@@ -827,7 +833,7 @@ pub(crate) fn shell_read_only_verdict(
         RG => {
             !runs_flagged_command(RG, &arguments)
                 && !denies(&arguments, RG_DENIED_FLAGS)
-                && no_attached_pattern_file(&arguments)
+                && !attaches(&arguments, PATTERN_FILE_FLAG)
         }
         GREP => GREP_OPTIONS.admits(&arguments),
         executable if let Some(options) = reader_options(executable) => {
@@ -1073,10 +1079,22 @@ pub(crate) fn decimal(value: &str) -> bool {
     !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit())
 }
 
-fn no_attached_pattern_file(arguments: &[&str]) -> bool {
+/// Whether a word holds the short `flag` together with a value or other flags.
+fn attaches(arguments: &[&str], flag: &str) -> bool {
     arguments
         .iter()
-        .all(|argument| *argument == "-f" || !hides_in_cluster(argument, "-f"))
+        .any(|argument| *argument != flag && hides_in_cluster(argument, flag))
+}
+
+/// Whether git reads a file that no word of its own names.
+fn git_hides_a_file(arguments: &[&str]) -> bool {
+    arguments
+        .split_first()
+        .is_some_and(|(subcommand, arguments)| {
+            GIT_FILE_FLAGS
+                .iter()
+                .any(|(reader, flag)| reader == subcommand && attaches(arguments, flag))
+        })
 }
 
 /// Whether a command only reads, and only where reading needs no approval:
@@ -1135,13 +1153,15 @@ fn command_paths(
     match scope.executable.as_str() {
         CD => paths.push(cd_target(&arguments, workdir).ok_or_else(untold_command)?),
         GIT => {
-            let (moves, rest) = read_git_globals(&arguments).ok_or_else(untold_command)?;
+            let (moves, rest) = read_git_globals(&arguments)
+                .filter(|(_, rest)| !git_hides_a_file(rest))
+                .ok_or_else(untold_command)?;
+            // Git moves by the folders on disk, unlike a `cd`, which takes `..`
+            // out of the text.
             let folder = moves
                 .into_iter()
                 .try_fold(workdir.to_path_buf(), |folder, moved| {
-                    (!moved.starts_with(HOME_PREFIX))
-                        .then(|| logical_path(&folder, moved))
-                        .ok_or_else(|| untold(moved))
+                    named_path(moved, &folder)
                 })?;
             let globals: Vec<_> = (0..arguments.len() - rest.len()).collect();
             paths.extend(argument_paths(&arguments, globs, &globals, &folder)?);
@@ -1188,6 +1208,7 @@ fn argument_paths(
             for part in argument_parts(argument) {
                 paths.push(named_path(part, workdir)?);
             }
+            paths.extend(names_with_separators(argument, workdir));
         }
     }
     Ok(paths)
@@ -1245,6 +1266,20 @@ fn argument_parts(argument: &str) -> impl Iterator<Item = &str> {
         let whole = url_shaped(value);
         value.split(move |letter| letter == ':' && !whole)
     })
+}
+
+/// The files whose own name holds what `argument_parts` splits at. An argument
+/// can name one as a whole or after any of its parts.
+fn names_with_separators(argument: &str, workdir: &Path) -> impl Iterator<Item = PathBuf> {
+    iter::once(argument)
+        .chain(
+            argument
+                .match_indices(PART_SEPARATORS)
+                .map(|(separator, _)| &argument[separator + 1..]),
+        )
+        .filter(|name| name.contains(PART_SEPARATORS))
+        .map(|name| workdir.join(name))
+        .filter(|path| path.symlink_metadata().is_ok())
 }
 
 /// Whether a word starts with a URL scheme and `://`.
@@ -1825,6 +1860,9 @@ mod tests {
     #[test_case("cat .git/HEAD" => true ; "inert_git_metadata")]
     #[test_case("git show HEAD:.env" => false ; "protected_revision_path")]
     #[test_case("rg --file=.env needle" => false ; "protected_attached_operand")]
+    #[test_case("git grep -f/etc/passwd" => false ; "a_pattern_file_attached_to_its_flag")]
+    #[test_case("git blame -S/etc/passwd notes.md" => false ; "a_revision_file_attached_to_its_flag")]
+    #[test_case("git log -S/etc/passwd" => true ; "a_searched_change_is_not_a_path")]
     #[test_case("grep -rn /api/ src" => true ; "a_grep_pattern_is_not_a_path")]
     #[test_case("rg -n -t rust http://localhost src" => true ; "a_ripgrep_pattern_after_a_value")]
     #[test_case("grep -e /etc/passwd src" => true ; "a_pattern_given_by_flag")]
@@ -1866,7 +1904,7 @@ mod tests {
     }
 
     #[test_case("git log", PROJECT, &["log"]; "where_it_runs")]
-    #[test_case("git -C ../other -C src show HEAD:lib.rs", "/home/dev/other/src", &["show", "HEAD", "lib.rs"]; "where_its_moves_lead")]
+    #[test_case("git -C /home/dev/other -C src show HEAD:lib.rs", "/home/dev/other/src", &["show", "HEAD", "lib.rs"]; "where_its_moves_lead")]
     fn git_resolves_its_words_in_the_folder_it_moves_to(
         command: &str,
         folder: &str,
@@ -1973,6 +2011,10 @@ mod tests {
     #[test_case(&["cat missing.md"] => true ; "a name that resolves to nothing is not a path we read")]
     #[test_case(&["find . -name *.rs"] => true ; "a pattern argument still resolves to nothing")]
     #[cfg_attr(unix, test_case(&["cd linked"] => false ; "a move through a symlinked directory"))]
+    #[cfg_attr(unix, test_case(&["git -C linked/.. log"] => false ; "a move out of a symlinked directory"))]
+    #[cfg_attr(unix, test_case(&["cat notes:1"] => false ; "a link with a colon in its name"))]
+    #[cfg_attr(unix, test_case(&["cat notes=1"] => false ; "a link with an equals sign in its name"))]
+    #[cfg_attr(unix, test_case(&["rg --file=notes:1 needle"] => false ; "such a link attached to a flag"))]
     // `sub/escape` leaves the project and `escape` names nothing, so the answer
     // is only right when the operand is resolved against the directory the `cd`
     // reached. Against the workdir it resolves to nothing and reads as confined.
@@ -1986,8 +2028,9 @@ mod tests {
         std::fs::create_dir(project.path().join("sub")).expect("subdirectory");
         #[cfg(unix)]
         {
-            std::os::unix::fs::symlink(&secret, project.path().join("notes.md"))
-                .expect("file link");
+            for link in ["notes.md", "notes:1", "notes=1"] {
+                std::os::unix::fs::symlink(&secret, project.path().join(link)).expect("file link");
+            }
             std::os::unix::fs::symlink(outside.path(), project.path().join("linked"))
                 .expect("dir link");
             std::os::unix::fs::symlink(&secret, project.path().join("sub/escape"))
