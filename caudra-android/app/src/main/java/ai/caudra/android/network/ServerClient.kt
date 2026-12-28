@@ -4,6 +4,7 @@ import android.content.Context
 import java.io.File
 import java.io.IOException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.asExecutor
 import kotlinx.coroutines.async
@@ -19,6 +20,8 @@ import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody
@@ -37,9 +40,14 @@ private const val TICKET_PREFIX = "caudra.ticket."
 private const val NO_SERVER = "This server is no longer paired."
 private const val NETWORK_CHANGED = "The connection changed. Try again."
 private const val NEW_TICKET = "Open the connection with a fresh ticket."
+private const val FIRST_BACKOFF_MS = 500L
 private const val MAX_BACKOFF_MS = 30_000L
+private const val ACP_TICKET = "/api/acp/ticket"
 private val nodeTicket = Regex("/api/n/[^/]+/(?:terminals/[0-9]+|incognito)/ticket")
 private val ticketLifetime = TimeUnit.MINUTES.toNanos(1)
+
+/** Whether a request may be sent twice, in case the connection it was first sent on had died unnoticed. */
+private fun repeatable(method: String, path: String) = method == "GET" || (method == "POST" && (path == ACP_TICKET || nodeTicket.matches(path)))
 
 private class Ticket(val server: String, val origin: String, val socketPath: String, val issued: Long = System.nanoTime())
 
@@ -60,6 +68,13 @@ private fun appEntry(row: JSONObject): Pair<String, AppClock> {
     return app to AppClock(revision, clock, (row.opt("activity_clock") as? Number)?.toLong(), (row.opt("health_clock") as? Number)?.toLong())
 }
 
+/** How a server is reached until the network changes. The first request finds its address while the others wait for it. */
+private class Reach {
+    val search = Mutex()
+    val routes = Routes()
+    @Volatile var searched = false
+}
+
 private class Generation(@Volatile var active: Boolean = true) {
     val http = transport().newBuilder().addInterceptor { chain ->
         checkActive()
@@ -68,6 +83,11 @@ private class Generation(@Volatile var active: Boolean = true) {
     val tickets = mutableMapOf<String, Ticket>()
     val sockets = mutableSetOf<WebSocket>()
     val states = mutableMapOf<String, SessionStates>()
+    private val reaches = mutableMapOf<String, Reach>()
+
+    @Synchronized fun reach(server: Server) = reaches.getOrPut(server.id) { Reach() }
+
+    @Synchronized fun close() = reaches.values.forEach { it.routes.clear() }
 
     fun checkActive() {
         if (!active) throw IOException(NETWORK_CHANGED)
@@ -172,6 +192,7 @@ class ServerClient internal constructor(private val store: ServerStore, private 
             old.http.dispatcher.cancelAll()
             sockets.forEach { it.cancel() }
             old.http.connectionPool.evictAll()
+            old.close()
         }
     }
 
@@ -209,27 +230,35 @@ class ServerClient internal constructor(private val store: ServerStore, private 
     }
 
     private suspend fun pick(epoch: Generation, pair: Credentials, expectedOrigin: String?): VerifiedRoute {
-        val candidates = (listOf(pair.last) + pair.addresses).distinct()
-        if (expectedOrigin != null && expectedOrigin != pair.last) throw IOException(NETWORK_CHANGED)
-        var failure: IOException? = null
-        for (origin in candidates) {
-            epoch.checkActive()
-            val route = try {
-                epoch.http.verify(pair, origin)
-            } catch (error: IOException) {
-                if (expectedOrigin != null) throw error
-                if (failure == null) failure = error
-                continue
-            }
-            synchronized(this) {
-                epoch.checkActive()
-                val latest = credentials(pair.server)
-                if (expectedOrigin != null && latest.last != origin) throw IOException(NETWORK_CHANGED)
-                if (latest.last != origin) replace(pair.server.id, latest.at(origin))
-            }
-            return route
+        if (expectedOrigin != null) {
+            if (expectedOrigin != pair.last) throw IOException(NETWORK_CHANGED)
+            return epoch.http.verify(pair, expectedOrigin).also { settle(epoch, pair.server, it.origin, expected = true) }
         }
-        throw failure ?: IOException(NO_SERVER)
+        val reach = epoch.reach(pair.server)
+        if (!reach.searched) reach.search.withLock {
+            if (!reach.searched) try {
+                return search(epoch, pair.server).also { if (it.secure) reach.routes.keep(it) }
+            } finally {
+                reach.searched = true
+            }
+            reach.routes.shared(credentials(pair.server).last)?.let { return it }
+        }
+        return search(epoch, pair.server, null)
+    }
+
+    private suspend fun search(epoch: Generation, server: Server, headStart: Long? = HEAD_START_MS): VerifiedRoute {
+        epoch.checkActive()
+        val pair = credentials(server)
+        return firstToAnswer((listOf(pair.last) + pair.addresses).distinct(), headStart) { epoch.http.verify(pair, it) }
+            .also { settle(epoch, server, it.origin) }
+    }
+
+    @Synchronized private fun settle(epoch: Generation, server: Server, origin: String, expected: Boolean = false) {
+        epoch.checkActive()
+        val latest = credentials(server)
+        if (latest.last == origin) return
+        if (expected) throw IOException(NETWORK_CHANGED)
+        replace(server.id, latest.at(origin))
     }
 
     suspend fun origin(server: Server): String = pick(generation, credentials(server), null).origin
@@ -253,23 +282,39 @@ class ServerClient internal constructor(private val store: ServerStore, private 
 
     private suspend fun <T> authorized(
         epoch: Generation, server: Server, method: String, path: String, body: JSONObject? = null,
-        expectedOrigin: String? = null, binary: RequestBody? = null, readSeconds: Long? = null, ifMatch: Long? = null, read: (Response) -> T,
+        expectedOrigin: String? = null, binary: RequestBody? = null, readSeconds: Long? = null, ifMatch: Long? = null,
+        stream: Boolean = false, read: (Response) -> T,
     ): T = withContext(Dispatchers.IO) {
         val pair = credentials(server)
-        val route = pick(epoch, pair, expectedOrigin)
+        val routes = epoch.reach(server).routes
         val payload = binary ?: body?.payload() ?: if (method in listOf("POST", "PUT", "PATCH")) "".toRequestBody() else null
-        val request = requestAt(route.origin, path).header("Authorization", "Bearer ${pair.token}")
-            .apply { if (ifMatch != null) header("If-Match", "\"$ifMatch\"") }.method(method, payload).build()
-        val http = readSeconds?.let { route.client.newBuilder().readTimeout(it, TimeUnit.SECONDS).build() } ?: route.client
-        try {
-            http.send(request, read)
-        } catch (error: ServerError) {
-            synchronized(this@ServerClient) {
-                epoch.checkActive()
-                if (error.status == 401) forget(server)
-            }
-            throw error
+        val answered = AtomicBoolean()
+        suspend fun send(route: VerifiedRoute): T {
+            val request = requestAt(route.origin, path).header("Authorization", "Bearer ${pair.token}")
+                .apply { if (ifMatch != null) header("If-Match", "\"$ifMatch\"") }.method(method, payload).build()
+            val http = readSeconds?.let { route.client.newBuilder().readTimeout(it, TimeUnit.SECONDS).build() } ?: route.client
+            return try {
+                http.send(request) {
+                    answered.set(true)
+                    read(it)
+                }
+            } catch (error: ServerError) {
+                synchronized(this@ServerClient) {
+                    epoch.checkActive()
+                    if (error.status == 401) forget(server)
+                }
+                throw error
+            }.also { if (!stream) routes.keep(route) }
         }
+        val kept = if (repeatable(method, path) && (expectedOrigin == null || expectedOrigin == pair.last)) routes.take(pair.last) else null
+        if (kept != null) try {
+            return@withContext send(kept)
+        } catch (error: IOException) {
+            routes.drop(kept)
+            epoch.checkActive()
+            if (error is ServerError || answered.get()) throw error
+        }
+        send(pick(epoch, pair, expectedOrigin))
     }.also { epoch.checkActive() }
 
     internal suspend fun <T> readResource(server: Server, path: String, read: (Response) -> T): T =
@@ -309,8 +354,8 @@ class ServerClient internal constructor(private val store: ServerStore, private 
         return authorized(epoch, server, method, path, body, expectedOrigin, readSeconds = readSeconds, ifMatch = ifMatch) { response ->
             val text = response.text()
             val route = response.request.url.encodedPath
-            if (method == "POST" && (route == "/api/acp/ticket" || nodeTicket.matches(route))) {
-                val socketPath = if (route == "/api/acp/ticket") "/api/acp" else route.removeSuffix("ticket") + "connect"
+            if (method == "POST" && (route == ACP_TICKET || nodeTicket.matches(route))) {
+                val socketPath = if (route == ACP_TICKET) "/api/acp" else route.removeSuffix("ticket") + "connect"
                 val value = (json(text).opt("ticket") as? String)?.takeIf(String::isNotBlank) ?: throw IOException(NEW_TICKET)
                 synchronized(this) {
                     epoch.checkActive()
@@ -367,50 +412,47 @@ class ServerClient internal constructor(private val store: ServerStore, private 
         }
     }
 
-    private suspend fun listing(epoch: Generation, server: Server, archived: Boolean = false) = coroutineScope {
+    private suspend fun listing(epoch: Generation, server: Server, archived: Boolean = false, hub: (List<Session>) -> Unit = {}) = coroutineScope {
         suspend fun list(node: String, label: String): List<Session> {
-            val ticket = json(request(epoch, server, "POST", "/api/acp/ticket")).getString("ticket")
+            val ticket = json(request(epoch, server, "POST", ACP_TICKET)).getString("ticket")
             epoch.checkActive()
             return listSessions(server, node, label, ticket, archived)
         }
 
-        val local = async { list("self", server.name) }
+        val local = async { list("self", server.name).also(hub) }
         var host: String? = null
         var online = false
         val remote = linkedSessions({ request(epoch, server, "GET", "/api/nodes") }, { node, active ->
             host = node
             online = active
         }, ::list)
-        SessionListing(local.await() + remote, host, online).also { epoch.checkActive() }
+        SessionListing(local.await() + remote.rows, host, online, remote.silent).also { epoch.checkActive() }
     }
 
-    suspend fun sessions(server: Server, archived: Boolean = false): List<Session> {
-        val epoch = generation
-        val page = listing(epoch, server, archived)
-        return synchronized(this) {
-            epoch.checkActive()
-            if (archived) page.rows else epoch.states[server.id]?.project(page) ?: page.rows
-        }
-    }
+    suspend fun archived(server: Server): List<Session> = listing(generation, server, archived = true).rows
 
-    fun updates(server: Server): Flow<SessionFeed> = channelFlow {
+    /** Reads the list of an open [updates] once more. False where it isn't live, so that only starting over helps. */
+    @Synchronized fun relist(server: Server): Boolean = generation.states[server.id]?.relist() == true
+
+    /** Follows the sessions of `server`, starting from the rows on screen in `before`. */
+    fun updates(server: Server, before: List<Session> = emptyList()): Flow<SessionFeed> = channelFlow {
         val epoch = generation
-        val states = SessionStates()
+        val states = SessionStates(before)
         synchronized(this@ServerClient) {
             epoch.checkActive()
             epoch.states[server.id] = states
         }
         val observer = launch(Dispatchers.IO) {
-            states.watch({ listing(epoch, server) }) { feed ->
+            states.watch({ hub -> listing(epoch, server, hub = hub) }) { feed ->
                 if (epoch.active && isActive) trySend(feed)
             }
         }
-        var backoff = 1000L
+        var backoff = FIRST_BACKOFF_MS
         try {
             while (isActive && epoch.active) {
                 val renew = try {
                     updateSpaces(epoch, server, null)
-                    authorized(epoch, server, "GET", "/api/events") { response ->
+                    authorized(epoch, server, "GET", "/api/events", stream = true) { response ->
                         updateSpaces(epoch, server, 0)
                         readEvents(response.body!!.source()) { name, data ->
                             epoch.checkActive()
@@ -424,7 +466,7 @@ class ServerClient internal constructor(private val store: ServerStore, private 
                                 }
                                 else -> states.accept(name, data)
                             }
-                            backoff = 1000L
+                            backoff = FIRST_BACKOFF_MS
                         }
                     }
                 } catch (_: IOException) {

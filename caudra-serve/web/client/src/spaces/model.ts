@@ -1,4 +1,5 @@
 import { PERMISSIONS_OPTION } from "@/acp/wire"
+import { HUB_PREFIX } from "@/library/api"
 import type { LinkedNode } from "@/nodes/api"
 import { needsUser, sessionAttention } from "@/sessions/organization"
 import { ALL_SPACES, GENERAL, MODES, type Access, type Allowance, type ItemKind, type ItemRef, type ItemSet, type Limits, type Mode, type SetPart, type SpaceId, type SpaceItem, type SpacesView, type SpaceView } from "@/spaces/api"
@@ -15,6 +16,10 @@ const MODEL_PARTS = { "models.chat": "chat", "models.decisions": "decisions", "m
 type ModelPart = keyof typeof MODEL_PARTS
 /** The parts whose names the server reads in upper and lower case alike. */
 const ANY_CASE: ReadonlySet<string> = new Set([...Object.keys(MODEL_PARTS), "repositories"])
+/** What may stand around a name that an entry holds for: a copy from the hub starts with its prefix, and a tool holds for all below it. */
+const AROUND: Partial<Record<SetPart, [before: string, after: string]>> = { skills: [`(${HUB_PREFIX})?`, ""], profiles: [`(${HUB_PREFIX})?`, ""], tools: ["", "([:.].*)?"] }
+/** What parts a tool from the names below it. */
+const BELOW = /[:.]/g
 /** What a pattern takes for more than itself, but for `*`. */
 const SIGNS = /[\\^$.|?+()[\]{}]/g
 
@@ -87,24 +92,54 @@ export function withPart<P extends Part>(limits: Limits, part: P, value: PartVal
 /** The names in `set`, which it either allows alone or blocks. */
 export const namesIn = (set: ItemSet): string[] => ("only" in set ? set.only : set.except)
 
-/** Tells which items the entry `name` of `part` holds for, as the server reads it. Of the signs of a pattern it knows only `*`. */
+/** `site` the way a link spells it. */
+const hostOf = (site: string) => (URL.canParse(`https://${site}`) ? new URL(`https://${site}`).hostname.replace(/\.$/, "") : site)
+
+/** Tells which items the entry `name` of `part` holds for, as the server reads it. Of the signs of a pattern it knows only
+ * `*`, and of a model only the name in the list. */
 export function covering(part: SetPart, name: string): (item: string) => boolean {
-  if (part === "websites") return (item) => `.${item}`.endsWith(`.${name}`)
-  const pattern = name.replace(SIGNS, "\\$&").replaceAll("*", ".*")
-  const covered = new RegExp(`^${pattern}${part === "tools" ? "([:.].*)?" : ""}$`, ANY_CASE.has(part) ? "i" : "")
+  if (part === "websites") {
+    const host = `.${hostOf(name)}`
+    return (item) => `.${hostOf(item)}`.endsWith(host)
+  }
+  const [before, after] = AROUND[part] ?? ["", ""]
+  const covered = new RegExp(`^${before}${name.replace(SIGNS, "\\$&").replaceAll("*", ".*")}${after}$`, ANY_CASE.has(part) ? "i" : "")
   return (item) => covered.test(item)
 }
 
 /** `names` and each of `items` that none of them covers, without the names one of `items` covers. */
-export const withNames = (part: SetPart, names: string[], items: string[]): string[] =>
-  items.reduce((held, item) => (held.some((name) => covering(part, name)(item)) ? held : [...held.filter((name) => !covering(part, item)(name)), item]), names).toSorted()
+export function withNames(part: SetPart, names: string[], items: string[]): string[] {
+  const held = new Map(names.map((name) => [name, covering(part, name)]))
+  for (const item of items) {
+    if ([...held.values()].some((covers) => covers(item))) continue
+    const covers = covering(part, item)
+    for (const name of held.keys()) if (covers(name)) held.delete(name)
+    held.set(item, covers)
+  }
+  return [...held.keys()].toSorted()
+}
 
 /** `names` without `items`. A name that holds for one of them and for more gives way to what else of `known` it holds for. */
 export function withoutNames(part: SetPart, names: string[], items: string[], known: string[]): string[] {
   const gone = items.map((item) => covering(part, item))
   const goes = (name: string) => gone.some((holds) => holds(name)) || items.some(covering(part, name))
   const cut = names.filter(goes).map((name) => covering(part, name))
-  return [...new Set([...names, ...known.filter((name) => cut.some((holds) => holds(name)))].filter((name) => !goes(name)))].toSorted()
+  const left = known.filter((name) => cut.some((holds) => holds(name)) && !goes(name))
+  return withNames(part, names.filter((name) => !goes(name)), left)
+}
+
+/** Every one of `items` and `wholes` that `names` hold for, with the entry that alone can give it up. That is undefined for
+ * one with an entry of its own, and for one held by the name of its group in `wholes`, which gives way to the names of the
+ * others. The tools of a server or an app are no such names, so one of them can only go with its server or app. */
+export function heldBy(part: SetPart, names: string[], items: string[], wholes: string[]): Map<string, string | undefined> {
+  const entries = names.map((name) => ({ name, covers: covering(part, name), whole: wholes.includes(name) }))
+  const listed = new Set(part === "tools" ? items.filter((item) => !wholes.includes(item)) : [])
+  const around = (tool: string) => [...tool.matchAll(BELOW)].map(({ index }) => tool.slice(0, index)).find((start) => listed.has(start))
+  return new Map([...items, ...wholes].flatMap((id) => {
+    const by = entries.filter(({ covers }) => covers(id))
+    const wider = by.find(({ name, whole }) => name !== id && !whole && !covering(part, id)(name))?.name
+    return by.length > 0 ? [[id, wider ?? (by.some(({ whole }) => whole) ? around(id) : undefined)] as const] : []
+  }))
 }
 
 export function spaceOf(view: SpacesView, id: SpaceId): SpaceView | undefined {

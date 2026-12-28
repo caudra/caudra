@@ -15,7 +15,7 @@ import org.junit.Test
 private const val ROUTE = "self/session"
 private const val OTHER = "self/other"
 
-private class MemoryFile(var text: String? = null) : DraftFile {
+internal class MemoryRows(var text: String? = null) : RowFile {
     var writes = 0
     var erased = false
     var failing = false
@@ -37,11 +37,11 @@ private class MemoryFile(var text: String? = null) : DraftFile {
 class DraftStoreTest {
     private val file = readAttachment("notes.txt", "remember this".byteInputStream())
 
-    private fun TestScope.drafts(disk: MemoryFile, clock: () -> Long = { testScheduler.currentTime }) =
+    private fun TestScope.drafts(disk: MemoryRows, clock: () -> Long = { testScheduler.currentTime }) =
         DraftStore(disk, StandardTestDispatcher(testScheduler), clock)
 
     @Test fun draftsAndAttachmentsSurviveReopeningAfterBurstsOfEdits() = runTest {
-        val disk = MemoryFile()
+        val disk = MemoryRows()
         val store = drafts(disk)
         store[ROUTE] = Draft("h")
         store[ROUTE] = Draft("hello", listOf(file))
@@ -53,7 +53,7 @@ class DraftStoreTest {
     }
 
     @Test fun clearingAfterSendRemovesTheSavedDraft() = runTest {
-        val disk = MemoryFile()
+        val disk = MemoryRows()
         val store = drafts(disk)
         store[ROUTE] = Draft("queued")
         store[OTHER] = Draft("kept")
@@ -66,7 +66,7 @@ class DraftStoreTest {
     }
 
     @Test fun forgettingErasesTheFileAndIgnoresLateEdits() = runTest {
-        val disk = MemoryFile()
+        val disk = MemoryRows()
         val store = drafts(disk)
         store[ROUTE] = Draft("secret")
         advanceUntilIdle()
@@ -83,13 +83,13 @@ class DraftStoreTest {
         val valid = JSONObject().put("route", ROUTE).put("at", 1).put("text", "fine").put("files", JSONArray())
         val forged = JSONObject(file.encode().toString()).put("size", file.size + 1)
         val tampered = JSONObject().put("route", OTHER).put("at", 1).put("text", "").put("files", JSONArray().put(forged))
-        val disk = MemoryFile(JSONArray().put(valid).put(tampered).put("not a row").toString())
+        val disk = MemoryRows(JSONArray().put(valid).put(tampered).put("not a row").toString())
         assertEquals(setOf(ROUTE), drafts(disk).apply { load() }.saved.value)
-        assertNull(drafts(MemoryFile("not json"))[ROUTE])
+        assertNull(drafts(MemoryRows("not json"))[ROUTE])
     }
 
     @Test fun onlyTheNewestDraftsAreKept() = runTest {
-        val disk = MemoryFile()
+        val disk = MemoryRows()
         var now = 0L
         val store = drafts(disk) { now++ }
         repeat(MAX_DRAFTS + 6) { store["self/$it"] = Draft("draft $it") }
@@ -100,7 +100,7 @@ class DraftStoreTest {
     }
 
     @Test fun anUnreadableStoreIsNeverOverwrittenByANewDraft() = runTest {
-        val disk = MemoryFile()
+        val disk = MemoryRows()
         drafts(disk)[ROUTE] = Draft("saved")
         advanceUntilIdle()
         disk.failing = true
@@ -114,7 +114,7 @@ class DraftStoreTest {
     }
 
     @Test fun aFailedWriteIsRetriedOnTheNextFlush() = runTest {
-        val disk = MemoryFile()
+        val disk = MemoryRows()
         val store = drafts(disk)
         store[ROUTE] = Draft("pending")
         disk.failing = true

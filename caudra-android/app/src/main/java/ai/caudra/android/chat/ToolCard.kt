@@ -290,6 +290,7 @@ private fun LiveTail(output: String, lines: Int?) {
 @Composable
 private fun BodyView(body: ToolBody, script: String?) {
     when (body) {
+        is ToolBody.Folded -> Unit
         is ArtifactSource -> DisableSelection { ArtifactPreview(body) }
         is ToolBody.Text -> if (body.prose) Prose(body.text) else TextLines(body.text, mono = true)
         is ToolBody.Read -> {

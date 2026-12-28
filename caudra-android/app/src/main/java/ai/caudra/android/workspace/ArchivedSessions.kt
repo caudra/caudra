@@ -1,5 +1,8 @@
 package ai.caudra.android.workspace
 
+import ai.caudra.android.SwipeAction
+import ai.caudra.android.SwipeRow
+import ai.caudra.android.chat.previewText
 import ai.caudra.android.key as sessionKey
 import ai.caudra.android.network.Server
 import ai.caudra.android.network.ServerClient
@@ -18,6 +21,7 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Unarchive
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -86,19 +90,22 @@ internal fun ArchivedSessions(client: ServerClient, server: Server, onBack: () -
             if (busy) return
             refreshing = true
             request("Could not load archived sessions from ${server.name}.") {
-                rows = client.sessions(server, archived = true).distinctBy { it.sessionKey }
+                rows = client.archived(server).distinctBy { it.sessionKey }
             }
             refreshing = false
         }
 
         suspend fun restore(session: Session) {
             val before = rows
+            rows = before - session
             val restored = request("Could not restore this session.") {
                 actions.archive(session, false)
-                rows = before - session
                 onChanged()
             }
-            if (!restored) return
+            if (!restored) {
+                rows = before
+                return
+            }
             val result = snackbar.showSnackbar("Session restored", "Undo", withDismissAction = true, duration = SnackbarDuration.Long)
             if (result == SnackbarResult.ActionPerformed) {
                 request("Could not archive this session again.") {
@@ -157,18 +164,20 @@ private fun ArchiveList(rows: List<Session>, busy: Boolean, showEmpty: Boolean, 
             Text(if (rows.isEmpty()) "No archived sessions." else "No matching sessions.", Modifier.padding(16.dp))
         }
         items(visible, key = { it.sessionKey }) { session ->
-            ListItem(
-                headlineContent = { Text(session.title, maxLines = 3, overflow = TextOverflow.Ellipsis) },
+            val title = previewText(session.title)
+            val action = if (busy) null else SwipeAction("Restore", Icons.Rounded.Unarchive) { restore(session) }
+            SwipeRow(action, action, Modifier.animateItem()) { ListItem(
+                headlineContent = { Text(title, maxLines = 3, overflow = TextOverflow.Ellipsis) },
                 supportingContent = {
                     val location = listOf(session.machine, session.cwd).filter(String::isNotBlank).joinToString(" · ")
                     Text(location, maxLines = 2, overflow = TextOverflow.Ellipsis)
                 },
                 trailingContent = {
-                    TextButton({ restore(session) }, Modifier.semantics { contentDescription = "Restore ${session.title}" }, enabled = !busy) {
+                    TextButton({ restore(session) }, Modifier.semantics { contentDescription = "Restore ${title.text}" }, enabled = !busy) {
                         Text("Restore")
                     }
                 },
-            )
+            ) }
         }
     }
 }

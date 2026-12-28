@@ -1,5 +1,7 @@
 package ai.caudra.android.terminal
 
+import ai.caudra.android.SwipeAction
+import ai.caudra.android.SwipeRow
 import ai.caudra.android.network.Server
 import ai.caudra.android.network.ServerClient
 import androidx.activity.compose.BackHandler
@@ -186,7 +188,8 @@ private fun TerminalList(
             }
             LazyColumn {
                 items(rows) { row ->
-                    ListItem(
+                    val end = if (choosing || busy) null else SwipeAction("End", Icons.Rounded.Close) { closing = row }
+                    SwipeRow(end, null) { ListItem(
                         modifier = Modifier.clickable(enabled = !busy) { select(row) },
                         leadingContent = { Icon(if (choosing) Icons.Rounded.FolderOpen else Icons.Rounded.Terminal, null) },
                         headlineContent = { Text(row.title, maxLines = 2, overflow = TextOverflow.Ellipsis) },
@@ -196,7 +199,7 @@ private fun TerminalList(
                                 Icon(Icons.Rounded.Close, "End ${row.title}")
                             }
                         },
-                    )
+                    ) }
                 }
             }
         }

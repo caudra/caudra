@@ -86,6 +86,8 @@ Search the list and check what you need. It finds names, IDs and group headings,
 
 The box beside a heading checks everything the search shows below it. For a whole tool module or provider Caudra saves one entry, such as `browser` or `openai/*`, which also covers what is added later. If you then clear one tool of that module, Caudra saves the others by name.
 
+`Covered by example.com` marks an entry that a wider entry of the same limit already includes. To change it on its own, clear `example.com` first.
+
 Nothing is saved until you select `Save`. The preview above it shows which open sessions lose something.
 
 | Field | Example |

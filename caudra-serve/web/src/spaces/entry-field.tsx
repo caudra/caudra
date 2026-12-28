@@ -24,7 +24,7 @@ export interface Entry {
   note?: string
   /** The heading it belongs under, which finds it also where it is listed under another one. */
   group?: string
-  /** It cannot be taken, and the note says why. */
+  /** It can be neither taken nor given up, and the note says why. */
   off?: boolean
 }
 export interface EntryList {
@@ -53,8 +53,8 @@ export interface Said {
 /** What of `lists` has every word of `text`. A title stays without an entry while one ID stands for all it has. */
 export function matching(lists: Lists, text: string) {
   const words = text.toLowerCase().split(/\s+/).filter(Boolean)
-  const found = ({ group, name, id, detail }: Entry) => words.every((word) => [group, name, id, detail].some((part) => part?.toLowerCase().includes(word)))
   return lists.flatMap(({ title, entries, members = entries, whole }) => {
+    const found = ({ group, name, id, detail }: Entry) => words.every((word) => [title, group, name, id, detail].some((part) => part?.toLowerCase().includes(word)))
     const shown = { title, entries: entries.filter(found), members: members.filter(found), whole: members.every(found) ? whole : undefined }
     return shown.entries.length > 0 || shown.whole !== undefined ? [shown] : []
   })
@@ -92,7 +92,7 @@ function Box({ on }: { on: Ticked }) {
 }
 
 /** A row of the list. A press on it leaves the keyboard in the field. */
-function Row({ active, press, className, ...props }: ComponentProps<"div"> & { active: boolean; press: () => void }) {
+function Row({ active, press, className, ...props }: ComponentProps<"div"> & { active: boolean; press?: () => void }) {
   return (
     <div
       role="option"
@@ -152,15 +152,17 @@ export function EntryField({ label, value, onChange, lists, status, ticked, pick
   const sought = search || typing ? value.trim() : ""
   const shown = matching(lists, sought).map(({ title, entries, members, whole }, index) => {
     const ids = members.filter(({ off }) => !off).map(({ id }) => id)
-    const count = ids.filter((id) => ticked?.includes(id)).length
+    const count = members.filter(({ id }) => ticked?.includes(id)).length
+    const most = members.filter(({ id, off }) => !off || ticked?.includes(id)).length
     const all = whole !== undefined && ticked?.includes(whole)
-    const on: Ticked = all || (count > 0 && (count === ids.length || "some"))
+    const on: Ticked = all || (count > 0 && (count === most || "some"))
     return {
       title,
       entries,
       id: `${id}/${index}`,
       on,
-      note: all ? ALL_OF_IT : count > 0 && `${count} of ${ids.length}`,
+      off: whole === undefined && ids.length === 0,
+      note: all ? ALL_OF_IT : count > 0 && `${count} of ${most}`,
       toggle: () => pickAll?.(whole === undefined ? ids : on === true ? [whole, ...ids] : [whole], on !== true),
     }
   })
@@ -176,6 +178,8 @@ export function EntryField({ label, value, onChange, lists, status, ticked, pick
   }, [active])
 
   const refocus = () => void moveKeyboardTo(input.current)
+  /** Lets the arrow keys go on from the row `id` after a press, but for a finger, which brings up no keyboard. */
+  const goOnFrom = (id: string | null) => setActive(moveKeyboardTo(input.current, { preventScroll: true }) ? id : null)
   const write = (text: string) => {
     if (sought === "") setRest(list.current?.offsetHeight)
     list.current?.scrollTo(0, 0)
@@ -194,7 +198,7 @@ export function EntryField({ label, value, onChange, lists, status, ticked, pick
     setMultiple(false)
     setTyping(false)
     setOpened(false)
-    if (over || !ticked) setActive(null)
+    goOnFrom(over || !ticked ? null : optionId(entry))
   }
   const add = () => {
     own?.()
@@ -202,8 +206,8 @@ export function EntryField({ label, value, onChange, lists, status, ticked, pick
     setActive(null)
     refocus()
   }
-  const rows = shown.flatMap(({ title, entries, id, toggle }) => [
-    ...(search && title ? [{ id, press: toggle, heads: true }] : []),
+  const rows = shown.flatMap(({ title, entries, id, off, toggle }) => [
+    ...(search && title && !off ? [{ id, press: toggle, heads: true }] : []),
     ...entries.filter(({ off }) => !off).map((entry) => ({ id: optionId(entry), press: () => take(entry), heads: false })),
   ])
   const current = open ? rows.find(({ id }) => id === active) : undefined
@@ -246,7 +250,7 @@ export function EntryField({ label, value, onChange, lists, status, ticked, pick
       className={cn(
         "overflow-y-auto overscroll-contain p-1 [--sticky-inset:-0.25rem] [--sticky-surface:var(--popover)]",
         over ? "absolute inset-x-0 top-full z-50 mt-1 max-h-68 rounded-md border bg-popover shadow-md"
-          : search ? "max-h-[clamp(10.25rem,90dvh-30rem,30rem)] min-h-41 rounded-lg border tight:max-h-[max(10.25rem,100dvh-36rem)]"
+          : search ? "max-h-[clamp(10.25rem,90dvh-30rem,30rem)] min-h-41 rounded-lg border tight:max-h-[max(10.25rem,100dvh-36rem)] tight:overscroll-auto"
           : "h-41 rounded-lg border pointer-coarse:h-45.5",
         !over && children && "mt-1.5",
       )}
@@ -254,12 +258,12 @@ export function EntryField({ label, value, onChange, lists, status, ticked, pick
       data-testid={`${testId}-list`}
     >
       <StickyScope>
-        {shown.map(({ title, entries, id: heading, on, note, toggle }) => (
+        {shown.map(({ title, entries, id: heading, on, off, note, toggle }) => (
           <div key={heading} role="group" aria-label={title || undefined} className="not-first:mt-1">
             {title && (
               <Sticky className="-mx-1 px-1">
                 {search ? (
-                  <Row id={heading} aria-selected={on === true} active={current?.id === heading} press={toggle} className="text-xs text-muted-foreground" data-testid={`${testId}-group`}>
+                  <Row id={heading} aria-selected={on === true} aria-disabled={off || undefined} active={current?.id === heading} press={off ? undefined : () => { toggle(); goOnFrom(heading) }} className="text-xs text-muted-foreground" data-testid={`${testId}-group`}>
                     <Box on={on} />
                     <span className="min-w-0 flex-1 font-semibold tracking-wide wrap-anywhere uppercase">{title}</span>
                     {note && <span className="max-w-2/3 shrink-0 wrap-anywhere">{note}</span>}
