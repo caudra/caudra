@@ -1703,6 +1703,13 @@ version = 14
 # Type: string.
 # user_agent = "auto"
 
+# What renders WebGL in the built-in browser. `auto` uses the GPU, and pages
+# get no WebGL where Chromium cannot use one. `software` allows Chromium's CPU
+# renderer, SwiftShader, which is slow and which Chromium advises against for
+# pages you do not trust. `off` disables WebGL and leaves the GPU alone.
+# Type: string.
+# webgl = "auto"
+
 [computers]
 # The computers `caudra serve` starts from OCI images. Only the global
 # caudra.toml may hold this table, because it decides what this machine runs.

@@ -34,9 +34,8 @@ const RESUMED: &str = "Debugger.resumed";
 const ANONYMOUS: &str = "(anonymous)";
 pub const BUSY_IN_SCRIPT: &str =
     "the page's main thread is running script and answers nothing else";
-pub const BUSY_OUTSIDE_SCRIPT: &str = "the page's main thread is busy outside script, such as in layout, garbage collection or a native call, and answers nothing";
-pub const BUSY_REMEDY: &str =
-    "capture_start with kind cpu records it, and browser.stop_script ends it";
+pub const BUSY_OUTSIDE_SCRIPT: &str = "the page's main thread is busy outside script, such as in layout, garbage collection or a native call, and answers nothing; browser.wait_for waits it out";
+pub const BUSY_REMEDY: &str = "browser.wait_for waits it out, capture_start with kind cpu records it, and browser.stop_script ends it";
 
 /// One frame of the script a stuck page runs, in its original file where a source map covers it.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -59,7 +58,7 @@ pub enum Busy {
 }
 
 impl Busy {
-    /// What `measure` answers of it beside its captures.
+    /// What `measure` answers of it beside its captures, and `wait_for` once its time ran out.
     pub(crate) fn described(&self) -> Value {
         let frames = match self {
             Self::InScript(frames) => frames.as_slice(),
