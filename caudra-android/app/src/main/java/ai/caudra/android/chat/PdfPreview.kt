@@ -6,6 +6,7 @@ import android.graphics.pdf.PdfRenderer
 import android.os.ParcelFileDescriptor
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.material.icons.Icons
@@ -19,6 +20,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -67,6 +69,11 @@ internal fun PdfRenderer.draw(index: Int): ImageBitmap = openPage(index).use { p
 
 @Composable
 internal fun PdfPreview(name: String, load: suspend () -> ByteArray, close: () -> Unit) {
+    ImageDialog(name, close = close, closeLabel = "Close PDF") { PdfPages(name, load, remember { ImageZoom() }) }
+}
+
+@Composable
+internal fun ColumnScope.PdfPages(name: String, load: suspend () -> ByteArray, zoom: ImageZoom) {
     val directory = LocalContext.current.cacheDir
     var page by remember { mutableIntStateOf(0) }
     var count by remember { mutableIntStateOf(0) }
@@ -94,21 +101,22 @@ internal fun PdfPreview(name: String, load: suspend () -> ByteArray, close: () -
             problem = PDF_UNREADABLE
         }
     }
-    ImageDialog(name, close = close, closeLabel = "Close PDF") {
-        Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-            val result = shown?.takeIf { it.first == page }?.second
-            val bitmap = result?.getOrNull()
-            val failure = problem ?: PAGE_UNREADABLE.takeIf { result?.isFailure == true }
-            when {
-                failure != null -> Text(failure)
-                bitmap != null -> ZoomableImage(bitmap, "Page ${page + 1} of $name", remember(bitmap) { ImageZoom() })
-                else -> CircularProgressIndicator()
+    Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
+        val result = shown?.takeIf { it.first == page }?.second
+        val bitmap = result?.getOrNull()
+        val failure = problem ?: PAGE_UNREADABLE.takeIf { result?.isFailure == true }
+        when {
+            failure != null -> Text(failure)
+            bitmap != null -> key(bitmap) {
+                LaunchedEffect(Unit) { zoom.transform(0f) }
+                ZoomableImage(bitmap, "Page ${page + 1} of $name", zoom)
             }
+            else -> CircularProgressIndicator()
         }
-        if (count > 1) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
-            IconButton({ page-- }, enabled = page > 0) { Icon(Icons.AutoMirrored.Rounded.KeyboardArrowLeft, "Previous page") }
-            Text("Page ${page + 1} of $count", Modifier.semantics { liveRegion = LiveRegionMode.Polite }, style = MaterialTheme.typography.labelLarge)
-            IconButton({ page++ }, enabled = page < count - 1) { Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, "Next page") }
-        }
+    }
+    if (count > 1) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
+        IconButton({ page-- }, enabled = page > 0) { Icon(Icons.AutoMirrored.Rounded.KeyboardArrowLeft, "Previous page") }
+        Text("Page ${page + 1} of $count", Modifier.semantics { liveRegion = LiveRegionMode.Polite }, style = MaterialTheme.typography.labelLarge)
+        IconButton({ page++ }, enabled = page < count - 1) { Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, "Next page") }
     }
 }

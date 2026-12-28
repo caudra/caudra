@@ -48,7 +48,7 @@ import org.json.JSONObject
 
 private const val THUMBNAIL = 768
 private const val MAX_ENCODED = (MAX_IMAGE_BYTES + 2) / 3 * 4
-private const val MAX_PDF_BYTES = 16L * 1024 * 1024
+internal const val MAX_PDF_BYTES = 16L * 1024 * 1024
 private const val MAX_ENCODED_PDF = (MAX_PDF_BYTES + 2) / 3 * 4
 private const val MAX_LOADS = 2
 private val HASH = Regex("[a-f0-9]{64}")

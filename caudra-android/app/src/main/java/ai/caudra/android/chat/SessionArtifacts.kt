@@ -165,7 +165,7 @@ private fun SentFile.attached(): ShownMedia? {
     }
 }
 
-private val Entry.media get() = when (this) {
+internal val Entry.media: List<ShownMedia> get() = when (this) {
     is ToolCall -> media
     is Message -> sent?.files.orEmpty().mapNotNull(SentFile::attached)
     else -> emptyList()
