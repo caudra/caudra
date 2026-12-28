@@ -54,14 +54,14 @@ function Editor({ command, search }: { command: AgentAction; search: MessagingSe
 async function open({ command = { action: "create" }, search = {}, at = `/spaces/${RELEASE}/agents`, access, data = DATA }: {
   command?: AgentAction; search?: MessagingSearch; at?: string; access?: (body: { part: unknown; items: string[] }) => Promise<Response>; data?: Snapshot
 } = {}) {
-  const hub = spacesHub({ answers: { [libraryPath(SELF_NODE)]: library("terse"), [libraryPath(REMOTE.id)]: library("review") }, write: () => Response.json(AGENT) })
+  const items = [testItem("topic", `${RELEASE}/ci.builds`, "ci.builds", { home: RELEASE })]
+  const hub = spacesHub({ items: { revision: TEST_SPACES.revision, items }, answers: { [libraryPath(SELF_NODE)]: library("terse"), [libraryPath(REMOTE.id)]: library("review") }, write: () => Response.json(AGENT) })
   const fetch = hub.fetch
   if (access) hub.fetch = (path, options) => path === SPACE_ACCESS_PATH ? access(JSON.parse(String(options?.body))) : fetch(path, options)
   const { store, router } = await mount(hub, <Editor command={command} search={search} />, { at, nodes: [REMOTE] })
   await act(async () => store.setState({
     modelCatalog: CATALOG, nodeChats: { [REMOTE.id]: { ...NO_NODE_CHAT, models: { ...CATALOG, models: [{ ...MODEL, name: "Laptop model" }] } } },
     projectTree: [PROJECT, OTHER], nodeProjects: { [REMOTE.id]: [{ ...PROJECT, name: "Laptop tools", root: "/laptop", node: REMOTE.id }] },
-    spaceItems: { revision: TEST_SPACES.revision, items: [testItem("topic", `${RELEASE}/ci.builds`, "ci.builds", { home: RELEASE })] },
     messaging: { data, error: null, updated: 1, unavailable: false },
   }))
   await flush()

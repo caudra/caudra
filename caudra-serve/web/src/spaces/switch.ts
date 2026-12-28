@@ -3,7 +3,7 @@ import { useRouter } from "@tanstack/react-router"
 import { usePhoneLayout } from "#web/hooks/use-mobile"
 import { fleetSearch } from "#web/lib/layout"
 import { openList, OVERVIEW, pageAddress, pageNamed, spaceAddress } from "#web/spaces/space-pages"
-import { ALL_SPACES, type SpaceId, type SpacesView, type SpaceView } from "@/spaces/api"
+import { ALL_SPACES, GENERAL, type SpaceId, type SpacesView, type SpaceView } from "@/spaces/api"
 import { ancestors, divided } from "@/spaces/model"
 import { spaceLabel } from "@/spaces/text"
 import { useApp, type AppState } from "@/store"
@@ -18,9 +18,10 @@ export const pathText = (view: SpacesView, space: SpaceView): string =>
 /** What a row calls the space `id`, or null for no space and while there is only General. */
 export const placeText = (view: SpacesView | null, id: SpaceId | null): string | null => (view !== null && id !== null && divided(view) ? (spaceLabel(view, id) ?? null) : null)
 
-/** What a row calls the home of the app `name`, as {@link placeText} has it, or null while nobody knows its home. */
+/** What a row calls the home of the app `name`, as {@link placeText} has it, or null until it is read what the spaces hold.
+ * An app that is not in there is new, and so in General. */
 export const appPlace = ({ spaces, spaceItems }: Pick<AppState, "spaces" | "spaceItems">, name: string): string | null =>
-  placeText(spaces, spaceItems?.items.find(({ kind, item }) => kind === "app" && item === name)?.home ?? null)
+  placeText(spaces, spaceItems && (spaceItems.items.find(({ kind, item }) => kind === "app" && item === name)?.home ?? GENERAL))
 
 /** Every space but All spaces, each before the ones in it. */
 export function treeOrder(view: SpacesView, parent: SpaceId = ALL_SPACES): SpaceView[] {

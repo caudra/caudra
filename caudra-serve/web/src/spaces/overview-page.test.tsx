@@ -1,8 +1,8 @@
 import { afterEach, expect, test } from "bun:test"
 import { act } from "react"
 
-import { addressOf, buttonNamed, click, menuOf, openPage, pause, pickFromMenu, saveButton, shows, testId, testIds, toastsSaid, unmount } from "#web/test/spaces"
-import { ALL_SPACES, GENERAL, SPACES_PATH, type Limits, type SpacesView } from "@/spaces/api"
+import { addressOf, buttonNamed, click, flush, menuOf, openPage, pause, pickFromMenu, saveButton, shows, testId, testIds, toastsSaid, unmount } from "#web/test/spaces"
+import { ALL_SPACES, GENERAL, SPACE_ITEMS_PATH, SPACES_PATH, type Limits, type SpaceItems, type SpacesView } from "@/spaces/api"
 import {
   ADD_ITEMS,
   CANCEL,
@@ -28,6 +28,8 @@ import { CANARY, CAUDRA, CLIENT, ONLY_GENERAL, RELEASE, saves, spacesHub, TEST_S
 const OVERVIEW = "/spaces"
 const MANAGED: SpacesView = { ...TEST_SPACES, managed_by: "Home hub" }
 const asking = (action: string) => `${action}…`
+/** What the hub tells of General before and after it gets a project, which leaves the spaces at their revision. */
+const [BEFORE, AFTER]: [SpaceItems, SpaceItems] = [["website"], ["website", "docs"]].map((names) => ({ revision: TEST_SPACES.revision, items: names.map((name) => testItem("project", `prj_${name}`, name)) })) as [SpaceItems, SpaceItems]
 
 afterEach(unmount)
 
@@ -115,6 +117,32 @@ test.each([
   await click(buttonNamed(CANCEL))
   await pause()
   expect([shows(dialog), document.activeElement === more(CLIENT)]).toEqual([false, true])
+})
+
+test.each<[string, () => Promise<void>]>([
+  ["a new space", () => click(testId("space-new-start"))],
+  ["a space", () => pickFromMenu(more(RELEASE), asking(ADD_ITEMS))],
+])("what %s can take is read as the dialog opens, and what was known is offered meanwhile", async (_, open) => {
+  const hub = spacesHub({ items: BEFORE })
+  await openPage(hub, OVERVIEW)
+  const answer = Promise.withResolvers<SpaceItems>()
+  hub.answers[SPACE_ITEMS_PATH] = answer.promise
+  await open()
+  const offered = () => testIds("space-item-check").map(({ dataset }) => dataset.item)
+  expect(offered()).toEqual(["project/prj_website"])
+
+  answer.resolve(AFTER)
+  await flush()
+  expect(offered()).toEqual(["project/prj_docs", "project/prj_website"])
+})
+
+test("what the spaces hold is read as the page opens", async () => {
+  const hub = spacesHub({ items: BEFORE })
+  const { router } = await openPage(hub, addressOf("limits", CLIENT))
+  hub.items = AFTER
+  await act(() => router.navigate({ to: OVERVIEW }))
+  await flush()
+  expect(testId("space-summary", row(GENERAL))?.textContent).toStartWith("docs and website")
 })
 
 test("on a machine that a hub manages the page says so, and a space only takes the things that stay there", async () => {

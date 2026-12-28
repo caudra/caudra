@@ -24,6 +24,13 @@ import { followsSpaces, remoteMachines, useApp } from "@/store"
 
 export const LINK = "text-foreground underline decoration-muted-foreground/50 underline-offset-2 hover:decoration-current focus-visible:outline-2 focus-visible:outline-ring pointer-coarse:inline-flex pointer-coarse:min-h-11 pointer-coarse:items-center"
 
+/** Reads what the spaces hold as the caller opens, and again for each `page` it shows. Nothing tells of a thing that is new
+ * in General, so what was read before may lack it, and stays until the answer is here. */
+export function useReadItems(page?: string) {
+  const reread = useApp((state) => state.refreshSpaceItems)
+  useEffect(() => void reread(), [page, reread])
+}
+
 /** The page `id`, once it is known what its space holds. A page of every space leaves nothing out, so it does not wait. */
 export function ScopedPage({ id, children }: { id: SpacePageId; children: ReactNode }) {
   const space = usePageSpace()
@@ -75,7 +82,7 @@ function useItems(): Pick<Held, "itemOf" | "spacesOf"> {
     if (computer === null) return item
     const named = { name: computer.name, detail: computer.machine.label }
     if (item) return { ...item, ...named }
-    return hasTheseSpaces(computer.machine) ? { kind, item: id, ...named, home: GENERAL, shared: [] } : undefined
+    return items && hasTheseSpaces(computer.machine) ? { kind, item: id, ...named, home: GENERAL, shared: [] } : undefined
   }
   const spacesOf = (kind: ItemKind, id: string): SpaceId[] => {
     const item = itemOf(kind, id)

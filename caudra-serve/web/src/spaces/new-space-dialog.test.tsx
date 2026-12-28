@@ -68,6 +68,14 @@ test("projects and a switch that do not load say so, and are read again when ask
   expect(["space-projects-failed", "space-computers-only-failed", "space-projects", "space-computers-only"].map((id) => shows(id))).toEqual([false, false, true, true])
 })
 
+test("the projects known before stay on offer when they cannot be read again", async () => {
+  const hub = spacesHub({ items: { revision: 12, items: [WEBSITE] } })
+  await openPage(hub, "/spaces")
+  hub.down = [SPACE_ITEMS_PATH]
+  await click(testId("space-new-start"))
+  expect([testId("space-projects-failed")?.textContent, testId("space-projects")?.textContent]).toEqual([LIST_FAILED, "websiteGeneral"])
+})
+
 test("the first space names the machines that open no more sessions", async () => {
   const hub = spacesHub({ view: ONLY_GENERAL, write: () => written({ machines: [{ node: "gpu", blocked: GPU_STOPS }] }) })
   await openPage(hub, "/spaces")

@@ -112,7 +112,7 @@ export interface SpacesHub {
   choices: SpaceChoices
   /** What was used and blocked in every space. */
   activity: SpaceActivity
-  /** What a GET of any other path answers, by the path before the question mark. */
+  /** What a GET of any other path answers, by the path before the question mark. One that is a promise comes later. */
   answers: Record<string, unknown>
   /** The paths where a GET finds that the server fails. */
   down: string[]
@@ -148,7 +148,7 @@ export function spacesHub(start: Partial<SpacesHub> = {}): SpacesHub {
           ...hub.answers,
         }
         if (hub.down.includes(path)) return new Response("down", { status: SERVER_ERROR })
-        return path in answers ? Response.json(answers[path]) : new Promise(() => undefined)
+        return path in answers ? Response.json(await answers[path]) : new Promise(() => undefined)
       }
       // A picked space lists its sessions over the chat connection, which stays unopened here.
       if (path === TICKET_PATH) return new Promise(() => undefined)

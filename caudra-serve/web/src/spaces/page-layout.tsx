@@ -6,6 +6,7 @@ import { AppMenu, DrawerToggle } from "#web/components/shell"
 import { useSidebar } from "#web/components/ui/sidebar"
 import { PageHeader } from "#web/fleet/layout"
 import { AskToDelete, DeleteSpaceDialog } from "#web/spaces/delete-space-dialog"
+import { useReadItems } from "#web/spaces/page-scope"
 import { nextSearch, spacesSearch } from "#web/spaces/search"
 import { usePageSpace, useSpaceAddress } from "#web/spaces/space-pages"
 import { UnknownSpace } from "#web/spaces/space-shown"
@@ -60,6 +61,7 @@ export function SpacePageLayout() {
     if (group !== null && group !== before.group && space !== before.space) switchTo(space)
   }) : undefined), [follows, store, switchTo])
   useEffect(() => setOpenMobile(false), [pathname, setOpenMobile])
+  useReadItems(pathname)
   const closeUndo = () => void router.navigate({ to: ".", search: (previous: Record<string, unknown>) => nextSearch(previous, { undo: undefined }), replace: true })
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col" data-testid="space-page">
