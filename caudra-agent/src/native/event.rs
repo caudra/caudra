@@ -16,6 +16,7 @@ use caudra_storage::goal_log::GoalEvaluationOutcome;
 use caudra_storage::id::MessageId;
 use caudra_storage::present;
 use caudra_storage::sessions::{StoredSubagentTaskSpec, UnrecordedCall};
+use caudra_storage::usage_ledger::LedgerPurpose;
 use serde::{Deserialize, Serialize};
 use strum::VariantNames;
 
@@ -207,6 +208,8 @@ pub enum WireEvent {
         provider: String,
         model: String,
         purpose: WireLedgerPurpose,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exact_purpose: Option<String>,
         #[serde(rename = "account")]
         provider_account: Option<String>,
     },
@@ -853,15 +856,21 @@ impl Project for AgentEvent {
                 model,
                 purpose,
                 provider_account,
-            } => WireEvent::ModelUsage {
-                usage: *usage,
-                cost: *cost,
-                billing: *billing,
-                provider: provider.clone(),
-                model: model.clone(),
-                purpose: purpose.project(),
-                provider_account: provider_account.clone(),
-            },
+            } => {
+                let fallback = purpose.project();
+                WireEvent::ModelUsage {
+                    usage: *usage,
+                    cost: *cost,
+                    billing: *billing,
+                    provider: provider.clone(),
+                    model: model.clone(),
+                    purpose: fallback,
+                    exact_purpose: LedgerPurpose::from_wire(fallback)
+                        .is_ok_and(|known| known != *purpose)
+                        .then(|| purpose.storage_name().to_owned()),
+                    provider_account: provider_account.clone(),
+                }
+            }
             Self::CacheWarmEpisode(episode) => WireEvent::CacheWarmEpisode(episode.project()),
             Self::CacheHitSamples(samples) => WireEvent::CacheHitSamples(samples.project()),
             Self::TokenCalibration(calibration) => {
@@ -1323,6 +1332,7 @@ impl FromWire for AgentEvent {
                 provider,
                 model,
                 purpose,
+                exact_purpose,
                 provider_account,
             } => Self::ModelUsage {
                 usage,
@@ -1330,7 +1340,10 @@ impl FromWire for AgentEvent {
                 billing,
                 provider,
                 model,
-                purpose: FromWire::from_wire(purpose)?,
+                purpose: exact_purpose
+                    .as_deref()
+                    .and_then(LedgerPurpose::from_storage_name)
+                    .unwrap_or(LedgerPurpose::from_wire(purpose)?),
                 provider_account,
             },
             WireEvent::CacheWarmEpisode(episode) => {
@@ -1583,7 +1596,6 @@ pub(crate) mod tests {
     };
     use caudra_storage::token_calibration::StoredCalibration;
     use caudra_storage::tool_ledger::ToolOutcome;
-    use caudra_storage::usage_ledger::LedgerPurpose;
     use serde_json::{Value, json};
     use test_case::test_case;
 
@@ -1676,6 +1688,18 @@ pub(crate) mod tests {
                 text: text.to_owned(),
                 style: SpanStyle::Default,
             }],
+        }
+    }
+
+    fn model_usage(purpose: LedgerPurpose) -> AgentEvent {
+        AgentEvent::ModelUsage {
+            usage: usage(),
+            cost: Some(COST),
+            billing: Billing::Api,
+            provider: PROVIDER.to_owned(),
+            model: MODEL.to_owned(),
+            purpose,
+            provider_account: None,
         }
     }
 
@@ -2097,15 +2121,7 @@ pub(crate) mod tests {
             AgentEvent::DecisionPending(Box::new(pending_decision())),
             AgentEvent::DecisionSettled(Box::new(pending_decision())),
             AgentEvent::TurnComplete(Box::new(turn_complete())),
-            AgentEvent::ModelUsage {
-                usage: usage(),
-                cost: Some(COST),
-                billing: Billing::Api,
-                provider: PROVIDER.to_owned(),
-                model: MODEL.to_owned(),
-                purpose: LedgerPurpose::Title,
-                provider_account: None,
-            },
+            model_usage(LedgerPurpose::Title),
             AgentEvent::CacheWarmEpisode(Box::new(cache_warm_episode())),
             AgentEvent::CacheHitSamples(vec![HitSamples {
                 provider: PROVIDER.to_owned(),
@@ -2388,6 +2404,39 @@ pub(crate) mod tests {
 
     fn reversed(envelope: &Envelope) -> Envelope {
         Envelope::from_wire(WireEnvelope::from(envelope)).expect("a projected envelope reverses")
+    }
+
+    #[test]
+    fn a_known_usage_purpose_needs_no_second_name() {
+        let sent = wire_json(&envelope(model_usage(LedgerPurpose::Title)));
+        assert!(
+            sent["envelope"]["event"]["body"]
+                .get("exact_purpose")
+                .is_none()
+        );
+    }
+
+    #[test_case(LedgerPurpose::Embedding, LedgerPurpose::Decision ; "embedding")]
+    #[test_case(LedgerPurpose::Structured, LedgerPurpose::Extract ; "structured")]
+    fn a_new_usage_purpose_round_trips_alongside_its_fallback(
+        purpose: LedgerPurpose,
+        fallback: LedgerPurpose,
+    ) {
+        let mut sent = wire_json(&envelope(model_usage(purpose)));
+        let event = &mut sent["envelope"]["event"];
+        let read = |event: &Value| {
+            let wire = serde_json::from_value(event.clone()).unwrap();
+            let AgentEvent::ModelUsage { purpose, .. } = AgentEvent::from_wire(wire).unwrap()
+            else {
+                panic!("expected model usage");
+            };
+            purpose
+        };
+        assert_eq!(event["body"]["purpose"], fallback.storage_name());
+        assert_eq!(read(event), purpose);
+        assert_eq!(event["body"]["exact_purpose"], purpose.storage_name());
+        event["body"]["exact_purpose"] = json!("future_purpose");
+        assert_eq!(read(event), fallback);
     }
 
     #[test]
