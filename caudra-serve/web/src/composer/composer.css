@@ -305,6 +305,8 @@
   padding-inline: 0.25rem;
 }
 .queue-list {
+  --sticky-inset: 0px;
+  --sticky-surface: var(--background);
   position: relative;
   margin-inline: -0.25rem;
   max-height: min(18rem, 35dvh);
@@ -324,6 +326,7 @@
   flex-direction: column;
 }
 .queue-sheet .queue-list {
+  --sticky-surface: var(--popover);
   min-height: 0;
   max-height: none;
   flex: 1 1 auto;
@@ -356,11 +359,13 @@
   transition: bottom 120ms ease;
 }
 .queue-section-name {
-  display: flex;
-  gap: 0.5rem;
+  z-index: 1;
   padding: 0.25rem 0.25rem 0.125rem;
   font-size: 0.75rem;
   color: var(--muted-foreground);
+}
+.queue-section[data-drop-target] .queue-section-name {
+  background: color-mix(in oklab, var(--primary) 8%, var(--sticky-surface));
 }
 .queue-row {
   position: relative;

@@ -191,13 +191,15 @@ function Files({ scroll, detail, commands }: { scroll: RefObject<HTMLDivElement 
           onReveal={() => sticky.pin(index, slot)} onFold={() => { toggle(row.path); sticky.pin(index, slot) }} />
       }}
     </StickyBand>
-    <div ref={list} role="list" aria-label="Changed files" className="relative my-1" style={{ height }}>
+    <div ref={list} role="list" aria-label="Changed files" data-dense className="relative my-1" style={{ height }}>
       {shown.map(item => {
         const row = rows[item.index]!
         const top = item.start - margin
-        return row.kind === "file"
-          ? <FileLine key={row.path} row={row} top={top} tree={tree} stats={stats.get(row.path) ?? null} commands={commands} />
-          : <FolderLine key={row.path} row={row} top={top} toggle={toggle} />
+        return <div key={row.path} className="contents" onFocus={event => { if (event.target.matches(":focus-visible")) sticky.reveal(item.index) }}>
+          {row.kind === "file"
+            ? <FileLine row={row} top={top} tree={tree} stats={stats.get(row.path) ?? null} commands={commands} />
+            : <FolderLine row={row} top={top} toggle={toggle} />}
+        </div>
       })}
     </div>
     {detail.files.length === 0 && <p className="px-3 text-xs text-muted-foreground">No files changed.</p>}

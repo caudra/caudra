@@ -1,6 +1,7 @@
 import { GitBranchIcon, NetworkIcon } from "lucide-react"
 import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from "react"
 
+import { Sticky, StickyScope, StickyStack } from "#web/components/surfaces/sticky"
 import {
   DropdownMenu, DropdownMenuCheckboxItem, DropdownMenuContent, DropdownMenuLabel, DropdownMenuRadioGroup, DropdownMenuRadioItem,
   DropdownMenuSeparator, DropdownMenuSub, DropdownMenuSubContent, DropdownMenuSubTrigger, DropdownMenuTrigger,
@@ -59,7 +60,7 @@ function BranchMenu({ refs, value, choose }: { refs: GitRefs | null; value: stri
   }
   return <DropdownMenuSub onOpenChange={open => { if (!open) setQuery("") }}>
     <DropdownMenuSubTrigger disabled={!refs}><GitBranchIcon />Branch</DropdownMenuSubTrigger>
-    <DropdownMenuSubContent className="max-h-80 w-64 overflow-auto pt-0"
+    <DropdownMenuSubContent className="max-h-80 w-64 overflow-auto pt-0 [--sticky-surface:var(--popover)]"
       onFocus={event => { if (event.target === event.currentTarget) moveKeyboardTo(input.current) }}
       onKeyDown={event => {
         if (event.target === input.current || !types(event)) return
@@ -67,18 +68,21 @@ function BranchMenu({ refs, value, choose }: { refs: GitRefs | null; value: stri
         setQuery(previous => previous + event.key)
         input.current?.focus()
       }}>
-      <div className="sticky top-0 z-10 bg-popover pt-1 pb-1">
-        <FocusOnMount input={input} />
-        <input ref={input} value={query} onChange={event => setQuery(event.target.value)} onKeyDown={onFilterKey} placeholder={BRANCH_FILTER} aria-label={BRANCH_FILTER}
-          className="h-7 w-full rounded-md border bg-transparent px-2 text-sm outline-none placeholder:text-muted-foreground focus-visible:ring-1 focus-visible:ring-ring" />
-      </div>
-      {groups.length === 0 && <div className="px-2 py-1.5 text-sm text-muted-foreground">{NO_BRANCH_MATCHES}</div>}
-      <DropdownMenuRadioGroup value={value} onValueChange={choose}>
-        {groups.map(([group, names]) => <div key={group} role="group" aria-label={group}>
-          <DropdownMenuLabel className="text-xs text-muted-foreground">{group}</DropdownMenuLabel>
-          {names.map(name => <DropdownMenuRadioItem key={name} value={`${REF}${name}`}><span className="truncate">{name}</span></DropdownMenuRadioItem>)}
-        </div>)}
-      </DropdownMenuRadioGroup>
+      <StickyScope>
+        <StickyStack className="z-20 -mx-1 p-1" header={<>
+          <FocusOnMount input={input} />
+          <input ref={input} value={query} onChange={event => setQuery(event.target.value)} onKeyDown={onFilterKey} placeholder={BRANCH_FILTER} aria-label={BRANCH_FILTER}
+            className="h-7 w-full rounded-md border bg-transparent px-2 text-sm outline-none placeholder:text-muted-foreground focus-visible:ring-1 focus-visible:ring-ring" />
+        </>}>
+          {groups.length === 0 && <div className="px-2 py-1.5 text-sm text-muted-foreground">{NO_BRANCH_MATCHES}</div>}
+          <DropdownMenuRadioGroup value={value} onValueChange={choose}>
+            {groups.map(([group, names]) => <div key={group} role="group" aria-label={group}>
+              <Sticky className="-mx-1 px-1"><DropdownMenuLabel className="text-xs text-muted-foreground">{group}</DropdownMenuLabel></Sticky>
+              {names.map(name => <DropdownMenuRadioItem key={name} value={`${REF}${name}`}><span className="truncate">{name}</span></DropdownMenuRadioItem>)}
+            </div>)}
+          </DropdownMenuRadioGroup>
+        </StickyStack>
+      </StickyScope>
     </DropdownMenuSubContent>
   </DropdownMenuSub>
 }

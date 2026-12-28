@@ -26,6 +26,7 @@ import { EmptyState } from "#web/components/surfaces/empty-state"
 import { ListCard, RowMenu, type RowAction } from "#web/components/surfaces/list-card"
 import { Notice } from "#web/components/surfaces/notice"
 import { StatusPill, stateTone } from "#web/components/surfaces/status-pill"
+import { Sticky, StickyScope } from "#web/components/surfaces/sticky"
 import { Button } from "#web/components/ui/button"
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "#web/components/ui/collapsible"
 import { SidebarMenu } from "#web/components/ui/sidebar"
@@ -125,16 +126,18 @@ function StatePill({ state }: { state: string }) {
 function Fold({ title, open, onOpenChange, children }: { title: string; open?: boolean; onOpenChange?: (open: boolean) => void; children: ReactNode }) {
   return (
     <Collapsible className="flex flex-col gap-2" open={open} onOpenChange={onOpenChange}>
-      <CollapsibleTrigger asChild>
-        <Button
-          variant="ghost"
-          size="sm"
-          className="group self-start px-1 text-xs font-medium tracking-wide text-muted-foreground uppercase pointer-coarse:min-h-11"
-        >
-          <ChevronRightIcon className="transition-transform duration-200 group-data-[state=open]:rotate-90 motion-reduce:transition-none" />
-          {title}
-        </Button>
-      </CollapsibleTrigger>
+      <Sticky className="-mx-3 px-3">
+        <CollapsibleTrigger asChild>
+          <Button
+            variant="ghost"
+            size="sm"
+            className="group px-1 text-xs font-medium tracking-wide text-muted-foreground uppercase pointer-coarse:min-h-11"
+          >
+            <ChevronRightIcon className="transition-transform duration-200 group-data-[state=open]:rotate-90 motion-reduce:transition-none" />
+            {title}
+          </Button>
+        </CollapsibleTrigger>
+      </Sticky>
       <CollapsibleContent className="flex flex-col gap-2">{children}</CollapsibleContent>
     </Collapsible>
   )
@@ -155,9 +158,9 @@ function TaskScroll({ scroller, children }: { scroller?: RefObject<HTMLDivElemen
       ref={scroller}
       data-task-scroll
       data-testid="task-scroll"
-      className="flex min-h-0 min-w-0 flex-1 flex-col gap-4 overflow-y-auto overscroll-contain p-3 pb-[max(1rem,env(safe-area-inset-bottom))]"
+      className="flex min-h-0 min-w-0 flex-1 flex-col gap-4 overflow-y-auto overscroll-contain p-3 pb-[max(1rem,env(safe-area-inset-bottom))] [--sticky-inset:-0.75rem]"
     >
-      {children}
+      <StickyScope>{children}</StickyScope>
     </div>
   )
 }

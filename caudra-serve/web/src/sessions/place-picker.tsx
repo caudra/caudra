@@ -2,6 +2,7 @@ import { useRef, useState } from "react"
 import { CheckIcon, FolderIcon, FolderSearchIcon, GitBranchIcon, SearchIcon } from "lucide-react"
 import { useShallow } from "zustand/react/shallow"
 
+import { Sticky, StickyScope } from "#web/components/surfaces/sticky"
 import { Button } from "#web/components/ui/button"
 import { Input } from "#web/components/ui/input"
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from "#web/components/ui/sheet"
@@ -73,29 +74,31 @@ export default function PlacePicker({ place, pinned, pick, close, focus, existin
           aria-label="Search places" placeholder="Search projects, branches and folders" autoComplete="off" spellCheck={false}
           className="h-11 border-0 px-0 shadow-none focus-visible:ring-0 dark:bg-transparent" />
       </div>
-      <div className="max-h-[min(20rem,36dvh)] overflow-auto overscroll-contain p-1">
-        {machines.every(machine => !machine.rows.length) && <p role="status" className="px-3 py-2 text-sm text-muted-foreground">{query.trim() ? "No matching places." : "Choose a folder to start in."}</p>}
-        {machines.map(({ node, label, rows, refusal }) => (
-          <section aria-label={label} key={node} data-node={node} className="not-first:border-t">
-            {remotes.length > 0 && <div className="flex flex-wrap items-center gap-x-2 gap-y-1 px-3 py-2 text-xs font-medium text-muted-foreground">
-              <span className="flex max-w-full items-center gap-2"><MachineMark node={node} /> <span className="truncate">{label}</span></span>{refusal && <span>{refusal}</span>}
-            </div>}
-            {rows.map(({ label, cwd, git, space }) => {
-              const selected = node === place?.node && cwd === place.cwd
-              const Icon = git ? GitBranchIcon : FolderIcon
-              return <Button key={cwd} type="button" variant="ghost" data-cwd={cwd} aria-current={selected} title={cwd} disabled={!!refusal}
-                className="h-auto min-h-11 w-full justify-start gap-2 px-3 py-2 text-left aria-current:bg-muted" onClick={() => pick({ node, cwd })}>
-                <Icon aria-hidden className="text-muted-foreground" />
-                <span className="min-w-0 flex-1 truncate">{label}{cwd !== label && <span className="block truncate text-xs font-normal text-muted-foreground">{cwd}</span>}</span>
-                {space && <span className="shrink-0 text-xs font-normal text-muted-foreground" data-testid="place-space">{space}</span>}
-                {selected && <CheckIcon aria-hidden />}
-              </Button>
-            })}
-            {!existingOnly && !pinned && !refusal && <Button type="button" variant="ghost" className="min-h-11 w-full justify-start gap-2 px-3" onClick={() => setBrowsing(node)}>
-              <FolderSearchIcon aria-hidden />Browse folders…
-            </Button>}
-          </section>
-        ))}
+      <div className="max-h-[min(20rem,36dvh)] overflow-auto overscroll-contain p-1 [--sticky-inset:-0.25rem] [--sticky-surface:var(--popover)]">
+        <StickyScope>
+          {machines.every(machine => !machine.rows.length) && <p role="status" className="px-3 py-2 text-sm text-muted-foreground">{query.trim() ? "No matching places." : "Choose a folder to start in."}</p>}
+          {machines.map(({ node, label, rows, refusal }) => (
+            <section aria-label={label} key={node} data-node={node} className="not-first:border-t">
+              {remotes.length > 0 && <Sticky className="-mx-1 flex flex-wrap items-center gap-x-2 gap-y-1 px-4 py-2 text-xs font-medium text-muted-foreground">
+                <span className="flex max-w-full items-center gap-2"><MachineMark node={node} /> <span className="truncate">{label}</span></span>{refusal && <span>{refusal}</span>}
+              </Sticky>}
+              {rows.map(({ label, cwd, git, space }) => {
+                const selected = node === place?.node && cwd === place.cwd
+                const Icon = git ? GitBranchIcon : FolderIcon
+                return <Button key={cwd} type="button" variant="ghost" data-cwd={cwd} aria-current={selected} title={cwd} disabled={!!refusal}
+                  className="h-auto min-h-11 w-full justify-start gap-2 px-3 py-2 text-left aria-current:bg-muted" onClick={() => pick({ node, cwd })}>
+                  <Icon aria-hidden className="text-muted-foreground" />
+                  <span className="min-w-0 flex-1 truncate">{label}{cwd !== label && <span className="block truncate text-xs font-normal text-muted-foreground">{cwd}</span>}</span>
+                  {space && <span className="shrink-0 text-xs font-normal text-muted-foreground" data-testid="place-space">{space}</span>}
+                  {selected && <CheckIcon aria-hidden />}
+                </Button>
+              })}
+              {!existingOnly && !pinned && !refusal && <Button type="button" variant="ghost" className="min-h-11 w-full justify-start gap-2 px-3" onClick={() => setBrowsing(node)}>
+                <FolderSearchIcon aria-hidden />Browse folders…
+              </Button>}
+            </section>
+          ))}
+        </StickyScope>
       </div>
     </div>
   )

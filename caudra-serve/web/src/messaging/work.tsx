@@ -6,6 +6,7 @@ import { useApp } from "@/store"
 import { splitName } from "@/spaces/names"
 import type { WorkGroup } from "@/store/messaging"
 import { Badge } from "#web/components/ui/badge"
+import { Sticky } from "#web/components/surfaces/sticky"
 import { Button } from "#web/components/ui/button"
 import { useHeld } from "#web/spaces/page-scope"
 import { CommissionCard } from "#web/watch/commission-card"
@@ -41,10 +42,10 @@ function Commissions({ data, search, go }: Pick<MessagingProps, "data" | "search
   const isHere = ({ requester, assignee }: CommissionView) => space === null || machines.has(requester) || machines.has(assignee)
   const visible = listing?.items.filter(item => isHere(item) && (!search.node || (item.live?.node ?? machines.get(item.assignee)) === search.node))
   return <section className="space-y-2 border-t pt-4">
-    <div className="flex flex-wrap items-center justify-between gap-2">
+    <Sticky className="-mx-4 -mt-1 mb-1 flex flex-wrap items-center justify-between gap-2 px-4 py-1">
       <h3 className="font-medium">Commissions</h3>
       <Button variant="outline" size="sm" onClick={() => go({ view: "inbox", box: "review" })}>Needs review</Button>
-    </div>
+    </Sticky>
     <p className="text-muted-foreground">An agent requests a specific assignee. Commissions do not use consumer groups.</p>
     {error && <p role="alert">{error}</p>}
     {!error && !listing && <p role="status">Loading commissions…</p>}
@@ -75,7 +76,7 @@ function Members({ people, group, data, refresh, go }: Pick<MessagingProps, "dat
   const [target, setTarget] = useState("")
   const person = joining.find(member => member.id === target)
   return <section className="space-y-2">
-    <h4 className="font-medium">Members in scope</h4>
+    <Sticky className="-mx-4 -mt-1 mb-1 px-4 py-1"><h4 className="font-medium">Members in scope</h4></Sticky>
     {members.length === 0 && <p>No live or saved members in this scope.</p>}
     {members.map(member => {
       const live = member.live?.groups.includes(group.name)
@@ -107,20 +108,22 @@ export function Work({ data, search, go, refresh }: MessagingProps) {
   const current = data.groups.find(group => group.name === search.group)
   const counts = current?.counts
   const list = <div className="min-w-0 space-y-4 wrap-anywhere">
-    <div className="flex flex-wrap items-center justify-between gap-2">
-      <h3 className="font-medium">Consumer groups</h3>
-      <Button size="sm" variant="outline" onClick={() => setEdit({ action: "create" })}>New group</Button>
-    </div>
-    <p className="text-muted-foreground">Each matching post queues one item per group. One member at a time claims it. Topic subscribers get separate notifications.</p>
-    {search.node && <p>Showing groups with members on this machine. Queues and changes apply across all machines.</p>}
-    {groups.length === 0 && <p>{search.node ? "No groups with known members on this machine." : "No consumer groups yet."}</p>}
-    <div className="divide-y">
-      {groups.map(group => <button key={group.name} className="grid w-full gap-1 rounded px-2 py-3 text-left hover:bg-muted aria-current:bg-muted" aria-current={current === group} onClick={() => go({ group: group.name })}>
-        <span className="flex flex-wrap items-center justify-between gap-2 font-medium">{read(group.name)}{group.paused && <Badge variant="secondary">Paused</Badge>}</span>
-        <span className="font-mono text-xs">{group.patterns.join(", ")}</span>
-        <span className="text-xs text-muted-foreground">{backlog(group)}/{group.policy.max_backlog} backlog · {group.counts.active} active · {group.counts.paused} paused · {group.counts.failed} failed</span>
-      </button>)}
-    </div>
+    <section className="space-y-4">
+      <Sticky className="-mx-4 -mt-1 mb-3 flex flex-wrap items-center justify-between gap-2 px-4 py-1">
+        <h3 className="font-medium">Consumer groups</h3>
+        <Button size="sm" variant="outline" onClick={() => setEdit({ action: "create" })}>New group</Button>
+      </Sticky>
+      <p className="text-muted-foreground">Each matching post queues one item per group. One member at a time claims it. Topic subscribers get separate notifications.</p>
+      {search.node && <p>Showing groups with members on this machine. Queues and changes apply across all machines.</p>}
+      {groups.length === 0 && <p>{search.node ? "No groups with known members on this machine." : "No consumer groups yet."}</p>}
+      <div className="divide-y">
+        {groups.map(group => <button key={group.name} className="grid w-full gap-1 rounded px-2 py-3 text-left hover:bg-muted aria-current:bg-muted" aria-current={current === group} onClick={() => go({ group: group.name })}>
+          <span className="flex flex-wrap items-center justify-between gap-2 font-medium">{read(group.name)}{group.paused && <Badge variant="secondary">Paused</Badge>}</span>
+          <span className="font-mono text-xs">{group.patterns.join(", ")}</span>
+          <span className="text-xs text-muted-foreground">{backlog(group)}/{group.policy.max_backlog} backlog · {group.counts.active} active · {group.counts.paused} paused · {group.counts.failed} failed</span>
+        </button>)}
+      </div>
+    </section>
     <Commissions data={data} search={search} go={go} />
   </div>
   const detail = !current || !counts ? <p role="status">The group {read(search.group ?? "")} is no longer available.</p> : <>

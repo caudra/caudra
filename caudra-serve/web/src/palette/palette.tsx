@@ -304,7 +304,7 @@ export default function Palette({
           id="palette-results"
           role="listbox"
           aria-label="Search results"
-          className="min-h-0 flex-1 overflow-auto overscroll-contain"
+          className="min-h-0 flex-1 scroll-pt-8 overflow-auto overscroll-contain"
         >
           {groups
             .filter((group) => group.results.length)

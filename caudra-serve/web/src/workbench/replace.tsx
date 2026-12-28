@@ -1,6 +1,8 @@
 import { useMemo, useRef, useState } from "react"
 import { toast } from "sonner"
 
+import { Sticky } from "#web/components/surfaces/sticky"
+import { DialogBody } from "#web/components/ui/dialog"
 import { usePanel } from "#web/router"
 import type { workbenchClient } from "@/workbench/client"
 import { WorkbenchDialog } from "./dialogs"
@@ -75,25 +77,27 @@ export function Replacements({ hostKey, client, request, busy, setBusy, close }:
       {current.preview.truncated && <p role="alert" className="text-xs">Preview limit reached. Applying replaces every match in selected files, including matches not shown. Narrow your search to see more.</p>}
       {selectedDraft && <p role="alert" className="text-xs">A selected file has unsaved edits. Replacement changes the saved file only. Your draft stays in its tab with a conflict banner.</p>}
       {current.preview.files.length === 0 && <p role="status" className="text-sm text-muted-foreground">No matching files.</p>}
-      <div className="min-h-0 overflow-auto overscroll-contain" aria-label="Replacement preview">
+      <DialogBody className="overscroll-contain [@media(height<42rem)]:scroll-pt-0!" aria-label="Replacement preview">
         {current.preview.files.map(file => <section key={file.path} className="mb-3 rounded border" aria-label={file.path}>
-          <label className="flex min-h-11 items-center gap-2 border-b px-3 py-2 text-xs">
-            <input type="checkbox" aria-label={`Replace in ${file.path}`} disabled={busy} checked={current.selected.has(file.path)} onChange={event => {
-              const selected = new Set(current.selected)
-              if (event.target.checked) selected.add(file.path)
-              else selected.delete(file.path)
-              setState({ ...current, selected })
-            }} />
-            <span className="min-w-0 flex-1 break-all font-medium">{file.path}{hasDraft(documents, file.path) && <span className="wb-draft-label block text-muted-foreground">has unsaved edits</span>}</span>
-            <span className="shrink-0 text-muted-foreground">{file.matches.length} {current.preview.truncated ? "shown" : file.matches.length === 1 ? "match" : "matches"}</span>
-          </label>
+          <Sticky className="rounded-t border-border data-stuck:rounded-none [@media(height<42rem)]:static">
+            <label className="flex min-h-11 items-center gap-2 px-3 py-2 text-xs">
+              <input type="checkbox" aria-label={`Replace in ${file.path}`} disabled={busy} checked={current.selected.has(file.path)} onChange={event => {
+                const selected = new Set(current.selected)
+                if (event.target.checked) selected.add(file.path)
+                else selected.delete(file.path)
+                setState({ ...current, selected })
+              }} />
+              <span className="min-w-0 flex-1 break-all font-medium">{file.path}{hasDraft(documents, file.path) && <span className="wb-draft-label block text-muted-foreground">has unsaved edits</span>}</span>
+              <span className="shrink-0 text-muted-foreground">{file.matches.length} {current.preview.truncated ? "shown" : file.matches.length === 1 ? "match" : "matches"}</span>
+            </label>
+          </Sticky>
           {file.matches.map((match, index) => <div key={index} className="wb-replacement border-b px-3 py-2">
             <span className="text-xs text-muted-foreground">Line {match.line}, column {match.column}</span>
             <div className="wb-removed"><span aria-hidden="true">− </span><span className="sr-only">Before </span><del>{match.before || "(empty)"}</del></div>
             <div className="wb-added"><span aria-hidden="true">+ </span><span className="sr-only">After </span><ins>{match.after || "(empty)"}</ins></div>
           </div>)}
         </section>)}
-      </div>
+      </DialogBody>
     </>}
     {state.phase === "done" && <div className="min-h-0 overflow-auto overscroll-contain" aria-label="Replacement results">
       <p role="status" className="mb-2 text-sm">Replacement finished. Review changed files in Changes. There is no undo.</p>
