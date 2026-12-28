@@ -75,6 +75,7 @@ pub fn create_browser_profile(
 ) -> Result<ProfileView, BrowserProfileError> {
     let request = CreateProfile {
         name: name.to_owned(),
+        space: None,
     };
     ask(state_dir, Method::POST, PROFILES_PATH, Some(&request))
 }

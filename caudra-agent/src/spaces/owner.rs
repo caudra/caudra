@@ -2128,7 +2128,7 @@ mod tests {
             ItemKind::App => drop(database.install_app(APP).unwrap()),
             ItemKind::Memory => drop(everywhere_in(state, APP, GENERAL)),
             ItemKind::BrowserProfile => {
-                let made = database.create_browser_profile(APP, now_millis(), &[], &[]);
+                let made = database.create_browser_profile(APP, now_millis(), &[], &[], GENERAL);
                 assert!(made.unwrap());
             }
             _ => unreachable!("{kind:?}"),
@@ -2304,7 +2304,7 @@ mod tests {
             .unwrap();
         assert!(
             database
-                .create_browser_profile(PROFILE, 0, &[], &[])
+                .create_browser_profile(PROFILE, 0, &[], &[], GENERAL)
                 .unwrap()
         );
         made_agent(&fixture.state, fixture.other);

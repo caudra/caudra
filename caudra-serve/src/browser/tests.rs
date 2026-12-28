@@ -59,6 +59,7 @@ use caudra_browser::{BrowserError, NAVIGATED};
 use caudra_config::browser::FilterList;
 use caudra_config::spaces::CallerSpace;
 use caudra_storage::id::SpaceId;
+use caudra_storage::spaces::GENERAL;
 #[cfg(unix)]
 use caudra_storage::try_node_lock;
 use caudra_storage::{ServeLock, StateDir, atomic_write_permissions, try_serve_lock};
@@ -372,7 +373,8 @@ impl Fixture {
             Method::POST,
             &self_path(PROFILES_PATH),
             Some(json!(CreateProfile {
-                name: name.to_owned()
+                name: name.to_owned(),
+                space: None,
             })),
         )
     }
@@ -735,7 +737,7 @@ async fn the_configured_filter_lists_filter_a_projects_own_profile_and_seed_new_
         Browsers::new(&StateDir::from_path(state.path().to_owned())).filtering(configured.clone());
 
     let own = browsers.status(PROJECT_ID).await.unwrap();
-    let created = browsers.create_profile(WORK_PROFILE).unwrap();
+    let created = browsers.create_profile(WORK_PROFILE, GENERAL).unwrap();
     browsers
         .set_filter_lists(WORK_PROFILE, vec![FilterList::EasyList])
         .unwrap();
@@ -1406,7 +1408,7 @@ async fn the_configured_extensions_load_in_a_projects_own_profile_and_seed_new_n
         .extending(vec![extension.path().to_owned()]);
 
     let own = browsers.status(PROJECT_ID).await.unwrap();
-    let created = browsers.create_profile(WORK_PROFILE).unwrap();
+    let created = browsers.create_profile(WORK_PROFILE, GENERAL).unwrap();
     browsers
         .set_extensions(WORK_PROFILE, Vec::new())
         .await
@@ -1638,7 +1640,7 @@ async fn projects_that_share_a_named_profile_share_its_browser() {
     );
     let other_process = Browsers::new(&storage);
     let before = other_process.profile_for(PROJECT_ID).await.unwrap().name;
-    browsers.create_profile(WORK_PROFILE).unwrap();
+    browsers.create_profile(WORK_PROFILE, GENERAL).unwrap();
     browsers
         .assign(PROJECT_ID, Some(WORK_PROFILE))
         .await
@@ -1942,7 +1944,7 @@ async fn a_profile_deleted_while_its_browser_starts_stops_for_good_and_comes_bac
         state.path().to_owned(),
         ALLOW_UNSANDBOXED,
     );
-    browsers.create_profile(WORK_PROFILE).unwrap();
+    browsers.create_profile(WORK_PROFILE, GENERAL).unwrap();
     browsers
         .assign(PROJECT_ID, Some(WORK_PROFILE))
         .await
@@ -1959,7 +1961,7 @@ async fn a_profile_deleted_while_its_browser_starts_stops_for_good_and_comes_bac
     });
     browsers.delete_profile(WORK_PROFILE).await.unwrap();
     let _ = starting.await.unwrap();
-    browsers.create_profile(WORK_PROFILE).unwrap();
+    browsers.create_profile(WORK_PROFILE, GENERAL).unwrap();
     browsers
         .assign(PROJECT_ID, Some(WORK_PROFILE))
         .await
@@ -2004,7 +2006,7 @@ async fn one_process_at_a_time_runs_or_deletes_a_profile() {
         )
     };
     let (serving, linked) = (process(), process());
-    serving.create_profile(WORK_PROFILE).unwrap();
+    serving.create_profile(WORK_PROFILE, GENERAL).unwrap();
     serving
         .assign(PROJECT_ID, Some(WORK_PROFILE))
         .await
@@ -2059,7 +2061,7 @@ async fn a_profile_another_process_deleted_never_starts_here() {
         )
     };
     let (serving, deleting) = (process(), process());
-    serving.create_profile(WORK_PROFILE).unwrap();
+    serving.create_profile(WORK_PROFILE, GENERAL).unwrap();
     serving
         .assign(PROJECT_ID, Some(WORK_PROFILE))
         .await
@@ -2088,7 +2090,7 @@ async fn deleting_a_profile_a_project_uses_leaves_its_browser_running() {
         state.path().to_owned(),
         ALLOW_UNSANDBOXED,
     );
-    browsers.create_profile(WORK_PROFILE).unwrap();
+    browsers.create_profile(WORK_PROFILE, GENERAL).unwrap();
     browsers
         .assign(PROJECT_ID, Some(WORK_PROFILE))
         .await
@@ -2116,7 +2118,7 @@ async fn a_viewer_is_admitted_around_a_switch_never_during_it() {
             ALLOW_UNSANDBOXED,
         ),
     );
-    browsers.create_profile(WORK_PROFILE).unwrap();
+    browsers.create_profile(WORK_PROFILE, GENERAL).unwrap();
 
     let (before, early) = browsers.admit(PROJECT_ID, None).await.unwrap();
     let switch = browsers.switch(PROJECT_ID);
@@ -2149,7 +2151,7 @@ async fn a_switch_stops_the_old_browser_unless_another_projects_viewer_holds_it(
         state.path().to_owned(),
         ALLOW_UNSANDBOXED,
     );
-    browsers.create_profile(WORK_PROFILE).unwrap();
+    browsers.create_profile(WORK_PROFILE, GENERAL).unwrap();
     browsers
         .assign(PROJECT_ID, Some(WORK_PROFILE))
         .await
@@ -3675,7 +3677,7 @@ fn golden_wire_fixtures_match() {
             filter_lists: vec![FilterList::EasyPrivacy],
             extensions: vec![golden_extension()],
         }],
-        "createProfile": CreateProfile { name: WORK_PROFILE.to_owned() },
+        "createProfile": CreateProfile { name: WORK_PROFILE.to_owned(), space: None },
         "setExtensions": SetExtensions { extensions: vec![PathBuf::from(GOLDEN_EXTENSION)] },
         "setFilterLists": SetFilterLists { filter_lists: vec![FilterList::EasyList, FilterList::Url(Url::parse(LIST_URL).unwrap())] },
         "cookieImport": CookieImport {

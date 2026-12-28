@@ -602,6 +602,7 @@ The requests in this table can name the space in which they create something, by
 | A copy of a computer | `POST /api/n/<node>/computers/_launches` with the `action` `clone` | `"space": "<space>"` |
 | A [persistent agent](/docs/messaging/web/#agents-and-the-inbox-over-http) | `POST /api/agents` | `"space": "<space>"` |
 | A [topic](/docs/messaging/topics/#managed-topics) | `POST /api/messaging/topics` | Before the topic in `name`, as `<space>/ci.failures` |
+| A [named browser profile](/docs/serve/browser/#browser-profiles) | `POST /api/n/<node>/browser/profiles` | `"space": "<space>"`, beside the `name` of the profile |
 
 - A copy of a computer goes to the space of its original unless the request names another one.
 - An agent whose request names no space goes to the space of the project that its folder belongs to.
