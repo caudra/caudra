@@ -79,6 +79,7 @@ import { ConfirmAction } from "#web/components/surfaces/confirm-action"
 import { ListCard, RowMenu } from "#web/components/surfaces/list-card"
 import { Notice } from "#web/components/surfaces/notice"
 import { StatusPill } from "#web/components/surfaces/status-pill"
+import { Sticky } from "#web/components/surfaces/sticky"
 import { Button } from "#web/components/ui/button"
 import { Checkbox } from "#web/components/ui/checkbox"
 import { Input } from "#web/components/ui/input"
@@ -398,7 +399,7 @@ export function HubProfiles({ editing, edit }: { editing: string | undefined; ed
   return (
     <section className="flex min-w-0 flex-col gap-4" aria-labelledby="hub-profiles" data-testid="hub-profiles">
       <div className="flex flex-col gap-2">
-        <div className="flex flex-wrap items-center gap-2">
+        <Sticky className="-mx-4 -mt-1 -mb-1.25 flex flex-wrap items-center gap-2 px-4 py-1 max-sm:static">
           <div className="flex min-w-0 flex-1 basis-64 flex-col">
             <h2 id="hub-profiles" className="text-sm font-medium">{HUB_PROFILES}</h2>
             <p className="text-xs text-muted-foreground">{HUB_PROFILES_DETAIL}</p>
@@ -413,7 +414,7 @@ export function HubProfiles({ editing, edit }: { editing: string | undefined; ed
               {NEW_HUB_PROFILE}
             </Button>
           )}
-        </div>
+        </Sticky>
         {failure && <Notice tone="danger" role="alert" data-testid="hub-profiles-failed">{failure}</Notice>}
         {error && <Notice tone="danger" role="alert" data-testid="hub-profiles-unreadable">{error.message}</Notice>}
         {listing === null && !error && <p role="status" className="text-sm text-muted-foreground">{LOADING_HUB_PROFILES}</p>}

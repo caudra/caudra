@@ -68,6 +68,7 @@ import { EmptyState } from "#web/components/surfaces/empty-state"
 import { ListCard, RowMenu } from "#web/components/surfaces/list-card"
 import { Notice } from "#web/components/surfaces/notice"
 import { StatusPill } from "#web/components/surfaces/status-pill"
+import { Sticky } from "#web/components/surfaces/sticky"
 import { Button } from "#web/components/ui/button"
 import { PageHeader } from "#web/fleet/layout"
 import { ResourceActions } from "#web/hub-provider-accounts/providers-page"
@@ -103,10 +104,12 @@ function useChange(node: NodeId) {
 function Section({ title, count, children, testId }: { title: string; count?: number; children: ReactNode; testId: string }) {
   return (
     <section aria-label={title} className="flex flex-col gap-2" data-testid={testId}>
-      <h2 className="flex items-center gap-1.5 text-sm font-medium">
-        {title}
-        {count !== undefined && count > 0 && <span className="text-xs font-normal text-muted-foreground tabular-nums">{count}</span>}
-      </h2>
+      <Sticky className="-mx-4 -mt-1.5 -mb-1.75 px-4 py-1.5">
+        <h2 className="flex items-center gap-1.5 text-sm font-medium">
+          {title}
+          {count !== undefined && count > 0 && <span className="text-xs font-normal text-muted-foreground tabular-nums">{count}</span>}
+        </h2>
+      </Sticky>
       {children}
     </section>
   )

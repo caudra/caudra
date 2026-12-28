@@ -2,6 +2,7 @@ import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "rea
 import { ArrowLeftIcon, ArrowRightIcon, LinkIcon, TableOfContentsIcon } from "lucide-react"
 
 import { LocalImages, MarkdownDocument } from "#web/chat/markdown"
+import { Sticky } from "#web/components/surfaces/sticky"
 import { Button } from "#web/components/ui/button"
 import { Input } from "#web/components/ui/input"
 import { DOCS_HOME, placeSearch, samePlace, sectionHeading, siteAddress, type DocsPlace } from "@/docs/address"
@@ -140,13 +141,13 @@ function Contents({ place, open, className }: { place: DocsPlace; open: (place: 
   const reading = page ? sectionHeading(page.headings, place.section) : null
   const current = reading && sections.findLast((heading) => heading.line <= reading.line)
   return (
-    <nav aria-label="Docs contents" className={cn("min-h-0 w-56 shrink-0 flex-col overflow-auto border-r p-2 text-sm", className)}>
+    <nav aria-label="Docs contents" className={cn("min-h-0 w-56 shrink-0 flex-col overflow-auto border-r p-2 text-sm [--sticky-inset:-0.5rem]", className)}>
       <button type="button" className="rounded px-2 py-1 text-left font-medium hover:bg-accent" onClick={() => open(DOCS_HOME)}>
         Contents
       </button>
       {contents?.groups.map((group) => (
         <div key={group.label} role="group" aria-label={group.label} className="mt-3">
-          <h3 className="px-2 pb-1 text-xs font-medium text-muted-foreground">{group.label}</h3>
+          <Sticky className="-mx-2 px-4 pb-1"><h3 className="text-xs font-medium text-muted-foreground">{group.label}</h3></Sticky>
           {group.pages.map((listed) => (
             <div key={listed.slug}>
               <button
@@ -279,12 +280,12 @@ function Reader({ place, open }: { place: DocsPlace; open: (place: DocsPlace) =>
   if (place.doc === null) {
     if (!contents) return <p className="p-6 text-sm text-muted-foreground">{LOADING}</p>
     return (
-      <div ref={scroller} className="h-full overflow-auto p-4 text-sm">
+      <div ref={scroller} className="h-full overflow-auto p-4 text-sm [--sticky-inset:-1rem]">
         <h2 className="text-lg font-semibold">Caudra docs</h2>
         <p className="text-muted-foreground">The manual that shipped with this build, version {contents.version}.</p>
         {contents.groups.map((group) => (
           <section key={group.label} className="mt-4">
-            <h3 className="mb-1 font-semibold">{group.label}</h3>
+            <Sticky className="-mx-4 -mt-1 px-4 py-1"><h3 className="font-semibold">{group.label}</h3></Sticky>
             <ul className="space-y-1">
               {group.pages.map((listed) => (
                 <li key={listed.slug} className={cn(listed.parent !== null && "ml-4")}>

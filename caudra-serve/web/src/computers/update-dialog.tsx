@@ -13,6 +13,7 @@ import type { NodeId } from "@/lib/node"
 import { isComputerRefusal, nodeUpdate, useApp, type NodeUpdate } from "@/store"
 import { Notice } from "#web/components/surfaces/notice"
 import { StatusPill } from "#web/components/surfaces/status-pill"
+import { Sticky } from "#web/components/surfaces/sticky"
 import { Button } from "#web/components/ui/button"
 import { Checkbox } from "#web/components/ui/checkbox"
 import { Dialog, DialogBody, DialogClose, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "#web/components/ui/dialog"
@@ -128,7 +129,7 @@ function Group({ title, count, children }: { title: string; count: number; child
   const id = useId()
   return (
     <section aria-labelledby={id} className="flex flex-col gap-1">
-      <h3 id={id} className="text-sm font-medium">{title} ({count})</h3>
+      <Sticky className="-mx-4 -mt-1 -mb-1.25 px-4 py-1"><h3 id={id} className="text-sm font-medium">{title} ({count})</h3></Sticky>
       <ul className="flex flex-col divide-y">{children}</ul>
     </section>
   )

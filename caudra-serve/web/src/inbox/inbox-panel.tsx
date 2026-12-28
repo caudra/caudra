@@ -7,6 +7,7 @@ import { ListCard, RowMenu, type RowAction } from "#web/components/surfaces/list
 import { Notice } from "#web/components/surfaces/notice"
 import { PanelHeader } from "#web/components/surfaces/panel-header"
 import { StatusPill, type PillTone } from "#web/components/surfaces/status-pill"
+import { Sticky } from "#web/components/surfaces/sticky"
 import { useShell } from "#web/components/shell"
 import { Button } from "#web/components/ui/button"
 import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "#web/components/ui/dialog"
@@ -489,7 +490,9 @@ export function InboxReview({ kind, onKind }: { kind: ItemKind | null; onKind: (
       {filter !== "commissions" &&
         shown.map((section) => (
           <section key={section.kind} className="flex flex-col gap-2" data-testid="inbox-section" data-kind={section.kind}>
-            <h3 className="text-xs font-medium tracking-wide text-muted-foreground uppercase">{section.title}</h3>
+            <Sticky className="-mx-4 -my-1 px-4 py-1">
+              <h3 className="text-xs font-medium tracking-wide text-muted-foreground uppercase">{section.title}</h3>
+            </Sticky>
             <ul className="flex flex-col gap-2">
               {section.items.map((item) =>
                 item.commission ? commissionCard(item.commission, item.kind === "commission_failed") : <ItemCard key={itemKey(item)} item={item} now={now} busy={busy} onReview={setReviewing} onWork={(paused, action) => void run(() => reviewWork(paused, action), WORK_REVIEWED[action])} onPutOff={(budget) => void run(() => putOffBudget(budget.space), BUDGET_PUT_OFF)} />,

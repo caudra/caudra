@@ -1,6 +1,7 @@
 import { lazy, Suspense, useMemo, useState } from "react"
 import { Maximize2Icon, PlusIcon, RefreshCwIcon, XIcon } from "lucide-react"
 
+import { Sticky, StickyStack } from "#web/components/surfaces/sticky"
 import { Button } from "#web/components/ui/button"
 import type { GraphClient } from "@/graph/client"
 import { focusCanvas, groupsByAnchor, hiddenCount, isMore, nodeName, wayName } from "@/graph/focus"
@@ -48,35 +49,36 @@ export function FocusPane({ graph, target, view, scope, outline, focus, expanded
   const byAnchor = groupsByAnchor(answer?.groups.items ?? [])
   const pick = (id: string, add: boolean) => { if (isMore(id)) setCap(MAX_GROUP_CAP); else select(id, add) }
   return <section aria-label={FOCUS_LABEL} className="flex min-h-0 flex-1 flex-col @3xl:flex-row" data-testid="graph-focus">
-    <div className="min-h-0 shrink-0 overflow-y-auto border-b p-2 text-sm @3xl:w-72 @3xl:border-r @3xl:border-b-0">
+    <div className="min-h-0 overflow-y-auto border-b p-2 text-sm [--sticky-inset:-0.5rem] @3xl:w-72 @3xl:shrink-0 @3xl:border-r @3xl:border-b-0">
       {read.kind === "failed" && <div role="alert" className="wb-error">{read.error} <Button size="xs" variant="outline" onClick={() => setNonce(value => value + 1)}>{TRY_AGAIN}</Button></div>}
       {roots.filter(id => names.has(id)).map(anchor => {
         const groups = byAnchor.get(anchor) ?? []
         const node = names.get(anchor)!
         return <section key={anchor} aria-labelledby={`focus-${anchor}`} className="mb-3">
-          <div className="flex items-center gap-1">
+          <StickyStack className="-mx-2 flex items-center gap-1 px-2" header={<>
             <h3 id={`focus-${anchor}`} className="min-w-0 flex-1 truncate px-2 font-medium">
               <button type="button" className={ITEM} aria-pressed={chosen.has(anchor)} onClick={event => select(anchor, event.shiftKey)}>{nodeName(node)}</button>
             </h3>
             {anchor !== focus && <Button size="icon-xs" variant="ghost" className="pointer-coarse:size-11" aria-label={`${COLLAPSE} ${nodeName(node)}`} title={COLLAPSE} onClick={() => collapse(anchor)}><XIcon /></Button>}
-          </div>
-          {groups.length === 0 && <p className="px-2 text-xs text-muted-foreground">{NO_LINKS}</p>}
-          {groups.map(group => {
-            const heading = `${wayName(outline, group.link_type, group.way)} (${group.total.toLocaleString()})`
-            const hidden = hiddenCount(group)
-            return <div key={`${group.link_type}:${group.way}`} className="mt-1">
-              <h4 className="px-2 text-xs text-muted-foreground">{heading}</h4>
-              <ul aria-label={heading} className="ml-2 border-l pl-1">
-                {group.links.map(({ link, node: neighbour }) => <li key={link} className="flex items-center gap-0.5">
-                  <button type="button" className={ITEM} aria-pressed={chosen.has(neighbour.id)} onClick={event => select(neighbour.id, event.shiftKey || event.metaKey || event.ctrlKey)}>{nodeName(neighbour)}</button>
-                  {!roots.includes(neighbour.id) && <Button size="icon-xs" variant="ghost" className="pointer-coarse:size-11" aria-label={`${EXPAND} ${nodeName(neighbour)}`} title={EXPAND} onClick={() => expand(neighbour.id)}><PlusIcon /></Button>}
-                </li>)}
-                {hidden > 0 && <li className="px-2 text-xs text-muted-foreground">
-                  {cap < MAX_GROUP_CAP ? <button type="button" className="underline underline-offset-2 pointer-coarse:py-2.5" onClick={() => setCap(MAX_GROUP_CAP)}>{moreLinks(hidden)} · {SHOW_MORE}</button> : `${moreLinks(hidden)}. ${MORE_THAN_SHOWN}`}
-                </li>}
-              </ul>
-            </div>
-          })}
+          </>}>
+            {groups.length === 0 && <p className="px-2 text-xs text-muted-foreground">{NO_LINKS}</p>}
+            {groups.map(group => {
+              const heading = `${wayName(outline, group.link_type, group.way)} (${group.total.toLocaleString()})`
+              const hidden = hiddenCount(group)
+              return <div key={`${group.link_type}:${group.way}`} className="mt-1">
+                <Sticky className="-mx-2 px-4"><h4 className="text-xs text-muted-foreground">{heading}</h4></Sticky>
+                <ul aria-label={heading} className="ml-2 border-l pl-1">
+                  {group.links.map(({ link, node: neighbour }) => <li key={link} className="flex items-center gap-0.5">
+                    <button type="button" className={ITEM} aria-pressed={chosen.has(neighbour.id)} onClick={event => select(neighbour.id, event.shiftKey || event.metaKey || event.ctrlKey)}>{nodeName(neighbour)}</button>
+                    {!roots.includes(neighbour.id) && <Button size="icon-xs" variant="ghost" className="pointer-coarse:size-11" aria-label={`${EXPAND} ${nodeName(neighbour)}`} title={EXPAND} onClick={() => expand(neighbour.id)}><PlusIcon /></Button>}
+                  </li>)}
+                  {hidden > 0 && <li className="px-2 text-xs text-muted-foreground">
+                    {cap < MAX_GROUP_CAP ? <button type="button" className="underline underline-offset-2 pointer-coarse:py-2.5" onClick={() => setCap(MAX_GROUP_CAP)}>{moreLinks(hidden)} · {SHOW_MORE}</button> : `${moreLinks(hidden)}. ${MORE_THAN_SHOWN}`}
+                  </li>}
+                </ul>
+              </div>
+            })}
+          </StickyStack>
         </section>
       })}
     </div>

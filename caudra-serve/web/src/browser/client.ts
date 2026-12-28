@@ -2,7 +2,7 @@ import type { Send } from "@/lib/api"
 import { TICKET_PROTOCOL_PREFIX } from "@/acp/wire"
 import {
   FRAME_FORMAT_VERSION, STREAM_PROTOCOL_VERSION, capturesSchema, captureTicketSchema, cookieReportSchema, devtoolsTicketReplySchema, domFrameTicketReplySchema,
-  downloadTicketSchema, frameHeaderSchema, installProgressSchema, portSchema, profileSchema, profilesSchema, regionHeaderSchema, serverMessageSchema,
+  downloadTicketSchema, frameHeaderSchema, installProgressSchema, portSchema, profileSchema, profilesSchema, regionHeaderSchema, runningBrowserSchema, serverMessageSchema,
   statusSchema, ticketReplySchema, type ClientMessage, type Flavor, type FrameHeader,
   type RegionHeader, type ServerMessage, type ViewerKind,
 } from "@/browser/schema"
@@ -127,6 +127,7 @@ export function browserClient(
   })
   const post = json("POST")
   const profiles = `${browser}/profiles`
+  const running = `${browser}/running`
   /** A link that saves ready capture `capture`, which the page's own download opens. */
   const captureLink = async (capture: string) =>
     captureTicketSchema.parse(await (await send(`${prefix}${CAPTURES_SEGMENT}${encodeURIComponent(capture)}/ticket`, { method: "POST" })).json()).url
@@ -134,6 +135,10 @@ export function browserClient(
   return {
     status: async () => statusSchema.parse(await (await send(`${prefix}status`)).json()),
     profiles: async () => profilesSchema.parse(await (await send(profiles)).json()),
+    /** Every browser Caudra runs on the node, whatever project uses it. */
+    running: async () => runningBrowserSchema.array().parse(await (await send(running)).json()),
+    /** Stops the browser of profile `profile`, which closes every tab in it. */
+    stopBrowser: async (profile: string) => { await send(`${running}/${encodeURIComponent(profile)}`, { method: "DELETE" }) },
     /** Makes named profile `name` in `space`, or in General. */
     createProfile: async (name: string, space?: SpaceId) => profileSchema.parse(await (await post(profiles, { name, space })).json()),
     /** Makes named profile `name` filter with `filterLists`, from its browser's next request on. */

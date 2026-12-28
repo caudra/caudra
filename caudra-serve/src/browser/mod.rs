@@ -14,6 +14,7 @@ pub(crate) use sockets::relay_config;
 #[cfg(test)]
 mod tests;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -22,7 +23,7 @@ use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, MatchedPath, Path, Query, Request, State};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Extension, Json, Router};
 use caudra_agent::tools::native::browser::{self, BrowserReach};
 use caudra_agent::tools::native::html_render::MAX_HTML_BYTES;
@@ -36,7 +37,7 @@ use caudra_browser::ports::{self, ListeningPort};
 use caudra_browser::upload::MAX_ENCODED_UPLOAD_BYTES;
 use caudra_browser::wire::{
     BrowserStatus, DevtoolsTicketReply, DevtoolsTicketRequest, InstallProgress, InstallRequest,
-    ViewerKind,
+    RunningBrowser, ViewerKind,
 };
 use caudra_link::control::ProcessKind;
 use caudra_storage::StateDir;
@@ -62,8 +63,8 @@ use crate::websocket;
 pub use command::{
     BrowserProfileError, CookieProfile, PROFILES_NEED_SERVE, browser_profiles,
     create_browser_profile, delete_browser_profile, import_browser_cookies,
-    preview_browser_cookies, set_browser_profile_extensions, set_browser_profile_filter_lists,
-    use_browser_profile,
+    preview_browser_cookies, running_browsers, set_browser_profile_extensions,
+    set_browser_profile_filter_lists, stop_browser, use_browser_profile,
 };
 pub use reach::browser_reach;
 #[cfg(all(test, not(feature = "web-ui")))]
@@ -77,6 +78,8 @@ use reach::{AGENT_CALL_TIMEOUT, InProcess, Linked, OverSocket, keep_linked};
 pub(crate) use reach::{NODE_UNREACHABLE, NOT_SERVING};
 
 const INSTALL_PATH: &str = "/browser/install";
+pub(crate) const RUNNING_PATH: &str = "/browser/running";
+pub(crate) const RUNNING_ONE_PATH: &str = "/browser/running/{name}";
 pub(crate) const PORTS_PATH: &str = "/browser/ports";
 pub(crate) const STATUS_PATH: &str = "/browser/{project}/status";
 const PROJECT_PARAMETER: &str = "{project}";
@@ -110,6 +113,7 @@ const ALREADY_INSTALLING: &str = "A browser download is already under way";
 const DEVICE_ONLY: &str =
     "Only a signed-in browser may download a browser, with the user's consent";
 pub(crate) const NOT_RUNNING: &str = "This project's browser is not running";
+pub(crate) const NO_RUNNING_BROWSER: &str = "No browser runs with that profile";
 const NO_SUCH_TAB: &str = "No such tab in this project's browser";
 pub(crate) const DEVTOOLS_OUTSIDE_ROOTS: &str = "DevTools can open any file on this machine, so it does not open for a hub held to the roots of the link limits";
 const NO_SUCH_DOWNLOAD: &str = "No finished download by that id";
@@ -173,6 +177,8 @@ impl IntoResponse for ApiError {
 pub(crate) fn routes() -> Router<Arc<NodeState>> {
     Router::new()
         .route(INSTALL_PATH, post(install))
+        .route(RUNNING_PATH, get(running))
+        .route(RUNNING_ONE_PATH, delete(stop))
         .route(PORTS_PATH, get(listening))
         .route(STATUS_PATH, get(status))
         .route(VIEWER_TICKET_PATH, post(ticket))
@@ -275,6 +281,56 @@ async fn status(
 ) -> Result<Json<BrowserStatus>, ApiError> {
     known(&state, &project).await?;
     Ok(Json(state.projects.browsers().status(&project).await?))
+}
+
+/// The running browsers the caller may know of: a hub held to the roots of the link limits learns
+/// of those whose every project they hold.
+async fn visible(state: &Arc<NodeState>) -> Result<Vec<RunningBrowser>, ApiError> {
+    let listing = Arc::clone(state);
+    let names: HashMap<String, String> = spawn_blocking(move || listing.projects.list())
+        .await
+        .map_err(|error| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error))?
+        .map_err(|error| ApiError::new(error.status(), error.message()))?
+        .into_iter()
+        .map(|project| (project.id, project.name))
+        .collect();
+    let mut running = state
+        .projects
+        .browsers()
+        .running_list(&names)
+        .await
+        .map_err(|error| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, error))?;
+    if state.projects.roots().is_some() {
+        running.retain(|browser| {
+            browser
+                .projects
+                .iter()
+                .all(|project| project.name.is_some())
+        });
+    }
+    Ok(running)
+}
+
+async fn running(
+    State(state): State<Arc<NodeState>>,
+) -> Result<Json<Vec<RunningBrowser>>, ApiError> {
+    visible(&state).await.map(Json)
+}
+
+/// Stops the browser of profile `name`, with every tab in it.
+async fn stop(
+    State(state): State<Arc<NodeState>>,
+    Path(name): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let shown = state.projects.roots().is_none()
+        || visible(&state)
+            .await?
+            .iter()
+            .any(|browser| browser.profile == name);
+    match shown && state.projects.browsers().stop_running(&name).await {
+        true => Ok(StatusCode::NO_CONTENT),
+        false => Err(ApiError::new(StatusCode::NOT_FOUND, NO_RUNNING_BROWSER)),
+    }
 }
 
 /// Starts the download the user agreed to in the web UI. The secret is refused: the agent holds

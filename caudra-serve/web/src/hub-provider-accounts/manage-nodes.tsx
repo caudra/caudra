@@ -4,7 +4,7 @@ import { SearchIcon } from "lucide-react"
 
 import { Notice } from "#web/components/surfaces/notice"
 import { StatusPill } from "#web/components/surfaces/status-pill"
-import { StickyStack } from "#web/components/surfaces/sticky"
+import { Sticky, StickyStack } from "#web/components/surfaces/sticky"
 import { Button } from "#web/components/ui/button"
 import { Checkbox } from "#web/components/ui/checkbox"
 import { Dialog, DialogBody, DialogClose, DialogContent, DialogDescription, DialogFooter, DialogHeader } from "#web/components/ui/dialog"
@@ -154,7 +154,7 @@ export function ManageNodesDialog({ resource, name, lendable, unlendable, sharin
             ))}
           </ol>
         </DialogHeader>
-        <DialogBody className="flex flex-col gap-3">
+        <DialogBody className="relative flex flex-col gap-3">
           {flow.step !== "targets" && <h3 ref={heading} tabIndex={-1} className="sr-only">{STEP_LABELS[flow.step]}</h3>}
           {flow.failure && <Notice tone="danger" role="alert" data-testid="manage-nodes-failed">{flow.failure}</Notice>}
           {flow.reply === null && !flow.failure && <p role="status" className="text-muted-foreground">{LOADING_NODES}</p>}
@@ -284,7 +284,7 @@ function PlannedNodes({ title, rows, testId, detail }: { title: string; rows: re
   if (rows.length === 0) return null
   return (
     <section aria-label={title} className="flex flex-col gap-1" data-testid={testId}>
-      <h4 className="font-medium">{title}</h4>
+      <Sticky className="-mx-4 -mt-0.5 -mb-1.25 px-4 pt-0.5 pb-1"><h4 className="font-medium">{title}</h4></Sticky>
       <ul className="flex flex-col gap-1">
         {rows.map((row) => (
           <li key={row.id} className="flex flex-col">

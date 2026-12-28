@@ -1,15 +1,19 @@
 import type { ReactNode } from "react"
+import { cn } from "cn"
 
+import { Sticky } from "#web/components/surfaces/sticky"
 import { HelpButton, type HelpTarget } from "#web/docs/help-button"
 
-/** A titled part of a details dialog, with a help button when `help` names its docs. */
-export function DetailSection({ title, help, children }: { title: string; help?: HelpTarget; children: ReactNode }) {
+/** A titled part of a details dialog, with a help button when `help` names its docs. `sticky` keeps the title of a long
+ * part in sight in a dialog or sheet. */
+export function DetailSection({ title, help, sticky = false, children }: { title: string; help?: HelpTarget; sticky?: boolean; children: ReactNode }) {
+  const Header = sticky ? Sticky : "div"
   return (
     <section aria-label={title} className="flex flex-col gap-2">
-      <div className="flex items-center gap-1">
+      <Header className={cn("flex items-center gap-1", sticky && "-mx-4 -mt-1 -mb-1.25 px-4 py-1")}>
         <h4 className="text-xs font-medium tracking-wide text-muted-foreground uppercase">{title}</h4>
         {help && <HelpButton {...help} label={title} className="size-6 pointer-coarse:size-11" />}
-      </div>
+      </Header>
       {children}
     </section>
   )

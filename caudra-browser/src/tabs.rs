@@ -42,6 +42,7 @@ use crate::hold::{
     USED_MEANWHILE,
 };
 use crate::launch::Launched;
+use crate::memory;
 use crate::names::{self, TabNames};
 use crate::network::{self, Loaded, Mark, NetworkLog, Seen};
 use crate::origin::sources::{MAX_SCRIPTS_CACHE, RECORD_STACKS, Sources};
@@ -1103,6 +1104,16 @@ impl Browser {
 
     pub fn is_closed(&self) -> bool {
         self.cdp.closed().is_cancelled()
+    }
+
+    /// Chromium's main process, `None` once it was asked to quit.
+    pub fn pid(&self) -> Option<u32> {
+        locked(&self.process).as_ref()?.child.id()
+    }
+
+    /// The memory Chromium's processes hold, `None` where the system does not tell.
+    pub async fn memory_bytes(&self) -> Option<u64> {
+        memory::held(&self.cdp).await
     }
 
     /// Kills Chromium and waits for it to exit, which frees the profile.

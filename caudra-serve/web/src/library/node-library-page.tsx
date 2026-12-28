@@ -7,7 +7,7 @@ import { RowMenu, type RowAction } from "#web/components/surfaces/list-card"
 import { Notice } from "#web/components/surfaces/notice"
 import { RefreshButton, ResourceHeader } from "#web/components/surfaces/panel-header"
 import { StatusPill } from "#web/components/surfaces/status-pill"
-import { StickyStack } from "#web/components/surfaces/sticky"
+import { Sticky, StickyStack } from "#web/components/surfaces/sticky"
 import { Button } from "#web/components/ui/button"
 import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "#web/components/ui/dialog"
 import { Input } from "#web/components/ui/input"
@@ -77,7 +77,9 @@ interface Editing {
 function Group({ title, empty, testId, children }: { title: string; empty: string | null; testId: string; children: ReactNode }) {
   return (
     <div className="flex flex-col" data-testid={testId}>
-      <h3 className="pt-2 text-sm font-medium text-muted-foreground">{title}</h3>
+      <Sticky className="-mx-4 mt-1 -mb-1 px-4 pt-1 pb-0.75 max-sm:static">
+        <h3 className="text-sm font-medium text-muted-foreground">{title}</h3>
+      </Sticky>
       {empty === null ? children : <p className="py-1 text-sm text-muted-foreground">{empty}</p>}
     </div>
   )

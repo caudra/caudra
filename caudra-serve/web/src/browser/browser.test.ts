@@ -7,7 +7,7 @@ import {
   profilesSchema,
   devtoolsTicketRequestSchema, domFallbackReasonSchema, domFrameTicketReplySchema, domFrameTicketRequestSchema,
   domInputErrorSchema, domTargetSchema, frameHeaderSchema, installProgressSchema, installRequestSchema, portSchema,
-  regionHeaderSchema, runStepStatusSchema, serverMessageSchema, setExtensionsSchema, setFilterListsSchema, statusSchema,
+  regionHeaderSchema, runningBrowserSchema, runStepStatusSchema, serverMessageSchema, setExtensionsSchema, setFilterListsSchema, statusSchema,
 } from "@/browser/schema"
 import { DOWNLOADING_BROWSER, installTitle, installTransfer, RESOLVING_BROWSER, UNPACKING_BROWSER } from "./model"
 
@@ -42,6 +42,7 @@ const fixtureSchema = z.strictObject({
   devtoolsTicketReply: devtoolsTicketReplySchema,
   status: statusSchema,
   profiles: profilesSchema,
+  running: z.array(runningBrowserSchema),
   createProfile: createProfileSchema,
   setFilterLists: setFilterListsSchema,
   setExtensions: setExtensionsSchema,
@@ -146,6 +147,23 @@ describe("browser client", () => {
       { path: "/api/n/self/browser/profiles/work/extensions", method: "PUT", body: golden.setExtensions },
       { path: "/api/n/self/browser/p%201/profile", method: "PUT", body: golden.assignProfile[0] },
       { path: "/api/n/self/browser/p%201/profile", method: "PUT", body: golden.assignProfile[1] },
+    ])
+  })
+
+  test("lists the node's running browsers and stops one", async () => {
+    const sent: { path: string; method: string }[] = []
+    const client = browserClient(PROJECT, async (path, init) => {
+      const method = init?.method ?? "GET"
+      sent.push({ path, method })
+      return method === "DELETE" ? new Response(null, { status: 204 }) : Response.json(golden.running)
+    }, { protocol: "https:", host: HOST })
+
+    expect(await client.running()).toEqual(golden.running)
+    await client.stopBrowser(golden.running[0]!.profile)
+
+    expect(sent).toEqual([
+      { path: "/api/n/self/browser/running", method: "GET" },
+      { path: "/api/n/self/browser/running/work", method: "DELETE" },
     ])
   })
 

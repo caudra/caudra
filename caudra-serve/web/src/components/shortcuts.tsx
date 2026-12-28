@@ -13,6 +13,7 @@ import { hasTodos, TOGGLE_TODOS } from "@/chat/todos/model"
 import { showTodoSheet, todoSource, useTodoPanel } from "#web/chat/todos/panel-setting"
 import { useDocumentTitle } from "#web/components/document-title"
 import { Notice } from "#web/components/surfaces/notice"
+import { Sticky } from "#web/components/surfaces/sticky"
 import { RestartServerDialog, SettingsDialog, settingsActions, useDestinations } from "#web/components/settings-menu"
 import { SettingsNavigation, type SettingsPanel } from "#web/fleet/navigation"
 import { NEW_SESSION, ShellContext, type Shell } from "#web/components/shell"
@@ -146,7 +147,9 @@ function Kbd({ keys }: { keys: string }) {
 function KeySection({ title, rows }: { title: string; rows: [string, string][] }) {
   return (
     <section aria-label={title} className="flex flex-col gap-2">
-      <h3 className="text-xs font-medium tracking-wide text-muted-foreground uppercase">{title}</h3>
+      <Sticky className="-mx-4 -mt-0.5 -mb-1.25 px-4 pt-0.5 pb-1">
+        <h3 className="text-xs font-medium tracking-wide text-muted-foreground uppercase">{title}</h3>
+      </Sticky>
       <dl className="flex flex-col gap-1.5 text-sm">
         {rows.map(([label, keys]) => (
           <div key={label} className="flex items-center justify-between gap-4">

@@ -3,6 +3,7 @@ import { Link } from "@tanstack/react-router"
 import { ChevronDownIcon, Undo2Icon } from "lucide-react"
 import { toast } from "sonner"
 
+import { Sticky } from "#web/components/surfaces/sticky"
 import { Button } from "#web/components/ui/button"
 import { useMachineName } from "#web/computers/held"
 import { useNow } from "#web/hooks/use-now"
@@ -151,7 +152,7 @@ function Uses({ part, uses }: { part: Part; uses: SpaceActivity["used"] }) {
   const shown = whole ? uses : uses.slice(0, MOST_USES)
   return (
     <li className="grid gap-x-3 py-2 sm:grid-cols-[9.5rem_minmax(0,1fr)]" onFocus={keepFocus} data-testid="space-uses" data-part={part}>
-      <h4 id={id} className="py-1 font-medium">{partTitle(part)}</h4>
+      <Sticky className="-mb-px self-start max-sm:-mx-4 max-sm:px-4 sm:data-stuck:border-transparent"><h4 id={id} className="py-1 font-medium">{partTitle(part)}</h4></Sticky>
       <div className="flex min-w-0 flex-col items-start gap-1">
         {part === "websites" && <p className="py-1 text-xs text-muted-foreground">{PAGES_OPENED}</p>}
         <ul className="w-full">

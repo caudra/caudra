@@ -1,6 +1,7 @@
 import { useId } from "react"
 
 import { BUILT_IN_PRESETS, DUPLICATE_PRESET, effectiveText, PRESETS_DETAIL, type FirewallPolicy, type FirewallPreset } from "@/computers/firewall"
+import { Sticky } from "#web/components/surfaces/sticky"
 import { Button } from "#web/components/ui/button"
 import { RuleList } from "./firewall-rules"
 
@@ -9,10 +10,10 @@ export function BuiltInPresets({ presets, duplicate }: { presets: FirewallPreset
   const id = useId()
   return (
     <section className="flex flex-col gap-2" aria-labelledby={id} data-testid="built-in-presets">
-      <div className="flex flex-col">
+      <Sticky className="-mx-4 -mt-1 -mb-1.25 px-4 py-1 max-sm:static">
         <h3 id={id} className="text-sm font-medium">{BUILT_IN_PRESETS}</h3>
         <p className="text-xs text-muted-foreground">{PRESETS_DETAIL}</p>
-      </div>
+      </Sticky>
       <div className="divide-y rounded-lg border">
         {presets.map((preset) => (
           <details key={preset.id} className="px-3 text-sm" data-testid={`preset-${preset.id}`}>

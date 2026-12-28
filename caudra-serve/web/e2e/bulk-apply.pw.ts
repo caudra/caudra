@@ -242,6 +242,13 @@ test("a group's box chooses every setting in it, the search and group label stay
   await expect(label).toHaveCount(1)
   expect(Math.abs((await label.boundingBox())!.y - (searchBox!.y + searchBox!.height))).toBeLessThanOrEqual(1)
 
+  const scrolled = () => body.evaluate((element) => element.scrollTop)
+  const before = await scrolled()
+  const field = search.getByRole("searchbox")
+  await field.pressSequentially("  ")
+  await expect(field).toHaveValue("  ")
+  expect(await scrolled()).toBe(before)
+
   await body.evaluate((element) => { element.scrollTop = 0 })
   await dialog.getByTestId("bulk-apply-next").click()
   await dialog.getByTestId("bulk-apply-review").click()

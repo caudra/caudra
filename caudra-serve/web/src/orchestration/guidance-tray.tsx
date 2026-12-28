@@ -37,6 +37,7 @@ import {
 import { QUEUE_ACTION_ICONS } from "#web/composer/queue-tray"
 import { focusDropped, useAnnouncer } from "#web/composer/use-announcer"
 import { ComposerAction, ComposerFrame, ComposerInput } from "#web/composer/frame"
+import { Sticky, StickyScope } from "#web/components/surfaces/sticky"
 import { Button } from "#web/components/ui/button"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuTrigger } from "#web/components/ui/dropdown-menu"
 import { MenuActions } from "#web/components/ui/menu-parts"
@@ -265,7 +266,9 @@ function TrayBody({
         )}
         {sections.map(({ section, items }) => (
           <div key={section} {...{ [SECTION_ATTRIBUTE]: section }} className="queue-section" role="group" aria-label={SECTION_NAMES[section]}>
-            <h4 className="queue-section-name">{sectionHeading(section, items.length)}</h4>
+            <StickyScope>
+              <Sticky className="queue-section-name"><h4>{sectionHeading(section, items.length)}</h4></Sticky>
+            </StickyScope>
             <ol className="flex flex-col gap-1">
               {items.map((item) => {
                 const id = guidanceIdOf(item.id)

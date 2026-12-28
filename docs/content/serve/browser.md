@@ -245,6 +245,23 @@ The agent opens a tab in a named profile with `browser.open(url, { profile: "wor
 - A second Caudra process cannot run or delete a profile that one process uses.
 - The state directory must sit on a file system with file locks. On one without them, the browser refuses to start.
 
+## Running browsers
+
+Caudra runs one browser per [profile](#browser-profiles), so projects that share a named profile share its browser. A browser stops by itself after five minutes without use, but not while a `Browser` tab shows it.
+
+`Running browsers…` in the browser menu lists every browser Caudra runs on the machine, with its projects, open tabs, and memory. `Stop` ends one. From a shell on that machine:
+
+```sh
+caudra browser list
+caudra browser stop work                # the profile name that list prints
+caudra browser stop --all
+```
+
+- Stopping closes every tab in the browser, including tabs a session is using. Cookies and logins stay, but incognito tabs lose theirs.
+- The next browser call or `Browser` tab that needs the profile starts its browser again.
+- Memory is shown on Linux only.
+- The list leaves out browsers that Caudra did not start itself, such as those of a Playwright test run.
+
 ## Incognito tabs
 
 `New incognito tab` in the browser menu, or `browser.open(url, { incognito: true })`, opens a tab in a throwaway browser context. The tab sees none of the profile's cookies or storage, and what it stores goes when its last page closes.
