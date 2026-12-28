@@ -149,7 +149,23 @@ const field = (label: string) => document.querySelector<HTMLInputElement>(`input
 const listed = (row: string) => testIds(row).map((shown) => [shown.querySelector(".font-medium")!.textContent, testId("item-place", shown)?.textContent ?? ""])
 const topicsListed = () => listed("topic-row")
 const dialogTitle = () => document.querySelector('[role="dialog"] h2')?.textContent ?? ""
+const composeTopic = () => document.querySelector<HTMLInputElement>('input[list="compose-topics"]')
 const submit = () => act(async () => document.querySelector<HTMLFormElement>('[role="dialog"] form')!.requestSubmit())
+
+/** Opens the form of a message to a topic. */
+async function composeToTopic() {
+  await click(testId("messaging-compose"))
+  const audience = document.querySelector<HTMLSelectElement>('[role="dialog"] select')!
+  await act(async () => {
+    audience.value = "topic"
+    audience.dispatchEvent(new Event("change", { bubbles: true }))
+  })
+}
+
+async function previewMessage() {
+  await type(document.querySelector('[role="dialog"] textarea'), MESSAGE)
+  await click(button("Preview delivery"))
+}
 
 const lists = (store: AppStore, change: Partial<Snapshot>) =>
   act(async () => store.setState(({ messaging }) => ({ messaging: { ...messaging, data: { ...messaging.data!, ...change } } })))
@@ -292,19 +308,28 @@ test.each<[string, SpacesView | null, string[]]>([
 ])("a message goes to the topic whose name it shows, also while %s", async (_, spaces, elsewhere) => {
   const { sent, store } = await open({ view: "topics" }, RELEASE, NEW_SPACE)
   await act(async () => store.setState({ spaces }))
-  await click(testId("messaging-compose"))
-  const audience = document.querySelector<HTMLSelectElement>('[role="dialog"] select')!
-  await act(async () => {
-    audience.value = "topic"
-    audience.dispatchEvent(new Event("change", { bubbles: true }))
-  })
+  await composeToTopic()
   expect([...document.querySelectorAll<HTMLOptionElement>("#compose-topics option")].map(({ value }) => value)).toEqual([TOPIC, ...elsewhere])
 
-  await type(document.querySelector('input[list="compose-topics"]'), elsewhere[1]!)
-  await type(document.querySelector('[role="dialog"] textarea'), MESSAGE)
-  await click(button("Preview delivery"))
+  await type(composeTopic(), elsewhere[1]!)
+  await previewMessage()
 
   expect(sent).toEqual([{ path: PREVIEW_PATH, body: { kind: "topic", target: `${NEW_SPACE}/${TOPIC}`, text: MESSAGE, key: expect.any(String) } }])
+})
+
+test.each<[string, string, string]>([
+  ["a new topic is one of the space", BUILDS, scopedName(CAUDRA, BUILDS)],
+  ["a topic of the space", TOPIC, scopedName(CAUDRA, TOPIC)],
+  ["a topic shared with the space", RELEASES, scopedName(CLIENT, RELEASES)],
+  ["a topic by the name it shows", `Client · ${RELEASES}`, scopedName(CLIENT, RELEASES)],
+])("on the page of a space a message goes to the topic that the user types: %s", async (_, typed, target) => {
+  const { sent } = await openCaudra({ view: "topics" })
+  await composeToTopic()
+  await type(composeTopic(), typed)
+  expect(composeTopic()!.value).toBe(typed)
+  await previewMessage()
+
+  expect(sent).toEqual([{ path: PREVIEW_PATH, body: expect.objectContaining({ kind: "topic", target }) }])
 })
 
 test("recent traffic sends a broadcast to everyone only while there are no other spaces", async () => {
