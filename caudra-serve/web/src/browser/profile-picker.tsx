@@ -5,7 +5,7 @@ import { errorMessage } from "@/lib/error-message"
 import type { NodeId } from "@/lib/node"
 import type { SpaceId } from "@/spaces/api"
 import { Button } from "#web/components/ui/button"
-import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "#web/components/ui/dialog"
+import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, DialogForm, DialogHeader, DialogTitle } from "#web/components/ui/dialog"
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -289,7 +289,7 @@ function CreateProfile({ node, create, close }: {
   return (
     <Dialog open onOpenChange={(open) => !open && close()}>
       <DialogContent className="browser-dialog">
-        <form onSubmit={(event) => void submit(event)} data-testid="browser-new-profile">
+        <DialogForm onSubmit={(event) => void submit(event)} data-testid="browser-new-profile">
           <DialogHeader>
             <DialogTitle>{home.title(NEW_PROFILE)}</DialogTitle>
             <DialogDescription>{NAME_HELP}</DialogDescription>
@@ -322,7 +322,7 @@ function CreateProfile({ node, create, close }: {
               Create and use
             </Button>
           </DialogFooter>
-        </form>
+        </DialogForm>
       </DialogContent>
     </Dialog>
   )
