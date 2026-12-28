@@ -2,6 +2,8 @@ import { useState, type FormEvent } from "react"
 import { CircleUserRoundIcon, CookieIcon, PlusIcon, PuzzleIcon, ShieldIcon, XIcon } from "lucide-react"
 import type { BrowserExtension, BrowserProfile } from "@/browser/schema"
 import { errorMessage } from "@/lib/error-message"
+import type { NodeId } from "@/lib/node"
+import type { SpaceId } from "@/spaces/api"
 import { Button } from "#web/components/ui/button"
 import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "#web/components/ui/dialog"
 import {
@@ -15,13 +17,14 @@ import {
   DropdownMenuTrigger
 } from "#web/components/ui/dropdown-menu"
 import { Input } from "#web/components/ui/input"
+import { useNewHome } from "#web/spaces/page-scope"
 import type { browserClient } from "./client"
 import { IMPORT_COOKIES, ProfileCookies } from "./profile-cookies"
 import { EXTENSIONS, ProfileExtensions } from "./profile-extensions"
 
 export const PROFILE_PICKER = "Browser profile"
 export const PROJECT_PROFILE = "Project profile"
-export const NEW_PROFILE = "New profile…"
+export const NEW_PROFILE = "New profile"
 export const PROFILE_NAME = "Profile name"
 const PROFILE_HELP = "Projects that use the same profile share its cookies and logins. Switching closes this project's tabs."
 const NAME_HELP = "Use lowercase letters, digits, - and _, starting with a letter or digit."
@@ -41,6 +44,8 @@ type ProfileClient = Pick<
 >
 
 type Props = {
+  /** The machine of the browser, which keeps the named profiles. */
+  node: NodeId
   profile: string | null
   /** The lists the project's profile filters with. */
   filterLists: string[]
@@ -53,7 +58,7 @@ type Props = {
 }
 
 /** The profile the project's browser runs with, and the named ones it can switch to. */
-export function ProfilePicker({ profile, filterLists, extensions, client, chosen, setError }: Props) {
+export function ProfilePicker({ node, profile, filterLists, extensions, client, chosen, setError }: Props) {
   const [profiles, setProfiles] = useState<BrowserProfile[]>([])
   const [creating, setCreating] = useState(false)
   const [filtering, setFiltering] = useState(false)
@@ -99,7 +104,7 @@ export function ProfilePicker({ profile, filterLists, extensions, client, chosen
           <DropdownMenuSeparator />
           <DropdownMenuItem onSelect={() => setCreating(true)}>
             <PlusIcon />
-            {NEW_PROFILE}
+            {`${NEW_PROFILE}…`}
           </DropdownMenuItem>
           <DropdownMenuItem onSelect={() => setFiltering(true)}>
             <ShieldIcon />
@@ -140,8 +145,9 @@ export function ProfilePicker({ profile, filterLists, extensions, client, chosen
       )}
       {creating && (
         <CreateProfile
-          create={async (name) => {
-            await client.createProfile(name)
+          node={node}
+          create={async (name, space) => {
+            await client.createProfile(name, space)
             await choose(name)
           }}
           close={() => setCreating(false)}
@@ -260,7 +266,12 @@ function FilterLists({ lists, save, close }: {
   )
 }
 
-function CreateProfile({ create, close }: { create: (name: string) => Promise<void>; close: () => void }) {
+function CreateProfile({ node, create, close }: {
+  node: NodeId
+  create: (name: string, space: SpaceId | undefined) => Promise<void>
+  close: () => void
+}) {
+  const home = useNewHome({ node, at: "sidebar" })
   const [name, setName] = useState("")
   const [busy, setBusy] = useState(false)
   const [refusal, setRefusal] = useState<string | null>(null)
@@ -268,7 +279,7 @@ function CreateProfile({ create, close }: { create: (name: string) => Promise<vo
     event.preventDefault()
     setBusy(true)
     try {
-      await create(name.trim())
+      await create(name.trim(), home.space)
       close()
     } catch (error) {
       setRefusal(errorMessage(error))
@@ -280,10 +291,10 @@ function CreateProfile({ create, close }: { create: (name: string) => Promise<vo
       <DialogContent className="browser-dialog">
         <form onSubmit={(event) => void submit(event)} data-testid="browser-new-profile">
           <DialogHeader>
-            <DialogTitle>{NEW_PROFILE}</DialogTitle>
+            <DialogTitle>{home.title(NEW_PROFILE)}</DialogTitle>
             <DialogDescription>{NAME_HELP}</DialogDescription>
           </DialogHeader>
-          <DialogBody>
+          <DialogBody className="flex flex-col gap-3">
             <Input
               autoFocus
               aria-label={PROFILE_NAME}
@@ -296,6 +307,7 @@ function CreateProfile({ create, close }: { create: (name: string) => Promise<vo
               spellCheck={false}
               aria-invalid={refusal !== null || undefined}
             />
+            {home.field}
             {refusal && (
               <p role="alert" className="text-sm text-destructive">
                 {refusal}
@@ -306,7 +318,7 @@ function CreateProfile({ create, close }: { create: (name: string) => Promise<vo
             <Button type="button" variant="ghost" onClick={close}>
               Cancel
             </Button>
-            <Button type="submit" disabled={busy || name.trim() === ""}>
+            <Button type="submit" disabled={busy || home.gone || name.trim() === ""}>
               Create and use
             </Button>
           </DialogFooter>

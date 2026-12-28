@@ -138,11 +138,11 @@ export interface NewHome {
   title: (words: string) => string
 }
 
-/** Where a new thing of the open page goes to: the space the page shows, or the one its field picks on a page of every space.
- * There it is General at first, or the space `original` of what the new thing copies. A machine `node` that does not follow
- * these spaces is asked for none. */
-export function useNewHome({ hint, node = SELF_NODE, original = GENERAL }: { hint?: string; node?: NodeId; original?: SpaceId } = {}): NewHome {
-  const { view, space } = useHeld()
+/** Where a new thing goes to: the space that the page shows, or that the sidebar does for a form on no page (`at`). While
+ * that is every space, its field picks one, which is General at first, or the space `original` of what the new thing copies.
+ * A machine `node` that does not follow these spaces is asked for none. */
+export function useNewHome({ hint, node = SELF_NODE, original = GENERAL, at }: { hint?: string; node?: NodeId; original?: SpaceId; at?: "page" | "sidebar" } = {}): NewHome {
+  const { view, space } = useHeld(at)
   const follows = useApp((state) => followsSpaces(state, node))
   const [picked, setPicked] = useState<SpaceId | null>(null)
   const into = view && follows ? (picked ?? space?.id ?? original) : original
