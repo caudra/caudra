@@ -6,6 +6,7 @@ import { EmptyState } from "#web/components/surfaces/empty-state"
 import { ListCard } from "#web/components/surfaces/list-card"
 import { Notice } from "#web/components/surfaces/notice"
 import { StatusPill } from "#web/components/surfaces/status-pill"
+import { Sticky } from "#web/components/surfaces/sticky"
 import { Button } from "#web/components/ui/button"
 import { useApp } from "@/store"
 import { relativeTime } from "#web/workbench/source-control/graph/format"
@@ -58,7 +59,7 @@ export default function PullRequestsTab({ tab, shown = true }: { tab: Extract<Ce
   const clear = () => { setText(""); setDebounced(""); setPreferences(DEFAULT_SEARCH_PREFERENCES) }
   const loading = search.busy || (!catalog.data && !catalog.error) || (projects === null && !Object.keys(nodes).length)
   const refresh = () => { if (!catalog.data || catalog.error) void catalog.refresh(); search.refresh() }
-  return <section aria-label={`${noun.charAt(0).toUpperCase()}${noun.slice(1)}s`} className="min-h-0 flex-1 space-y-4 overflow-auto p-4 text-sm">
+  return <section aria-label={`${noun.charAt(0).toUpperCase()}${noun.slice(1)}s`} className="min-h-0 flex-1 space-y-4 overflow-auto p-4 text-sm [--sticky-inset:-1rem]">
     <header className="flex flex-wrap items-center justify-between gap-2">
       <h1 className="text-xl font-semibold">{noun.charAt(0).toUpperCase() + noun.slice(1)}s</h1>
       <div className="flex min-w-0 items-center gap-1"><select aria-label="Repository scope" className="h-8 min-w-0 max-w-full rounded-md border bg-background px-2 pointer-coarse:min-h-11" value={JSON.stringify(scope)} onChange={event => setScope(scopeSchema.parse(JSON.parse(event.target.value)))}>
@@ -74,20 +75,23 @@ export default function PullRequestsTab({ tab, shown = true }: { tab: Extract<Ce
     {loading && <div role="status" aria-label={`Loading ${noun}s…`} className="space-y-2"><p className="text-muted-foreground">Loading {noun}s…</p>{!rows.length && [0, 1, 2].map(index => <div key={index} className="h-16 animate-pulse rounded-xl bg-muted motion-reduce:animate-none" />)}</div>}
     {catalog.data && !loading && !rows.length && !inputError && <EmptyState compact icon={SearchXIcon} action={<Button variant="link" size="xs" className="h-auto p-0 pointer-coarse:min-h-11" onClick={clear}>{CLEAR_SEARCH}</Button>}>{!repos.length ? "No repositories on connected hosts in this scope." : search.failures.length || search.errors.length ? `No ${noun}s loaded.` : `No ${noun}s match this search.`}</EmptyState>}
     {sweep.selected && <p role="status">{sweep.selected.length} selected to close. Release to close them. Escape cancels.</p>}
-    {groups.map(group => <section key={group.name} className="space-y-2"><h2 className="text-xs font-medium tracking-wide text-muted-foreground uppercase">{group.name}</h2><ul className="space-y-2">{group.rows.map(row => {
-      const key = requestKey(row)
-      const item = quick.find(item => requestKey(item.ref) === key)!
-      return <ListCard key={key} data-close-key={key} onPointerEnter={() => sweep.enter(key)} className={cn(sweep.selected?.includes(key) && "bg-destructive/10 ring-1 ring-destructive")}
-        icon={stateIcon(row)}
-        title={`${item.capabilities.change_request_sigil ?? "#"}${row.number} ${row.title}`}
-        onOpen={() => open(item.ref)}
-        pills={<>{row.state === "open" && row.mergeable === "conflicted" && <StatusPill size="sm" tone="warn" icon={TriangleAlertIcon} label="Conflicting" />}<RequestPills request={row} open={false} /></>}
-        meta={<><span className="font-mono"><span className="text-(--git-added)">+{row.additions ?? "?"}</span> <span className="text-destructive">−{row.deletions ?? "?"}</span></span><span aria-hidden>·</span><span>{row.author?.login ?? "Unknown author"}</span>{repos.length > 1 && <><span aria-hidden>·</span><span>{row.host}/{row.repo}</span></>}<span aria-hidden>·</span><time dateTime={row.updated_at} title={row.updated_at}>{relativeTime(Date.parse(row.updated_at) / 1000)}</time></>}
-      >
-        {row.labels.length > 0 && <div className="mt-1 flex flex-wrap gap-1">{row.labels.map(label => <span key={label.name} className="rounded-full border px-2 py-0.5 text-xs" style={labelColors(label.color)}>{label.name}</span>)}</div>}
-        {sweep.visible && <RowQuickActions item={item} sweep={sweep} refresh={search.refresh} changed={search.patch} />}
-      </ListCard>
-    })}</ul></section>)}
+    {groups.map(group => <section key={group.name} className="space-y-2">
+      <Sticky className="-mx-4 -my-1 px-4 py-1"><h2 className="text-xs font-medium tracking-wide text-muted-foreground uppercase">{group.name}</h2></Sticky>
+      <ul className="space-y-2">{group.rows.map(row => {
+        const key = requestKey(row)
+        const item = quick.find(item => requestKey(item.ref) === key)!
+        return <ListCard key={key} data-close-key={key} onPointerEnter={() => sweep.enter(key)} className={cn(sweep.selected?.includes(key) && "bg-destructive/10 ring-1 ring-destructive")}
+          icon={stateIcon(row)}
+          title={`${item.capabilities.change_request_sigil ?? "#"}${row.number} ${row.title}`}
+          onOpen={() => open(item.ref)}
+          pills={<>{row.state === "open" && row.mergeable === "conflicted" && <StatusPill size="sm" tone="warn" icon={TriangleAlertIcon} label="Conflicting" />}<RequestPills request={row} open={false} /></>}
+          meta={<><span className="font-mono"><span className="text-(--git-added)">+{row.additions ?? "?"}</span> <span className="text-destructive">−{row.deletions ?? "?"}</span></span><span aria-hidden>·</span><span>{row.author?.login ?? "Unknown author"}</span>{repos.length > 1 && <><span aria-hidden>·</span><span>{row.host}/{row.repo}</span></>}<span aria-hidden>·</span><time dateTime={row.updated_at} title={row.updated_at}>{relativeTime(Date.parse(row.updated_at) / 1000)}</time></>}
+        >
+          {row.labels.length > 0 && <div className="mt-1 flex flex-wrap gap-1">{row.labels.map(label => <span key={label.name} className="rounded-full border px-2 py-0.5 text-xs" style={labelColors(label.color)}>{label.name}</span>)}</div>}
+          {sweep.visible && <RowQuickActions item={item} sweep={sweep} refresh={search.refresh} changed={search.patch} />}
+        </ListCard>
+      })}</ul>
+    </section>)}
     {search.capped ? <p className="text-muted-foreground">Narrow your search to find more {noun}s.</p> : search.more && search.loaded && <Button variant="outline" size="sm" className="pointer-coarse:min-h-11" disabled={search.busy} onClick={search.loadMore}>Load more {noun}s</Button>}
   </section>
 }

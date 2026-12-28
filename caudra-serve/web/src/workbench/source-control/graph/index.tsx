@@ -175,7 +175,7 @@ export function GraphSection({ hosted, git, refs, shown, open, toggle, className
       <div role="tree" aria-label="Commit graph" className="relative" style={{ height }}>
         {rendered.map(virtual => {
           const line = lines[virtual.index]!
-          return <div key={line.key} className="absolute left-0 w-full" style={{ top: virtual.start, height: ROW_HEIGHT }}>
+          return <div key={line.key} className="absolute left-0 w-full" style={{ top: virtual.start, height: ROW_HEIGHT }} onFocus={() => sticky.reveal(virtual.index)}>
             {line.kind === "commit" ? <CommitRow item={line.item} graph={line.graph} label={markerLabel(line.item)}
               expanded={line.changeset ? expanded.has(line.changeset.key) : undefined} current={line.item.commit?.id === current} toggle={line.changeset ? () => toggleChangeset(line.changeset!) : undefined}
               card={!!line.item.commit && card === line.item.commit.id} setCard={line.item.commit ? cards.cardFor(line.item.commit.id) : undefined}
