@@ -13,7 +13,7 @@ const VECTOR = [0.1, 0.2, 0.3]
 const API_KEY = "sk-e2e-canary-rename-2291"
 
 /** An embedding server on loopback that answers every request with a short vector and keeps the authorization of each
- *  `POST`. A `GET` comes from the port list of some Caudra on this host, which asks every port for its page. */
+ *  `POST`, which is how the hub asks for a vector. The port list of any Caudra on this host sends it a `GET /`. */
 async function fakeEmbeddings(): Promise<{ origin: string; server: Server; keys: (string | undefined)[] }> {
   const keys: (string | undefined)[] = []
   const server = createServer((request, response) => {
