@@ -97,6 +97,12 @@ export const choose = async (select: HTMLElement | null, label: string) => press
 export const menuOf = async (trigger: HTMLElement | null) => labels(await actionsOf(trigger))
 export const pickFromMenu = async (trigger: HTMLElement | null, label: string) => click(labelled(await actionsOf(trigger), label))
 
+/** What the form of a new thing says below the space it goes to, and whether its button `save` is off. */
+export function saidOfNewHome(save: HTMLElement | null) {
+  const said = testId("new-thing-space")!.getAttribute("aria-describedby")
+  return [said && document.getElementById(said)!.textContent, (save as HTMLButtonElement).disabled]
+}
+
 /** A reader of what the toasts said since this call, each with whether it offers to undo it. */
 export function toastsSaid() {
   const shown = toastsFromNow()

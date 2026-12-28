@@ -60,8 +60,8 @@ export function CreateComputerDialog({ machines, on, close }: { machines: NodeId
           <DialogDescription>{template ? NEW_LINKED_DETAIL : NEW_COMPUTER_DETAIL}</DialogDescription>
         </DialogHeader>
         {template
-          ? <LinkedForm key={`${node}/${template.id}`} node={node} template={template} draft={listing ? computersOf(template, listing).draft : undefined} name={name} setName={setName} before={before} space={home.space} leave={close} testId="computer-create-linked" />
-          : <ImageForm key={node} node={node} name={name} setName={setName} busy={creating} setBusy={setCreating} before={before} space={home.space} leave={close} />}
+          ? <LinkedForm key={`${node}/${template.id}`} node={node} template={template} draft={listing ? computersOf(template, listing).draft : undefined} name={name} setName={setName} before={before} home={home} leave={close} testId="computer-create-linked" />
+          : <ImageForm key={node} node={node} name={name} setName={setName} busy={creating} setBusy={setCreating} before={before} home={home} leave={close} />}
       </DialogContent>
     </Dialog>
   )

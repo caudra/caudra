@@ -309,7 +309,7 @@ function SecretDialog({ env, node, target, onClose }: { env: NodeEnv; node: Node
             {refusal && <Notice tone="danger" role="alert" data-testid="env-secret-failed">{refusal}</Notice>}
           </DialogBody>
           <DialogFooter>
-            <Button type="submit" disabled={env.busy} className="pointer-coarse:min-h-11" data-testid="env-secret-save">{env.busy ? SAVING : SAVE}</Button>
+            <Button type="submit" disabled={env.busy || home.gone} className="pointer-coarse:min-h-11" data-testid="env-secret-save">{env.busy ? SAVING : SAVE}</Button>
           </DialogFooter>
         </form>
       </DialogContent>

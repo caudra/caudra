@@ -6,7 +6,7 @@ import { ComputersPage, OFFLINE_LISTED } from "#web/computers/computers-page"
 import { NEW_COMPUTER } from "#web/computers/create-dialog"
 import { TemplatePage } from "#web/computers/template-page"
 import { pageAddress, pageNamed } from "#web/spaces/space-pages"
-import { choose, click, flush, menuOf, mount, offeredBy, pause, pickFromMenu, shows, testId, testIds, type, unmount } from "#web/test/spaces"
+import { changeElsewhere, choose, click, flush, menuOf, mount, offeredBy, pause, pickFromMenu, saidOfNewHome, shows, testId, testIds, type, unmount } from "#web/test/spaces"
 import { computersPath, LAUNCH_PROTOCOL, type Computer, type Lifecycle, type RuntimeStatus } from "@/computers/api"
 import { selectedLabel } from "@/computers/bulk"
 import { CLONE, START_DISPOSABLE } from "@/computers/launches"
@@ -16,9 +16,9 @@ import { inSpace } from "@/env/text"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import type { LinkedNode } from "@/nodes/api"
 import { GENERAL, type SpaceId, type SpacesView } from "@/spaces/api"
-import { alsoInside, COMPUTERS_AWAY, countIn, moreElsewhere, MOVE_ITEM, STOP_SHARING } from "@/spaces/text"
+import { alsoInside, COMPUTERS_AWAY, countIn, moreElsewhere, MOVE_ITEM, SPACE_GONE, STOP_SHARING } from "@/spaces/text"
 import { testNodeId } from "@/test/ids"
-import { CAUDRA, CLIENT, ONLY_GENERAL, RELEASE, spacesHub, TEST_SPACES, testItem, testMachine, type SentEdit, type SpacesHub } from "@/test/spaces"
+import { CAUDRA, CLIENT, ONLY_GENERAL, RELEASE, spacesHub, TEST_SPACES, testItem, testMachine, WITHOUT_CLIENT, type SentEdit, type SpacesHub } from "@/test/spaces"
 
 const PAGE = pageNamed("computers")
 const GPU = testMachine([], { spaces: { confirmed: TEST_SPACES.revision, blocked: null } })
@@ -231,6 +231,19 @@ test.each(FORMS)("a computer %s goes to the space picked on the page of every sp
   await click(testId(submit))
 
   expect(askedSpace(hub)).toBe(CLIENT)
+})
+
+test.each<[string, Pick<Form, "search" | "fill" | "submit">]>([
+  ...FORMS,
+  ["that is a copy", { search: "", fill: () => pickFromMenu(testId("computer-menu", testIds("computer-row").at(-1)), CLONE), submit: "copy-confirm" }],
+])("a computer %s does not go to a picked space that is deleted", async (_, { search, fill, submit }) => {
+  const { hub, store } = await open(null, {}, search)
+  await fill()
+  await choose(testId("new-thing-space"), "Client")
+  expect(saidOfNewHome(testId(submit))).toEqual([null, false])
+
+  await changeElsewhere(hub, store, WITHOUT_CLIENT)
+  expect(saidOfNewHome(testId(submit))).toEqual([SPACE_GONE, true])
 })
 
 test.each([["from an image", FROM_IMAGE], ["linked to a template", LINKED_TO_IT], ["that is disposable", DISPOSABLE]] as const)("a computer %s that the machine refuses for its space says why in the form, which stays open", async (_, { search, dialog, fill, submit, failed }) => {

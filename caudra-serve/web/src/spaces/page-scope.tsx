@@ -19,7 +19,7 @@ import { ALL_SPACES, GENERAL, type ItemKind, type ItemRef, type SpaceId, type Sp
 import { divided, isMovable, spaceOf, staysHere, within } from "@/spaces/model"
 import { splitName } from "@/spaces/names"
 import { pickedSpaces } from "@/spaces/scope"
-import { alsoInside, CONTENTS_FAILED, countIn, fromSpace, inAndSharedWith, moreElsewhere, MOVE_ITEM, READING_CONTENTS, SHARE_ITEM, sharedWith, SPACE, spaceLabel, STOP_SHARING, stopSharingWith } from "@/spaces/text"
+import { alsoInside, CONTENTS_FAILED, countIn, fromSpace, inAndSharedWith, moreElsewhere, MOVE_ITEM, READING_CONTENTS, SHARE_ITEM, sharedWith, SPACE, SPACE_GONE, spaceLabel, STOP_SHARING, stopSharingWith } from "@/spaces/text"
 import { followsSpaces, remoteMachines, useApp } from "@/store"
 
 export const LINK = "text-foreground underline decoration-muted-foreground/50 underline-offset-2 hover:decoration-current focus-visible:outline-2 focus-visible:outline-ring pointer-coarse:inline-flex pointer-coarse:min-h-11 pointer-coarse:items-center"
@@ -128,8 +128,10 @@ export function useInPicked(kind: ItemKind): (id: string) => boolean {
 }
 
 /** The space a new thing goes to. */
-interface NewHome {
+export interface NewHome {
   into: SpaceId
+  /** Whether the picked space is deleted. Its field says so, and the form saves nothing until another one is picked. */
+  gone: boolean
   /** What a request says of it: nothing where the server takes that space anyway, as older machines know no spaces. */
   space: SpaceId | undefined
   /** Picks another one. */
@@ -147,15 +149,17 @@ export function useNewHome({ hint, node = SELF_NODE, original = GENERAL }: { hin
   const { view, space } = useHeld()
   const follows = useApp((state) => followsSpaces(state, node))
   const [picked, setPicked] = useState<SpaceId | null>(null)
-  const into = follows ? (picked ?? space?.id ?? original) : original
+  const into = view && follows ? (picked ?? space?.id ?? original) : original
+  const gone = view !== null && into === picked && spaceOf(view, picked) === undefined
   const home = view && space && spaceOf(view, into)
   return {
     into,
+    gone,
     space: into === original ? undefined : into,
     move: setPicked,
     title: (words) => inSpace(words, view && home ? pathText(view, home) : null),
     field: view !== null && space === null && follows && (
-      <SpaceSelect label={SPACE} hint={hint} value={into} onChange={setPicked} spaces={view.spaces.filter(({ id }) => id !== ALL_SPACES)} problem={null} testId="new-thing-space" />
+      <SpaceSelect label={SPACE} hint={hint} value={gone ? undefined : into} onChange={setPicked} spaces={view.spaces.filter(({ id }) => id !== ALL_SPACES)} problem={gone ? SPACE_GONE : null} testId="new-thing-space" />
     ),
   }
 }

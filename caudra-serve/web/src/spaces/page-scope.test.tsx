@@ -4,15 +4,17 @@ import { act } from "react"
 import { ShellContext, type Shell } from "#web/components/shell"
 import type { MessagingSearch } from "#web/messaging/model"
 import { COMPOSE } from "#web/messaging/page"
+import { GROUP_SPACE } from "#web/messaging/space-field"
 import type { AppRouter } from "#web/router"
 import { pageAddress, pageNamed, type SpacePageId } from "#web/spaces/space-pages"
-import { buttonNamed, click, flush, menuOf, mount, pause, pickFromMenu, saveButton, shows, SpacePage, testId, testIds, type, unmount } from "#web/test/spaces"
+import { buttonNamed, changeElsewhere, choose, click, flush, menuOf, mount, pause, pickFromMenu, saidOfNewHome, saveButton, shows, SpacePage, testId, testIds, type, unmount } from "#web/test/spaces"
 import { APPS_PATH } from "@/apps/api"
 import { summary } from "@/apps/fixture"
 import type { BrowserProfile } from "@/browser/schema"
 import { computersPath, type Computer, type RuntimeStatus } from "@/computers/api"
 import { UPDATES_ROUTE } from "@/computers/updates"
 import { ENV_READ_OPERATION, ENV_WRITE_OPERATION, envPath, type EnvReply } from "@/env/api"
+import { SECRET_SPACE_HINT } from "@/env/text"
 import { HUB_PROJECTS_PATH } from "@/hub-projects/api"
 import { nodePrefix, SELF_NODE } from "@/lib/node"
 import { collectionsPath, HUB_MEMORY, type MemoryCollection } from "@/memory/api"
@@ -21,9 +23,9 @@ import { capabilitiesPath } from "@/settings/api"
 import { GENERAL, SPACE_ITEMS_PATH, type ItemKind, type SpaceId, type SpaceItem } from "@/spaces/api"
 import { isMovable, staysHere } from "@/spaces/model"
 import { scopedName } from "@/spaces/names"
-import { alsoInside, CANCEL, CONTENTS_FAILED, countIn, fromSpace, inAndSharedWith, KIND_NAMES, moreElsewhere, MOVE_ITEM, READING_CONTENTS, SHARE_ITEM, sharedWith, STOP_SHARING, TRY_AGAIN } from "@/spaces/text"
+import { alsoInside, CANCEL, CONTENTS_FAILED, countIn, fromSpace, inAndSharedWith, KIND_NAMES, moreElsewhere, MOVE_ITEM, READING_CONTENTS, SHARE_ITEM, sharedWith, SPACE_GONE, STOP_SHARING, TRY_AGAIN } from "@/spaces/text"
 import type { AgentView } from "@/store/messaging"
-import { CANARY, CAUDRA, CLIENT, RELEASE, spacesHub, TEST_SPACES, testItem, written, type SentEdit, type SpacesHub } from "@/test/spaces"
+import { CANARY, CAUDRA, CLIENT, RELEASE, spacesHub, TEST_SPACES, testItem, WITHOUT_CLIENT, written, type SentEdit, type SpacesHub } from "@/test/spaces"
 
 const NODE = "node_hub"
 const NEXT_REVISION = TEST_SPACES.revision + 1
@@ -282,6 +284,32 @@ test.each<[string, Listed, () => Promise<void>]>([
 
   await goBack(router)
   expect([names(listed), asksSomething()]).toEqual([["bravo", "golf"], false])
+})
+
+const createGroup = async () => {
+  await click(buttonNamed("New group"))
+  await type(document.querySelector<HTMLElement>('input[placeholder="ci.*, builds.**"]'), "ci.*")
+}
+const createTopic = async () => {
+  await click(testId("messaging-new-topic"))
+  await type(testId("topic-name"), "builds")
+}
+
+test.each<[string, Listed, MessagingSearch, () => Promise<void>, () => HTMLElement | null, string | null]>([
+  ["group", AGENTS, { view: "work" }, createGroup, () => document.querySelector<HTMLElement>('[role="dialog"] [type="submit"]'), GROUP_SPACE],
+  ["topic", TOPICS, {}, createTopic, () => testId("topic-save"), null],
+  ["collection", COLLECTIONS, {}, () => click(testId("memory-new-collection-open")), () => testId("memory-new-save"), null],
+  ["secret", SECRETS, {}, () => click(testId("env-secret-add")), () => testId("env-secret-save"), SECRET_SPACE_HINT],
+])("a new %s does not go to a picked space that is deleted, but to one picked then", async (_, listed, search, ask, save, hint) => {
+  const { hub, store } = await open(listed, null, { search })
+  await ask()
+  await choose(testId("new-thing-space"), "Client")
+  expect(saidOfNewHome(save())).toEqual([hint, false])
+
+  await changeElsewhere(hub, store, WITHOUT_CLIENT)
+  expect(saidOfNewHome(save())).toEqual([SPACE_GONE, true])
+  await choose(testId("new-thing-space"), "Caudra")
+  expect(saidOfNewHome(save())).toEqual([hint, false])
 })
 
 test("what the spaces hold is told to load and to fail, and is read again when asked", async () => {

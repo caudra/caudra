@@ -368,6 +368,18 @@ test.each<[string, SpaceId | null, string | null, SpaceId]>([
   ])
 })
 
+test("a new group goes to General once every other space is deleted, also the picked one", async () => {
+  const { sent, store } = await openPage(null, { view: "work" }, {})
+  await click(button("New group"))
+  await choose(testId("new-thing-space"), "Client")
+  await type(document.querySelector<HTMLInputElement>('input[name="name"]'), JOBS)
+  await type(document.querySelector<HTMLInputElement>('input[placeholder="ci.*, builds.**"]'), "ci.*")
+  await htmlWith(store, ONLY_GENERAL)
+  await submit()
+
+  expect(sent).toEqual([{ path: GROUPS_PATH, body: { name: JOBS, patterns: ["ci.*"], policy: expect.any(Object) } }])
+})
+
 test("the form of a group offers every space but All spaces", async () => {
   await open({ view: "work" }, CLIENT)
   await click(button("New group"))

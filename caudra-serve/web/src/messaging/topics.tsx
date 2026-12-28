@@ -102,7 +102,7 @@ export function TopicEditor(props: MessagingProps & { close: () => void; edit?: 
       {(issue || error) && <p role="alert" className="text-sm wrap-anywhere text-destructive">{issue || error}</p>}
       <DialogFooter>
         <Button type="button" variant="outline" disabled={busy} onClick={close}>Cancel</Button>
-        <Button form="topic-editor" type="submit" variant={edit?.toggle && archived ? "destructive" : "default"} disabled={busy || !name || !!issue} data-testid="topic-save">{busy ? "Saving…" : action}</Button>
+        <Button form="topic-editor" type="submit" variant={edit?.toggle && archived ? "destructive" : "default"} disabled={busy || home.gone || !name || !!issue} data-testid="topic-save">{busy ? "Saving…" : action}</Button>
       </DialogFooter>
     </DialogContent>
   </Dialog>
