@@ -23,7 +23,7 @@ use serde_json::Value;
 use thiserror::Error;
 
 use crate::background::forked_record;
-use crate::prompt::STANDING_KINDS;
+use crate::prompt::{HOOKS_MARKER, STANDING_KINDS};
 use crate::session::anchor::{AnchorError, HistoryAnchor};
 use crate::session::changes::{RevertTarget, resolve_anchor_target};
 use crate::session::control::{ForkDraft, ForkPlace};
@@ -301,7 +301,10 @@ pub fn running_prompt(items: &[HistoryItem]) -> Option<BeforePrompt> {
 fn standing_reminder(text: &str) -> bool {
     STANDING_KINDS
         .iter()
-        .any(|markers| markers.iter().any(|marker| text.contains(marker)))
+        .copied()
+        .flatten()
+        .chain(&[HOOKS_MARKER])
+        .any(|marker| text.contains(marker))
 }
 
 /// Copies the active branch of `source`, the subagent histories it reaches,
@@ -1047,6 +1050,8 @@ mod tests {
     const FORK_REPLY: &str = "the reply the fork keeps";
     const LATER_PROMPT: &str = "the prompt the fork leaves out";
     const STANDING_REMINDER: &str = "<system-reminder>\n# Environment\n</system-reminder>";
+    const HOOKS_REMINDER: &str =
+        "<system-reminder>\n# Hooks\n\nNo hooks are armed.\n</system-reminder>";
     const TASK_OBSERVATION: &str = "Task done: success.";
     const DRAFT_IMAGE: &str = "aGVsbG8=";
     const TURN_TOKENS: u64 = 12;
@@ -1106,6 +1111,7 @@ mod tests {
     /// past the standing reminders the run announced after it, and still takes an
     /// observation that started the run.
     #[test_case(Message::observation(STANDING_REMINDER.into()) => (LATER_PROMPT.to_owned(), Some(0)) ; "past_a_reminder")]
+    #[test_case(Message::observation(HOOKS_REMINDER.into()) => (LATER_PROMPT.to_owned(), Some(0)) ; "past_the_hooks")]
     #[test_case(Message::standing_reminder(TODO_LIST_PROMPT.into(), StandingReminderKind::OpenTodos) => (LATER_PROMPT.to_owned(), Some(0)) ; "past_the_todo_list_a_compaction_left")]
     #[test_case(Message::observation(TASK_OBSERVATION.into()) => (TASK_OBSERVATION.to_owned(), Some(1)) ; "woken_by_a_task")]
     fn the_running_prompt_is_the_one_the_run_started_on(
