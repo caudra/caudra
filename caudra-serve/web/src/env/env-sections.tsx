@@ -7,7 +7,7 @@ import { ConfirmAction } from "#web/components/surfaces/confirm-action"
 import { RowMenu, type RowAction } from "#web/components/surfaces/list-card"
 import { Notice } from "#web/components/surfaces/notice"
 import { StatusPill, type PillTone } from "#web/components/surfaces/status-pill"
-import { StickyStack } from "#web/components/surfaces/sticky"
+import { Sticky, StickyStack } from "#web/components/surfaces/sticky"
 import { Button } from "#web/components/ui/button"
 import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "#web/components/ui/dialog"
 import { Input } from "#web/components/ui/input"
@@ -489,17 +489,25 @@ function ForwardedSection({ env, report }: { env: NodeEnv; report: Pick<EnvReply
         ))}
       </ul>
       {env.canWrite && <AddPattern env={env} />}
-      <div className="relative mt-2">
-        <SearchIcon aria-hidden className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
-        <Input type="search" aria-label={FILTER_HOST} placeholder={FILTER_HOST} value={query} onChange={(event) => setQuery(event.target.value)} className="pl-8 pointer-coarse:min-h-11" data-testid="env-host-filter" />
-      </div>
-      {groups.map(([group, rows]) => rows.length > 0 && (
-        <div key={group} className="flex flex-col" data-testid="env-host-group" data-group={group}>
-          <h3 className="pt-2 text-xs font-medium text-muted-foreground">{HOST_GROUPS[group]}</h3>
-          <ul className="flex flex-col divide-y">{rows.map((row) => <HostVariable key={row.name} env={env} row={row} />)}</ul>
-        </div>
-      ))}
-      {report.host.length > 0 && groups.every(([, rows]) => rows.length === 0) && <p className="text-sm text-muted-foreground">{NO_HOST}</p>}
+      <StickyStack
+        className="-mx-4 mt-1 -mb-1.25 px-4 py-1"
+        header={
+          <div className="relative">
+            <SearchIcon aria-hidden className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
+            <Input type="search" aria-label={FILTER_HOST} placeholder={FILTER_HOST} value={query} onChange={(event) => setQuery(event.target.value)} className="pl-8 pointer-coarse:min-h-11" data-testid="env-host-filter" />
+          </div>
+        }
+      >
+        {groups.map(([group, rows]) => rows.length > 0 && (
+          <div key={group} className="flex flex-col" data-testid="env-host-group" data-group={group}>
+            <Sticky className="-mx-4 mt-1 -mb-1.25 px-4 py-1 max-sm:static max-sm:data-stuck:border-transparent">
+              <h3 className="text-xs font-medium text-muted-foreground">{HOST_GROUPS[group]}</h3>
+            </Sticky>
+            <ul className="flex flex-col divide-y">{rows.map((row) => <HostVariable key={row.name} env={env} row={row} />)}</ul>
+          </div>
+        ))}
+        {report.host.length > 0 && groups.every(([, rows]) => rows.length === 0) && <p className="text-sm text-muted-foreground">{NO_HOST}</p>}
+      </StickyStack>
     </Section>
   )
 }
