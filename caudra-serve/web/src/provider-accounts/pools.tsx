@@ -148,19 +148,23 @@ function PoolCard({ node, provider, editor, definition, renamed }: { node: NodeI
     return providerAccount ? providerAccountName(providerAccount) : selection
   }
   return (
-    <Card role="region" aria-label={provider.name} data-testid="provider-pool" data-provider={provider.provider} className={cn("gap-4", focus.focused && FOCUSED_RING)} {...focus.attributes}>
+    <Card role="region" aria-label={provider.name} data-testid="provider-pool" data-provider={provider.provider} className={cn("gap-4 overflow-clip [--sticky-surface:var(--card)]", focus.focused && FOCUSED_RING)} {...focus.attributes}>
+      <Sticky className="-mt-1 -mb-4 py-1">
+        <CardHeader>
+          <CardTitle className="flex flex-wrap items-center gap-2 text-base">{provider.name}<AttentionMark path={`pool:${node}:${provider.provider}`} /></CardTitle>
+          <CardAction className="flex flex-wrap items-center justify-end gap-2">
+            {provider.auto ? (
+              <StatusPill size="sm" tone={provider.next?.exhausted ? "warn" : "busy"} icon={ArrowRightIcon} label={nextUpText(provider.next, nameOf)} data-testid="next-up" />
+            ) : (
+              <StatusPill size="sm" icon={PinIcon} label={`${PINNED}: ${selectionName(effectiveSelection(provider))}`} data-testid="next-up" />
+            )}
+            {definition?.actions}
+          </CardAction>
+        </CardHeader>
+      </Sticky>
       <CardHeader>
-        <CardTitle className="flex flex-wrap items-center gap-2 text-base">{provider.name}<AttentionMark path={`pool:${node}:${provider.provider}`} /></CardTitle>
-        {definition && <div className="col-start-1 flex min-w-0 flex-col text-xs text-muted-foreground">{definition.details}</div>}
+        {definition && <div className="flex min-w-0 flex-col text-xs text-muted-foreground">{definition.details}</div>}
         {provider.auto && <CardDescription className="text-xs">{NEXT_UP_DETAIL}</CardDescription>}
-        <CardAction className="flex flex-wrap items-center justify-end gap-2">
-          {provider.auto ? (
-            <StatusPill size="sm" tone={provider.next?.exhausted ? "warn" : "busy"} icon={ArrowRightIcon} label={nextUpText(provider.next, nameOf)} data-testid="next-up" />
-          ) : (
-            <StatusPill size="sm" icon={PinIcon} label={`${PINNED}: ${selectionName(effectiveSelection(provider))}`} data-testid="next-up" />
-          )}
-          {definition?.actions}
-        </CardAction>
       </CardHeader>
       <CardContent className="flex flex-col gap-5">
         {focus.note}
