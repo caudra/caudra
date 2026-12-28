@@ -134,19 +134,12 @@ impl OriginCapture {
             return;
         };
         let recorder = shell_quote(&self.spool.recorder().to_string_lossy());
-        let entries = [(
+        let hook = (
             HOOK_COMMAND_KEY,
             format!("test -x {recorder} && {recorder}"),
-        )]
-        .into_iter()
-        .chain(HOOK_EVENTS.map(|event| (HOOK_EVENT_KEY, event.to_owned())));
-        let mut count = first;
-        for (key, value) in entries {
-            overlay.push((format!("{CONFIG_KEY_PREFIX}{count}"), key.into()));
-            overlay.push((format!("{CONFIG_VALUE_PREFIX}{count}"), value.into()));
-            count += 1;
-        }
-        overlay.push((CONFIG_COUNT_VARIABLE.to_owned(), count.to_string().into()));
+        );
+        let events = HOOK_EVENTS.map(|event| (HOOK_EVENT_KEY, event.to_owned()));
+        push_git_config(overlay, first, [hook].into_iter().chain(events));
         overlay.push((SESSION_VARIABLE.to_owned(), self.session.to_string().into()));
         overlay.push((
             SPOOL_VARIABLE.to_owned(),
@@ -197,6 +190,22 @@ fn adds_worktree(command: &str) -> bool {
         .split_whitespace()
         .skip_while(|word| *word != WORKTREE_WORD)
         .any(|word| word == ADD_WORD)
+}
+
+/// Gives the git commands that `overlay` reaches `settings`, as the `GIT_CONFIG_*` entries from
+/// the index `first` on.
+pub fn push_git_config(
+    overlay: &mut Vec<(String, OsString)>,
+    first: usize,
+    settings: impl IntoIterator<Item = (&'static str, impl Into<OsString>)>,
+) {
+    let mut count = first;
+    for (key, value) in settings {
+        overlay.push((format!("{CONFIG_KEY_PREFIX}{count}"), key.into()));
+        overlay.push((format!("{CONFIG_VALUE_PREFIX}{count}"), value.into()));
+        count += 1;
+    }
+    overlay.push((CONFIG_COUNT_VARIABLE.to_owned(), count.to_string().into()));
 }
 
 /// The index the next `GIT_CONFIG_*` entry takes, `None` when the overlay's count is no number.

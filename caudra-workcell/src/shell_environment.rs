@@ -5,7 +5,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::ffi::OsString;
 
 use caudra_agent::lent_env::{HubLayer, LentRow, LentStatus};
-use caudra_agent::origin_capture::{OriginCapture, SESSION_VARIABLE};
+use caudra_agent::origin_capture::{SESSION_VARIABLE, push_git_config};
 use caudra_agent::secrets::SessionSecrets;
 use caudra_agent::shell_environment::lent_rows;
 use caudra_agent::tools::ToolContext;
@@ -13,6 +13,8 @@ use caudra_config::shell_env::ShellEnvConfig;
 use caudra_config::shell_visible_environment;
 use caudra_storage::id::SessionId;
 use workcell::shell::ShellEnvironment;
+
+use crate::pattern_analysis::NULL_DEVICE;
 
 const UNSET_SUFFIX: &str = " (unset)";
 const SET_SUFFIX: &str = " (set)";
@@ -23,19 +25,51 @@ const LENT_UNAVAILABLE_SUFFIX: &str = " (lent by hub, unavailable)";
 const LIST_SEPARATOR: &str = ", ";
 pub(crate) const BUILT_IN_ONLY: &str =
     "built-in only; the user can forward more with /env or [agent.shell_env]";
+const GIT_VARIABLES: &str = "GIT_";
+/// Names a file of flags for `rg`, and one of them runs a program.
+const RIPGREP_FLAGS: &str = "RIPGREP_CONFIG_PATH";
+/// Keep git from writing its index and from asking another host for objects.
+/// Older versions know only some of them.
+const GIT_READS: [(&str, &str); 3] = [
+    ("GIT_OPTIONAL_LOCKS", "0"),
+    ("GIT_NO_LAZY_FETCH", "1"),
+    ("GIT_ALLOW_PROTOCOL", "none"),
+];
+/// Win over what a repository sets: git runs no monitor, no hook, and nothing to verify a signature
+/// or to make a merge again, keeps its index, takes no other folder for a repository, and stays out
+/// of submodules. It would complain about every signature that `log.showSignature` has it verify.
+const GIT_SETTINGS: [(&str, &str); 13] = [
+    ("core.fsmonitor", "false"),
+    ("core.hooksPath", NULL_DEVICE),
+    ("diff.autoRefreshIndex", "false"),
+    ("diff.ignoreSubmodules", "dirty"),
+    ("diff.submodule", "short"),
+    ("gpg.program", NULL_DEVICE),
+    ("gpg.ssh.program", NULL_DEVICE),
+    ("gpg.x509.program", NULL_DEVICE),
+    ("log.diffMerges", "separate"),
+    ("log.showSignature", "false"),
+    ("safe.bareRepository", "explicit"),
+    ("status.submoduleSummary", "false"),
+    ("submodule.recurse", "false"),
+];
 
 pub(crate) fn local_shell_environment(
     mut overlay: Vec<(String, OsString)>,
     session: Option<SessionId>,
-    capture: Option<&OriginCapture>,
 ) -> ShellEnvironment {
     if let Some(session) = session {
         overlay.push((SESSION_VARIABLE.to_owned(), session.to_string().into()));
     }
-    if let Some(capture) = capture {
-        capture.extend_overlay(&mut overlay);
-    }
     overlay.into()
+}
+
+/// Has the programs of a line that only reads take no settings from `overlay`,
+/// and git the ones that keep it to reading.
+pub(crate) fn keep_to_reading(overlay: &mut Vec<(String, OsString)>) {
+    overlay.retain(|(name, _)| !name.starts_with(GIT_VARIABLES) && name != RIPGREP_FLAGS);
+    overlay.extend(GIT_READS.map(|(name, value)| (name.to_owned(), value.into())));
+    push_git_config(overlay, 0, GIT_SETTINGS);
 }
 
 /// Names and counts, never values: `DOCKER_HOST, AWS_* (3 names), SSH_AUTH_SOCK (unset),
@@ -141,7 +175,7 @@ mod tests {
     fn a_local_command_names_its_session(in_session: bool) {
         let session = in_session.then(SessionId::generate);
 
-        let environment = local_shell_environment(Vec::new(), session, None);
+        let environment = local_shell_environment(Vec::new(), session);
 
         assert_eq!(
             environment
@@ -150,6 +184,19 @@ mod tests {
                 .map(|(_, value)| value.clone()),
             session.map(|session| session.to_string().into())
         );
+    }
+
+    #[test_case("GIT_EXTERNAL_DIFF", false; "a_program_for_git")]
+    #[test_case("GIT_CONFIG_KEY_0", false; "a_setting_of_git")]
+    #[test_case(RIPGREP_FLAGS, false; "flags_for_rg")]
+    #[test_case(LENT_NAME, true; "anything_else")]
+    fn a_line_that_only_reads_takes_no_settings_of_its_programs(name: &str, kept: bool) {
+        let given = (name.to_owned(), OsString::from(SECRET_VALUE));
+        let mut overlay = vec![given.clone()];
+
+        keep_to_reading(&mut overlay);
+
+        assert_eq!(overlay.contains(&given), kept);
     }
 
     #[test]

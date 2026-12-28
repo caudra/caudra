@@ -23,15 +23,17 @@ use super::spaces::{CODE_FIELD, returned, snippet, write_app};
 const PROMPT: &str = "Look around.";
 const NOTE: &str = "note.md";
 const CONTENT: &str = "kept by the release";
-const LIMITS: &str = "limits.toml";
 const NO_LISTING: &str = "[tools]\nexcept = [\"file_glob\"]\n";
 const BLOCKED: &str = "The space \\\"Caudra\\\" blocks the tool file_glob";
+pub(super) const ONLY_READING: &str = "read_only_commands = true\n";
+const NOT_READING: &str = "allows only commands that read";
 const WALLED: &str = "is not open to the agents of this space";
 const PAUSED: &str = "is paused";
 const RELEASE_PAUSED: &str = r#"The space "Release" is paused"#;
 const SPENT: &str = "has spent its budget of 5 tokens a day";
 const TASK: &str = "Survey";
 const TASK_BLOCKED: &str = "The task \\\"Survey\\\" blocks the tool file_glob";
+const TASK_NOT_READING: &str = "The task \\\"Survey\\\" allows only commands that read";
 const TASK_SPENT: &str = "The task \\\"Survey\\\" has spent its budget";
 const ASIDE: u64 = 20;
 const TITLED: &str = "the session gets a title";
@@ -46,6 +48,11 @@ const APPS_PATH: &str = "/api/apps";
 
 fn list() -> Step {
     Step::call("file_glob", json!({"pattern": "*"}))
+}
+
+/// Has the shell make the file `name`.
+fn touch(name: &str) -> Step {
+    Step::call("shell", json!({"command": format!("touch {name}")}))
 }
 
 impl Hub {
@@ -134,10 +141,7 @@ fn a_change_reaches_the_turn_that_is_running() {
     let hub = Hub::start();
     let project = project_of(OWNER);
     let note = hub.folder(OWNER).join(NOTE);
-    let limits = hub.home.0.path().join(LIMITS);
     fs::write(&note, CONTENT).expect("note");
-    fs::write(&limits, NO_LISTING).expect("limits");
-    let limits = limits.to_str().expect("UTF-8 path");
     let read = || Step::call("file_read", json!({"filePath": note}));
 
     run(&mut hub.space(&["share", "project", &project, INNER]));
@@ -147,7 +151,7 @@ fn a_change_reaches_the_turn_that_is_running() {
         hub.user(&["share", "project", &project, INNER, "--stop"]),
         read(),
         list(),
-        hub.user(&["set", OUTER, "--limits", limits]),
+        Step::User(hub.limit(OUTER, NO_LISTING)),
         list(),
         Step::call("task", json!({"description": PROMPT, "prompt": PROMPT})),
         list(),
@@ -181,14 +185,7 @@ fn limits_hold_in_a_resumed_session_and_in_a_headless_run() {
     let (mut acp, session) = hub.open(INNER, MODEL);
     acp.prompt(&session, PROMPT);
     acp.close(&session);
-    let limits = hub.home.0.path().join(LIMITS);
-    fs::write(&limits, NO_LISTING).expect("limits");
-    run(&mut hub.space(&[
-        "set",
-        OUTER,
-        "--limits",
-        limits.to_str().expect("UTF-8 path"),
-    ]));
+    run(&mut hub.limit(OUTER, NO_LISTING));
     let blocked = || {
         let answers = hub.model.answers();
         assert!(answers[0].contains(BLOCKED), "{answers:#?}");
@@ -205,6 +202,75 @@ fn limits_hold_in_a_resumed_session_and_in_a_headless_run() {
     let mut headless = hub.home.caudra(&["--print", "--prompt", PROMPT]);
     run(headless.current_dir(&folder));
     blocked();
+}
+
+/// However an agent runs a command, a limit its space gets in the middle of a turn holds for it.
+#[test]
+fn a_space_runs_only_commands_that_read() {
+    let hub = Hub::start();
+    let folder = hub.folder(INNER);
+    fs::write(folder.join(NOTE), CONTENT).expect("note");
+    let (mut acp, session) = hub.open(INNER, MODEL);
+    let batched = json!({"tool": "shell", "parameters": {"command": "touch batched"}});
+    let starts_programs = snippet(&[("host.environment", json!([]))]);
+    hub.model.play([
+        touch("before"),
+        Step::User(hub.limit(OUTER, ONLY_READING)),
+        touch("direct"),
+        Step::call(
+            "shell",
+            json!({"command": "touch aside", "background": true}),
+        ),
+        Step::call("batch", json!({"tool_calls": [batched]})),
+        Step::call(CODE_TOOL_NAME, json!({CODE_FIELD: starts_programs})),
+        Step::call(
+            "shell",
+            json!({"command": "wc -c note.md && git status --short"}),
+        ),
+        Step::call("task", json!({"description": TASK, "prompt": PROMPT})),
+        touch("delegated"),
+    ]);
+    acp.prompt(&session, PROMPT);
+
+    let answers = hub.model.answers();
+    let [_, refused @ .., status, _] = answers.as_slice() else {
+        panic!("{answers:#?}");
+    };
+    assert_eq!(refused.len(), 4);
+    for answer in refused {
+        assert!(answer.contains(NOT_READING), "{answer}");
+    }
+    assert!(status.contains("?? before"), "{status}");
+    let requests = hub.model.requests();
+    let [.., subagent, _] = requests.as_slice() else {
+        panic!("{requests:#?}");
+    };
+    assert!(subagent.contains(NOT_READING), "{subagent}");
+    let made = ["before", "direct", "aside", "batched", "delegated"];
+    let made = made.map(|name| folder.join(name).exists());
+    assert_eq!(made, [true, false, false, false, false]);
+}
+
+#[test]
+fn a_task_runs_only_commands_that_read_where_its_call_says_so() {
+    let hub = Hub::start();
+    let (mut acp, session) = hub.open(INNER, MODEL);
+    let limits = json!({"read_only_commands": true});
+    hub.model.play([
+        Step::call(
+            "task",
+            json!({"description": TASK, "prompt": PROMPT, "limits": limits}),
+        ),
+        touch(NOTE),
+    ]);
+    acp.prompt(&session, PROMPT);
+
+    let requests = hub.model.requests();
+    let [_, _, subagent, _] = requests.as_slice() else {
+        panic!("{requests:#?}");
+    };
+    assert!(subagent.contains(TASK_NOT_READING), "{subagent}");
+    assert!(!hub.folder(INNER).join(NOTE).exists());
 }
 
 /// Nothing goes on with the turn of a run that has ended, so it only says why it ended.

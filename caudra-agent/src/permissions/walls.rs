@@ -3,7 +3,9 @@
 //! Caudra's own files, notes follow their project or collection, each space
 //! has its own scratch directory, only General sees the configuration, and no
 //! space sees the rest, which holds something of every space. Everything else
-//! is open to every space. A shell runs as the user, so it passes these walls.
+//! is open to every space. A shell runs as the user, so it passes these walls,
+//! but where only commands that read may run, those open no more than the file
+//! tools do.
 
 use std::cell::{LazyCell, OnceCell};
 use std::collections::HashMap;
@@ -85,6 +87,8 @@ enum WallError {
         .0.display()
     )]
     Claims(PathBuf),
+    #[error("{0}. No tool changes files in .git, because git runs programs that are named there.")]
+    Git(Refusal),
     #[error(transparent)]
     Refused(#[from] Refusal),
     #[error("the projects of this machine could not be read: {0}")]
@@ -115,7 +119,12 @@ impl PermissionManager {
                 .into_iter()
                 .try_for_each(|resource| walls.check(resource, &cwd))
         };
-        check().map_err(|error: WallError| PermissionPolicyError(error.to_string()))
+        check().map_err(|error: WallError| {
+            if let WallError::Git(refusal) = &error {
+                space.refuse(refusal.clone());
+            }
+            PermissionPolicyError(error.to_string())
+        })
     }
 
     /// Whether Caudra keeps what `resources` name beside its notes, as it does the plan of a
@@ -331,6 +340,15 @@ impl Walls {
             )
         );
         self.check_access(path, reading)?;
+        let in_git = path
+            .iter()
+            .any(|part| part.eq_ignore_ascii_case(GIT_MARKER));
+        if let Some(by) = self.view.limits().read_only_commands()
+            && !reading
+            && in_git
+        {
+            return Err(WallError::Git(Refusal::NotReadOnly { by: by.clone() }));
+        }
         let alone = resource.kind == PermissionResourceKind::File
             || resource
                 .attributes
@@ -589,6 +607,7 @@ mod tests {
     };
     use caudra_storage::serve_record::serve_record_path;
     use caudra_storage::sessions::{LedgerEntry, SessionDatabase, StoredTokenUsage};
+    use caudra_storage::spaces::limits::Limits;
     use caudra_storage::usage_ledger::LedgerPurpose;
     #[cfg(unix)]
     use rustix::process::geteuid;
@@ -1247,6 +1266,54 @@ mod tests {
         read(&fixture.walls(GENERAL), &file).unwrap();
         [fixture.caudra, fixture.client, GENERAL]
             .map(|space| write(&fixture.walls(space), &file).is_ok())
+    }
+
+    /// An agent of `space` for which only commands that read may run.
+    fn only_reading(space: &SpaceContext) -> SpaceContext {
+        let limits = Limits {
+            read_only_commands: true,
+            ..Limits::default()
+        };
+        space.with_limits(ACTOR, limits).unwrap()
+    }
+
+    /// Whether an agent may change the file where only commands that read may
+    /// run, and without a limit. It may always read it.
+    #[test_case(".git/config" => [false, true]; "in_a_repository")]
+    #[test_case("new/.git" => [false, true]; "that_makes_a_repository")]
+    #[test_case("new/.GIT/config" => [false, true]; "in_other_letters")]
+    #[cfg_attr(unix, test_case("linked/config" => [false, true]; "behind_a_link"))]
+    #[test_case(".gitattributes" => [true, true]; "beside_a_repository")]
+    fn no_tool_changes_what_git_runs_where_commands_only_read(file: &str) -> [bool; 2] {
+        let fixture = Fixture::new();
+        let theirs = fixture.base.join("theirs");
+        #[cfg(unix)]
+        symlink(theirs.join(GIT_MARKER), theirs.join("linked")).unwrap();
+        let space = SpaceContext::enter(&fixture.state, None, fixture.client).unwrap();
+        [only_reading(&space), space].map(|space| {
+            let walls = Walls::around(&space, &theirs).unwrap().unwrap();
+            read(&walls, &theirs.join(file)).unwrap();
+            write(&walls, &theirs.join(file)).is_ok()
+        })
+    }
+
+    #[test]
+    fn a_refused_change_in_a_repository_is_noted_as_one_of_its_space() {
+        let fixture = Fixture::new();
+        let theirs = fixture.base.join("theirs");
+        let space = SpaceContext::enter(&fixture.state, None, fixture.client).unwrap();
+        let space = only_reading(&space);
+        let manager = mgr_with(PermissionsConfig::default(), theirs.clone());
+        manager.enter(&space);
+        let config = resource(File, &theirs.join(".git/config"), Write);
+        let refused = manager.check_walls(&[config]).unwrap_err().to_string();
+        assert!(
+            matches!(
+                space.refusal_in(&refused),
+                Some(Refusal::NotReadOnly { .. })
+            ),
+            "{refused}"
+        );
     }
 
     #[test]

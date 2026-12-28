@@ -53,6 +53,7 @@ const TOOL_CALLS: &str = "tool_calls";
 const STOP: &str = "stop";
 const CALL_PREFIX: &str = "call-";
 const CLOSE: u64 = 7;
+const LIMITS: &str = "limits.toml";
 
 /// What happens when the model is asked next.
 pub(super) enum Step {
@@ -358,6 +359,14 @@ continual_learning = false
     /// `caudra space` with `args`, as the user runs it.
     pub(super) fn space(&self, args: &[&str]) -> Command {
         self.home.caudra(&[&["space"], args].concat())
+    }
+
+    /// `caudra space set` with `limits`, as the user writes them, for `space`.
+    pub(super) fn limit(&self, space: &str, limits: &str) -> Command {
+        let file = self.home.0.path().join(LIMITS);
+        fs::write(&file, limits).expect("limits");
+        let file = file.to_str().expect("UTF-8 path");
+        self.space(&["set", space, "--limits", file])
     }
 
     /// Starts a session of `model` in the folder of `space`'s project.

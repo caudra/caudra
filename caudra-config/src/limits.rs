@@ -447,6 +447,13 @@ pub fn tool_entries(tools: &BTreeSet<&str>) -> BTreeSet<String> {
         .collect()
 }
 
+/// Whether `tool` is a module that starts programs on this machine, or a call
+/// of one.
+fn starts_programs(tool: &str) -> bool {
+    let module = tool.split(BELOW_A_TOOL).next().unwrap_or(tool);
+    STARTS_PROGRAMS.contains(&module)
+}
+
 #[derive(Debug)]
 enum Matcher {
     /// Names or patterns of them. A tool's name also covers those below it, and
@@ -679,16 +686,25 @@ impl EffectiveLimits {
             }
         }
         self.check_either(part, item, None)?;
-        let module = item.split(BELOW_A_TOOL).next().unwrap_or(item);
         let blocks_shell = |level: &&Arc<Level>| level.blocks_by_name(LimitPart::Tool, SHELL);
         match self.levels.iter().find(blocks_shell) {
-            Some(level) if part == LimitPart::Tool && STARTS_PROGRAMS.contains(&module) => {
-                Err(Blocked {
-                    part,
-                    item: SHELL.to_owned(),
-                    by: level.owner.clone(),
-                    reads: false,
-                })
+            Some(level) if part == LimitPart::Tool && starts_programs(item) => Err(Blocked {
+                part,
+                item: SHELL.to_owned(),
+                by: level.owner.clone(),
+                reads: false,
+            }),
+            _ => Ok(()),
+        }
+    }
+
+    /// [`Self::check`], and that no module starts programs under a level that
+    /// allows only commands that read.
+    pub fn check_use(&self, part: LimitPart, item: &str) -> Result<(), Refusal> {
+        self.check(part, item)?;
+        match self.read_only_commands() {
+            Some(by) if part == LimitPart::Tool && starts_programs(item) => {
+                Err(Refusal::NotReadOnly { by: by.clone() })
             }
             _ => Ok(()),
         }
@@ -759,7 +775,7 @@ impl EffectiveLimits {
     }
 
     pub fn allows(&self, part: LimitPart, item: &str) -> bool {
-        self.check(part, item).is_ok()
+        self.check_use(part, item).is_ok()
     }
 
     /// The items of `part` that a list of the only ones names in full, so not
@@ -809,6 +825,13 @@ impl EffectiveLimits {
             let calls = level.limits.blocked.iter().zip(&level.denials);
             calls.map(|(call, denial)| (&level.owner, call, denial))
         })
+    }
+
+    /// The first level that allows only commands that read, `None` when every
+    /// command may run.
+    pub fn read_only_commands(&self) -> Option<&LevelOwner> {
+        let level = |level: &&Arc<Level>| level.limits.read_only_commands;
+        self.levels.iter().find(level).map(|level| &level.owner)
     }
 
     /// The highest effort every level allows, `None` without a maximum.
@@ -882,6 +905,37 @@ mod tests {
             refused.map(|blocked| blocked.by),
             refused_by.map(|name| LevelOwner::Task(name.into()))
         );
+    }
+
+    const READ_ONLY: &str = r#"{"read_only_commands":true}"#;
+
+    #[test_case(READ_ONLY, READ_ONLY => Some(LevelOwner::Task(OUTER.into())); "both")]
+    #[test_case(READ_ONLY, "{}" => Some(LevelOwner::Task(OUTER.into())); "the_outer_one")]
+    #[test_case("{}", READ_ONLY => Some(LevelOwner::Task(INNER.into())); "the_inner_one")]
+    #[test_case(READ_ONLY, r#"{"read_only_commands":false}"# => Some(LevelOwner::Task(OUTER.into())); "an_inner_one_never_widens")]
+    #[test_case("{}", "{}" => None; "none")]
+    fn one_level_keeps_commands_to_reading(outer: &str, inner: &str) -> Option<LevelOwner> {
+        chain(outer, inner).read_only_commands().cloned()
+    }
+
+    #[test_case("host:environment", false; "a_module_that_starts_programs")]
+    #[test_case("pstack:orch", false; "one_that_is_listed")]
+    #[test_case(SHELL, true; "the_shell")]
+    #[test_case("docs:convert", true; "any_other_module")]
+    fn no_module_starts_programs_where_commands_only_read(tool: &str, allowed: bool) {
+        let limits = chain(
+            READ_ONLY,
+            r#"{"tools":{"only":["docs","host","pstack","shell"]}}"#,
+        );
+        limits.check(LimitPart::Tool, tool).unwrap();
+        let refused = Refusal::NotReadOnly {
+            by: LevelOwner::Task(OUTER.into()),
+        };
+        assert_eq!(
+            limits.check_use(LimitPart::Tool, tool),
+            if allowed { Ok(()) } else { Err(refused) }
+        );
+        assert_eq!(limits.allows(LimitPart::Tool, tool), allowed);
     }
 
     #[test_case(r#"{"tools":{"except":["shell"]}}"#, SHELL; "with_the_shell")]
