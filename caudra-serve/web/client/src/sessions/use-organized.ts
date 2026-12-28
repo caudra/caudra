@@ -1,9 +1,11 @@
 import { useEffect } from "react"
 import { useShallow } from "zustand/react/shallow"
+import { shallow } from "zustand/shallow"
 
+import { sharedBy } from "@/lib/share"
 import { useKept } from "@/lib/use-kept"
 import type { ListedSession } from "@/sessions/api"
-import { activity, byWorkingOrder, needsUser, organize, sessionAttention, shownOrder, type Activity, type Attention, type Organized } from "@/sessions/organization"
+import { activity, byWorkingOrder, needsUser, organize, sessionAttention, shownOrder, type Activity, type Attention, type Organized, type Section } from "@/sessions/organization"
 import { useApp, type AppState } from "@/store"
 
 export const NOT_LISTED: ListedSession[] = []
@@ -48,15 +50,24 @@ function arrange(listed: ListedSession[], outside: ListedSession[], pill: (id: s
   return organized
 }
 
+/** `next`, reusing each section of `previous` that holds the same rows, and each row wherever in its section it stands. */
+function keptSections(previous: Organized | undefined, next: Organized): Organized {
+  if (previous === undefined) return next
+  const kept = { ...next }
+  for (const section of Object.keys(next) as Section[]) kept[section] = sharedBy(previous[section], next[section], ({ id }) => id)
+  return shallow(previous, kept) ? previous : kept
+}
+
 /** The listed sessions by section: what needs the user first, then the
  * sessions that work and need nobody, the latest to start first, then pins
  * in their order, and last the rest newest first. What needs the user and
- * what works list whatever row or space is picked. A section that holds the
- * same rows keeps its identity, so a change to one row draws only its section. */
+ * what works list whatever row or space is picked. When one row changes or
+ * moves, each other row and each section without it keeps its identity, so
+ * only that row and its sections draw. */
 export function useOrganized(): Organized {
   const listed = useApp((state) => state.listed) ?? NOT_LISTED
   const outside = useActiveOutside(listed)
-  return useApp(useKept((state) => arrange(listed, outside, (id) => sessionAttention(state, id), state.workingOrder)))
+  return useApp(useKept((state) => arrange(listed, outside, (id) => sessionAttention(state, id), state.workingOrder), keptSections))
 }
 
 /** The sessions as {@link useOrganized} has them in `state`, for what reads

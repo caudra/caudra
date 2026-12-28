@@ -1489,6 +1489,26 @@ test("a working session that changes leaves the sections it is not in as they we
   expect(found.at(-1)!.recent).toBe(before.recent)
 })
 
+test("a session that starts or stops working leaves the other rows as they were", async () => {
+  const { store } = sessionsStore(heldAnswer, async () => onePage(["first", "busy", "last"].map((id) => listedIn(id, APP))))
+  await store.getState().refreshSessions()
+  const found: Organized[] = []
+  function Probe() {
+    found.push(useOrganized())
+    return null
+  }
+  mount(store, <Probe />)
+  const [first, , last] = found.at(-1)!.recent
+
+  act(() => store.setState({ statuses: { busy: statusOf("busy", "working") } }))
+  const { working, recent } = found.at(-1)!
+  act(() => store.setState({ statuses: {} }))
+
+  expect(working).toHaveLength(1)
+  expect(recent.map((row, at) => row === [first, last][at])).toEqual([true, true])
+  expect(found.at(-1)!.recent.map((row, at) => row === [first, working[0], last][at])).toEqual([true, true, true])
+})
+
 test.each<[string, SessionGroup | null]>([
   ["while no row is picked", null],
   ["while a project is picked", projectGroup(PROJECTS[0]!)],
