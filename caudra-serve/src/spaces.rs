@@ -18,6 +18,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Display;
+use std::iter;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -35,9 +36,10 @@ use caudra_agent::spaces::owner::{
 };
 use caudra_agent::spaces::{COMPUTERS_ONLY_BLOCKS, open, tool_names};
 use caudra_agent::tools::SHELL_TOOL_NAME;
-use caudra_config::limits::{Allowance, LevelOwner, LimitPart};
+use caudra_config::limits::{Allowance, LevelOwner, LimitPart, ModelUse};
 use caudra_config::mcp::MCP_FILE;
 use caudra_config::spaces::SpaceView;
+use caudra_providers::spending::handed_on;
 use caudra_storage::StateDir;
 use caudra_storage::auth::now_millis;
 use caudra_storage::chains::day_of;
@@ -598,13 +600,22 @@ async fn access(State(state): State<Arc<AppState>>, _: Owner, body: Bytes) -> An
 }
 
 fn check(state: &StateDir, ToCheck { part, items }: ToCheck) -> Result<Checked, OwnerError> {
+    let answering: Vec<_> = items
+        .iter()
+        .map(|item| match part {
+            LimitPart::Model(ModelUse::Chat) => handed_on(item),
+            _ => None,
+        })
+        .collect();
     let tree = Arc::new(open(state)?.spaces().tree()?);
     let mut blocked: BTreeMap<String, BTreeMap<SpaceId, SpaceId>> = BTreeMap::new();
     for space in tree.spaces() {
         let view = SpaceView::of(space.id, Arc::clone(&tree))
             .map_err(|refusal| OwnerError::Unreadable(refusal.to_string()))?;
-        for item in &items {
-            let refused = view.limits().check(part, item).err();
+        for (item, answers) in items.iter().zip(&answering) {
+            let refused = iter::once(item)
+                .chain(answers)
+                .find_map(|name| view.limits().check(part, name).err());
             if let Some(LevelOwner::Space { id, .. }) = refused.map(|refused| refused.by) {
                 let blocked_in = blocked.entry(item.clone()).or_default();
                 blocked_in.insert(space.id, id);
@@ -1335,6 +1346,9 @@ mod tests {
     #[test_case(OUTER, json!({"skills": {"except": ["deploy*"]}}), json!("skill"), ["deploy-site", "typst"], &[OUTER, INNER]; "by_one_around_it")]
     #[test_case(BASELINE, json!({"websites": {"except": ["example.com"]}}), json!("website"), ["docs.example.com", "docs.rs"], &[BASELINE, HOME, OUTER, INNER, OTHER]; "by_the_baseline")]
     #[test_case(OUTER, json!({"models": {"chat": {"except": ["openai/gpt-5.6-sol"]}}}), json!({"model": "chat"}), ["openai/gpt-5.6", "openai/gpt-5.6-terra"], &[OUTER, INNER]; "by_the_other_name_of_a_model")]
+    #[test_case(OUTER, json!({"models": {"chat": {"only": ["opencode/*"]}}}), json!({"model": "chat"}), ["opencode/openai/gpt-5.6-sol", "opencode/gpt-5.6-sol"], &[OUTER, INNER]; "by_the_model_that_answers")]
+    #[test_case(OUTER, json!({"models": {"chat": {"only": ["openai/*"]}}}), json!({"model": "chat"}), ["opencode/openai/gpt-5.6-sol", "openai/gpt-5.6-sol"], &[OUTER, INNER]; "by_the_model_that_hands_on")]
+    #[test_case(OUTER, json!({"models": {"chat": {"only": ["openai/*"]}}}), json!({"model": "chat"}), ["nobody/knows", "openai/nobody-knows"], &[OUTER, INNER]; "by_the_bare_name_of_an_unknown_model")]
     #[test_case(HOME, json!({"mcp_servers": {"only": ["docs"]}}), json!("mcp_server"), ["files", "docs"], &[HOME]; "by_a_list_of_the_only_ones")]
     fn a_blocked_item_names_the_space_that_blocks_it(
         limited: &str,
