@@ -1,4 +1,4 @@
-import { test, expect, type Locator, type Page } from "@playwright/test"
+import { test, expect, type Locator, type Page } from "./test"
 import { execFile } from "node:child_process"
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises"
 import { join } from "node:path"
@@ -343,7 +343,6 @@ for (const { wrap, input, direction } of CASES) {
     test.skip(info.project.name !== "desktop", "The wheel and thumb cases need a desktop pane")
     test.setTimeout(CASE_TIMEOUT)
     const errors: string[] = []
-    page.on("pageerror", error => errors.push(error.message))
     page.on("console", message => { if (message.type() === "error" && !message.text().startsWith(RESOURCE_ERROR)) errors.push(message.text()) })
     const session = await openSession(page, `commit-scroll-${info.project.name}-${input}-${direction}-${wrap ? "wrap" : "nowrap"}`)
     const scroller = await openCommit(page, session, wrap)

@@ -1,4 +1,4 @@
-import { test, expect, type Locator, type Page } from "@playwright/test"
+import { test, expect, type Locator, type Page } from "./test"
 import { execFile } from "node:child_process"
 import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
@@ -46,8 +46,6 @@ test("files dropped on the chat attach or upload to an ignored folder, and on a 
   await mkdir(root, { recursive: true })
   await writeFile(join(root, "README.md"), "# Drop fixture\n")
   await git("init", "-q", "-b", "main")
-  const errors: string[] = []
-  page.on("pageerror", (error) => errors.push(error.message))
   const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
   await startSession(page, root)
@@ -71,5 +69,4 @@ test("files dropped on the chat attach or upload to an ignored folder, and on a 
   await expect(page.locator(".xterm-rows")).toContainText(`'${root}/my notes.txt'`)
   await page.keyboard.press("Enter")
   await expect(page.locator(".xterm-rows")).toContainText(TYPED.trim())
-  expect(errors).toEqual([])
 })

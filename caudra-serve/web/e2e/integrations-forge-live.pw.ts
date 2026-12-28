@@ -1,4 +1,4 @@
-import { test, expect as baseExpect, type Locator, type Page } from "@playwright/test"
+import { test, expect as baseExpect, type Locator, type Page } from "./test"
 import { execFile } from "node:child_process"
 import { randomUUID } from "node:crypto"
 import { readFileSync } from "node:fs"
@@ -204,7 +204,6 @@ test("creates, reviews, merges and cleans up its own pull request on a live Gite
   const full = `${login}/${repo}`
   const title = `Live run ${repo}`
   const ranges = KIND === "forgejo"
-  const errors: string[] = []
   let created = false
   cleanups.set(info.testId, async () => {
     if (!created) return []
@@ -220,7 +219,6 @@ test("creates, reviews, merges and cleans up its own pull request on a live Gite
     if (REVIEWER) await api("PUT", `repos/${full}/collaborators/${REVIEWER}`, { permission: "read" })
     return { root, issue: await seedIssue(full, login) }
   }, { timeout: STEP_TIMEOUT_MS })
-  page.on("pageerror", error => errors.push(error.message))
 
   try {
     const session = await test.step("Sign in and connect before recording the trace", async () => {
@@ -369,6 +367,5 @@ test("creates, reviews, merges and cleans up its own pull request on a live Gite
       await page.keyboard.press("Escape")
     })
   } finally {
-    expect.soft(errors).toEqual([])
   }
 })

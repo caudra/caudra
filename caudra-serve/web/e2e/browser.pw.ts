@@ -1,4 +1,4 @@
-import { expect, test, type CDPSession, type Locator, type Page } from "@playwright/test"
+import { expect, test, type CDPSession, type Locator, type Page } from "./test"
 import { execFile } from "node:child_process"
 import { readFile } from "node:fs/promises"
 import { createServer } from "node:http"
@@ -67,6 +67,8 @@ const HOVER_STEPS = 5
 /** The pressure a mouse reported as a pen presses with. */
 const PEN_PRESSURE = 0.5
 const SCREENCAST_SOCKET = "/viewer/screencast/connect"
+/** What Chromium's DevTools throws when its sandbox refuses it the page's cache storage. */
+const DEVTOOLS_STORAGE_REFUSAL = /^SecurityError: Failed to read the 'caches' property/
 
 interface Runtime {
   binary: string
@@ -250,6 +252,8 @@ async function heldFor(runtime: Runtime, tab: string, session: string): Promise<
   return reply.held.hold
 }
 
+test.use({ expectedCrashes: DEVTOOLS_STORAGE_REFUSAL })
+
 test("browser navigates, forwards input, follows agent ownership, and restores tabs", async ({
   page
 }, info) => {
@@ -259,7 +263,6 @@ test("browser navigates, forwards input, follows agent ownership, and restores t
   const errors: string[] = []
   const external: string[] = []
   const viewers: { closed: boolean; sent: string[] }[] = []
-  page.on("pageerror", (error) => errors.push(error.message))
   page.on("console", (message) => {
     if (message.type() === "error" && message.text().includes("Content Security Policy"))
       errors.push(message.text())
@@ -835,7 +838,6 @@ test("DOM view renders, forwards input and touch, reconnects, and falls back wit
   await page.addInitScript(() => {
     document.addEventListener("securitypolicyviolation", (event) => console.error("CSP violation", event.effectiveDirective, event.blockedURI))
   })
-  page.on("pageerror", (error) => errors.push(error.message))
   page.on("console", (message) => {
     if (message.type() === "error" && /Content Security Policy|violates.*directive|CSP violation/i.test(message.text())) errors.push(message.text())
   })

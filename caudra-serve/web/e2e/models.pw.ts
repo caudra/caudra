@@ -1,4 +1,4 @@
-import { expect, test, type Locator, type Page, type Response } from "@playwright/test"
+import { expect, test, type Locator, type Page, type Response } from "./test"
 import { execFile } from "node:child_process"
 import { readFile } from "node:fs/promises"
 import { createServer, type Server } from "node:http"

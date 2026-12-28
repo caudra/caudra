@@ -1,4 +1,4 @@
-import { test, expect, type Page } from "@playwright/test"
+import { test, expect, type Page } from "./test"
 import { execFile } from "node:child_process"
 import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
@@ -36,8 +36,6 @@ async function openSession(page: Page, name: string) {
 }
 
 test("find opens unchanged folds and highlights both sides without leaving the diff", async ({ page }, info) => {
-  const errors: string[] = []
-  page.on("pageerror", error => errors.push(error.message))
   await page.addInitScript(() => {
     const violations: string[] = []
     Object.assign(window, { findViolations: violations })
@@ -124,6 +122,5 @@ test("find opens unchanged folds and highlights both sides without leaving the d
   await trigger.press("ControlOrMeta+f")
   await expect(input).toBeFocused()
   await page.screenshot({ path: join(process.env.E2E_ARTIFACTS!, `${info.project.name}-diff-find.png`), animations: "disabled" })
-  expect(errors).toEqual([])
   expect(await page.evaluate(() => Reflect.get(window, "findViolations"))).toEqual([])
 })

@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test"
+import { expect, test } from "./test"
 import { execFile } from "node:child_process"
 import { mkdir, readFile, realpath, stat, writeFile } from "node:fs/promises"
 import { join } from "node:path"
@@ -38,8 +38,6 @@ test("a refusal and the removal dialog link what they name, and removing a proje
   const linked = `${root}.worktrees/${BRANCH}`
   await git("worktree", "add", "-b", BRANCH, linked)
   await writeFile(join(linked, CHANGED), "Keeps the worktree.\n")
-  const errors: string[] = []
-  page.on("pageerror", (error) => errors.push(error.message))
 
   const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
@@ -97,7 +95,6 @@ test("a refusal and the removal dialog link what they name, and removing a proje
   await expectSessionList(page)
   await page.getByText("Archived", { exact: true }).click()
   await expect(page.locator(`[data-testid="session-row"][data-session-id="${session.split("/").at(-1)}"]`)).toBeVisible()
-  expect(errors).toEqual([])
 })
 
 test("the folder browser adds the folder it shows as a project and picks it, and shows hidden folders on request", async ({ page }, info) => {
@@ -107,8 +104,6 @@ test("the folder browser adds the folder it shows as a project and picks it, and
   await mkdir(join(parent, PICKED), { recursive: true })
   await mkdir(join(parent, HIDDEN))
   const shown = await realpath(parent)
-  const errors: string[] = []
-  page.on("pageerror", (error) => errors.push(error.message))
 
   const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
@@ -133,7 +128,6 @@ test("the folder browser adds the folder it shows as a project and picks it, and
   await expect(page.getByTestId("graph-worktree")).toHaveCount(0)
   await page.keyboard.press("Escape")
   await expect(page.getByTestId("scope-graph")).toBeFocused()
-  expect(errors).toEqual([])
 })
 
 test("the folder browser creates a typed path or a new folder, makes it a repository when asked, and opens a listed project without adding it", async ({ page }, info) => {
@@ -142,8 +136,6 @@ test("the folder browser creates a typed path or a new folder, makes it a reposi
   const parent = join(runtime.project, `created-${info.project.name}`)
   await mkdir(parent)
   const shown = await realpath(parent)
-  const errors: string[] = []
-  page.on("pageerror", (error) => errors.push(error.message))
 
   const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
@@ -189,5 +181,4 @@ test("the folder browser creates a typed path or a new folder, makes it a reposi
   await expect(picker).toHaveCount(0)
   await expect(page.getByTestId("scope-label").filter({ visible: true })).toHaveText(onBranch(INNER))
   expect(adds).toEqual([])
-  expect(errors).toEqual([])
 })

@@ -1,4 +1,4 @@
-import { test, expect, type Locator, type Page } from "@playwright/test"
+import { test, expect, type Locator, type Page } from "./test"
 import { execFile } from "node:child_process"
 import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
@@ -27,7 +27,6 @@ async function openSession(page: Page, name: string, platform: string, files: (r
   await git("init", "-b", name)
   await files(root, git)
   const errors: string[] = []
-  page.on("pageerror", error => errors.push(error.message))
   page.on("console", message => { if (message.type() === "error" && message.text().includes("Content Security Policy")) errors.push(message.text()) })
   await page.addInitScript(value => Object.defineProperty(Navigator.prototype, "platform", { get: () => value }), platform)
   const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })

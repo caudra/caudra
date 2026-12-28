@@ -1,4 +1,4 @@
-import { test, expect, type Locator, type Page } from "@playwright/test"
+import { test, expect, type Locator, type Page } from "./test"
 import { execFile } from "node:child_process"
 import { createHash } from "node:crypto"
 import { readFileSync } from "node:fs"
@@ -142,8 +142,6 @@ async function exported(element: Locator): Promise<string> {
 
 test("audio notes take their stretch from I, O and N, play it and stop at its end, reach the chat in words alone, and say when the file changed", async ({ page }, info) => {
   test.setTimeout(120_000)
-  const errors: string[] = []
-  page.on("pageerror", (error) => errors.push(error.message))
   const prompts = recordPrompts(page)
   const root = await serve(page, `playback-notes-audio-${info.project.name}`)
   const wav = previewWav()
@@ -210,13 +208,10 @@ test("audio notes take their stretch from I, O and N, play it and stop at its en
   await writeFile(join(root, WAV), rewritten)
   await expect(stale).toBeVisible()
   await expect(note).toHaveValue(AUDIO_TEXT)
-  expect(errors).toEqual([])
 })
 
 test("video notes mark the paused frame in its own pixels, show the marks over the picture, and attach the marked frame", async ({ page }, info) => {
   test.setTimeout(120_000)
-  const errors: string[] = []
-  page.on("pageerror", (error) => errors.push(error.message))
   const prompts = recordPrompts(page)
   const root = await serve(page, `playback-notes-video-${info.project.name}`)
   await writeFile(join(root, VIDEO), VIDEO_BYTES)
@@ -300,5 +295,4 @@ test("video notes mark the paused frame in its own pixels, show the marks over t
   expectAroundNote((await pixelBox(page, `data:${PNG_TYPE};base64,${images[0].data}`, { before: bare })).box)
   const words = prompt.map((block) => block.resource?.text ?? "").find((text) => text.startsWith(`Notes on video ${JSON.stringify(VIDEO)}`))
   expect(words).toContain(`- Note 1 at ${targetPhrase(notes[0].target)}: ${JSON.stringify(VIDEO_TEXT)}`)
-  expect(errors).toEqual([])
 })

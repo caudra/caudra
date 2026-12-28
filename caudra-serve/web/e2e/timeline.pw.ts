@@ -1,4 +1,4 @@
-import { test, expect, type Page } from "@playwright/test"
+import { test, expect, type Page } from "./test"
 import { execFile } from "node:child_process"
 import { readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
@@ -36,7 +36,6 @@ test("structured cards, highlighted markdown, diagrams and find survive replay",
   const errors: string[] = []
   const external: string[] = []
   const structured: string[] = []
-  page.on("pageerror", (error) => errors.push(error.message))
   page.on("console", (message) => {
     if (message.type() === "error" && message.text().includes("Content Security Policy"))
       errors.push(

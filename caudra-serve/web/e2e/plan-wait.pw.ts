@@ -1,4 +1,4 @@
-import { test, expect, type Locator, type Page, type TestInfo } from "@playwright/test"
+import { test, expect, type Locator, type Page, type TestInfo } from "./test"
 import { execFile } from "node:child_process"
 import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
@@ -155,8 +155,6 @@ test("a switch into Plan waits for background work, shows the mode in force thro
   test.setTimeout(120_000)
   const runtime: Runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
   const phone = info.project.name === "phone"
-  const errors: string[] = []
-  page.on("pageerror", (error) => errors.push(error.message))
   try {
     await withBackgroundWork(page, info, runtime, "plan-wait-queue")
     const pending = page.getByTestId("mode-pending")
@@ -186,7 +184,6 @@ test("a switch into Plan waits for background work, shows the mode in force thro
     expect(says(requests[report], PLAN_REMINDER)).toBe(false)
     expect(planned).toBeGreaterThan(report)
     expect(says(requests[planned], PLAN_REMINDER)).toBe(true)
-    expect(errors).toEqual([])
   } finally {
     await page.request.post(`${runtime.modelOrigin}/release`)
   }
@@ -195,8 +192,6 @@ test("a switch into Plan waits for background work, shows the mode in force thro
 test("a Plan prompt sent with Stop stops the background work and runs", async ({ page }, info) => {
   test.setTimeout(120_000)
   const runtime: Runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
-  const errors: string[] = []
-  page.on("pageerror", (error) => errors.push(error.message))
   try {
     await withBackgroundWork(page, info, runtime, "plan-wait-stop")
     const start = await modelLogLength()
@@ -207,7 +202,6 @@ test("a Plan prompt sent with Stop stops the background work and runs", async ({
     await expect(page.getByTestId("mode-pending")).toHaveCount(0)
     await expect(page.getByTestId("chat")).toHaveAttribute("data-busy", "false")
     await ranInPlanOverStoppedWork(start, PLAN_WAIT_STOP_REPLY)
-    expect(errors).toEqual([])
   } finally {
     await page.request.post(`${runtime.modelOrigin}/release`)
   }
@@ -218,8 +212,6 @@ test("Stop work and run frees a waiting Plan prompt from work that never ends, a
   const runtime: Runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
   const phone = info.project.name === "phone"
   const sent = recordRequests(page)
-  const errors: string[] = []
-  page.on("pageerror", (error) => errors.push(error.message))
   try {
     await withBackgroundWork(page, info, runtime, "plan-wait-free")
     const start = await modelLogLength()
@@ -248,7 +240,6 @@ test("Stop work and run frees a waiting Plan prompt from work that never ends, a
     expect(admissions[0].error).toBeUndefined()
     expect(sent.filter((request) => request.method === SESSION_CANCEL || request.method === PLAIN_CANCEL)).toEqual([])
     await ranInPlanOverStoppedWork(start, PLAN_WAIT_FREED_REPLY)
-    expect(errors).toEqual([])
   } finally {
     await page.request.post(`${runtime.modelOrigin}/release`)
   }

@@ -1,4 +1,4 @@
-import { test, expect } from "@playwright/test"
+import { test, expect } from "./test"
 import { execFile } from "node:child_process"
 import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { basename, join } from "node:path"
@@ -28,7 +28,6 @@ test("browser grabs an element into the composer and shows the page console", as
   const prompts: { prompt: { type: string; text?: string; resource?: { uri: string; text?: string } }[] }[] = []
   const errors: string[] = []
   const grabbed: string[] = []
-  page.on("pageerror", (error) => errors.push(error.message))
   const shots: { kind: string; match?: string; selectors: string[] }[] = []
   page.on("websocket", (socket) => socket.on("framereceived", ({ payload }) => {
     if (typeof payload !== "string") return
@@ -217,8 +216,6 @@ test("Add to session adds a screenshot to the session chosen for the browser tab
   await mkdir(project, { recursive: true })
   await exec("git", ["init", "-b", "w8a-send-to"], { cwd: project, env: runtime.env })
   const app = await grabFixture()
-  const errors: string[] = []
-  page.on("pageerror", (error) => errors.push(error.message))
   try {
     const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
     await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
@@ -276,7 +273,6 @@ test("Add to session adds a screenshot to the session chosen for the browser tab
     const secondChat = page.locator(`[data-testid="chat"][data-session-id="${second}"]`)
     await expect(secondChat.getByTestId("attachment-chip")).toHaveCount(0)
     await expect(secondChat.getByTestId("context-chip")).toHaveCount(0)
-    expect(errors).toEqual([])
   } finally {
     await app.close()
   }

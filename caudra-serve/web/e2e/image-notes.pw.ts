@@ -1,4 +1,4 @@
-import { test, expect, type Page } from "@playwright/test"
+import { test, expect, type Page } from "./test"
 import { execFile } from "node:child_process"
 import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
@@ -54,8 +54,6 @@ async function savedNotes(root: string) {
 
 test("an image's notes keep their marks and text across a reload, hide their file, and reach the chat", async ({ page }, info) => {
   test.setTimeout(120_000)
-  const errors: string[] = []
-  page.on("pageerror", (error) => errors.push(error.message))
   const prompts = recordPrompts(page)
   const phone = info.project.name === "phone"
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
@@ -118,5 +116,4 @@ test("an image's notes keep their marks and text across a reload, hide their fil
   expect(images[0]).toBe(original.toString("base64"))
   const words = prompt.map((block) => block.resource?.text ?? "").find((text) => text.startsWith(`Notes on image ${JSON.stringify(IMAGE)}`))
   expect(words).toContain(`: ${JSON.stringify(NOTE_TEXT)}`)
-  expect(errors).toEqual([])
 })

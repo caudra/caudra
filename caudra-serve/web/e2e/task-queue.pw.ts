@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test"
+import { expect, test } from "./test"
 import { execFile } from "node:child_process"
 import { readFile } from "node:fs/promises"
 import { join } from "node:path"
@@ -35,10 +35,8 @@ const EDITED = "Start with the closing paragraph."
 
 test("guidance waiting for a subagent is reordered, edited and deleted in its tray, the agent's stays read-only, and unread guidance comes back", async ({ page, request }, info) => {
   test.setTimeout(180_000)
-  const errors: string[] = []
   const sent: { method: string; params: Record<string, unknown> }[] = []
   let features: string[] = []
-  page.on("pageerror", (error) => errors.push(error.message))
   page.on("websocket", (socket) => {
     socket.on("framesent", ({ payload }) => {
       const frame = JSON.parse(payload.toString())
@@ -153,7 +151,6 @@ test("guidance waiting for a subagent is reordered, edited and deleted in its tr
     await closeConversation(reopened)
     await expect(page.getByTestId("prompt")).toHaveValue([SECOND, EDITED].join(RETURNED_SEPARATOR))
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
-    expect(errors).toEqual([])
   } finally {
     await request.post(`${runtime.modelOrigin}${SLOTS_PATH}`, { data: { [TASK_ID_SLOT]: null } })
     await request.post(`${runtime.modelOrigin}/release`)

@@ -1,5 +1,5 @@
 import { PROVIDER } from "../client/src/provider-accounts/fixture"
-import { expect, test, type Page } from "@playwright/test"
+import { expect, test, type Page } from "./test"
 import { execFile } from "node:child_process"
 import { join } from "node:path"
 import { promisify } from "node:util"

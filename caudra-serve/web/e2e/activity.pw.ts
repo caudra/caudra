@@ -1,4 +1,4 @@
-import { expect, test, type Locator, type Page } from "@playwright/test"
+import { expect, test, type Locator, type Page } from "./test"
 import { execFile } from "node:child_process"
 import { readFile, rm, writeFile } from "node:fs/promises"
 import { join } from "node:path"
@@ -95,8 +95,6 @@ async function openActivity(page: Page, phone: boolean, chip: string): Promise<P
 test("running and asking subagents and the hooks show as chips that open what they count", async ({ page, request }, info) => {
   test.setTimeout(150_000)
   const phone = info.project.use.isMobile === true
-  const errors: string[] = []
-  page.on("pageerror", (error) => errors.push(error.message))
   await fakeHooks(page)
   const runtime: Runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
   const modelLog = join(process.env.E2E_ARTIFACTS!, "model.jsonl")
@@ -174,7 +172,6 @@ test("running and asking subagents and the hooks show as chips that open what th
     await request.post(`${runtime.modelOrigin}/release`)
     await expect(page.getByText(CHILDREN_REPLY, { exact: true })).toBeVisible()
     await expect(running).toHaveCount(0)
-    expect(errors).toEqual([])
   } finally {
     await request.post(`${runtime.modelOrigin}/release`)
   }

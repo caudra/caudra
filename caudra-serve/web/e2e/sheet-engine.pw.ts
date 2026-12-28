@@ -1,4 +1,4 @@
-import { expect, test, type Locator } from "@playwright/test"
+import { expect, test, type Locator } from "./test"
 import { readFile } from "node:fs/promises"
 import { join } from "node:path"
 
@@ -107,15 +107,12 @@ test.describe(`the browser's spreadsheet engine in ${BROWSER}`, () => {
   ]
   for (const [book, path, bytes] of readOnly) {
     test(`a workbook with ${book} opens as a read-only copy that says why`, async ({ page }) => {
-      const errors: string[] = []
-      page.on("pageerror", (error) => errors.push(error.message))
       await opened(page, path.replace(".xlsx", ""), { [path]: bytes })
 
       const viewer = await inFiles(page, path)
       await expect(status(viewer)).toHaveText(READ_ONLY_COPY)
       await expect(viewer.getByTestId("sheet-read-only")).toBeVisible()
       await expect(viewer.locator(WORKBOOK)).toBeVisible()
-      expect(errors).toEqual([])
     })
   }
 
@@ -144,8 +141,6 @@ test.describe(`the browser's spreadsheet engine in ${BROWSER}`, () => {
 
   test("after any formula the viewer hands its engine, a new sheet, a renamed sheet and a new name, which have IronCalc parse every formula again, leave the engine running", async ({ page }, info) => {
     test.skip(info.project.name === "phone", PHONE_READS)
-    const errors: string[] = []
-    page.on("pageerror", (error) => errors.push(error.message))
     const root = await opened(page, "reparsed", { "reparsed.xlsx": workbook(SHEET, VALUES) })
     const file = join(root, "reparsed.xlsx")
     const before = await readFile(file)
@@ -158,7 +153,6 @@ test.describe(`the browser's spreadsheet engine in ${BROWSER}`, () => {
     expect(results.filter((result) => !SURVIVED.has(result))).toEqual([])
     await expectSaved(file, before, "the view saves the formulas it took")
     await expect(status(viewer)).toHaveText(SAVED)
-    expect(errors).toEqual([])
   })
 
   test("a trap in one view's engine stops that view alone, another view edits and saves, and after a reload the trapped version waits for Open anyway", async ({ page }, info) => {

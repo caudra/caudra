@@ -1,4 +1,4 @@
-import { test, expect, type Locator, type Page } from "@playwright/test"
+import { test, expect, type Locator, type Page } from "./test"
 import { execFile } from "node:child_process"
 import { mkdir, readFile, realpath, writeFile } from "node:fs/promises"
 import { basename, join } from "node:path"
@@ -84,8 +84,6 @@ async function signIn(page: Page, runtime: { binary: string; env: Record<string,
 test("plan work on the board: add, edit, move and archive cards, and rename, add and delete lanes", async ({ page }, info) => {
   test.setTimeout(120_000)
   const { runtime, root } = await fixture(`board-${info.project.name}`)
-  const errors: string[] = []
-  page.on("pageerror", error => errors.push(error.message))
   const session = await signIn(page, runtime, root)
   await page.goto(`${session}?panel=changes`)
   await page.getByRole("button", { name: "More Actions…", exact: true }).click()
@@ -323,7 +321,6 @@ test("plan work on the board: add, edit, move and archive cards, and rename, add
   await expect(bar).toBeHidden()
 
   await closeTab(page, "board-tab")
-  expect(errors).toEqual([])
 })
 
 test("link a session and a commit to a card, follow the links both ways, and start a session from the card", async ({ page }, info) => {
@@ -334,8 +331,6 @@ test("link a session and a commit to a card, follow the links both ways, and sta
   await git("add", ".")
   await git("commit", "-q", "-m", PINNED)
   const commit = (await git("rev-parse", "HEAD")).stdout.trim()
-  const errors: string[] = []
-  page.on("pageerror", error => errors.push(error.message))
   const session = await signIn(page, runtime, root)
   await page.getByTestId("prompt").fill(LINKED_PROMPT)
   await page.getByTestId("send").click()
@@ -452,7 +447,6 @@ test("link a session and a commit to a card, follow the links both ways, and sta
   await expect(dialog).toBeHidden()
 
   for (const tab of ["board-tab", "graph-tab", "commit-tab"]) await closeTab(page, tab)
-  expect(errors).toEqual([])
 })
 
 type ListedProject = { worktrees: { root: string; sessions: { id: string; cwd: string }[] }[] | null }
@@ -484,8 +478,6 @@ test("open a linked worktree's board from the sidebar, switch repositories, and 
   const linked = join(runtime.project, `board-worktrees-${info.project.name}`, BRANCH)
   await exec("git", ["worktree", "add", "-q", "-b", BRANCH, linked], { cwd: root, env: runtime.env })
   const linkedRoot = await realpath(linked)
-  const errors: string[] = []
-  page.on("pageerror", error => errors.push(error.message))
   await signIn(page, runtime, root)
   await projectsRequest(page, { method: "POST", body: JSON.stringify({ path: other.root }) })
   await page.reload()
@@ -542,7 +534,6 @@ test("open a linked worktree's board from the sidebar, switch repositories, and 
   await expect(page.getByRole("menuitemcheckbox").filter({ has: named })).toHaveCount(1)
   await page.keyboard.press("Escape")
   await page.keyboard.press("Escape")
-  expect(errors).toEqual([])
 })
 
 test("start a card's session in a new worktree of a linked checkout that left main behind, without its uncommitted changes", async ({ page }, info) => {
@@ -561,8 +552,6 @@ test("start a card's session in a new worktree of a linked checkout that left ma
   const before = await git(root, "worktree", "list", "--porcelain")
   await writeFile(join(linkedRoot, UNCOMMITTED), "not committed\n")
   await writeFile(join(linkedRoot, "README.md"), "# Demo, edited\n")
-  const errors: string[] = []
-  page.on("pageerror", error => errors.push(error.message))
   await signIn(page, runtime, root)
   await openWorktreeBoard(page, phone, root)
 
@@ -624,5 +613,4 @@ test("start a card's session in a new worktree of a linked checkout that left ma
   expect([BRANCH, "main"]).not.toContain(await git(created, "symbolic-ref", "--short", "HEAD"))
   expect(await git(linkedRoot, "symbolic-ref", "--short", "HEAD")).toBe(BRANCH)
   expect(await readFile(join(linkedRoot, UNCOMMITTED), "utf8")).toBe("not committed\n")
-  expect(errors).toEqual([])
 })

@@ -1,4 +1,4 @@
-import { expect, test, type Page } from "@playwright/test"
+import { expect, test, type Page } from "./test"
 
 import { ALL_SPACES, GENERAL, SPACES_PATH, type Written } from "../client/src/spaces/api"
 import { allowIn, blockedBy, blockIn, BLOCKS_THE_TOOL } from "../client/src/spaces/text"

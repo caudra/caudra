@@ -1,4 +1,4 @@
-import { expect, test, type Locator, type Page } from "@playwright/test"
+import { expect, test, type Locator, type Page } from "./test"
 import { execFile } from "node:child_process"
 import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
@@ -47,8 +47,6 @@ test("each project keeps its own tabs, and a session found elsewhere switches to
   const [first, second] = ["scope-a", "scope-b"].map((name) => `${name}-${info.project.name}`)
   await repository(join(runtime.project, first!), runtime.env)
   await repository(join(runtime.project, second!), runtime.env)
-  const errors: string[] = []
-  page.on("pageerror", (error) => errors.push(error.message))
 
   const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
@@ -116,14 +114,11 @@ test("each project keeps its own tabs, and a session found elsewhere switches to
   await page.getByTestId("graph-worktree").filter({ hasText: second! }).click()
   await expect(tree.getByTestId("all-projects")).toHaveAttribute("aria-current", "true")
   await expectTabCount(page, scope => scope.getByTestId("graph-tab"), 1)
-  expect(errors).toEqual([])
 })
 
 test("the project switcher goes back to sessions by keyboard and starts closed after reload", async ({ page }) => {
   const phone = page.viewportSize()!.width < PHONE_LAYOUT_PX
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
-  const errors: string[] = []
-  page.on("pageerror", (error) => errors.push(error.message))
   const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
   const showSidebar = async (): Promise<Page | Locator> => {
@@ -156,7 +151,6 @@ test("the project switcher goes back to sessions by keyboard and starts closed a
   await page.reload()
   sidebar = await showSidebar()
   await expectSessionList(sidebar)
-  expect(errors).toEqual([])
 })
 
 test("the project switcher and the search box stay where they are while what shows below them changes", async ({ page }) => {

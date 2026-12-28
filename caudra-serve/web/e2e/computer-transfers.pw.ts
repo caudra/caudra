@@ -1,4 +1,4 @@
-import { test, expect, type Locator, type Page, type Route, type TestInfo } from "@playwright/test"
+import { test, expect, type Locator, type Page, type Route, type TestInfo } from "./test"
 import type { ChildProcess } from "node:child_process"
 import { join } from "node:path"
 

@@ -1,4 +1,4 @@
-import { test, expect, type Page } from "@playwright/test"
+import { test, expect, type Page } from "./test"
 import { execFile } from "node:child_process"
 import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
@@ -55,9 +55,7 @@ test("a PDF's diff lines up its pages, boxes what changed, and compares two sele
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
   const root = join(runtime.project, `pdf-diff-${info.project.name}`)
   const git = async (...args: string[]) => (await exec("git", args, { cwd: root, env: runtime.env })).stdout.trim()
-  const errors: string[] = []
   const external: string[] = []
-  page.on("pageerror", error => errors.push(error.message))
   context.on("request", request => {
     if (new URL(request.url()).origin !== runtime.origin) external.push(request.url())
   })
@@ -97,6 +95,5 @@ test("a PDF's diff lines up its pages, boxes what changed, and compares two sele
   await expect(page.locator(`[data-testid="diff-tab"][data-path="${AFTER}"]`)).toHaveAttribute("aria-selected", "true")
   await expectPdfDiff(page)
 
-  expect(errors).toEqual([])
   expect(external).toEqual([])
 })

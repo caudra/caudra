@@ -1,4 +1,4 @@
-import { test, expect, type Page } from "@playwright/test"
+import { test, expect, type Page } from "./test"
 import { execFile } from "node:child_process"
 import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
@@ -36,7 +36,6 @@ test("a workbook's diff marks typed and computed cells in source control and in 
   const git = async (...args: string[]) => (await exec("git", args, { cwd: root, env: runtime.env })).stdout.trim()
   const errors: string[] = []
   const external: string[] = []
-  page.on("pageerror", error => errors.push(error.message))
   page.on("console", message => {
     if (/Content Security Policy|violates.*directive/i.test(message.text())) errors.push(message.text())
   })

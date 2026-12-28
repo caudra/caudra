@@ -1,4 +1,4 @@
-import { test, expect } from "@playwright/test"
+import { test, expect } from "./test"
 import { execFile } from "node:child_process"
 import { promisify } from "node:util"
 import { readFile, writeFile } from "node:fs/promises"
@@ -39,7 +39,6 @@ test("sign in, chat, navigate panels, and restore a deep link", async ({ page },
   const network: string[] = []
   const external: string[] = []
   const errors: string[] = []
-  page.on("pageerror", (error) => errors.push(error.message))
   page.on("websocket", (socket) => {
     const url = new URL(socket.url())
     network.push(url.pathname)

@@ -1,4 +1,4 @@
-import { expect, test, type Locator, type Page, type Route } from "@playwright/test"
+import { expect, test, type Locator, type Page, type Route } from "./test"
 import { execFile } from "node:child_process"
 import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
@@ -33,7 +33,9 @@ const PLAY = /\/worktrees\/[^/]+\/play\?/
 const VERSIONED_PLAY = /\/play\?.*v=[0-9a-f]{32}&ticket=/
 /** pdf.js's worker cancels every range reader of a document it closes and drops the promise, which
  * rejects again for a range the server refused. */
-const PDF_WORKER_REFUSAL = "ResponseException"
+const PDF_WORKER_REFUSAL = /^ResponseException\b/
+
+test.use({ expectedCrashes: PDF_WORKER_REFUSAL })
 
 type Range = { url: string; start: number; bytes: number }
 
@@ -89,10 +91,8 @@ test("Files streams PDFs and audio past what a read holds, in ranges of the vers
   await exec("git", ["init", "-b", "stream-fixtures"], { cwd: root, env: runtime.env })
   await writeFile(join(root, PDF), largePdf(PAGES, LARGE_BYTES))
   await writeFile(join(root, WAV), largeWav(LARGE_BYTES))
-  const errors: string[] = []
   const ranges: Range[] = []
   const whole: string[] = []
-  page.on("pageerror", (error) => errors.push(error.message))
   page.on("response", (response) => {
     const range = /^bytes (\d+)-(\d+)\//.exec(response.headers()["content-range"] ?? "")
     if (response.status() === 206 && range && (PREVIEW.test(response.url()) || PLAY.test(response.url())))
@@ -177,8 +177,7 @@ test("Files streams PDFs and audio past what a read holds, in ranges of the vers
 
   await writeFile(
     join(process.env.E2E_ARTIFACTS!, `${info.project.name}-media-stream-results.json`),
-    JSON.stringify({ errors, ranges, whole })
+    JSON.stringify({ ranges, whole })
   )
   expect(whole, "a full request stops once its headers show that ranges work").toEqual([])
-  expect(errors.filter((error) => error !== PDF_WORKER_REFUSAL)).toEqual([])
 })

@@ -1,4 +1,4 @@
-import { expect, test, type BrowserContext, type Page } from "@playwright/test"
+import { expect, test, type BrowserContext, type Page } from "./test"
 import { readFile, symlink } from "node:fs/promises"
 import { join } from "node:path"
 
@@ -116,8 +116,6 @@ async function openFile(page: Page, session: string, path: string) {
 
 test("an HTML file runs its scripts in an isolated frame and loads what it links to from the worktree", async ({ page, context }, info) => {
   test.setTimeout(120_000)
-  const errors: string[] = []
-  page.on("pageerror", (error) => errors.push(error.message))
   const remote = await serveRemote(context)
   const { root, session } = await openWorktree(page, info, "html-isolation", FILES)
   const { preview, frame, inside } = await openFile(page, session, PAGE)
@@ -179,7 +177,6 @@ test("an HTML file runs its scripts in an isolated frame and loads what it links
   await inside.getByRole("link", { name: "Notes", exact: true }).click()
   await expect(page.locator(`[data-testid="file-tab"][data-path="${NOTES}"]`)).toHaveCount(1)
   await expect(page.getByRole("textbox", { name: `Editor for ${NOTES}`, exact: true }).filter({ visible: true })).toContainText("Notes beside the page.")
-  expect(errors).toEqual([])
 })
 
 test("remote content stays blocked until the person loads it for the view or always for the file", async ({ page, context }, info) => {

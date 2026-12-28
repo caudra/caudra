@@ -1,4 +1,4 @@
-import { expect, test, type Locator, type Page } from "@playwright/test"
+import { expect, test, type Locator, type Page } from "./test"
 import type { ChildProcess } from "node:child_process"
 import { linkNode, nodeMachine, runtime, signIn, stop } from "./linked-machine"
 
