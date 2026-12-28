@@ -57,7 +57,7 @@ caudra message tokens create --label nightly-ci --to @ci-watcher --topic 'ci.**'
 
 In the [web UI](/docs/serve/web-ui/), open `Agents and topics` > `Webhooks` to list, create, change, or revoke tokens. If you use spaces, choose `All spaces` to see every token. `Webhooks` appears only when hub mail is available.
 
-A new token belongs to the open space in the web UI or to `General` from the command line unless you pass `--space`. Save the secret and signing key at creation because the dialog shows them once.
+A new token belongs to the open space. Under `All spaces`, choose `Space` in the form. From the command line, the token belongs to `General` unless you pass `--space`. Save the secret and signing key at creation because the dialog shows them once.
 
 Use `POST /mail/send` for one name or `POST /mail/publish` for one topic. For example:
 

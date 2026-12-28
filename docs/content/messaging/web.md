@@ -9,7 +9,7 @@ Open `Agents and topics` in the [web UI](/docs/serve/web-ui/) sidebar. With only
 
 If you use [spaces](/docs/spaces/web/), choose `All spaces` for `Overview`, `Inbox` and `Map`. If you choose a space by name, the page opens on `Agents` and also shows `Topics`, `Work` and `Activity`.
 
-The header offers `Compose`, `New topic` and [Webhooks](/docs/messaging/programs/#webhooks-and-machine-senders). Across spaces, check when the page last updated and filter by `All machines`, `This hub` or one node. Links from `Nodes` and sessions filter by machine or session. These filters do not change who receives what you send.
+When hub mail is available, the header offers [`Webhooks`](/docs/messaging/programs/#webhooks-and-machine-senders), `New topic` and `Compose`. Across spaces, check when the page last updated and filter by `All machines`, `This hub` or one node. Links from `Nodes` and sessions filter by machine or session. These filters do not change who receives what you send.
 
 | View | What you can do |
 | --- | --- |
@@ -32,7 +32,7 @@ Navigation:
 
 ### Inspect participants and activity
 
-Use `Agents` to check who can receive mail and `Activity` to see who received a particular message.
+Use `Agents` to check who can receive mail and `Activity` to see who received a particular message. In one space, `Agents` lists its agents, agents shared with it, then sessions in that space and its inner spaces.
 
 | Selection | Details |
 | --- | --- |
@@ -43,13 +43,13 @@ Use `Agents` to check who can receive mail and `Activity` to see who received a 
 
 Reading activity leaves approvals and catch-up unchanged and starts no turn.
 
-- In `Agents`, preview changes before you create, edit, pause, resume, retire, or reclaim agents as with [`caudra agents`](/docs/cli/messaging/#caudra-agents).
+- In `Agents`, create or edit an agent as with [`caudra agents`](/docs/cli/messaging/#caudra-agents). The page asks for confirmation before you pause, resume or retire an agent or reclaim its name.
 - `New agent` lets you search for a folder, model and prompt profile. For a topic such as `release.builds`, choose `This topic` or `All topics below release`. Check `New messages`, `Permission mode` and `Runs and budget` before creating the agent.
 - In `Work`, check the effects before confirming [group and work actions](/docs/cli/messaging/#consumer-groups-from-the-shell). A retry can repeat an earlier attempt's effects.
 
 ### Change memberships
 
-Use `Agents` or `Topics` to change subscriptions, consumer groups, and broadcasts for live sessions and persistent agents, including sleeping agents.
+Use `Agents` or `Topics` to change subscriptions, consumer groups, and broadcasts for live sessions and persistent agents, including sleeping agents. To change a shared agent, open the space it belongs to.
 
 For remote sessions, grant the node both `mail` and `mail:control` [scopes](/docs/serve/nodes/#node-scopes). Pairing omits `mail:control`. Add it under `Grants` on the node's page or with [`caudra serve nodes grant`](/docs/cli/subcommands/#caudra-serve). Revoking the grant stops changes that have yet to run.
 
@@ -81,8 +81,8 @@ Check the preview for:
 Once you have a second [space](/docs/messaging/#messaging-and-spaces), these rules apply:
 
 - A broadcast from this page reaches only sessions in `General`.
-- New agents and topics belong to the open space. If you chose `All spaces`, the form asks for `Space` and the lists name each space.
-- If Caudra cannot check an agent's folder, the hub chooses the space when you create the agent. It uses the project that holds the folder on that machine, or `General` if it knows of no such project.
+- `New agent`, `New topic` and `Work` > `New group` use the open space. Under `All spaces`, choose `Space` in the form. An agent keeps that choice even if Caudra cannot check its folder.
+- If you type a new topic name in `Compose`, the topic belongs to the open space. A topic shared with that space keeps its original space.
 - The page lists a new session in a terminal only after you have typed something in it.
 
 Delivery still depends on inbound policy, [screening](/docs/permissions/#screening-received-messages), budgets, and wake limits. Normal queues, rate limits, and [chain rules](/docs/messaging/#chains-and-budgets) apply. A timeout never resends your message as a new one.

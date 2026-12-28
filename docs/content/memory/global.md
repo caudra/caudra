@@ -131,7 +131,7 @@ You move a note between `local` and a shared collection, or between two shared c
 
 Open `Memory` in the [web UI sidebar](/docs/serve/web-ui/#layout) to check what the learner and dreams saved. `New collection` uses the [open space](/docs/spaces/web/). If you chose `All spaces`, the form asks for `Space`.
 
-The hub opens `Collections` at `/hub/memory` across spaces. A [managed node](/docs/serve/nodes/#manage-a-node) opens `Project notes` at `/nodes/<id>/memory`.
+The hub opens `Collections` at `/hub/memory` across spaces. In one space, `Project notes` lists notes for projects in or shared with that space. A [managed node](/docs/serve/nodes/#manage-a-node) opens `Project notes` at `/nodes/<id>/memory`.
 
 To check a project's notes on another machine, choose `All spaces` first if you use spaces. Open `Project notes` and choose the machine under `Viewing`. The tab stays open. Switching machines while reading a note opens the other machine's list of collections. It does not change which nodes sync a collection.
 
@@ -144,7 +144,9 @@ To check a project's notes on another machine, choose `All spaces` first if you 
 
 ### Search the Memory page
 
-The search field on `Memory`, collection and note pages, and `Activity` searches both tabs on the selected machine within the open space. Each result says `Project notes` or `Collections` and names the space when you search across spaces. Search marks matches in a collection's name, description, and rules, and in a note's name, headings, and text.
+The search field on `Memory`, collection and note pages, and `Activity` searches both tabs on the selected machine. In one space, it searches only that space's projects and collections, including those shared with it. Each result says `Project notes` or `Collections`. Under `All spaces` on the hub it also names the space.
+
+Search marks matches in a collection's name, description, and rules, and in a note's name, headings, and text.
 
 | Key | Action |
 |-----|--------|
@@ -180,7 +182,7 @@ A placement review checks whether existing notes belong in a collection or shoul
 
 ### Activity
 
-`Activity`, at `/hub/memory?view=activity`, lists the latest note changes, newest first and grouped by day. Each entry names the note, what happened to it, when, and who made the change: a placement review, a dream run, the learner, a session, or you, with the model that wrote it.
+`Activity` on the hub's `Memory` page lists the latest note changes at `/hub/memory?view=activity`, newest first and grouped by day. If you have several spaces, choose `All spaces` to see it. Each entry names the note, what happened to it, when, and who made the change: a placement review, a dream run, the learner, a session, or you, with the model that wrote it.
 
 - `Action` keeps one kind of change, such as moves, and `By` keeps one writer.
 - A collection's page and a node's `Memory` tab show the same list for their own notes.

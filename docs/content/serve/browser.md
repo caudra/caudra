@@ -205,7 +205,11 @@ A profile keeps cookies, logins, history, and downloads. Each project starts wit
 
 Name a profile with 1 to 64 lowercase letters, digits, `-`, and `_`, starting with a letter or digit.
 
-Use `Browser profile` in the toolbar to list, create, or switch profiles. Switching closes the project's tabs and stops the old browser without deleting its cookies. With a server running, you can also use the CLI:
+Use `Browser profile` in the toolbar to list, create, or switch profiles. Switching closes the project's tabs and stops the old browser without deleting its cookies.
+
+`New profile…` creates a named profile in the [open space](/docs/spaces/computers/#browser-profiles-of-a-space). If you chose `All spaces`, select `Space` in the form. A profile you create from the command line belongs to `General`.
+
+With a server running, you can also use the CLI:
 
 ```sh
 caudra browser profile list

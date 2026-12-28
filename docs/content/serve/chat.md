@@ -9,7 +9,10 @@ description: "Start sessions, follow a conversation, and read tool output in the
 2. Check the mode, model, and folder around the prompt. To work on a separate Git branch, turn on `New worktree`.
 3. Choose `Start and send` to send the prompt or `Start session` to start without one. On desktop, `Enter` starts the session and `Shift+Enter` adds a line. On a phone, `Return` adds a line.
 
-Caudra offers the tab's own folder first, then the selected sidebar row, the focused chat's directory, or the checkout you used last. While a [space](/docs/spaces/#in-the-web-ui) is picked in the sidebar, it offers the checkout you used last in that space, or lets you choose a folder.
+Caudra offers the tab's own folder first, then the project or worktree selected in the sidebar. If neither sets the folder, the choice depends on the [space](/docs/spaces/#in-the-web-ui):
+
+- With no space selected, Caudra offers the focused chat's directory or the checkout you used last.
+- With a space selected, Caudra looks for the last checkout that space can use, then one in an inner space. If it finds neither, choose a folder.
 
 | To | Do this |
 |---|---|
@@ -50,27 +53,27 @@ flowchart TD
 
 | Section | Holds | Order |
 |---|---|---|
-| `Needs you` | Sessions that wait for an approval, a secret, an answer, or a decision on a finished plan, sessions whose [model provider does not answer](#model-provider-problems), and sessions whose last turn failed, from every project and linked process, whichever row you picked | Most pressing first |
-| `Pinned` | Pinned sessions, which stay there while they work | The order you gave them |
+| `Needs you` | Sessions that wait for an approval, a secret, an answer, or a decision on a finished plan, sessions whose [model provider does not answer](#model-provider-problems), and sessions whose last turn failed, from every project and linked process, whichever row you picked | Sessions in the picked row first |
 | `Working` | Sessions with a [Working](/docs/serve/events/#session-status) status that need nothing from you, from every project and linked process | The session that started working last first. Each keeps its place while it works |
+| `Pinned` | Pinned sessions in the picked row, which stay there while they work | The order you gave them |
 | `Done` | Unpinned sessions with a [Done](/docs/serve/events/#session-status) status. `Mark all as read` at the heading clears that status from all of them, which moves them to `Recent` | |
 | `Recent` | The rest of the picked row's sessions, under `Today`, `Yesterday`, `This week`, and `Older` when they span more than one | Newest first |
 | `Archived` | Archived sessions. The section loads when you open it | |
 
-- `Needs you` and `Working` sit above the pages of the open space. Each shows up to three rows at first. `Show all` opens the rest. `Needs you` also lists sign-ins, quotas, reviews, and apps that need attention.
-- Click a section's heading to fold or open it, and this browser remembers that. `Recent` and `Archived` start folded. `Done` never folds.
-- Switching to a chat tab scrolls its session's row into view and opens the section that holds the row. `Recent` stays folded and shows the open session's row under its heading instead.
-- A section's heading stays at the top of the list while you scroll through its sessions.
+- `Needs you` and `Working` sit above the sidebar's pages. Each shows the first three rows and the open session if it comes later. `Show all` opens the full list. `Needs you` also lists sign-ins, quotas, reviews, and apps that need attention.
+- Click a section's heading to fold or open it. This browser remembers your choice. `Archived` starts folded. `Done` never folds.
+- Switching to a chat tab scrolls its session's row into view. `Pinned` opens if it holds the session. `Needs you`, `Working`, and `Recent` show the open session even when folded.
+- Below the project switcher, a section's heading stays at the top of the list while you scroll through its sessions.
 - Lists load 100 sessions at a time, with `Show more` for the next page.
 
 ### Session rows
 
-`Needs you` and `Working` use one line for the status icon, title, and space name. Other session rows in the sidebar show up to three lines.
+`Needs you` and `Working` show the status icon and title on one line. If you have several spaces, the space name follows. Other session rows in the sidebar show up to three lines.
 
 | Line | Shows |
 |---|---|
 | First | The [status](/docs/serve/events/#session-status) icon and the title. A session that is not working shows how long ago it changed |
-| Second | The project and branch, unless you picked that project or worktree. Before them, the name of the [space](/docs/spaces/) if it is not `General`. While a project is picked, only sessions outside the space of that project show one. The count of subagents and shell commands the session runs, an icon while a terminal has the session open, and the machine's name when another machine holds the session |
+| Second | The project and branch, unless you picked that project or worktree. If you have several [spaces](/docs/spaces/), the space name comes first. The row omits the picked space's name, or the project's own space if you picked only a project. The line also shows the count of subagents and shell commands the session runs, an icon while a terminal has the session open, and the machine's name when another machine holds the session |
 | Third | For a session that works or waits for you and has a plan, one dot per step around the current step, as many as the sidebar's width holds, and how many steps are done, such as `3/7` |
 
 The plan dots use these marks:
@@ -108,17 +111,16 @@ To archive or delete several sessions together, hold `Command` on Mac or `Ctrl` 
 
 ### Pick a project or worktree
 
-Select `All projects` or the current name beside `Graph` in the sidebar. Pick a [project or worktree](/docs/serve/projects/) to see its sessions. To switch spaces, use the [switcher at the top](/docs/spaces/web/#switch-spaces).
+Select `All projects` or the current name beside `Graph` in the sidebar. Pick a [project or worktree](/docs/serve/projects/) to see its sessions. If you have several spaces, the [switcher at the top](/docs/spaces/web/#switch-spaces) narrows the list to the space you pick and the spaces inside it.
 
 | Pick | Lists |
 |---|---|
 | A worktree | Sessions in it and its subdirectories, including sessions opened through a symlink |
 | A project | Every session in it, in each of its worktrees too |
-| A [space](/docs/spaces/#in-the-web-ui), once you have a second one | Every session on this server in it and in the spaces inside it |
-| `All projects` | Every session on this server |
+| `All projects` | Every session on this server in the selected space and the spaces inside it, or every session on this server if you have not picked a space |
 
 - To see all sessions of a [linked machine](/docs/serve/nodes/), pick its projects. `Needs you` and `Working` show its sessions whatever you pick.
-- Each tab remembers the row you pick, so a reload lists the same sessions. A new tab opens on the row picked last in any tab of this browser. When that project, worktree or space is gone, the list goes back to `All projects`.
+- Each tab remembers the row and space you pick. A new tab opens on the row picked last in any tab of this browser. If a project or worktree disappears or leaves the selected space, the list returns to `All projects` in that space. If the space disappears, the project or worktree stays selected.
 - Each project or worktree keeps its own [center tabs](/docs/serve/web-ui/#center-tabs). Picking a row opens its tabs and their focused chat, if any. Switching spaces keeps an open chat.
 - Picking the row that is already picked changes nothing and keeps the open chat. `Overview` shows the row's [Home](/docs/serve/web-ui/#home).
 - Every session keeps running, and the browser's Back button returns to the session you left.
@@ -469,7 +471,7 @@ A session moves to `Needs you` when its model provider, or the provider of one o
 - No quota is left. The session moves at once.
 - Requests have failed for two minutes, or the next retry is due only after that. This covers outages, rate limits, and connection errors.
 
-`Needs you` names the subagent, the provider, and the time the quota resets, such as `Review auth · OpenAI has no quota left · resets Mon, 9:00 AM`. Open the row to go to the conversation that waits, then choose `Switch model` or `Retry now`. The session leaves both once the provider answers.
+The full `Needs you` list shows details when available, such as `Review auth · OpenAI has no quota left · resets Mon, 9:00 AM`. Open the row to go to the conversation that waits, then choose `Switch model` or `Retry now`. The session leaves `Needs you` once the provider answers.
 
 For what the main agent does about a waiting subagent, see [Tasks waiting for a model provider](/docs/sessions/background-tasks/#tasks-waiting-for-a-model-provider).
 
