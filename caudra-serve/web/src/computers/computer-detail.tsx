@@ -29,7 +29,9 @@ import { formatTime } from "@/devices/text"
 import { PageHeader } from "#web/fleet/layout"
 import { INLINE_MARK } from "#web/hub-provider-accounts/manage-nodes"
 import { MachineMark } from "#web/nodes/machine-mark"
-import { COMPUTERS_PATH, useOpenComputerTerminal, useShowCenterTab } from "./address"
+import { ItemPlace } from "#web/spaces/page-scope"
+import { usePageAddress } from "#web/spaces/space-pages"
+import { useOpenComputerTerminal, useShowCenterTab } from "./address"
 import { AdminDialog } from "./admin-dialog"
 import { PendingCopyNotice } from "./copy-dialog"
 import { KeptSessions, SessionsSection } from "./sessions-section"
@@ -39,7 +41,7 @@ import { ComputerActions, ComputerLogs, ComputerStatePill, CreationProgress, Fai
 import { useTransferHold } from "./held"
 import { ChangeSizeDialog } from "./size-dialog"
 
-export const ALL_COMPUTERS = "All computers"
+export const ALL_COMPUTERS = "Computers"
 export const TERMINALS = "Terminals"
 export const LOGS = "Logs"
 export const DETAILS = "Details"
@@ -203,6 +205,7 @@ export function ComputerDetailPage({ node, name }: { node: NodeId; name: string 
   const { listing, error, images, runtime } = useNodeComputers(node, !offline)
   const refresh = useApp((state) => state.refreshComputers)
   const navigate = useNavigate()
+  const back = usePageAddress("computers")
   const machine = useApp((state) => machineLabel(state, node))
   const computer = listing?.find((listed) => listed.name === name)
   const [sizing, setSizing] = useState(false)
@@ -212,7 +215,7 @@ export function ComputerDetailPage({ node, name }: { node: NodeId; name: string 
   useNodeFirewalls(node, !offline && computer !== undefined)
   return (
     <>
-      <Link to={COMPUTERS_PATH} className="flex items-center gap-1 self-start text-sm text-muted-foreground hover:text-foreground pointer-coarse:min-h-11" data-testid="all-computers">
+      <Link to={back} className="flex items-center gap-1 self-start text-sm text-muted-foreground hover:text-foreground pointer-coarse:min-h-11" data-testid="all-computers">
         <ArrowLeftIcon aria-hidden className="size-4" />
         {ALL_COMPUTERS}
       </Link>
@@ -234,10 +237,11 @@ export function ComputerDetailPage({ node, name }: { node: NodeId; name: string 
             title={computer.name}
             topic="computers"
             description={`${imageText(computer, images)} · ${resourcesText(computer)}`}
-            actions={<HeaderActions node={node} computer={computer} removed={() => void navigate({ to: COMPUTERS_PATH })} />}
+            actions={<HeaderActions node={node} computer={computer} removed={() => void navigate({ to: back })} />}
           />
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground" data-testid="computer-meta">
             <ComputerStatePill computer={computer} />
+            <ItemPlace kind="computer" id={computer.id} />
             <NextStartPill computer={computer} />
             <KindPills node={node} computer={computer} />
             {computer.state !== "creating" && <FirewallButton node={node} computer={computer} reachable />}

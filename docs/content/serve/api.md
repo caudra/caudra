@@ -262,11 +262,11 @@ The project and worktree routes answer with these shapes:
 
 | Object | Fields |
 |---|---|
-| Project | `id`, `root`, `name`, `worktrees`, which is `null` outside git, `sessions`, the sessions in none of its checkouts, and once you have a second [space](/docs/spaces/), `spaces`, the ID of its own space and then those it is shared with |
+| Project | `id`, `root`, `name`, `worktrees`, which is `null` outside git, and `sessions`, the sessions in none of its checkouts. Once you have a second [space](/docs/spaces/), also `spaces`, the ID of its own space and then those it is shared with, and `project_id`, the ID of the [project](/docs/projects/) that its folder belongs to |
 | Worktree | `id`, `root`, `branch`, which is `null` on a detached `HEAD`, `main` for the main checkout, `sessions`, and `origin`, the `session` that added a linked worktree with that session's `title` and `cwd`, or `null` |
 | Session | `id`, `title`, `cwd`, `updated_at` in seconds, and [`space`](#space-of-a-listed-session) |
 
-An ID stands for one path in the list and works only while the list holds that path. Creating or removing a worktree may take as long as git needs, so its request stays open until it answers, for up to 12 minutes.
+An `id` stands for one path in the list and works only while the list holds that path. Creating or removing a worktree may take as long as git needs, so its request stays open until it answers, for up to 12 minutes.
 
 | Status | When |
 |---|---|
@@ -555,6 +555,60 @@ A session the server does not know gets `404 Not Found`. A device follows at mos
 | `{"muted": false, "snoozed_until": null}` | Turns alerts back on |
 
 `PUT /api/devices/self/seen/<node>/<session>` and `PUT /api/devices/self/notifications/<node>/<session>` answer `404` for a session ID that does not parse and `400` for a node ID over 128 bytes. A device that already mutes or snoozes 512 sessions gets `409` for another.
+
+## Spaces
+
+The routes under `/api/spaces` read and change your [spaces](/docs/spaces/). They take a [device token](#answers-and-authentication) only.
+
+### What a space spent
+
+Each row of `GET /api/spaces` says what the space and the spaces inside it spent, in US dollars and in tokens. Days, weeks, and months start when those of a [budget](/docs/spaces/limits/#set-a-budget) do.
+
+| Field | Value |
+|---|---|
+| `spent` | `{"usd": 12.5, "tokens": 48000, "per": "week"}`, for the current period of the space's budget. Without a budget, it covers this month |
+| `spent_in` | `{"day": {"usd": 1.5, "tokens": 2000}, "week": {…}, "month": {…}}`, for today, this week, and this month so far |
+
+### Which spaces block an item
+
+`POST /api/spaces/access` checks a list of items against the [limits](/docs/spaces/limits/) of every space, such as `{"part": "tool", "items": ["browser:open", "shell"]}`. It changes nothing, so it needs no `If-Match`.
+
+| Field | Value |
+|---|---|
+| `part` | The kind of the items: `tool`, `website`, `provider_account`, `profile`, `skill`, `mcp_server`, `connection`, or `repository`. For models, it is `{"model": "chat"}`, or `decision`, `embedding`, or `image` in place of `chat` |
+| `items` | The names of the items, as [limits](/docs/spaces/limits/#write-limits-in-a-file) write them |
+
+The answer names the spaces that block an item:
+
+```json
+{"blocked": {"browser:open": {"<space>": "<blocking space>"}}}
+```
+
+- `<space>` is the ID of a space whose agents may not use the item. `<blocking space>` is the ID of the space whose limits block it there, which is the same space or one around it.
+- `General` and the baseline of all spaces are in the answer as other spaces are.
+- A space that may use the item is left out, and so is an item that every space may use.
+
+### Create something in a space
+
+The requests in this table can name the space in which they create something, by its ID. Without a space, that is `General`.
+
+| To create | Request | Space |
+|---|---|---|
+| A [memory collection](/docs/serve/node-api/#create-a-memory-collection) | `POST /api/memory/collections` | `"space": "<space>"` |
+| A [saved secret](/docs/serve/node-settings/#node-env-and-secrets) | `POST /api/n/<node>/manage/env/secrets` | `"scope": {"space": "<space>"}` |
+| A [computer](/docs/computers/) from an image | `POST /api/n/<node>/computers` | `"space": "<space>"` |
+| A computer from a template | `POST /api/n/<node>/computers/_templates` with the `action` `link`, or `POST /api/n/<node>/computers/_launches` with `independent` | `"space": "<space>"` |
+| A [disposable](/docs/computers/#start-a-disposable) | `POST /api/n/<node>/computers/_launches` with the `action` `start` or `run`, or `POST /api/n/self/computers/_node` with `launch` | `"space": "<space>"`, inside `request` for `run` and `launch` |
+| A copy of a computer | `POST /api/n/<node>/computers/_launches` with the `action` `clone` | `"space": "<space>"` |
+| A [persistent agent](/docs/messaging/web/#agents-and-the-inbox-over-http) | `POST /api/agents` | `"space": "<space>"` |
+| A [topic](/docs/messaging/topics/#managed-topics) | `POST /api/messaging/topics` | Before the topic in `name`, as `<space>/ci.failures` |
+| A [named browser profile](/docs/serve/browser/#browser-profiles) | `POST /api/n/<node>/browser/profiles` | `"space": "<space>"`, beside the `name` of the profile |
+
+- A copy of a computer goes to the space of its original unless the request names another one.
+- An agent whose request names no space goes to the space of the project that its folder belongs to.
+- A topic in `General` takes no prefix, so its `name` is `ci.failures`.
+- When the machine does not know the space, it creates nothing and answers `404 Not Found`. The answer has `unknown_space` as its `kind` for a memory collection or a secret, and as its `reason` for anything else. A linked machine knows the spaces of the hub that [manages](/docs/serve/nodes/#manage-a-node) it.
+- The baseline of all spaces only holds limits, so it gets the same answer.
 
 ## Browser
 

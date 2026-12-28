@@ -12,8 +12,10 @@ use caudra_agent::learning::dream::placement::catalog as placement_catalog;
 use caudra_agent::memory::store::MemoryStore;
 use caudra_agent::memory::sync::{NodeSync, SharedMeta};
 use caudra_agent::memory::visibility;
+use caudra_agent::projects::{bind, unbind};
 use caudra_config::spaces::SpaceContext;
 use caudra_providers::tokens::estimate_tokens;
+use caudra_storage::id::SpaceId;
 use caudra_storage::learning::{DREAM, LearningStore};
 use caudra_storage::memory_collections::{
     CollectionDraft, CollectionStoreError, CreatedBy, DEFAULT_COLLECTION, LOCAL_COLLECTION,
@@ -23,14 +25,16 @@ use caudra_storage::memory_journal::{EntryOrigin, JournalChange, MemoryJournal, 
 use caudra_storage::memory_placement::UNATTENDED_POLICY;
 use caudra_storage::project_identity::{ProjectId, Target};
 use caudra_storage::project_registry::{DecidedBy, LOCAL_NODE, ProjectEdit, ProjectKind};
+use caudra_storage::projects::local_project_id;
 use caudra_storage::sessions::{SESSIONS_DB_FILE, SessionDatabase};
-use caudra_storage::spaces::GENERAL;
+use caudra_storage::spaces::{ALL_SPACES, GENERAL, ItemKind};
 use caudra_storage::{StateClass, StateDir};
 use http::header::{ETAG, IF_NONE_MATCH};
 use http::{Method, StatusCode};
 use rusqlite::Connection;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+use tempfile::TempDir;
 use test_case::test_case;
 
 use super::hub_provider_accounts::{manage as allow_management, managed};
@@ -54,6 +58,7 @@ use crate::memory_admin::{
 };
 use crate::node::SELF_NODE;
 use crate::precondition::{REVISION_REQUIRED_KIND, STALE_KIND};
+use crate::spaces::UNKNOWN_SPACE_KIND;
 use crate::test_logs::capture_logs;
 use crate::test_server::Reply;
 
@@ -62,6 +67,8 @@ const ERROR_FIELD: &str = "error";
 const SENSITIVE_FIELD: &str = "sensitive";
 const EVERYWHERE_FIELD: &str = "everywhere";
 const PROJECT_FIELD: &str = "project";
+const PROJECT_ID_FIELD: &str = "project_id";
+const SPACE_FIELD: &str = "space";
 const SCOPES_FIELD: &str = "scopes";
 const BODY_FIELD: &str = "body";
 const FIELD_FIELD: &str = "field";
@@ -97,6 +104,8 @@ const PROJECT: &str = "billing-0123456789abcdef";
 const PROJECTS_DIR: &str = "projects";
 const ALIASES_FIELD: &str = "aliases";
 const PROJECT_NAME: &str = "billing";
+const SPACE: &str = "Caudra";
+const GENERAL_NAME: &str = "General";
 const MEMORIES_DIR: &str = "memories";
 /// The hub a managed node mirrors a collection from, other than the hub
 /// that manages it.
@@ -880,6 +889,85 @@ fn an_invalid_collection_is_refused_naming_its_field(field: &str) {
     let refusal = refused(&reply, StatusCode::UNPROCESSABLE_ENTITY, INVALID_KIND);
     assert_eq!(refusal[FIELD_FIELD], field);
     assert!(hub_row(&rig, FRESH).is_none());
+}
+
+#[test_case(Some(SPACE), SPACE ; "the_space_it_names")]
+#[test_case(Some(GENERAL_NAME), GENERAL_NAME ; "general_by_its_id")]
+#[test_case(None, GENERAL_NAME ; "general_when_it_names_none")]
+fn a_new_collection_belongs_to(named: Option<&str>, home: &str) {
+    let rig = sharing_hub();
+    let database = registry_database(&rig);
+    let spaces = database.spaces();
+    spaces.made(SPACE);
+    let id = |name| spaces.tree().unwrap().find(name).unwrap();
+    let mut draft = json!({ NAME_FIELD: FRESH });
+    if let Some(space) = named {
+        draft[SPACE_FIELD] = json!(id(space));
+    }
+
+    let created = create(&rig, draft);
+
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let held_by = spaces.tree().unwrap().home(ItemKind::Memory, FRESH);
+    assert_eq!(held_by, id(home));
+}
+
+#[test_case(SpaceId::generate() ; "nobody_knows")]
+#[test_case(ALL_SPACES ; "that_only_holds_limits")]
+fn no_collection_is_created_in_a_space(space: SpaceId) {
+    let rig = sharing_hub();
+
+    let reply = create(&rig, json!({ NAME_FIELD: FRESH, SPACE_FIELD: space }));
+
+    refused(&reply, StatusCode::NOT_FOUND, UNKNOWN_SPACE_KIND);
+    assert!(hub_row(&rig, FRESH).is_none());
+}
+
+#[test_case(SpaceId::generate() ; "nobody_knows")]
+#[test_case(ALL_SPACES ; "that_only_holds_limits")]
+fn no_memory_is_searched_in_a_space(space: SpaceId) {
+    let rig = sharing_hub();
+
+    let path = format!("{SEARCH_PATH}?q={TEAM}&{SPACE_FIELD}={space}");
+    let reply = rig.send(Method::GET, &path, None);
+
+    refused(&reply, StatusCode::NOT_FOUND, UNKNOWN_SPACE_KIND);
+}
+
+/// A folder that nobody bound is in the space of the one around it.
+#[test]
+fn notes_name_the_project_whose_space_they_are_in() {
+    let rig = sharing_hub();
+    let state = rig.hub_state();
+    let root = TempDir::new().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let bound = root.join(PROJECT_NAME);
+    let [inside, apart] = [bound.join("inside"), root.join("apart")];
+    for folder in [&inside, &apart] {
+        fs::create_dir_all(folder).unwrap();
+        unbind(&state, folder).unwrap();
+    }
+    let project = registered(&rig);
+    bind(&state, &bound, project, DecidedBy::Operator).unwrap();
+    let folders = [bound, inside, apart].map(|folder| local_project_id(&folder));
+    for folder in &folders {
+        let store = MemoryStore::project(&state, folder).unwrap().unwrap();
+        written(&store, NAME, BODY);
+    }
+    let named = || {
+        folders.each_ref().map(|folder| {
+            let view = listed_json(&rig, PROJECT_FIELD, folder);
+            view.get(PROJECT_ID_FIELD).cloned()
+        })
+    };
+
+    let undivided = named();
+    registry_database(&rig).spaces().made(SPACE);
+    let divided = named();
+
+    assert_eq!(undivided, [None, None, None]);
+    let project = Some(json!(project));
+    assert_eq!(divided, [project.clone(), project, None]);
 }
 
 /// A project in the hub's own registry.

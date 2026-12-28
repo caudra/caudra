@@ -6,6 +6,7 @@ import { MESSAGING, OWNER, type Activity as Entry, type ActivityPage, type Snaps
 import { EmptyState } from "#web/components/surfaces/empty-state"
 import { StatusPill, stateTone } from "#web/components/surfaces/status-pill"
 import { Button } from "#web/components/ui/button"
+import { useHeld } from "#web/spaces/page-scope"
 import { placeOf } from "./memberships"
 import { useMailRequest, useReadNames, useTrace, type MessagingProps } from "./model"
 
@@ -125,7 +126,10 @@ export function Activity(props: MessagingProps) {
   const read = useReadNames()
   const [kind, setKind] = useState("")
   const [since, setSince] = useState("")
+  const { space } = useHeld()
   const params = new URLSearchParams()
+  // A shared topic or agent also has messages that only involve its own space.
+  if (space && !search.topic && !search.session) params.set("space", space.id)
   const mailbox = search.view === "inbox"
   if (mailbox) params.set("mailbox", "true")
   if (search.node) params.set("node", search.node)

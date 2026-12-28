@@ -1,10 +1,12 @@
 import type { MessagingSearch } from "#web/messaging/model"
-import { itemKindSchema, type ItemKind } from "@/inbox/api"
+import { itemKindSchema } from "@/inbox/api"
 
-export const MESSAGING = "Messaging"
+export const MESSAGING = "Agents and topics"
 export const MESSAGING_PATH = "/hub/messaging"
 export const MESSAGING_VIEWS = ["overview", "inbox", "participants", "topics", "work", "activity", "map"] as const
 export type MessagingView = (typeof MESSAGING_VIEWS)[number]
+/** The views a space has of its own. The others show every space at once. */
+export const SPACE_VIEWS: readonly MessagingView[] = ["participants", "topics", "work", "activity"]
 export const INBOX_BOXES = ["review", "messages"] as const
 export type InboxBox = (typeof INBOX_BOXES)[number]
 /** The view the page opens on, which the address leaves out. */
@@ -44,11 +46,6 @@ export function messagingSearch(search: Record<string, unknown>): MessagingSearc
     kind: itemKindSchema.safeParse(search.kind).data,
   }
   return Object.fromEntries(Object.entries(parsed).filter(([, value]) => value !== undefined)) as MessagingSearch
-}
-
-/** The address of `kind`'s own queue in Inbox, where a shortcut to it leads. */
-export function reviewQueue(kind: ItemKind): MessagingSearch {
-  return { view: "inbox", kind }
 }
 
 /** The view `search` shows. */

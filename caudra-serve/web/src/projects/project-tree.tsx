@@ -58,7 +58,11 @@ import { Note } from "#web/sessions/session-list"
 import { useOpenInTab } from "#web/workbench/open"
 import { worktreeRefOf } from "#web/workbench/use-worktree"
 import { maxStickyRows } from "#web/workbench/sticky-rows"
-import type { SpaceId } from "@/spaces/api"
+import { hasTheseSpaces, useHeld, useItemMenu } from "#web/spaces/page-scope"
+import { useSwitchSpace } from "#web/spaces/switch"
+import { useKeptFocus } from "#web/spaces/use-kept-focus"
+import { projectInPickedSpace } from "@/spaces/scope"
+import { countText, spaceLabel } from "@/spaces/text"
 import {
   ADDING,
   machineOf,
@@ -84,6 +88,7 @@ export const NEW_CHAT = "New session"
 export const REMOVE = "Remove"
 export const OPEN_BOARD = "Open board"
 const LISTING_PROJECTS = "Listing projects…"
+const IN_OTHER_SPACES = "more in other spaces"
 const BRANCH_NAME = "Branch, or empty for a new name"
 const CANCEL = "Cancel"
 const DISMISS = "Dismiss"
@@ -115,16 +120,15 @@ function usePicked(row: SessionGroup): boolean {
   return useProjectRow((state) => state.group !== null && scopeKey(state.group) === scopeKey(row))
 }
 
-/** Picks a project or worktree row, else a space, else every project. */
-export function usePick(): (group: SessionGroup | null, space?: SpaceId | null) => void {
+/** Picks a project or worktree row, or every project. The picked space stays while it has the row. */
+export function usePick(): (group: SessionGroup | null) => void {
   const store = useContext(StoreContext)!
   const picked = useContext(ScopePickedContext)
   const follow = useFollowLayout()
-  return (group, space = null) => {
+  return (group) => {
     const state = store.getState()
-    if (scopeKey(state.group) !== scopeKey(group) || state.space !== space) {
-      if (space === null) state.pickProject(group)
-      else state.pickSpace(space)
+    if (scopeKey(state.group) !== scopeKey(group)) {
+      state.pickProject(group)
       follow()
     }
     picked()
@@ -415,7 +419,17 @@ function WorktreeRow({ node, reachable }: { node: WorktreeNode; reachable: boole
   )
 }
 
-function ProjectRow({ project, reachable, duplicate }: { project: Project; reachable: boolean; duplicate: boolean }) {
+interface ProjectRowProps {
+  project: Project
+  reachable: boolean
+  duplicate: boolean
+  /** The space it belongs to, where that is not the picked one. */
+  home: string | undefined
+  /** What can be done with the space it belongs to. */
+  inSpaces: RowAction[]
+}
+
+function ProjectRow({ project, reachable, duplicate, home, inSpaces }: ProjectRowProps) {
   const store = useContext(StoreContext)!
   const current = useProjectRow((state) => state.group?.sessions)
   const pick = usePick()
@@ -452,6 +466,7 @@ function ProjectRow({ project, reachable, duplicate }: { project: Project; reach
       : []),
     ...(main ? [{ label: OPEN_BOARD, icon: KanbanIcon, disabled: !reachable, onSelect: () => openBoard(main) }] : []),
     { label: COPY_PATH, icon: CopyIcon, onSelect: () => copy(project.root, PATH) },
+    ...inSpaces,
     ...destinations.map((destination) => ({
       label: publishLabel(destination, destinations),
       icon: UploadIcon,
@@ -499,6 +514,7 @@ function ProjectRow({ project, reachable, duplicate }: { project: Project; reach
               <span className="sr-only"> {WORKTREES}</span>
             </span>
           )}
+          {home && <span className="ml-auto shrink-0 text-xs font-normal text-muted-foreground" data-testid="project-space">{home}</span>}
           <ActivityMark activity={activity} />
         </SidebarMenuButton>
         <RowButton label={`${NEW_CHAT} in ${project.name}`} testId="project-new-chat" disabled={!reachable} onClick={newChat}>
@@ -566,10 +582,22 @@ function machineHeading(state: AppState, node: NodeId, alone: boolean): string {
  * cannot reach keeps what it listed, read-only. */
 function MachineProjects({ node, alone, all }: { node: NodeId; alone: boolean; all: boolean }) {
   const heading = useApp((state) => machineHeading(state, node, alone))
-  const projects = useApp((state) => projectsOf(state, node))
+  const everyProject = useApp((state) => projectsOf(state, node))
+  const pickedSpace = useApp(useShallow(({ space, spaces }) => ({ space, spaces })))
+  const projects = everyProject?.filter((project) => projectInPickedSpace(pickedSpace, project)) ?? null
+  const others = (everyProject?.length ?? 0) - (projects?.length ?? 0)
+  const switchTo = useSwitchSpace()
+  const { view, space, itemOf } = useHeld("sidebar")
+  const inSpaces = useItemMenu("sidebar")
+  const keepFocus = useKeptFocus(Boolean(inSpaces.dialogs))
+  const hasSpaces = useApp((state) => node === SELF_NODE || remoteMachines(state).some((machine) => machine.id === node && hasTheseSpaces(machine)))
+  const homeOf = ({ project_id }: Project) => {
+    const home = hasSpaces && project_id && itemOf("project", project_id)?.home
+    return view !== null && home && home !== space?.id ? spaceLabel(view, home) : undefined
+  }
   const projectsError = useApp((state) => (node === SELF_NODE ? state.projectsError : null))
   const reachable = useApp((state) => machineReachable(state, node))
-  const allPicked = useApp((state) => state.group === null && state.space === null)
+  const allPicked = useApp((state) => state.group === null)
   const pick = usePick()
   const picked = useContext(ScopePickedContext)
   const [adding, setAdding] = useState(false)
@@ -594,7 +622,7 @@ function MachineProjects({ node, alone, all }: { node: NodeId; alone: boolean; a
           </SidebarGroupAction>
         )}
       </div>
-      <SidebarGroupContent data-project-level={1}>
+      <SidebarGroupContent data-project-level={1} tabIndex={-1} className="outline-none" onFocus={keepFocus}>
         {adding && reachable && (
           <AddProjectPicker
             node={node}
@@ -631,10 +659,21 @@ function MachineProjects({ node, alone, all }: { node: NodeId; alone: boolean; a
         ) : (
           <SidebarMenu data-testid="projects" className="gap-0">
             {projects.map((project) => (
-              <ProjectRow key={project.id} project={project} reachable={reachable} duplicate={projects.some(other => other !== project && other.name === project.name)} />
+              <ProjectRow
+                key={project.id}
+                project={project}
+                reachable={reachable}
+                duplicate={projects.some(other => other !== project && other.name === project.name)}
+                home={homeOf(project)}
+                inSpaces={hasSpaces && project.project_id ? inSpaces.actions("project", project.project_id) : []}
+              />
             ))}
           </SidebarMenu>
         )}
+        {projects !== null && others > 0 && (
+          <SidebarMenuButton size="sm" className="text-muted-foreground pointer-coarse:h-10" onClick={() => switchTo(null)} data-testid="projects-elsewhere">{`${countText(others)} ${IN_OTHER_SPACES}`}</SidebarMenuButton>
+        )}
+        {inSpaces.dialogs}
       </SidebarGroupContent>
     </SidebarGroup>
   )
@@ -651,18 +690,19 @@ function useProjectPins() {
     const header = root.querySelector<HTMLElement>(".project-pin")!
     let pins = 0
     let height = 0
+    const listTop = () => parseFloat(nav.style.getPropertyValue("--list-top")) || 0
     const reveal = (target: Element) => {
       const level = Number(target.closest<HTMLElement>("[data-project-level]")?.dataset.projectLevel ?? 0)
-      const top = nav.getBoundingClientRect().top + Math.min(level, pins) * height
+      const top = nav.getBoundingClientRect().top + listTop() + Math.min(level, pins) * height
       const delta = target.getBoundingClientRect().top - top
       if (delta < 0) nav.scrollTop += delta
     }
     const measure = () => {
       const showing = height === 0
       height = header.getBoundingClientRect().height
-      const count = height ? maxStickyRows(nav.clientHeight, height) : 0
+      const count = height ? maxStickyRows(nav.clientHeight - listTop(), height) : 0
       for (let i = count; i < pins; i++) root.style.removeProperty(`--project-pin-${i}`)
-      for (let i = 0; i < count; i++) root.style.setProperty(`--project-pin-${i}`, `${i * height}px`)
+      for (let i = 0; i < count; i++) root.style.setProperty(`--project-pin-${i}`, `calc(var(--list-top, 0px) + ${i * height}px)`)
       pins = count
       if (showing && height) {
         const current = root.querySelector('[aria-current="true"], [aria-current="location"]')

@@ -5,7 +5,7 @@ import { basename, join } from "node:path"
 import { promisify } from "node:util"
 
 import { choosePlace, startSession, startSessionIn } from "./actions"
-import { appAction } from "./menus"
+import { appAction, paletteAction } from "./menus"
 import { SMOKE_PROMPT, SMOKE_REPLY } from "./model"
 import { closeTabList, expectTabCount, openTabActions, tabsOf } from "./tabs"
 
@@ -13,7 +13,6 @@ const exec = promisify(execFile)
 const ALL_PROJECTS = "All projects"
 const BRANCH = "main"
 const OPEN_HOME = "Open Home"
-const SEARCH = "Search everything"
 const SHOW_ALL = "Show all"
 const CARD = "Write the release checklist"
 const REPLY_TIMEOUT = 40_000
@@ -57,14 +56,6 @@ async function unfold(home: Locator, testId: string) {
   const section = home.getByTestId(testId)
   await section.locator("summary").click()
   await expect(section).toHaveAttribute("open", "")
-}
-
-async function paletteAction(page: Page, action: string) {
-  await appAction(page, SEARCH)
-  const search = page.getByRole("combobox", { name: SEARCH })
-  await search.fill(`>${action}`)
-  await page.getByRole("option", { name: action, exact: true }).click()
-  await expect(search).not.toBeVisible()
 }
 
 async function waitForReply(page: Page, session: string) {

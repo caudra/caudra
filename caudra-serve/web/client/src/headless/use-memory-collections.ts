@@ -42,15 +42,10 @@ export function refusedOutcome(error: unknown, stale?: string): Extract<MemoryOu
   return { done: false, message: memoryRefusal(error, stale), stale: refusedStale(error), ...(field === undefined ? {} : { field }) }
 }
 
-/** The local collections by the project's name, each project's by its directory. */
-export function localGroups(collections: readonly MemoryCollection[]): { project: string; collections: MemoryCollection[] }[] {
-  const groups = new Map<string, MemoryCollection[]>()
-  for (const collection of collections) {
-    if (collection.kind !== "local") continue
-    const name = projectName(collection.project ?? collection.id)
-    groups.set(name, [...(groups.get(name) ?? []), collection])
-  }
-  return [...groups].sort(([left], [right]) => left.localeCompare(right)).map(([project, listed]) => ({ project, collections: listed }))
+/** The local collections by the name of the project each belongs to. */
+export function localCollections(collections: readonly MemoryCollection[]): MemoryCollection[] {
+  const name = ({ project, id }: MemoryCollection) => projectName(project ?? id)
+  return collections.filter(({ kind }) => kind === "local").sort((left, right) => name(left).localeCompare(name(right)))
 }
 
 /** Reads `owner`'s memory, with whether the page may change it: the hub's always, a node's as its operations say. */
@@ -94,7 +89,7 @@ export function useMemoryCollections(owner: MemoryOwner, initialNotice: string |
     canWrite: view.state === "ready" && view.canWrite,
     collections,
     shared: collections.filter((collection) => collection.kind === "shared"),
-    local: localGroups(collections),
+    local: localCollections(collections),
     notice,
     reload,
     /** Says `message` on the page and reads the collections again, after a dialog changed them. */

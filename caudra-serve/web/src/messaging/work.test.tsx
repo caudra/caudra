@@ -7,6 +7,7 @@ import type { Snapshot, WorkGroup } from "@/store/messaging"
 import type { Fetch } from "@/store/shell"
 import { TEST_PAGE } from "@/test/page"
 import { toastNotifier } from "#web/lib/toast"
+import { Routed } from "#web/test/router"
 import type { MessagingSearch } from "./model"
 import { Work } from "./work"
 
@@ -47,9 +48,9 @@ async function mount(fetch: Fetch, search: MessagingSearch = { group: GROUP.name
   root = createRoot(container)
   const navigation: MessagingSearch[] = []
   await act(async () => {
-    root.render(<StoreContext.Provider value={store}>
+    root.render(<StoreContext.Provider value={store}><Routed>
       <Work data={DATA} search={search} go={change => navigation.push(change)} compose={() => {}} newTopic={() => {}} refresh={() => {}} />
-    </StoreContext.Provider>)
+    </Routed></StoreContext.Provider>)
   })
   return { store, navigation }
 }

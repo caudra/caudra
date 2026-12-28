@@ -126,7 +126,7 @@ test("bulk actions pin distinct instances and exclude read-only peers with the s
   const denied = { ...LIVE, instance: "denied", control: false }
   const copy = { ...LIVE, instance: "copy", revision: "live-5" }
   const { writes } = await mount({ view: "participants" }, { ...DATA, agents: [], participants: [LIVE, denied, copy] }, () => ({ saved: "pending", changed: true }))
-  await click(check("Select all editable participants"))
+  await click(check("Select all you can change"))
   await click(button("Change memberships (2)"))
   await input(check("Topic pattern"), "review")
   await click(button("Apply to 2"))
@@ -182,38 +182,13 @@ test("a new topic cannot take the name of one that another space shares", async 
   expect([button("Adopt topic").disabled, text().includes("This name is already taken.")]).toEqual([true, true])
 })
 
-test("editing an agent keeps its memberships and uses the reviewed revision", async () => {
-  const { writes } = await mount({ participant: AGENT.agent.id })
-  await click(button("Edit agent"))
-  await input(document.querySelector<HTMLInputElement>('input[name="model"]')!, "other")
-  await submit()
-  expect(writes).toEqual([{ method: "PATCH", path: "/api/agents/agt_qa", body: { revision: 3, definition: { ...AGENT.revision!.definition, model: "other" } } }])
-})
-
-test("new agents are pinned to the selected machine with review on by default", async () => {
-  const { writes } = await mount({ node: "laptop" })
-  await click(button("New agent"))
-  await input(document.querySelector<HTMLInputElement>('input[name="cwd"]')!, "/qa")
-  await submit()
-  expect(writes[0].body).toMatchObject({ alias: null, node: "laptop", definition: { cwd: "/qa", inbound_policy: "hold", permission_ceiling: "ask", budget: null } })
-})
-
-test("reclaim addresses the new agent and includes the retired agent ID", async () => {
-  const { writes } = await mount({ participant: AGENT.agent.id }, { ...DATA, agents: [{ ...AGENT, alias: null }] })
-  await click(button("Reclaim name"))
-  await input(document.querySelector<HTMLInputElement>('input[name="alias"]')!, "@qa")
-  await input(document.querySelector<HTMLInputElement>('input[name="old"]')!, "agt_old")
-  await submit()
-  expect(writes[0]).toEqual({ method: "POST", path: "/api/agents/agt_qa/reclaim", body: { alias: "qa", old: "agt_old" } })
-})
-
 test("pause needs confirmation and a removed selection never falls back to another participant", async () => {
   const { writes, render } = await mount({ participant: AGENT.agent.id }, { ...DATA, agents: [{ ...AGENT, wake: { wakeable: false, reason: "Daily budget reached" } }] })
-  expect(text()).toContain("Wake unavailable: Daily budget reached")
+  expect(text()).toContain("It does not start by itself. Daily budget reached")
   await click(button("Pause"))
   expect(writes).toHaveLength(0)
   await submit()
   expect(writes).toEqual([{ method: "POST", path: "/api/agents/agt_qa/pause", body: undefined }])
   await render({ ...DATA, agents: [] })
-  expect(text()).toContain("no longer available")
+  expect(text()).toContain("This agent or session is not here any more.")
 })

@@ -1,115 +1,105 @@
-import { useEffect, useId, useState, type KeyboardEvent, type ReactNode } from "react"
-import { cn } from "cn"
-import { PlusIcon } from "lucide-react"
+import { useEffect, useId, useMemo, useState, type KeyboardEvent, type ReactNode } from "react"
 
-import { Notice } from "#web/components/surfaces/notice"
-import { Sticky } from "#web/components/surfaces/sticky"
-import { Button } from "#web/components/ui/button"
-import { Checkbox } from "#web/components/ui/checkbox"
-import { Input } from "#web/components/ui/input"
-import { Field } from "#web/env/env-sections"
+import { useDebounced } from "#web/hooks/use-debounced"
 import { useAutoFocus } from "#web/lib/soft-keyboard"
-import type { ItemSet } from "@/spaces/api"
-import type { ChoiceGroup } from "@/spaces/choices"
+import { entriesIn, useActivity, useBlockers, useLists } from "#web/spaces/entries"
+import { EntryField, type Entry, type Said } from "#web/spaces/entry-field"
+import { sayWebsite, siteOfLink } from "#web/spaces/website-entry"
+import type { ItemSet, SetPart, SpaceId } from "@/spaces/api"
 import { namesIn } from "@/spaces/model"
-import {
-  addName,
-  ALL_EXCEPT_THESE,
-  ALL_EXCEPT_THESE_DETAIL,
-  FILTER_OR_TYPE,
-  LIST_FAILED,
-  notAdded,
-  ONLY_THESE,
-  ONLY_THESE_DETAIL,
-  READING_LIST,
-  TYPE_A_NAME,
-  TYPE_INSTEAD,
-} from "@/spaces/text"
+import { ALL_EXCEPT_THESE, ALL_EXCEPT_THESE_DETAIL, blockedBy, FILTER_OR_TYPE, ONLY_THESE, ONLY_THESE_DETAIL, partTitle, spellingText, TYPE_A_NAME } from "@/spaces/text"
 
 const FORMS = ["unset", "only", "except"] as const
 type Form = (typeof FORMS)[number]
-/** The longest name that fits beside another one. */
-const HALF_WIDTH = 28
-
-/** What can be chosen, or why there is nothing to choose from yet. */
-export type Choices = ChoiceGroup[] | "reading" | "failed"
+const WEBSITE = "Website"
+const WEBSITE_EXAMPLE = "github.com, or a link to it"
+const NOTHING_OPENED = "No website was opened here yet. Paste a link or type one."
+const NOTHING_KNOWN = "Nothing to choose from yet. Type a name."
+const CHECK_NAME_MS = 300
 
 const setOf = (form: Form, names: string[]): ItemSet | undefined => (form === "unset" ? undefined : form === "only" ? { only: names } : { except: names })
 
-function Names({ names, chosen, toggle }: { names: string[]; chosen: string[]; toggle: (name: string) => void }) {
-  return (
-    <ul className={cn("grid", names.every(({ length }) => length <= HALF_WIDTH) && "sm:grid-cols-2 sm:gap-x-3")}>
-      {names.map((name) => (
-        <li key={name}>
-          <label className="flex min-h-8 cursor-pointer items-center gap-2 py-1 pointer-coarse:min-h-11">
-            <Checkbox checked={chosen.includes(name)} onCheckedChange={() => toggle(name)} data-testid="set-name" data-name={name} />
-            <span className="min-w-0 font-mono text-xs break-all">{name}</span>
-          </label>
-        </li>
-      ))}
-    </ul>
-  )
+/** What the field says of a name, and the name it adds, null while it cannot add it. `held` says that the list has it already. */
+function sayName(text: string, { only, names, known, spelling }: { only: boolean; names: string[]; known: Entry[]; spelling: string | undefined }): { said: Said; name: string | null; held?: boolean } {
+  const name = text.trim()
+  const lower = name.toLowerCase()
+  if (name === "") return { said: { text: names.length > 0 ? (spelling ?? "Tick a name to add it, or tick it again to leave it out.") : only ? "Nothing is picked yet, so agents here could use none of them." : "Nothing is picked yet, so this blocks none of them." }, name: null }
+  if (names.includes(name)) return { said: { text: `${name} is in the list already.` }, name: null, held: true }
+  if (known.some(({ id }) => id === name)) return { said: { text: `${name} is not picked yet.` }, name }
+  const right = known.find((entry) => entry.id.toLowerCase() === lower || entry.name?.toLowerCase() === lower)
+  if (right) return { said: { text: "A limit needs the exact ID.", wrong: true, fixes: [{ label: `Use ${right.id}`, take: right.id }] }, name: null }
+  if (known.some((entry) => entry.id.toLowerCase().includes(lower) || entry.name?.toLowerCase().includes(lower))) return { said: { text: "Pick one below, or add the name as you wrote it." }, name }
+  return { said: { text: `Nothing here is called ${name} yet. You can still add it.` }, name }
 }
 
 /**
- * The one control for a limit that names items: leave it to the spaces around, allow only some names, or all but some.
- * Names are checked in the list or typed. Those that match no choice stay at its top, also once they are unchecked.
+ * The one control for a limit that names things: leave it to the spaces around, allow only some, or all but some. They are
+ * ticked in the list, pasted or typed. Those in the limit already stand first, also once their tick is gone.
  */
-export function SetEditor({ label, value, onChange, groups, unset, spelling, problem, children }: {
-  label: string
+export function SetEditor({ part, space, value, onChange, unset, above, problem, children }: {
+  part: SetPart
+  space: SpaceId
   /** What the editor starts from, undefined for a space that sets nothing itself. */
   value: ItemSet | undefined
-  /** Takes the set as `unfinished` while the field holds a name that is neither listed nor added, so no save drops it. */
+  /** `unfinished` while the field holds a text that is not added, so no save drops it. */
   onChange: (value: ItemSet | undefined, unfinished: boolean) => void
-  groups: Choices
   /** What setting nothing means here. */
   unset: { label: string; detail?: string }
-  spelling?: string
+  /** The parent whose limits still hold after this change, if any. */
+  above: SpaceId | null
   problem: string | null
   /** What else to say of the list. */
   children?: ReactNode
 }) {
   const id = useId()
   const focusChosen = useAutoFocus<HTMLInputElement>(undefined, true)
+  const { lists, status } = useLists(part, useActivity(space))
   const [form, setForm] = useState<Form>(value === undefined ? "unset" : "only" in value ? "only" : "except")
   const [names, setNames] = useState(() => (value ? namesIn(value) : []))
-  const [typed, setTyped] = useState(names)
-  const [filter, setFilter] = useState("")
-  const listed = Array.isArray(groups) ? groups : []
-  const choices = new Set(listed.flatMap((group) => group.names))
-  const sought = filter.trim()
-  const lists = [{ group: null, names: typed.filter((name) => !choices.has(name)) }, ...listed]
-    .map(({ group, names }) => ({ group, names: names.filter((name) => name.toLowerCase().includes(sought.toLowerCase())) }))
-    .filter((list) => list.names.length > 0)
-  const addable = sought !== "" && !choices.has(sought) && !typed.includes(sought)
-  const waiting = form !== "unset" && sought !== "" && lists.length === 0
+  const [first, setFirst] = useState(names)
+  const [text, setText] = useState("")
+  const [link, setLink] = useState<string | null>(null)
+  const websites = part === "websites"
+  const known = useMemo(() => entriesIn(lists), [lists])
+  const only = form === "only"
+  const { said, name, held = false } = websites
+    ? sayWebsite(text, { only, names, known: known.map((entry) => entry.id), link })
+    : sayName(text, { only, names, known, spelling: spellingText(part) })
+  const waiting = form !== "unset" && text.trim() !== "" && !held
+  const written = useDebounced(name, CHECK_NAME_MS)
+  const items = useMemo(() => [...new Set([...first, ...known.map((entry) => entry.id), ...(written ? [written] : [])])], [first, known, written])
+  const blockerOf = useBlockers(part, above, items)
+  const blocker = name && blockerOf(name)
+  const help = blocker ? { text: `${blockedBy(blocker)}. ${only ? `Adding ${name} here won't allow it.` : `You don't need to block ${name} here too.`}` } : said
   const forms = {
     unset,
     only: { label: ONLY_THESE, detail: ONLY_THESE_DETAIL },
     except: { label: ALL_EXCEPT_THESE, detail: ALL_EXCEPT_THESE_DETAIL },
   }
+  const noted = (entry: Entry): Entry => {
+    const blocker = blockerOf(entry.id)
+    return blocker ? { ...entry, note: blockedBy(blocker) } : entry
+  }
+  const shown = [
+    { title: "", entries: first.map((name) => noted(known.find((entry) => entry.id === name) ?? { id: name })) },
+    ...lists.map(({ title, entries }) => ({ title, entries: entries.filter((entry) => !first.includes(entry.id)).map(noted) })),
+  ]
 
   useEffect(() => { onChange(setOf(form, names), waiting) }, [form, names, waiting])
 
   const toggle = (name: string) => setNames(names.includes(name) ? names.filter((known) => known !== name) : [...names, name].sort())
   const add = () => {
-    if (sought === "") return
-    if (addable) setTyped([sought, ...typed])
-    if (!names.includes(sought)) toggle(sought)
-    setFilter("")
-  }
-  /** Adds the typed name on Enter, which would save the form around the field. */
-  const addOnEnter = (event: KeyboardEvent) => {
-    if (event.key !== "Enter" || event.nativeEvent.isComposing) return
-    event.preventDefault()
-    add()
+    if (name === null) return
+    if (!known.some((entry) => entry.id === name) && !first.includes(name)) setFirst([name, ...first])
+    toggle(name)
+    setText("")
   }
   /** The dialog opens on the radios, where an Enter that is still held down would save it unseen. */
   const saveNothing = (event: KeyboardEvent) => { if (event.key === "Enter") event.preventDefault() }
 
   return (
     <div className="flex flex-col gap-3" data-testid="set-editor">
-      <div role="radiogroup" aria-label={label} onKeyDown={saveNothing} className="flex flex-col gap-1.5">
+      <div role="radiogroup" aria-label={partTitle(part)} onKeyDown={saveNothing} className="flex flex-col gap-1.5">
         {FORMS.map((known) => (
           <label key={known} className="flex min-h-11 cursor-pointer items-start gap-2 rounded-lg border p-2.5 text-sm has-checked:border-primary has-checked:bg-primary/5 has-focus-visible:ring-2 has-focus-visible:ring-ring">
             <input
@@ -131,43 +121,25 @@ export function SetEditor({ label, value, onChange, groups, unset, spelling, pro
       </div>
       {children}
       {form !== "unset" && (
-        <div className="flex flex-col gap-2">
-          <Sticky className="-mx-1 flex flex-col gap-1.5 px-1 py-1">
-            <Field id={`${id}-filter`} label={listed.length === 0 && groups !== "reading" ? TYPE_A_NAME : FILTER_OR_TYPE} hint={spelling} problem={problem}>
-              <Input
-                id={`${id}-filter`}
-                value={filter}
-                autoComplete="off"
-                autoCapitalize="none"
-                spellCheck={false}
-                enterKeyHint="done"
-                aria-invalid={problem !== null}
-                aria-describedby={problem ?? spelling ? `${id}-filter-hint` : undefined}
-                onChange={(event) => setFilter(event.target.value)}
-                onKeyDown={addOnEnter}
-                className="pointer-coarse:min-h-11"
-                data-testid="set-filter"
-              />
-            </Field>
-            {addable && (
-              <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                <Button type="button" variant="outline" size="sm" className="h-auto min-h-7 max-w-full whitespace-normal pointer-coarse:min-h-11" onClick={add} data-testid="set-add">
-                  <PlusIcon aria-hidden />
-                  <span className="min-w-0 break-all">{addName(sought)}</span>
-                </Button>
-                {waiting && <p className="text-xs wrap-anywhere text-muted-foreground" data-testid="set-waiting">{notAdded(sought)}</p>}
-              </div>
-            )}
-          </Sticky>
-          {groups === "reading" && <p role="status" className="text-xs text-muted-foreground">{READING_LIST}</p>}
-          {groups === "failed" && <Notice tone="warning" data-testid="set-list-failed">{`${LIST_FAILED} ${TYPE_INSTEAD}`}</Notice>}
-          {lists.map(({ group, names: shown }) => (
-            <section key={String(group)} aria-label={group || undefined}>
-              {group && <h3 className="pt-1 text-xs font-medium text-muted-foreground">{group}</h3>}
-              <Names names={shown} chosen={names} toggle={toggle} />
-            </section>
-          ))}
-        </div>
+        <EntryField
+          label={websites ? WEBSITE : known.length > 0 ? FILTER_OR_TYPE : TYPE_A_NAME}
+          placeholder={websites ? WEBSITE_EXAMPLE : undefined}
+          value={text}
+          onChange={(next) => { setText(next); setLink((link) => next === link ? link : null) }}
+          lists={shown}
+          status={status}
+          ticked={names}
+          pick={(entry) => { toggle(entry.id); setText("") }}
+          said={problem !== null && text === "" ? { text: problem, wrong: true } : help}
+          own={name === null ? null : add}
+          link={websites ? (pasted) => {
+            const site = siteOfLink(pasted)
+            setLink(site)
+            return site
+          } : undefined}
+          none={websites ? NOTHING_OPENED : NOTHING_KNOWN}
+          testId="set-filter"
+        />
       )}
     </div>
   )

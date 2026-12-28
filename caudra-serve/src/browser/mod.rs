@@ -134,22 +134,21 @@ const fn larger(one: usize, other: usize) -> usize {
     if one > other { one } else { other }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Serialize)]
 pub(crate) struct ApiError {
+    #[serde(skip)]
     status: StatusCode,
-    message: String,
-}
-
-#[derive(Serialize)]
-struct ErrorReply<'a> {
-    error: &'a str,
+    error: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<&'static str>,
 }
 
 impl ApiError {
-    fn new(status: StatusCode, message: impl ToString) -> Self {
+    fn new(status: StatusCode, error: impl ToString) -> Self {
         Self {
             status,
-            message: message.to_string(),
+            error: error.to_string(),
+            reason: None,
         }
     }
 }
@@ -166,13 +165,7 @@ impl From<ServingError> for ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (
-            self.status,
-            Json(ErrorReply {
-                error: &self.message,
-            }),
-        )
-            .into_response()
+        (self.status, Json(self)).into_response()
     }
 }
 

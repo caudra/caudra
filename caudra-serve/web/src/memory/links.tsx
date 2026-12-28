@@ -1,9 +1,11 @@
 import type { ReactNode } from "react"
 import { Link, useRouter, useRouterState } from "@tanstack/react-router"
 
+import { usePickedSpace } from "#web/spaces/space-pages"
 import { SELF_NODE } from "@/lib/node"
 import { THIS_HUB } from "@/library/text"
 import { HUB_MEMORY, LOCAL_PREFIX, type MemoryCollection, type MemoryOwner } from "@/memory/api"
+import type { SpaceId } from "@/spaces/api"
 import { nodeLabel, useApp } from "@/store"
 
 const LINK = "text-primary underline-offset-2 hover:underline"
@@ -27,7 +29,9 @@ export function useMemoryTab(owner: MemoryOwner): MemoryTab {
   } })
 }
 
-export function memoryList(owner: string | null, tab: MemoryTab) {
+/** The list of collections, on the hub those of `space`, or of every space for null. */
+export function memoryList(owner: string | null, tab: MemoryTab, space: SpaceId | null = null) {
+  if (owner === HUB_MEMORY && space !== null) return { to: "/spaces/$space/memory", params: { space }, search: { tab } } as const
   return owner === HUB_MEMORY
     ? { to: "/hub/memory", search: { tab } } as const
     : { to: "/nodes/$node/memory", params: { node: owner }, search: { tab } } as const
@@ -61,11 +65,12 @@ export function MemoryLink({ owner, collection, note, children, testId }: { owne
 export function useMemoryNavigate(owner: MemoryOwner) {
   const router = useRouter()
   const from = router.state.location.pathname
+  const space = usePickedSpace()
   const navigate: typeof router.navigate = (options) => router.state.location.pathname === from ? router.navigate(options) : Promise.resolve()
   return {
     list: (tab: MemoryTab, notice?: string) => {
       const state = notice === undefined ? undefined : { memoryNotice: notice }
-      void navigate({ ...memoryList(owner, tab), state })
+      void navigate({ ...memoryList(owner, tab, space), state })
     },
     collection: (collection: string) => void (owner === HUB_MEMORY
       ? navigate({ to: "/hub/memory/$collection", params: { collection } })

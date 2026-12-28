@@ -1,7 +1,9 @@
 import { act } from "react"
 import { afterEach, expect, test } from "bun:test"
 
-import { buttonNamed, changeElsewhere, click, flush, nameBox, openSpaces, openTab, pause, saveButton, shows, testId, testIds, toastsSaid, type, unmount } from "#web/test/spaces"
+import { ActivityPage } from "#web/spaces/activity-page"
+import { LimitsPage } from "#web/spaces/limits-page"
+import { buttonNamed, changeElsewhere, click, flush, mount, pause, saveButton, shows, testId, testIds, toastsSaid, type, unmount } from "#web/test/spaces"
 import { SPACE_ITEMS_PATH, SPACES_PATH, type SpaceActivity, type SpaceChoices, type SpacesView } from "@/spaces/api"
 import { CANCEL, INSIDE_COMPUTERS, LIMITS_ONLY_TOOLS, limitsSaved, SHELL_GETS_AROUND, SPACE_CHANGED, suggestedTools } from "@/spaces/text"
 import { activityPath, CLIENT, NOTHING_DONE, RELEASE, saves, spacesHub, TEST_SPACES, testItem, withSpace, type SpacesHub } from "@/test/spaces"
@@ -13,15 +15,23 @@ const OTHER_CHANGE = withSpace(TEST_SPACES, RELEASE, { paused: true })
 const TOOLS_CHANGED = withSpace(TEST_SPACES, CLIENT, { limits: { tools: { except: ["shell"] } } })
 const CHOICES: SpaceChoices = { tools: [{ group: "", names: ["code", "file_read", "memory"] }, { group: "browser", names: ["browser:open"] }, { group: "Shell", names: ["shell"] }], efforts: [], computers_only: null }
 
-const listed = () => testIds("set-name").map(({ dataset }) => dataset.name)
-const chosen = () => testIds("set-name").filter((box) => box.getAttribute("aria-checked") === "true").map(({ dataset }) => dataset.name)
+const options = () => testIds("set-filter-option")
+const nameBox = (name: string) => options().find((row) => row.dataset.id === name) ?? null
+const listed = () => options().map(({ dataset }) => dataset.id)
+const chosen = () => options().filter((box) => box.getAttribute("aria-selected") === "true").map(({ dataset }) => dataset.id)
 const notes = () => [...testId("space-offer-notes")!.children].map(({ textContent }) => textContent)
 
 afterEach(unmount)
 
+async function activity(hub: SpacesHub) {
+  const page = await mount(hub, <ActivityPage />, { at: `/spaces/${CLIENT}/activity` })
+  await act(async () => page.store.getState().refreshSpaceItems())
+  return page
+}
+
 /** Opens the limits that `hub` offers for Client. */
 async function review(hub: SpacesHub) {
-  const page = await openSpaces(hub, { space: CLIENT, tab: "activity" })
+  const page = await activity(hub)
   await click(testId("space-offer-review"))
   return page
 }
@@ -40,7 +50,7 @@ test.each([
   ["without letting go", 40, 33],
 ])("Enter pressed %s opens the limits of an offer and saves nothing", async (_, times, apart) => {
   const hub = spacesHub({ activity: OFFERED, write: saves(CLIENT) })
-  await openSpaces(hub, { space: CLIENT, tab: "activity" })
+  await activity(hub)
   act(() => testId("space-offer-review")!.focus())
   for (let time = 0; time < times; time++) {
     await enter()
@@ -91,7 +101,7 @@ test.each([
 test("a name that is typed and not added yet leaves the notes of the offer where they are", async () => {
   await review(spacesHub({ activity: OFFERED, choices: CHOICES }))
   await type(testId("set-filter"), "webfetch")
-  expect([shows("set-waiting"), notes()]).toEqual([true, [suggestedTools(TOOLS.length), LIMITS_ONLY_TOOLS]])
+  expect([saveButton().disabled, testId("set-filter-said")?.textContent, notes()]).toEqual([true, "Nothing here is called webfetch yet. You can still add it.", [suggestedTools(TOOLS.length), LIMITS_ONLY_TOOLS]])
 })
 
 test("the offer says how many tools it holds and what it leaves alone, and warns of the shell while that is in it", async () => {
@@ -115,7 +125,7 @@ test.each<[string, SpacesView, boolean]>([
   ["a hub took over", { ...OTHER_CHANGE, managed_by: "Home hub" }, false],
 ])("whether an offer still stands when %s and the next one cannot be read", async (_, view, offered) => {
   const hub = spacesHub({ activity: OFFERED })
-  const { store } = await openSpaces(hub, { space: CLIENT, tab: "activity" })
+  const { store } = await activity(hub)
   hub.down = [activityPath(CLIENT)]
   await changeElsewhere(hub, store, view)
   expect([shows("space-usage-failed"), shows("space-offer")]).toEqual([true, offered])
@@ -126,7 +136,7 @@ test.each([
   ["changes", { tools: ["file_read"] }],
 ])("an offer that the server %s meanwhile stays open with its list, and closing it leaves the focus on the page", async (_, offer) => {
   const hub = spacesHub({ activity: OFFERED })
-  const { store } = await openSpaces(hub, { space: CLIENT, tab: "activity" })
+  const { store } = await activity(hub)
   act(() => testId("space-offer-review")!.focus())
   await click(testId("space-offer-review"))
   hub.activity = { ...NOTHING_DONE, offer }
@@ -136,7 +146,7 @@ test.each([
   await click(buttonNamed(CANCEL))
   await pause()
   expect([shows("space-limit"), shows("space-offer")]).toEqual([false, offer !== null])
-  expect(document.activeElement === (testId("space-offer-review") ?? openTab())).toBe(true)
+  expect(document.activeElement === (testId("space-offer-review") ?? testId("space-usage"))).toBe(true)
 })
 
 test("an open offer says that the tools of the space changed elsewhere", async () => {
@@ -148,7 +158,7 @@ test("an open offer says that the tools of the space changed elsewhere", async (
 })
 
 test("tools that are limited without an offer speak of none", async () => {
-  await openSpaces(spacesHub({ view: withSpace(TEST_SPACES, CLIENT, { limits: { tools: { only: TOOLS } } }), activity: OFFERED }), { space: CLIENT, tab: "limits", edit: "tools" })
+  await mount(spacesHub({ view: withSpace(TEST_SPACES, CLIENT, { limits: { tools: { only: TOOLS } } }), activity: OFFERED }), <LimitsPage />, { at: `/spaces/${CLIENT}/limits?edit=tools` })
   expect(chosen()).toEqual(TOOLS)
   expect(["space-offer-notes", "space-offer-shell", "space-stop-asking"].map((id) => shows(id))).toEqual([false, false, false])
 })

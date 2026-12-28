@@ -33,11 +33,12 @@ The details.
 `
 }
 
-/** Serves `REMOTE_IMAGE` from loopback, as a remote server, and records each request. */
+/** Serves `REMOTE_IMAGE` from loopback, as a remote server, and records each request. Those to `localhost` are left out:
+ *  they come from the port list of some Caudra on this host, which asks every port for its page. */
 async function imageServer(): Promise<{ server: Server; origin: string; hits: string[] }> {
   const hits: string[] = []
   const server = createServer((request, response) => {
-    hits.push(request.url ?? "")
+    if (!request.headers.host?.startsWith("localhost:")) hits.push(request.url ?? "")
     if (request.url === REMOTE_IMAGE) response.writeHead(200, { "Content-Type": "image/png" }).end(DOT_PNG)
     else response.writeHead(404).end()
   })

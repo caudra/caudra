@@ -71,6 +71,7 @@ import { StatusPill } from "#web/components/surfaces/status-pill"
 import { Button } from "#web/components/ui/button"
 import { PageHeader } from "#web/fleet/layout"
 import { ResourceActions } from "#web/hub-provider-accounts/providers-page"
+import { useItemMenu, type ItemMenu } from "#web/spaces/page-scope"
 import { COMPUTERS_PATH, TEMPLATES_TAB, useOpenComputerDesktop } from "./address"
 import { AdminDialog } from "./admin-dialog"
 import { ComputerCard, OFFLINE_LISTED, OFFLINE_UNLISTED } from "./computer-card"
@@ -113,7 +114,7 @@ function Section({ title, count, children, testId }: { title: string; count?: nu
 
 /** The draft as a computer row, with sealing its system as a candidate, which stops it first after saying what that
  * ends. Confirming seals the draft and template as they were when asked. */
-function DraftSection({ node, template, draft: listed, editHome }: { node: NodeId; template: Template; draft: Computer | undefined; editHome?: () => void }) {
+function DraftSection({ node, template, draft: listed, inSpaces, editHome }: { node: NodeId; template: Template; draft: Computer | undefined; inSpaces: ItemMenu["actions"]; editHome?: () => void }) {
   const stop = useApp((state) => state.stopComputer)
   const { busy, run } = useChange(node)
   const [asking, setAsking] = useState<{ draft: Computer; revision: number } | null>(null)
@@ -140,7 +141,7 @@ function DraftSection({ node, template, draft: listed, editHome }: { node: NodeI
     <Section title={DRAFT} testId="template-draft">
       <DraftNotice node={node} computer={draft} onTemplatePage />
       <ul className="flex flex-col gap-2">
-        <ComputerCard node={node} computer={draft} images={null} reachable />
+        <ComputerCard node={node} computer={draft} images={null} reachable inSpaces={inSpaces("computer", draft.id)} />
       </ul>
       <div className="flex flex-wrap items-center gap-2">
         <ConfirmAction
@@ -367,6 +368,7 @@ function TemplateView({ node, template, listing }: { node: NodeId; template: Tem
   const initialHome = useApp((state) => hasInitialHome(nodeComputers(state, node).templates))
   const [home, setHome] = useState<TemplateSystem | "draft" | null>(null)
   const [reviewed, setReviewed] = useState<{ system: number; summary: string } | null>(null)
+  const inSpaces = useItemMenu()
   const { draft, linked, previews } = computersOf(template, listing)
   const viewHome = (system: TemplateSystem | undefined) => (initialHome && system ? () => setHome(system) : undefined)
   const draftBoot = draft?.lifecycle?.boot
@@ -395,7 +397,7 @@ function TemplateView({ node, template, listing }: { node: NodeId; template: Tem
           </>
         }
       />
-      <DraftSection node={node} template={template} draft={draft} editHome={initialHome && draftBoot !== undefined ? () => setHome("draft") : undefined} />
+      <DraftSection node={node} template={template} draft={draft} inSpaces={inSpaces.actions} editHome={initialHome && draftBoot !== undefined ? () => setHome("draft") : undefined} />
       <Section title={CANDIDATES} count={candidates.length} testId="template-candidates">
         {candidates.length === 0 ? <EmptyState compact>{NO_CANDIDATES}</EmptyState> : (
           <ul className="flex flex-col gap-2">
@@ -405,7 +407,7 @@ function TemplateView({ node, template, listing }: { node: NodeId; template: Tem
       </Section>
       {previews.length > 0 && (
         <Section title={PREVIEWS} count={previews.length} testId="template-previews">
-          <ul className="flex flex-col gap-2">{previews.map((computer) => <ComputerCard key={computer.name} node={node} computer={computer} images={null} reachable />)}</ul>
+          <ul className="flex flex-col gap-2">{previews.map((computer) => <ComputerCard key={computer.name} node={node} computer={computer} images={null} reachable inSpaces={inSpaces.actions("computer", computer.id)} />)}</ul>
         </Section>
       )}
       <Section title={VERSIONS} count={versions.length} testId="template-versions">
@@ -426,7 +428,7 @@ function TemplateView({ node, template, listing }: { node: NodeId; template: Tem
             ? <EmptyState compact>{NO_LINKED}</EmptyState>
             : <ActionCard title={NEW_LINKED} detail={NO_LINKED} onClick={() => setLinking(null)} data-testid="template-linked-new" />
         ) : (
-          <ul className="flex flex-col gap-2">{linked.map((computer) => <ComputerCard key={computer.name} node={node} computer={computer} images={null} reachable />)}</ul>
+          <ul className="flex flex-col gap-2">{linked.map((computer) => <ComputerCard key={computer.name} node={node} computer={computer} images={null} reachable inSpaces={inSpaces.actions("computer", computer.id)} />)}</ul>
         )}
       </Section>
       {linking !== undefined && <LinkedComputerDialog node={node} template={template} draft={draft} version={linking ?? undefined} close={() => setLinking(undefined)} />}
@@ -437,6 +439,7 @@ function TemplateView({ node, template, listing }: { node: NodeId; template: Tem
         if (summary) setReviewed({ system: home.id, summary })
         setHome(null)
       }} />}
+      {inSpaces.dialogs}
     </>
   )
 }

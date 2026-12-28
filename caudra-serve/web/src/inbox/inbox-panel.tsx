@@ -26,7 +26,7 @@ import { relativeTime } from "#web/workbench/source-control/graph/format"
 
 export const INBOX_DETAIL = "What's waiting for you."
 export const NEEDS_APPROVAL = "Needs approval"
-export const OPEN_IN_MESSAGING = "Open in Messaging"
+export const OPEN_IN_MESSAGING = "Open in Agents and topics"
 export const ALL_REVIEWS = "All reviews"
 export const QUEUE_EMPTY = "Nothing of this kind waits on you now."
 const QUEUES = "Review queues"

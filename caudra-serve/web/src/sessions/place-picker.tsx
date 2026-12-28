@@ -11,6 +11,9 @@ import { AddProjectPicker } from "#web/projects/add-project-picker"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import { checkouts, type Project } from "@/projects/api"
 import { placeOptions, type SessionPlace } from "@/sessions/place"
+import { GENERAL } from "@/spaces/api"
+import { projectInPickedSpace } from "@/spaces/scope"
+import { placeText } from "#web/spaces/switch"
 import { hubName, newSessionRefusal, remoteMachines, useApp } from "@/store"
 
 export default function PlacePicker({ place, pinned, pick, close, focus, existingOnly }: {
@@ -25,6 +28,7 @@ export default function PlacePicker({ place, pinned, pick, close, focus, existin
   const hub = useApp(hubName)
   const local = useApp(state => state.projectTree)
   const linked = useApp(state => state.nodeProjects)
+  const picked = useApp(useShallow(({ space, spaces }) => ({ space, spaces })))
   const [query, setQuery] = useState("")
   const [browsing, setBrowsing] = useState<NodeId | null>(null)
   const search = useRef<HTMLInputElement>(null)
@@ -36,10 +40,13 @@ export default function PlacePicker({ place, pinned, pick, close, focus, existin
     const label = machine?.label ?? hub
     const refusal = machine && newSessionRefusal(machine)
     const { projects, roots } = placeOptions(machine, machine ? linked[node] ?? null : local)
+    const listed = pinned ? [pinned] : projects ?? []
+    const inPicked = listed.filter(project => projectInPickedSpace(picked, project))
     const rows = [
-      ...checkouts(pinned ? [pinned] : projects ?? []).map(({ label, group, project }) => ({ label, cwd: group.root, git: project.worktrees !== null })),
-      ...(pinned ? [] : roots.map(cwd => ({ label: cwd, cwd, git: false }))),
-    ].filter(row => `${label} ${row.label} ${row.cwd}`.toLowerCase().includes(filter))
+      ...checkouts([...inPicked, ...listed.filter(project => !inPicked.includes(project))])
+        .map(({ label, group, project }) => ({ label, cwd: group.root, git: project.worktrees !== null, space: (project.spaces ?? [GENERAL]).flatMap(id => placeText(picked.spaces, id) ?? []).join(", ") })),
+      ...(pinned ? [] : roots.map(cwd => ({ label: cwd, cwd, git: false, space: "" }))),
+    ].filter(row => `${label} ${row.label} ${row.cwd} ${row.space}`.toLowerCase().includes(filter))
     return [{ node, label, rows, refusal }]
   })
   const body = (
@@ -73,13 +80,14 @@ export default function PlacePicker({ place, pinned, pick, close, focus, existin
             {remotes.length > 0 && <div className="flex flex-wrap items-center gap-x-2 gap-y-1 px-3 py-2 text-xs font-medium text-muted-foreground">
               <span className="flex max-w-full items-center gap-2"><MachineMark node={node} /> <span className="truncate">{label}</span></span>{refusal && <span>{refusal}</span>}
             </div>}
-            {rows.map(({ label, cwd, git }) => {
+            {rows.map(({ label, cwd, git, space }) => {
               const selected = node === place?.node && cwd === place.cwd
               const Icon = git ? GitBranchIcon : FolderIcon
               return <Button key={cwd} type="button" variant="ghost" data-cwd={cwd} aria-current={selected} title={cwd} disabled={!!refusal}
                 className="h-auto min-h-11 w-full justify-start gap-2 px-3 py-2 text-left aria-current:bg-muted" onClick={() => pick({ node, cwd })}>
                 <Icon aria-hidden className="text-muted-foreground" />
                 <span className="min-w-0 flex-1 truncate">{label}{cwd !== label && <span className="block truncate text-xs font-normal text-muted-foreground">{cwd}</span>}</span>
+                {space && <span className="shrink-0 text-xs font-normal text-muted-foreground" data-testid="place-space">{space}</span>}
                 {selected && <CheckIcon aria-hidden />}
               </Button>
             })}

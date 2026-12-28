@@ -6,17 +6,17 @@ import { AppSidebar } from "#web/components/app-sidebar"
 import { ShellContext, type Shell } from "#web/components/shell"
 import { SidebarProvider } from "#web/components/ui/sidebar"
 import Home from "#web/home/home"
-import { ELSEWHERE } from "#web/projects/scope"
-import { activityLabel } from "#web/sessions/activity-mark"
+import { ALL_PROJECTS } from "#web/projects/project-tree"
 import { noSessionsIn } from "#web/sessions/session-list"
 import { click, cutAfter, flush, mount, testId, testIds, type, unmount } from "#web/test/spaces"
 import { chatTab, HOME_TAB } from "@/center/model"
 import { SELF_NODE } from "@/lib/node"
 import { PLACE_SEPARATOR, projectGroup, type Project } from "@/projects/api"
 import { heldPath, searchPath, type ListedSession, type SessionMatch, type SessionPage } from "@/sessions/api"
-import { GENERAL, type SpaceId } from "@/spaces/api"
+import { ATTENTION_LABELS } from "@/sessions/organization"
+import type { SpaceId } from "@/spaces/api"
 import { PICKED_SPACE } from "@/spaces/text"
-import { CANARY, CAUDRA, CLIENT, NEW_SPACE, RELEASE, spacesHub, testStatus, TWO_RELEASES } from "@/test/spaces"
+import { CAUDRA, CLIENT, RELEASE, spacesHub, testStatus } from "@/test/spaces"
 
 const APP: Project = { id: "app", root: "/work/app", name: "App", worktrees: null, sessions: [], spaces: [CAUDRA] }
 const TOOLS: Project = { id: "tools", root: "/work/tools", name: "Tools", worktrees: null, sessions: [], spaces: [RELEASE] }
@@ -66,95 +66,43 @@ async function open(sessions: ListedSession[] = [RELEASED], answers: Record<stri
   return { asked, read: hub.read, store }
 }
 
-const spaceRow = (space: SpaceId) => testIds("switcher-space").find((element) => element.dataset.space === space)!
 const pick = async (space: SpaceId) => {
-  await click(testId("scope-switcher"))
-  await click(spaceRow(space))
+  await click(testId("space-switcher"))
+  await click(testIds("space-choice").find(({ dataset }) => dataset.space === space)!)
 }
-const rows = (id: string, within?: ParentNode) => testIds(id, within).map((element) => element.dataset.sessionId ?? "")
+const rows = (id: string, within?: ParentNode) => testIds(id, within).map(({ dataset }) => dataset.sessionId)
+const ends = (section: string) => testIds("session-space", testId(section)!).map(({ textContent }) => textContent)
 
-test("the switcher lists each space in the one around it", async () => {
-  await open()
-  await click(testId("scope-switcher"))
-
-  const around = (element: HTMLElement) => element.closest("li")!.parentElement!.closest("li")?.querySelector<HTMLElement>('[data-testid="switcher-space"]')?.dataset.space
-  expect(testIds("switcher-space").map((element) => [element.dataset.space, element.textContent, around(element)])).toEqual([
-    [GENERAL, "General", undefined],
-    [CAUDRA, "Caudra", undefined],
-    [RELEASE, "Release", CAUDRA],
-    [CANARY, "Canary", RELEASE],
-    [CLIENT, "ClientInput", undefined],
-  ])
-})
-
-test("the switcher lists the spaces, and so counts their sessions, only while it is open", async () => {
-  await open()
-  const listed = () => testIds("switcher-space").length > 0
-
-  expect(listed()).toBe(false)
-  await click(testId("scope-switcher"))
-  expect(listed()).toBe(true)
-  await click(testId("scope-switcher"))
-  expect(listed()).toBe(false)
-})
-
-test("the switcher and its button tell two spaces of one name apart", async () => {
-  const { store } = await open()
-  await act(async () => store.setState({ spaces: TWO_RELEASES }))
-  await pick(NEW_SPACE)
-  expect(testId("scope-label")?.textContent).toBe("Client/Release")
-
-  await click(testId("scope-switcher"))
-  expect([RELEASE, NEW_SPACE].map((space) => spaceRow(space).textContent)).toEqual(["Caudra/Release", "Client/Release"])
-})
-
-test("a picked space names itself in the switcher and asks for its sessions, until a project or every project is picked", async () => {
+test("a picked space and a project of it name themselves above the sessions they ask for", async () => {
   const { asked, store } = await open()
-
   await pick(CAUDRA)
-  expect([testId("scope-label")?.textContent, testId("scope-switcher")?.getAttribute("aria-expanded")]).toEqual(["Caudra", "false"])
+  expect(["space-switcher", "scope-switcher"].map((id) => testId(id)?.textContent)).toEqual(["Caudra", ALL_PROJECTS])
   expect(asked).toEqual([CAUDRA])
 
   await click(testId("scope-switcher"))
-  expect(testIds("switcher-space").filter((element) => element.getAttribute("aria-current") === "true").map((element) => element.dataset.space)).toEqual([CAUDRA])
   await click(testId("project"))
-  expect([store.getState().space, store.getState().group]).toEqual([null, projectGroup(APP)])
-  expect(testId("scope-label")?.textContent).toBe(APP.name)
-
-  await pick(CLIENT)
-  await act(async () => store.getState().pickProject(null))
-  await flush()
-  expect(testId("scope-label")).toBeNull()
-})
-
-test("the switcher and Home say that a space is picked while its name is not known", async () => {
-  const { store } = await open()
-  await pick(CAUDRA)
-  await act(async () => store.setState({ spaces: null }))
-
-  expect(["scope-label", "home-heading"].map((id) => testId(id)?.textContent)).toEqual([PICKED_SPACE, PICKED_SPACE])
+  expect(["space-switcher", "scope-switcher"].map((id) => testId(id)?.textContent)).toEqual(["Caudra", APP.name])
+  expect([store.getState().space, store.getState().group]).toEqual([CAUDRA, projectGroup(APP)])
 })
 
 test("a picked space lists its own sessions and projects, and what waits or works in every space with its name", async () => {
   await open()
   await pick(CAUDRA)
 
-  expect(rows("session-row")).toEqual([ASKS.id, UNDECIDED.id, RELEASED.id])
-  expect(testIds("session-place").map(({ textContent }) => textContent)).toEqual(["Client · Site", "Site", "Release · App"])
+  expect(["needs-you", "working", "sessions"].map((section) => rows("session-row", testId(section)!))).toEqual([[ASKS.id], [UNDECIDED.id], [RELEASED.id]])
+  expect([ends("needs-you"), ends("working"), testId("session-place", testId("sessions")!)?.textContent]).toEqual([[`Client, ${ATTENTION_LABELS.input}`], [""], "Release · App"])
   expect(["home-needs", "home-working", "home-resume"].map((section) => rows("home-session", testId(section)!))).toEqual([[ASKS.id], [UNDECIDED.id], [RELEASED.id]])
   expect(testIds("home-place").map(({ dataset }) => dataset.root)).toEqual([APP.root, TOOLS.root])
 })
 
-test("the button of a picked space tells what waits in other spaces, and Home leaves their files out", async () => {
+test("Home leaves out the files of other spaces, and says that a space is picked while its name is not known", async () => {
   const { store } = await open([])
-  await act(async () => store.setState(({ statuses }) => ({
-    statuses: { ...statuses, [RELEASED.id]: testStatus(RELEASED.id, { blocked: "question" }, RELEASED.space) },
-    recentFiles: [APP, SITE].map(({ id }) => ({ node: SELF_NODE, worktree: id, path: "notes.md", at: 0 })),
-  })))
+  await act(async () => store.setState({ recentFiles: [APP, SITE].map(({ id }) => ({ node: SELF_NODE, worktree: id, path: "notes.md", at: 0 })) }))
   await pick(CAUDRA)
+  expect([testId("home-heading")?.textContent, testId("home-summary", testId("home-files")!)?.textContent]).toEqual(["Caudra", "1 file"])
 
-  expect(testId("scope-switcher")!.title).toEndWith(`${ELSEWHERE}${activityLabel({ pill: "input", count: 1, subagents: 0, shells: 0 })}`)
-  expect(testId("home-summary", testId("home-files")!)!.textContent).toBe("1 file")
+  await act(async () => store.setState({ spaces: null }))
+  expect(testId("home-heading")?.textContent).toBe(PICKED_SPACE)
 })
 
 test("the rows of a picked project name a space only where it is not the project's own, whether the session is open or rests", async () => {
@@ -170,7 +118,7 @@ test("the rows of a picked project name a space only where it is not the project
 
 test.each<[string, SpaceId | null, ListedSession[], (string | undefined)[]]>([
   ["the picked space, and names a space inside it", CAUDRA, [row("own", APP, CAUDRA), RELEASED], [undefined, "Release · App"]],
-  ["every space while none is picked, and names all but General", null, [RELEASED, IN_GENERAL, UNDECIDED], ["Release · App", undefined, undefined]],
+  ["every space while none is picked, and names each", null, [RELEASED, IN_GENERAL, UNDECIDED], ["Release · App", "General · Site", undefined]],
 ])("a search looks in %s", async (_, space, found, places) => {
   const { read } = await open([], { [searchPath()]: { matches: found.map(hit), indexing: false } })
   if (space) await pick(space)

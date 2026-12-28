@@ -1,7 +1,7 @@
 import { useEffect, useState, useSyncExternalStore } from "react"
 
 import { memoryRefusal, routeMissing } from "@/headless/use-memory-collections"
-import { MAX_SEARCH_QUERY, type MemoryClient, type MemoryOwner, type MemorySearchReply } from "@/memory/api"
+import { MAX_SEARCH_QUERY, type MemoryClient, type MemoryOwner, type MemorySearchReply, type SearchQuery } from "@/memory/api"
 import { useApp } from "@/store"
 
 /** How long typing pauses before a search goes out. */
@@ -41,8 +41,9 @@ export const shownReply = (search: MemorySearch) => (search.state === "ready" ||
 export const answered = (search: MemorySearch, typed: string) => search.state === "ready" && search.query === searchQuery(typed)
 
 /** Searches `owner`'s memory for `typed` once typing pauses, every collection and note or with `collection` only its
- * notes. Each new query cancels the request before it, so only the latest answer shows. */
-export function useMemorySearch(owner: MemoryOwner, typed: string, collection?: string, limit?: number): MemorySearch {
+ * notes, and with `space` only what that space has. Each new query cancels the request before it, so only the latest
+ * answer shows. */
+export function useMemorySearch(owner: MemoryOwner, typed: string, { collection, space, limit }: Omit<SearchQuery, "q">): MemorySearch {
   const client = useApp((state) => state.memoryClient)
   const query = searchQuery(typed)
   const [search, setSearch] = useState<MemorySearch>({ state: "idle" })
@@ -57,7 +58,7 @@ export function useMemorySearch(owner: MemoryOwner, typed: string, collection?: 
     const abort = new AbortController()
     setSearch((before) => ({ state: "loading", query, reply: shownReply(before) }))
     const timer = setTimeout(() => {
-      client.search(owner, { q: query, collection, limit }, abort.signal).then(
+      client.search(owner, { q: query, collection, space, limit }, abort.signal).then(
         (reply) => { if (!abort.signal.aborted) setSearch({ state: "ready", query, reply }) },
         (error: unknown) => {
           if (abort.signal.aborted) return
@@ -70,7 +71,7 @@ export function useMemorySearch(owner: MemoryOwner, typed: string, collection?: 
       clearTimeout(timer)
       abort.abort()
     }
-  }, [client, owner, query, collection, limit, missing])
+  }, [client, owner, query, collection, space, limit, missing])
 
   return missing ? { state: "unsupported" } : search
 }

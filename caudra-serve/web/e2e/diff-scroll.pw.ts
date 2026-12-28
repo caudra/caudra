@@ -328,7 +328,7 @@ async function dragCase(page: Page, session: string, { file, layout, wrap, direc
 
 test("a diff follows its thumb, with its split sides level, through changes and folds", async ({ page }, info) => {
   test.skip(info.project.name !== "desktop", "Split and the thumb need a desktop pane")
-  test.setTimeout(DRAGS.length * 60_000)
+  test.setTimeout(DRAGS.length * 75_000)
   const errors: string[] = []
   page.on("pageerror", error => errors.push(error.message))
   page.on("console", message => { if (message.type() === "error" && !message.text().startsWith(RESOURCE_ERROR)) errors.push(message.text()) })

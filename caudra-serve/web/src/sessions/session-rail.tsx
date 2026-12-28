@@ -12,6 +12,8 @@ import { attentionLabel, railRows, sessionAttention, sessionMode, shownOrder, ty
 import { RailCard } from "#web/sessions/rail-card"
 import { Glyph, middleClickOpens, useRevealedWhileActive, useSessionLabel } from "#web/sessions/session-row"
 import { useOrganized } from "@/sessions/use-organized"
+import { usePageShown } from "#web/spaces/space-pages"
+import { usePlaceText } from "#web/spaces/switch"
 import { shellsLabel, subagentsLabel, useShells, useSubagents } from "#web/status/session-status"
 import { useApp } from "@/store"
 
@@ -26,14 +28,14 @@ const GROUP = "gap-1 not-first:border-t not-first:pt-1"
 /** Rings a mark in the marker's own background, so it cuts out of the icon. */
 const CUTOUT = "ring-2 ring-sidebar group-hover/menu-button:ring-sidebar-accent group-data-active/menu-button:ring-sidebar-accent"
 
-/** What the marker of `title` says: its status, then what it runs, after its title. */
-export function markerLabel(title: string, pill: Attention | null, subagents = 0, shells: number | null = null, mode: AgentMode = "build"): string {
+/** What the marker of `title` says: its space, its status and what it runs, after its title. */
+export function markerLabel(title: string, pill: Attention | null, subagents = 0, shells: number | null = null, mode: AgentMode = "build", space: string | null = null): string {
   const parts = [
     pill && attentionLabel(pill, mode),
     subagents > 0 && subagentsLabel(subagents),
     shells !== null && shells > 0 && shellsLabel(shells),
   ].filter(Boolean)
-  return parts.length > 0 ? `${title}${TIP_SEPARATOR}${parts.join(PART_SEPARATOR)}` : title
+  return [title, space, parts.join(PART_SEPARATOR)].filter(Boolean).join(TIP_SEPARATOR)
 }
 
 /** How the badge counts `subagents`. */
@@ -44,11 +46,13 @@ export function badgeCount(subagents: number): string {
 function Marker({ session, pill }: { session: ListedSession; pill: Attention | null }) {
   const open = useApp((state) => state.open)
   const active = useApp((state) => state.activeSessionId === session.id)
+  const covered = usePageShown()
   const subagents = useSubagents(session.id)
   const shells = useShells(session.id)
   const mode = useApp((state) => sessionMode(state, session.id))
-  const label = markerLabel(useSessionLabel(session), pill, subagents, shells, mode)
-  const [card, setCard] = useHoverCard(session.id)
+  const space = usePlaceText(session)
+  const label = markerLabel(useSessionLabel(session), pill, subagents, shells, mode, space)
+  const [card, setCard] = useHoverCard()
   const marker = useRef<HTMLButtonElement>(null)
   const { hold, openChange, dismiss } = useHeldCard(marker, card, setCard)
   useRevealedWhileActive(marker, active)
@@ -58,7 +62,7 @@ function Marker({ session, pill }: { session: ListedSession; pill: Attention | n
         <HoverCardTrigger asChild {...hold}>
           <SidebarMenuButton
             ref={marker}
-            isActive={active}
+            isActive={active && !covered}
             aria-label={label}
             className="justify-center"
             {...middleClickOpens(open, session)}
@@ -106,7 +110,7 @@ function Marker({ session, pill }: { session: ListedSession; pill: Attention | n
 }
 
 /** The collapsed sidebar's sessions in the list's sections, one status mark
- * each: what needs the user, the pins, what works, and what finished unseen.
+ * each: what needs the user, what works, the pins, and what finished unseen.
  * The open session gets a mark of its own when none of them holds it. */
 export function SessionRail() {
   const organized = useOrganized()

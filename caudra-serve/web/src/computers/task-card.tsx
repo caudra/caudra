@@ -12,6 +12,7 @@ import { Notice } from "#web/components/surfaces/notice"
 import { StatusPill } from "#web/components/surfaces/status-pill"
 import { Button } from "#web/components/ui/button"
 import { ResourceActions } from "#web/hub-provider-accounts/providers-page"
+import { ItemPlace } from "#web/spaces/page-scope"
 import { KeepDialogs, type KeepDialog } from "./copy-dialog"
 import { actionsFor, sentence } from "./parts"
 
@@ -79,6 +80,7 @@ export function TaskCard({ node, task, computer }: { node: NodeId; task: Launche
       pills={
         <>
           <StatusPill size="sm" tone={tone} label={label} live={tone === "busy"} data-testid="task-state" data-state={read?.state === "output" ? (output?.finished ? "finished" : "running") : (read?.state ?? "reading")} />
+          <ItemPlace kind="computer" id={task.id} />
           <ResourceActions>
             {running && (
               <ConfirmAction title={cancelTaskTitle(task.name)} detail={CANCEL_TASK_DETAIL} confirm={CANCEL_TASK} open={asking} onOpenChange={setAsking} onConfirm={() => void cancel()} testId="task-cancel-confirm">

@@ -296,7 +296,7 @@ Use the [assignment API](#bulk-assignment-api) to assign MCP servers. The hub su
 
 ## Hub env and secrets
 
-`Env & secrets` at `/hub/env` shows the [hub's own settings](/docs/serve/node-settings/#node-env-and-secrets), then `Lendable entries` grouped by variable name. [Managed nodes borrow values](/docs/secrets/#secrets-from-the-hub) over the link for 15 minutes at a time while the assignment matches the current entry. The node page shows refusals for unreadable secret files or references.
+`Variables` at `/hub/env` shows the [hub's own settings](/docs/serve/node-settings/#node-env-and-secrets), then `Lendable entries` grouped by variable name. For a space's saved secrets, open [`Secrets`](/docs/secrets/#manage-secrets) in the sidebar. [Managed nodes borrow values](/docs/secrets/#secrets-from-the-hub) over the link for 15 minutes at a time while the assignment matches the current entry. The node page shows refusals for unreadable secret files or references.
 
 `Add entry` takes a label unique for that variable name, the name, kind, and value. `Use on this hub` defaults on if the hub uses no other entry of that name.
 
@@ -342,7 +342,7 @@ For [bulk assignments](#bulk-assignment-api), use `{"kind": "variable"}`. Anothe
 
 ## Hub firewall profiles
 
-The hub keeps firewall profiles and gives each to the machines you choose. The `Firewalls` tab of the `Computers` page lists them first, and [Hub firewall profiles](/docs/computers/#hub-firewall-profiles) describes how to make, assign, and move them. Only managed nodes get hub profiles.
+The hub keeps firewall profiles and gives each to the machines you choose. `Computers` > `Firewalls` lists them first. If you use spaces, choose `All spaces` to see that tab. [Hub firewall profiles](/docs/computers/#hub-firewall-profiles) describes how to make, assign, and move them. Only managed nodes get hub profiles.
 
 ### Hub firewall API
 
@@ -362,7 +362,7 @@ The hub keeps firewall profiles and gives each to the machines you choose. The `
 
 ## Managing nodes in bulk
 
-`Manage nodes…` assigns one resource to many nodes in one save. Open it on `Providers` for accounts or models, `MCP servers`, `Env & secrets`, or the [hub library](/docs/serve/hub-library/).
+`Manage nodes…` assigns one resource to many nodes in one save. Open it on `Providers` for accounts or models, `MCP servers`, `Variables`, or the [hub library](/docs/serve/hub-library/).
 
 1. Check nodes to add and clear nodes to remove. The dialog lists paired nodes with online and assignment status. Typing filters nodes but keeps `This hub` first.
 2. Choose `Review` to see additions, removals, and hub changes. Offline nodes receive changes on reconnect. The review warns before sharing a Claude subscription, Copilot account, or authenticated MCP server across nodes. Anthropic limits Pro and Max subscriptions to official clients.

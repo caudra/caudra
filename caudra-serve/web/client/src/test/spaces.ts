@@ -1,6 +1,7 @@
+import { TICKET_PATH } from "../acp/wire"
 import type { SessionStatus } from "../events/stream"
 import type { LinkedNode } from "../nodes/api"
-import { ALL_SPACES, GENERAL, SPACE_CHOICES_PATH, SPACE_HISTORY_PATH, SPACE_ITEMS_PATH, SPACES_PATH, type ItemKind, type SpaceActivity, type SpaceChoices, type SpaceHistory, type SpaceId, type SpaceItem, type SpaceItems, type SpacesView, type SpaceView, type Written } from "../spaces/api"
+import { ALL_SPACES, GENERAL, SPACE_ACCESS_PATH, SPACE_CHOICES_PATH, SPACE_HISTORY_PATH, SPACE_ITEMS_PATH, SPACES_PATH, type ItemKind, type SpaceActivity, type SpaceChoices, type SpaceHistory, type SpaceId, type SpaceItem, type SpaceItems, type SpacesView, type SpaceView, type Written } from "../spaces/api"
 import { CHANGE_ON_HUB, SPACE_GONE } from "../spaces/text"
 import { createAppStore, type StoreDeps } from "../store"
 import { testNodeId } from "./ids"
@@ -24,9 +25,11 @@ export const activityPath = (space: string) => `${SPACES_PATH}/${space}/activity
 /** The activity of a space where nothing happened. */
 export const NOTHING_DONE: SpaceActivity = { used: [], blocked: [], commands: [], nodes: [], offer: null }
 
+const NOTHING_SPENT = { usd: 0, tokens: 0 }
+
 /** A space right in All spaces that limits nothing, but for `extra`. */
 export const testSpace = (id: string, name: string, extra: Partial<SpaceView> = {}): SpaceView => ({
-  id, parent: ALL_SPACES, name, path: name, depth: 1, limits: {}, default_mode: "yolo", paused: false, revision: REVISION, shell: true, spent: { usd: 0, tokens: 0, per: "month" }, ...extra,
+  id, parent: ALL_SPACES, name, path: name, depth: 1, limits: {}, default_mode: "yolo", paused: false, revision: REVISION, shell: true, spent: { ...NOTHING_SPENT, per: "month" }, spent_in: { day: NOTHING_SPENT, week: NOTHING_SPENT, month: NOTHING_SPENT }, ...extra,
 })
 
 /** All spaces, General, Caudra with Release and Release with Canary in it, and Client. */
@@ -109,7 +112,7 @@ export interface SpacesHub {
   choices: SpaceChoices
   /** What was used and blocked in every space. */
   activity: SpaceActivity
-  /** What a GET of any other path answers, by the path before the question mark. */
+  /** What a GET of any other path answers, by the path before the question mark. One that is a promise comes later. */
   answers: Record<string, unknown>
   /** The paths where a GET finds that the server fails. */
   down: string[]
@@ -136,6 +139,7 @@ export function spacesHub(start: Partial<SpacesHub> = {}): SpacesHub {
     fetch: async (requested, init) => {
       const [path = "", search] = requested.split("?")
       const method = init?.method ?? "GET"
+      if (path === SPACE_ACCESS_PATH) return Response.json(hub.answers[path] ?? { blocked: {} })
       if (method === "GET") {
         hub.read.push(requested)
         const answers: Record<string, unknown> = {
@@ -144,8 +148,10 @@ export function spacesHub(start: Partial<SpacesHub> = {}): SpacesHub {
           ...hub.answers,
         }
         if (hub.down.includes(path)) return new Response("down", { status: SERVER_ERROR })
-        return path in answers ? Response.json(answers[path]) : new Promise(() => undefined)
+        return path in answers ? Response.json(await answers[path]) : new Promise(() => undefined)
       }
+      // A picked space lists its sessions over the chat connection, which stays unopened here.
+      if (path === TICKET_PATH) return new Promise(() => undefined)
       const headers = new Headers(init?.headers)
       const edit: SentEdit = {
         method,

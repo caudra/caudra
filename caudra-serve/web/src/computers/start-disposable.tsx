@@ -60,6 +60,7 @@ import { Textarea } from "#web/components/ui/textarea"
 import { Field } from "#web/env/env-sections"
 import { useFocusReturn } from "#web/hooks/use-focus-return"
 import { useClock } from "#web/hooks/use-now"
+import { useNewHome } from "#web/spaces/page-scope"
 import { useNewComputer, useOpenComputerDesktop, useOpenComputerTerminal, useShowComputers } from "./address"
 import { RestrictAdminField } from "./admin-access"
 import { CANCEL, MachineSelect, NEW_COMPUTER } from "./create-dialog"
@@ -170,6 +171,7 @@ export function StartDisposableSheet({ machines, start, close }: { machines: Nod
   const returnFocus = useFocusReturn(true)
   const [picked, setPicked] = useState(start?.node ?? machines[0]!)
   const node = machines.includes(picked) ? picked : machines[0]!
+  const home = useNewHome({ node })
   const { sources, read } = useSources(node)
   const unavailable = useUnavailable(node)
   const launch = useApp((state) => state.launchComputer)
@@ -227,7 +229,7 @@ export function StartDisposableSheet({ machines, start, close }: { machines: Nod
   const admin = restricts && fromImage && restricted ? { admin: "restricted" as const } : {}
   const needsFirewall = !firewalls && chosenPolicy.mode !== "offline"
   const needsAdmin = read && !restricts && fromImage && restricted
-  const ready = read && !busy && unavailable === null && !gone && !needsFirewall && !needsAdmin && option !== undefined && sized !== null && (view !== "task" || command.trim() !== "") && (!caudra || archive !== null) && (consented || !widens(OFFLINE_POLICY, policy))
+  const ready = read && !busy && unavailable === null && !gone && !home.gone && !needsFirewall && !needsAdmin && option !== undefined && sized !== null && (view !== "task" || command.trim() !== "") && (!caudra || archive !== null) && (consented || !widens(OFFLINE_POLICY, policy))
   const choose = (key: string) => {
     setPicked(node)
     setConsentedFor(null)
@@ -268,7 +270,7 @@ export function StartDisposableSheet({ machines, start, close }: { machines: Nod
     event.preventDefault()
     if (!ready || !option || !sized) return
     const source: DisposableSource = option.source.kind === "image" ? { ...option.source, ...admin } : option.source
-    const request: DisposableRequest = { source, minutes, ...sized, ...(firewalls && { firewall: policy }) }
+    const request: DisposableRequest = { source, minutes, space: home.space, ...sized, ...(firewalls && { firewall: policy }) }
     const action: LaunchAction = view === "task" ? { action: "run", request, command: commandArgv(command) } : { action: "start", ...request }
     setBusy(true)
     setFailure(null)
@@ -299,10 +301,11 @@ export function StartDisposableSheet({ machines, start, close }: { machines: Nod
       <SheetContent onCloseAutoFocus={returnFocus} className="gap-0 pt-[env(safe-area-inset-top)] data-[side=right]:w-full data-[side=right]:sm:max-w-lg" data-testid="disposable-sheet">
         <form onSubmit={(event) => void submit(event)} noValidate className="flex min-h-0 flex-1 flex-col">
           <SheetHeader className="border-b">
-            <SheetTitle>{START_DISPOSABLE}</SheetTitle>
+            <SheetTitle>{home.title(START_DISPOSABLE)}</SheetTitle>
             <SheetDescription>{START_DISPOSABLE_DETAIL}</SheetDescription>
           </SheetHeader>
           <SheetBody className="flex flex-col gap-4 py-4">
+            {home.field}
             <MachineSelect machines={machines} node={node} pick={(machine) => { setPicked(machine); setChosen(null); setTyped(null); setShortcut(null) }} disabled={busy} testId="disposable-machine" />
             <ShortcutPicker shortcuts={shortcuts} chosen={shortcut?.name ?? null} pick={pick} remove={remove} disabled={busy} />
             {gone && <Notice tone="warning" data-testid="disposable-shortcut-gone">{SHORTCUT_GONE}</Notice>}

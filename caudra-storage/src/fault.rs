@@ -27,6 +27,8 @@ pub enum Fault {
     ReconcileRead,
     /// A step read the spaces and has not used them yet.
     SpacesRead,
+    /// What spaces spent in one period was read, and the next not yet.
+    SpendRead,
 }
 
 #[cfg(debug_assertions)]

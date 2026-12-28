@@ -4,10 +4,10 @@ import { PlusIcon } from "lucide-react"
 import { Input } from "#web/components/ui/input"
 import { Field } from "#web/env/env-sections"
 import { BudgetFields } from "#web/spaces/budget-fields"
+import { useReadItems } from "#web/spaces/page-scope"
 import { ItemChecks, LoadFailed, Option, SpaceSelect } from "#web/spaces/parts"
 import { problemAt, ReviewedDialog, useReviewedEdit } from "#web/spaces/reviewed-edit"
 import { useSaidSaved } from "#web/spaces/saved"
-import type { Go } from "#web/spaces/search"
 import type { Limits, SpaceId, SpacesView } from "@/spaces/api"
 import { byName, tickOf } from "@/spaces/model"
 import type { Budget } from "@/spaces/refusal"
@@ -43,11 +43,12 @@ function Section({ title, hint, children }: { title: string; hint?: string; chil
   )
 }
 
-/** Makes a space inside `parent`, which the user can change, and shows it. */
-export function NewSpaceDialog({ view, parent, close, go }: { view: SpacesView; parent: SpaceId; close: () => void; go: Go }) {
+/** Makes a space inside `parent`, which the user can change. `made` is told of it once the dialog closed. */
+export function NewSpaceDialog({ view, parent, close, made }: { view: SpacesView; parent: SpaceId; close: () => void; made: (space: SpaceId) => void }) {
   const id = useId()
   const said = useSaidSaved()
   const client = useApp((state) => state.spacesClient)
+  useReadItems()
   const items = useApp((state) => state.spaceItems)
   const itemsFailed = useApp((state) => state.spaceItemsError !== null)
   const rereadItems = useApp((state) => state.refreshSpaceItems)
@@ -83,7 +84,7 @@ export function NewSpaceDialog({ view, parent, close, go }: { view: SpacesView; 
     () => said(createdSpace(name), null),
     ({ space }) => {
       close()
-      go({ space: space ?? undefined, tab: undefined, edit: undefined })
+      if (space !== null) made(space)
     },
   )
   const nameProblem = problemAt(review, "name")
@@ -94,16 +95,14 @@ export function NewSpaceDialog({ view, parent, close, go }: { view: SpacesView; 
         <Input id={id} autoFocus autoComplete="off" value={draft.name} aria-invalid={nameProblem !== null} aria-describedby={nameProblem === null ? undefined : `${id}-hint`} onChange={(event) => change({ name: event.target.value })} className="pointer-coarse:min-h-11" data-testid="space-name" />
       </Field>
       <SpaceSelect label={INSIDE} hint={INSIDE_HINT} value={draft.parent} onChange={(chosen) => change({ parent: chosen })} spaces={view.spaces} problem={problemAt(review, "parent")} testId="space-inside" />
-      {items === null && itemsFailed && (
-        <Section title={KIND_NAMES.project}>
-          <LoadFailed retry={() => void rereadItems()} data-testid="space-projects-failed">{LIST_FAILED}</LoadFailed>
-        </Section>
-      )}
-      {projects.length > 0 && (
-        <Section title={KIND_NAMES.project} hint={THEIR_SESSIONS_COME}>
-          <div className="max-h-48 overflow-y-auto rounded-lg border px-2.5 py-1" data-testid="space-projects">
-            <ItemChecks view={view} items={projects} checked={draft.projects} onChange={(checked) => change({ projects: checked })} />
-          </div>
+      {(itemsFailed || projects.length > 0) && (
+        <Section title={KIND_NAMES.project} hint={projects.length > 0 ? THEIR_SESSIONS_COME : undefined}>
+          {itemsFailed && <LoadFailed retry={() => void rereadItems()} data-testid="space-projects-failed">{LIST_FAILED}</LoadFailed>}
+          {projects.length > 0 && (
+            <div className="max-h-48 overflow-y-auto rounded-lg border px-2.5 py-1" data-testid="space-projects">
+              <ItemChecks view={view} items={projects} checked={draft.projects} onChange={(checked) => change({ projects: checked })} />
+            </div>
+          )}
           {projectsProblem !== null && <p role="alert" className="text-xs text-destructive">{projectsProblem}</p>}
         </Section>
       )}

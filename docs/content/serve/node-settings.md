@@ -186,14 +186,14 @@ Sign-in works as on a [headless machine](/docs/mcp/#headless-machines). Open the
 
 ## Node env and secrets
 
-`Env & secrets` edits what shell commands receive in the same files as [`/env`](/docs/cli/#forwarding-more-variables) and [`/secrets`](/docs/secrets/#manage-secrets).
+On a linked machine, open `Variables and secrets` to edit what shell commands receive, as [`/env`](/docs/cli/#forwarding-more-variables) does. On the hub, open `Settings` > `Manage` > `Variables` for variables and [`Secrets`](/docs/secrets/#manage-secrets) in the sidebar for secrets.
 
 | Section | Contents and actions |
 | --- | --- |
 | `Lent by the hub` | Read-only [borrowed entries](/docs/secrets/#secrets-from-the-hub) with label, kind, and status. `Active` reaches commands. `Overridden` means the node's own value wins. `Unavailable` means the link is down. `Refused` includes the reason. |
-| `From the lending list` | Replaces `Lent by the hub` on the server. For each [variable name](/docs/serve/hub/#hub-env-and-secrets), choose the entry for server shell commands or `None`, as in `Manage nodes…` under `This hub`. |
+| `From the lending list` | On the server's own `Variables` tab under `Nodes`, this replaces `Lent by the hub`. For each [variable name](/docs/serve/hub/#hub-env-and-secrets), choose the entry for server shell commands or `None`, as in `Manage nodes…` under `This hub`. |
 | `Variables` | `[agent.shell_env]` entries under `set`. `Add variable`, `Edit`, and `Delete` change them. References appear as `{env:}` or `{file:}`. Literal values stay masked until `Reveal`. |
-| `Secrets` | Remembered and per-session secrets by name, scope, and time left. Each offers `Replace`, `Renew 24 h`, `Move to all sessions`, and `Delete` as applicable. `Add secret` saves one for all sessions. If you use [spaces](/docs/secrets/#secrets-and-spaces), the list holds the secrets of every space and names the space of each remembered one. `Move to all sessions` covers the sessions in the space of that session, and `Add secret` those in `General`. |
+| `Secrets` | Remembered and per-session secrets by name, scope, and time left. If you use [spaces](/docs/secrets/#secrets-and-spaces), the list includes every space and names each secret's space. Each secret offers `Replace`, `Renew 24 h`, `Move to all sessions`, and `Delete` as applicable. `Move to all sessions` covers sessions in the same space. `Add secret` saves one in the chosen space. |
 | `Forwarded from this machine` | `pass` patterns and node environment variables by name, each with a switch to forward it. |
 
 The node returns only literal `set` values on request and audits each reveal by name. Writes require the read's `ETag` in `If-Match`.
@@ -204,6 +204,14 @@ The node returns only literal `set` values on request and audits each reveal by 
 | `/reveal` | `POST` |
 | `/secrets` | `POST`, `DELETE` |
 | `/secrets/move`, `/secrets/renew` | `POST` |
+
+`POST /secrets` saves `{"name": "…", "value": "…", "scope": …}`. The `scope` says which sessions receive the secret:
+
+| `scope` | Sessions |
+| --- | --- |
+| `"remembered"` | All sessions of the [space](/docs/spaces/) `General` |
+| `{"space": "<id>"}` | All sessions of the space with that ID. A space the node does not know gets `404 Not Found` with the `kind` `unknown_space` |
+| `{"session": "<id>"}` | That session and its subagents. This only replaces a secret that the session already has |
 
 ## Node skills and prompts
 

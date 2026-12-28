@@ -47,7 +47,7 @@ use crate::StateDir;
 use crate::id::{IdParseError, SpaceId};
 use crate::mail_events::{self, EventKind, MAX_EVENT_TEXT_BYTES, NewMailEvent};
 use crate::sessions::{SESSIONS_DB_FILE, SessionDatabase, SessionError, to_i64};
-use crate::spaces::{GENERAL, PATH_SEPARATOR, split_scoped};
+use crate::spaces::{GENERAL, PATH_SEPARATOR, SpaceError, split_scoped};
 use rusqlite::types::{ToSql, Type, Value};
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -209,6 +209,8 @@ pub enum MessageLogError {
     Random(getrandom::Error),
     #[error(transparent)]
     Request(#[from] RequestError),
+    #[error(transparent)]
+    Space(#[from] SpaceError),
     #[error("the thread a reply names is not a topic thread in the history")]
     UnknownThread,
     #[error("the thread holds {MAX_THREAD_REPLIES} replies already")]
@@ -1375,7 +1377,7 @@ mod tests {
     use crate::id::SpaceId;
     use crate::mail_events::MailEvents;
     use crate::sessions::{SESSIONS_DB_FILE, SessionError};
-    use crate::spaces::{Access, GENERAL, ItemKind, scoped};
+    use crate::spaces::{Access, GENERAL, ItemKind, SpaceError, scoped};
     use rusqlite::{Connection, params};
     use serde_json::{Value, json};
     #[cfg(unix)]
@@ -1422,6 +1424,7 @@ mod tests {
     const DESCRIPTION: &str = "Release checks";
     const PRIVATE: SpaceId = SpaceId::from_bytes([7; 16]);
     const PRIVATE_NAME: &str = "Private";
+    const OTHER_SPACE: SpaceId = SpaceId::from_bytes([8; 16]);
     const ACTOR: &str = "user";
 
     fn retention() -> Retention {
@@ -1696,7 +1699,8 @@ mod tests {
     #[test]
     fn a_topic_of_another_space_is_described_archived_and_restored() {
         let (_root, _state, mut log) = fixture();
-        let topic = scoped(PRIVATE, TOPIC);
+        let space = log.database.spaces().made(PRIVATE_NAME);
+        let topic = scoped(space, TOPIC);
         for (revision, archived) in [(0, true), (1, false)] {
             let saved = log
                 .save_topic(&topic, DESCRIPTION, archived, revision, NOW_MS)
@@ -1707,8 +1711,12 @@ mod tests {
             );
         }
         assert!(matches!(
-            log.save_topic(&scoped(PRIVATE, "ci.*"), "", false, 0, NOW_MS),
+            log.save_topic(&scoped(space, "ci.*"), "", false, 0, NOW_MS),
             Err(MessageLogError::Invalid(_))
+        ));
+        assert!(matches!(
+            log.save_topic(&scoped(PRIVATE, TOPIC), "", false, 0, NOW_MS),
+            Err(MessageLogError::Space(SpaceError::NotFound(_)))
         ));
     }
 
@@ -1859,6 +1867,64 @@ mod tests {
         let page = log.activity(&filter(OTHER_SESSION)).unwrap();
         assert_eq!(page.items.len(), 1);
         assert_eq!(page.items[0].seq, catch_up.seq);
+    }
+
+    #[test_case(MessageAudience::Direct, Some(PRIVATE), Some(OTHER_SPACE), &[PRIVATE, OTHER_SPACE]; "a_direct_message_between_two_spaces")]
+    #[test_case(MessageAudience::Direct, None, Some(PRIVATE), &[GENERAL, PRIVATE]; "a_direct_message_from_general")]
+    #[test_case(MessageAudience::Direct, Some(PRIVATE), None, &[GENERAL, PRIVATE]; "a_direct_message_to_general")]
+    #[test_case(topic(TOPIC), Some(PRIVATE), Some(PRIVATE), &[GENERAL, PRIVATE]; "a_post_on_a_topic_of_general")]
+    #[test_case(topic(&scoped(PRIVATE, TOPIC)), Some(OTHER_SPACE), Some(OTHER_SPACE), &[PRIVATE, OTHER_SPACE]; "a_post_on_a_topic_that_another_space_shares")]
+    fn activity_of_its_spaces_shows(
+        audience: MessageAudience,
+        sender: Option<SpaceId>,
+        reached: Option<SpaceId>,
+        expected: &[SpaceId],
+    ) {
+        let (_root, _state, mut log) = fixture();
+        let mut sent = message("sent", audience, ROUTE, SESSION);
+        sent.sender.space = sender;
+        let reached = MessageRecipient {
+            space: reached,
+            ..recipient()
+        };
+        log.record(&sent, &[reached]).unwrap();
+
+        let shown: Vec<_> = [GENERAL, PRIVATE, OTHER_SPACE]
+            .into_iter()
+            .filter(|space| {
+                let filter = ActivityFilter {
+                    space: Some(*space),
+                    ..Default::default()
+                };
+                !log.activity(&filter).unwrap().items.is_empty()
+            })
+            .collect();
+        assert_eq!(shown, expected);
+    }
+
+    #[test]
+    fn a_page_of_a_space_is_full_with_messages_of_others_in_between() {
+        let (_root, _state, mut log) = fixture();
+        let seqs = ["first", "second", "third"].map(|id| {
+            let mut sent = message(id, MessageAudience::Broadcast, ROUTE, SESSION);
+            sent.sender.space = Some(PRIVATE);
+            let seq = log.record(&sent, &[]).unwrap();
+            record_direct(&mut log, &format!("after-{id}"), SESSION, RECIPIENT);
+            seq
+        });
+        let mut filter = ActivityFilter {
+            space: Some(PRIVATE),
+            limit: Some(2),
+            ..Default::default()
+        };
+        let newest = log.activity(&filter).unwrap();
+        filter.before = newest.next;
+        let rest = log.activity(&filter).unwrap();
+
+        let shown =
+            [&newest, &rest].map(|page| page.items.iter().map(|m| m.seq).collect::<Vec<_>>());
+        assert_eq!(shown, [vec![seqs[2], seqs[1]], vec![seqs[0]]]);
+        assert_eq!([newest.next, rest.next], [Some(seqs[1]), None]);
     }
 
     #[test]

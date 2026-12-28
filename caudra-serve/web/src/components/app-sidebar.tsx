@@ -1,17 +1,16 @@
-import { useEffect, useId, useRef, useState, type ComponentProps } from "react"
+import { useContext, useEffect, useId, useRef, useState, type ComponentProps } from "react"
 import { cn } from "cn"
 import { XIcon } from "lucide-react"
 
 import { AppsLauncher } from "#web/apps/apps-list"
 import { Brand } from "#web/components/brand"
 import { Button } from "#web/components/ui/button"
-import { SidebarAttention } from "#web/attention/sidebar"
+import { OverviewButton } from "#web/attention/sidebar"
 import { SettingsMenu } from "#web/components/settings-menu"
 import { NewSessionButton, SearchEverythingButton, SidebarToggle } from "#web/components/shell"
 import { HoverCardsContext, useHoverCards } from "#web/hooks/use-hover-cards"
 import {
   Sidebar,
-  SidebarContent,
   SidebarFooter,
   SidebarHeader,
   useSidebar,
@@ -19,18 +18,19 @@ import {
 import { PickedContext } from "#web/projects/jump"
 import { ProjectTree, ScopePickedContext } from "#web/projects/project-tree"
 import { Overview, Scope } from "#web/projects/scope"
-import { SpaceRows } from "#web/projects/space-rows"
-import { SearchBox, SessionList } from "#web/sessions/session-list"
+import { NeedsYou, WorkingEverywhere } from "#web/sessions/across-spaces"
+import { SearchBox, SelectionBar, SessionList, SidebarScroller } from "#web/sessions/session-list"
 import { SessionRail } from "#web/sessions/session-rail"
 import { revealRow } from "#web/sessions/session-row"
+import { PageGroup } from "#web/spaces/page-group"
+import { SpaceSwitcher } from "#web/spaces/switcher"
 import { nodeOf } from "@/lib/node"
-import { projectsOf, useApp } from "@/store"
+import { projectsOf, StoreContext, useApp } from "@/store"
 
 /** Lists the nodes once the server is reachable, which the event stream
  * then keeps current, as it does the sessions and every machine's
  * projects; and the sessions when one opens that the list does not hold. */
-function useListedSessions() {
-  const online = useApp((state) => state.connection === "online")
+function useListedSessions(online: boolean) {
   const activeSessionId = useApp((state) => state.activeSessionId)
   const unlisted = useApp(
     (state) =>
@@ -54,21 +54,27 @@ function useListedSessions() {
   }, [activeSessionId])
 }
 
+/** Keeps the spaces and what is in them current, which the switcher, the rows and the pages name. */
+export function useKeptSpaces(online: boolean) {
+  const store = useContext(StoreContext)!
+  const revision = useApp((state) => state.spaces?.revision)
+  useEffect(() => (online ? store.getState().watchSpaces() : undefined), [store, online])
+  useEffect(() => { if (online && revision !== undefined) void store.getState().refreshSpaceItems() }, [store, online, revision])
+}
+
 function Projects({ active, id }: { active: boolean; id: string }) {
   const { setOpenMobile } = useSidebar()
   const nav = useRef<HTMLElement>(null)
   const group = useApp(state => state.group)
-  const space = useApp(state => state.space)
   const listed = useApp(state => projectsOf(state, nodeOf(state.group)) !== null)
   useEffect(() => {
     if (!active) return
     const current = nav.current?.querySelector('[aria-current="true"], [aria-current="location"]')
     if (current) revealRow(current)
-  }, [group, space, listed, active])
+  }, [group, listed, active])
   return (
-    <nav id={id} ref={nav} hidden={!active} aria-label="Projects and worktrees" className="project-nav min-h-0 flex-1 overflow-x-hidden overflow-y-auto" data-testid="scope-projects">
+    <nav id={id} ref={nav} hidden={!active} aria-label="Projects and worktrees" data-testid="scope-projects">
       <PickedContext.Provider value={() => setOpenMobile(false)}>
-        {active && <SpaceRows />}
         <ProjectTree />
       </PickedContext.Provider>
     </nav>
@@ -96,8 +102,11 @@ export function AppSidebar(props: ComponentProps<typeof Sidebar>) {
     if (!event.target.closest("form")) showSessions()
   }
   const tip = railed ? "right" : "bottom"
+  const scope = <Scope rail={railed} switcher={switcher} projectsId={projectsId} browsing={browsing} toggle={browsing ? showSessions : showProjects} />
   const hover = useHoverCards()
-  useListedSessions()
+  const online = useApp((state) => state.connection === "online")
+  useListedSessions(online)
+  useKeptSpaces(online)
   return (
     <Sidebar {...props} onEscapeKeyDown={back} onKeyDown={event => {
       if (event.key === "Escape" && event.currentTarget.contains(event.target as Node)) back(event.nativeEvent)
@@ -118,26 +127,44 @@ export function AppSidebar(props: ComponentProps<typeof Sidebar>) {
           </div>
         )}
       </SidebarHeader>
-      <div className={railed ? "mx-2 flex flex-col items-center gap-1 border-t pt-1" : "shrink-0"}>
-        <Scope rail={railed} switcher={switcher} projectsId={projectsId} browsing={browsing} toggle={browsing ? showSessions : showProjects} />
-      </div>
-      <SidebarAttention rail={railed} />
-      {!railed && (
-        <ScopePickedContext.Provider value={showSessions}>
-          <Projects id={projectsId} active={browsing} />
-        </ScopePickedContext.Provider>
+      <div className={railed ? "flex justify-center py-1 empty:hidden" : "shrink-0 px-2 py-1 empty:hidden"}><SpaceSwitcher look={railed ? "rail" : "sidebar"} /></div>
+      {railed && (
+        <>
+          <div className="flex justify-center empty:hidden"><OverviewButton /></div>
+          <PageGroup rail />
+          <div className="mx-2 flex flex-col items-center gap-1 border-t pt-1">{scope}</div>
+        </>
       )}
-      <div hidden={browsing} className="flex min-h-0 flex-1 flex-col hidden:hidden">
-        <div className={cn("shrink-0 px-2 py-1", railed && "hidden")}><SearchBox /></div>
-        <HoverCardsContext.Provider value={hover.cards}>
-          <div className="relative flex min-h-0 flex-1 flex-col" {...hover.list}>
-            <SidebarContent className={cn("session-nav", railed && "invisible")}>
-              <SessionList />
-            </SidebarContent>
-            {railed && <SessionRail />}
-          </div>
-        </HoverCardsContext.Provider>
-      </div>
+      <HoverCardsContext.Provider value={hover.cards}>
+        <div className="relative flex min-h-0 flex-1 flex-col" {...hover.list}>
+          <SidebarScroller
+            view={railed ? "rail" : browsing ? "projects" : "sessions"}
+            className={cn("project-nav session-nav min-h-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain [scrollbar-gutter:stable] md:pointer-fine:[scrollbar-width:thin]", railed && "invisible")}
+            above={
+              <>
+                <NeedsYou />
+                <WorkingEverywhere />
+                {!railed && <PageGroup rail={false} />}
+              </>
+            }
+            bar={!railed && (
+              <>
+                {scope}
+                <div hidden={browsing} className="px-2 pb-1"><SearchBox /></div>
+                <SelectionBar />
+              </>
+            )}
+          >
+            {!railed && (
+              <ScopePickedContext.Provider value={showSessions}>
+                <Projects id={projectsId} active={browsing} />
+              </ScopePickedContext.Provider>
+            )}
+            <div hidden={browsing}><SessionList /></div>
+          </SidebarScroller>
+          {railed && <SessionRail />}
+        </div>
+      </HoverCardsContext.Provider>
       <SidebarFooter className={railed ? "items-center px-0 py-1" : "flex-row items-center gap-1 border-t p-0 pr-2"}>
         <SettingsMenu iconOnly={railed} />
         {!railed && <><Overview /><AppsLauncher /></>}

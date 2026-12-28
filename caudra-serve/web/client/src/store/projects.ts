@@ -120,7 +120,7 @@ export function createProjectsSlice(
       if (previous !== null) get().reconcileCenterTabs(goneTabs(node, previous, tree, cwdOf), [])
       const listed = new Set(tree.flatMap((project) => [projectGroup(project), ...(project.worktrees ?? []).map(worktreeGroup)]).map(scopeKey))
       get().dropScopes((scope) => nodeOf(scope) === node && !listed.has(scopeKey(scope)))
-      get().projectsListed(node)
+      get().checkPicked()
     }
 
     /** A linked node's projects. A failure leaves what was listed, as the
@@ -168,7 +168,7 @@ export function createProjectsSlice(
       set({ refusals, refusalBlockers })
     }
 
-    /** Picking `group` lets go of the picked space, so `space`, which the chat asks for, is worked out before. */
+    /** Picking `group` can let go of the picked space, so `space`, which the chat asks for, is worked out before. */
     async function chatIn(group: SessionGroup, space = askedSpace(get(), nodeOf(group), group.root)) {
       get().pickProject(group)
       await get().newSession(group.root, undefined, nodeOf(group), undefined, undefined, space)

@@ -6,13 +6,14 @@ import { StatusPill, type PillTone } from "#web/components/surfaces/status-pill"
 import { Button } from "#web/components/ui/button"
 import { Input } from "#web/components/ui/input"
 import { HelpButton, type HelpTopic } from "#web/docs/help-button"
+import { AccessFailure, ItemAccess, useItemAccess, type AccessList } from "#web/spaces/item-access"
 import { cn } from "cn"
 import { useApp } from "@/store"
 import type { ConnectionCheck } from "@/store/integrations"
-import { ExternalLink, IntegrationFailure } from "./parts"
-import { integrationIcon } from "./registry"
+import { ExternalLink, IntegrationFailure } from "#web/integrations/parts"
+import { integrationIcon } from "#web/integrations/registry"
 import type { Connection, Descriptor } from "@/integrations/schema"
-import { useIntegrations, useRecheckOnOpen } from "./use-integrations"
+import { useIntegrations, useRecheckOnOpen } from "#web/integrations/use-integrations"
 import { normalizeHost } from "@/integrations/connection"
 
 export const DISCONNECT_WARNING = "Caudra deletes the saved connection and its credentials. To use this service again, connect again."
@@ -105,8 +106,10 @@ export function ConnectForm({ descriptor, onDone }: { descriptor: Descriptor; on
 /** Services whose own part of the integrations docs a help button opens. */
 export const SERVICE_HELP: Partial<Record<string, HelpTopic>> = { github: "github", gitlab: "gitlab", gitea: "gitea", forgejo: "gitea", codeberg: "gitea", jira: "jira" }
 
+const connectionItem = ({ integration, account, host }: Connection) => `${integration}:${account ? `${account.login} on ${host}` : host}`
+
 /** One saved connection as a row of its service's list: its host and account, its state, and any problem inline. */
-function ConnectionRow({ connection, check }: { connection: Connection; check: ConnectionCheck | undefined }) {
+function ConnectionRow({ connection, check, access }: { connection: Connection; check: ConnectionCheck | undefined; access: AccessList }) {
   const client = useApp(state => state.integrationsClient)
   const refresh = useApp(state => state.refreshIntegrations)
   const [running, setRunning] = useState(false)
@@ -140,12 +143,13 @@ function ConnectionRow({ connection, check }: { connection: Connection; check: C
       {failing && <Button size="xs" variant="outline" className="pointer-coarse:min-h-11" onClick={recheck}><RefreshCwIcon />Recheck</Button>}
     </div>}
     {error !== null ? <IntegrationFailure error={error} /> : check?.state === "failed" && <IntegrationFailure error={check.error} />}
+    <ItemAccess access={access} item={connectionItem(connection)} />
     <ConfirmAction open={disconnecting} onOpenChange={setDisconnecting} title={`Disconnect ${connection.host}?`} detail={DISCONNECT_WARNING} confirm="Disconnect" onConfirm={() => { void run(() => client.disconnect(connection.id)) }} />
   </li>
 }
 
 /** A service as one surface: its name and help, its connections as rows, and the form that adds one once asked. */
-function ServiceGroup({ descriptor, connections, checks }: { descriptor: Descriptor; connections: Connection[]; checks: Record<string, ConnectionCheck> }) {
+function ServiceGroup({ descriptor, connections, checks, access }: { descriptor: Descriptor; connections: Connection[]; checks: Record<string, ConnectionCheck>; access: AccessList }) {
   const [adding, setAdding] = useState(false)
   const Icon = integrationIcon(descriptor.id)
   const help = SERVICE_HELP[descriptor.id]
@@ -157,7 +161,7 @@ function ServiceGroup({ descriptor, connections, checks }: { descriptor: Descrip
       {connections.length === 0 && <span className="text-sm text-muted-foreground">{NOT_CONNECTED}</span>}
       {!adding && <Button size="sm" variant="outline" className="ml-auto pointer-coarse:min-h-11" onClick={() => setAdding(true)}><PlusIcon />{ADD_CONNECTION}</Button>}
     </div>
-    {connections.length > 0 && <ul className="divide-y border-t">{connections.map(connection => <ConnectionRow key={connection.id} connection={connection} check={checks[connection.id]} />)}</ul>}
+    {connections.length > 0 && <ul className="divide-y border-t">{connections.map(connection => <ConnectionRow key={connection.id} connection={connection} check={checks[connection.id]} access={access} />)}</ul>}
     {adding && <div className="animate-in border-t bg-muted/30 p-3 fade-in-0 slide-in-from-top-1 duration-200 motion-reduce:animate-none"><ConnectForm descriptor={descriptor} onDone={() => setAdding(false)} /></div>}
   </section>
 }
@@ -166,9 +170,11 @@ function ServiceGroup({ descriptor, connections, checks }: { descriptor: Descrip
 export default function IntegrationsSettings() {
   const { data, error, refresh } = useIntegrations()
   const checks = useRecheckOnOpen()
+  const access = useItemAccess("connection", data?.connections.map(connectionItem) ?? [])
   return <div className="flex flex-col gap-3">
     {error && <><IntegrationFailure error={error} /><Button variant="outline" className="self-start" onClick={() => { void refresh() }}>Retry</Button></>}
     {!data && !error && <p role="status" className="text-muted-foreground">Loading integrations…</p>}
-    {data?.integrations.map(descriptor => <ServiceGroup key={descriptor.id} descriptor={descriptor} connections={data.connections.filter(connection => connection.integration === descriptor.id)} checks={checks} />)}
+    <AccessFailure lists={[access]} />
+    {data?.integrations.map(descriptor => <ServiceGroup key={descriptor.id} descriptor={descriptor} connections={data.connections.filter(connection => connection.integration === descriptor.id)} checks={checks} access={access} />)}
   </div>
 }

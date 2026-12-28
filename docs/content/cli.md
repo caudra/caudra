@@ -209,7 +209,7 @@ A predictable shell startup is not a sandbox. See [Shell parsing](/docs/permissi
 
 ### Forwarding more variables
 
-Run `/env` to see the variables available to Caudra and choose which ones reach shell commands. With [`caudra serve`](/docs/serve/node-settings/#node-env-and-secrets), each machine's `Env & secrets` tab in the web UI does the same. The settings live in the global `caudra.toml`:
+Run `/env` to see the variables available to Caudra and choose which ones reach shell commands. In the [web UI](/docs/serve/node-settings/#node-env-and-secrets), open `Variables` on the hub or `Variables and secrets` on a linked machine. The settings live in the global `caudra.toml`:
 
 ```toml
 [agent.shell_env]

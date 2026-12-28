@@ -2,7 +2,7 @@ import type { Issue, Priority, ReviewKind } from "@/attention/issues"
 import type { QuotaRisk } from "@/attention/quota"
 import { SELF_NODE } from "@/lib/node"
 import { loginEndText } from "@/provider-accounts/usage"
-import { FLEET, HUB, WORKSPACE, type FLEET_PAGES } from "#web/fleet/navigation"
+import { FLEET, HUB, type FLEET_PAGES } from "#web/fleet/navigation"
 
 export const PRIORITIES: Priority[] = ["waiting", "failure", "risk"]
 export const HEADINGS = { waiting: "Waiting for you", failure: "Needs fixing", risk: "At risk" }
@@ -13,7 +13,7 @@ const REVIEWS: Record<ReviewKind, [string, string]> = {
   commission_failed: ["failed commission", "failed commissions"], work_review: ["paused task", "paused tasks"],
 }
 
-type Destination = typeof FLEET_PAGES[number]["id"] | "settings" | "manage" | "inbox" | "provider-accounts" | `group:${string}` | `node:${string}` | `pool:${string}` | `account:${string}`
+type Destination = typeof FLEET_PAGES[number]["id"] | `app:${string}` | "settings" | "manage" | "inbox" | "provider-accounts" | `group:${string}` | `node:${string}` | `pool:${string}` | `account:${string}`
 export type Summary = { total: number; priority: Priority; label: string }
 export type Group = Summary & { id: string; items: Issue[] }
 export const countText = (n: number) => n > 99 ? "99+" : String(n)
@@ -31,12 +31,12 @@ function machinePaths(node: string, provider: string, account: string): Destinat
 function paths(issue: Issue): Destination[] {
   if (issue.kind === "session" && !issue.inbox) return []
   const paths: Destination[] = ["settings", "manage"]
-  if (issue.kind === "app") return [...paths, `group:${WORKSPACE}`, "apps"]
+  if (issue.kind === "app") return ["apps", `app:${issue.name}`]
   if (issue.kind === "login") {
     const { node, provider, account } = issue.login
     return [...paths, ...(node === SELF_NODE ? hubPaths(provider, account) : []), ...machinePaths(node, provider, account)]
   }
-  if (issue.kind !== "quota") return [...paths, `group:${WORKSPACE}`, "inbox", "messaging"]
+  if (issue.kind !== "quota") return ["settings", "inbox", "messaging"]
   const { provider, node, account, machines } = issue.risk
   if (node === null) paths.push(...hubPaths(provider, account))
   for (const machine of machines) paths.push(...machinePaths(machine.node, provider, machine.account))

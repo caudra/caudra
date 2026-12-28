@@ -361,7 +361,7 @@ export function byWorkingOrder(rows: ListedSession[], order: readonly string[]):
 
 /** The listed rows from the top of the sidebar down. */
 export function shownOrder(organized: Organized): ListedSession[] {
-  return [...organized.needs, ...organized.pinned, ...organized.working, ...organized.done, ...organized.recent]
+  return [...organized.needs, ...organized.working, ...organized.pinned, ...organized.done, ...organized.recent]
 }
 
 export interface RailGroup {
@@ -374,8 +374,8 @@ export interface RailGroup {
 export function railRows(organized: Organized): RailGroup[] {
   const groups: RailGroup[] = [
     { section: "needs", rows: organized.needs },
-    { section: "pinned", rows: organized.pinned },
     { section: "working", rows: organized.working },
+    { section: "pinned", rows: organized.pinned },
     { section: "done", rows: organized.done },
   ]
   return groups.filter((group) => group.rows.length > 0)

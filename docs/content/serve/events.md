@@ -62,7 +62,7 @@ After `snapshot` and on each change, list events identify the server as `"self"`
 
 | Event | Example | When it changes |
 | --- | --- | --- |
-| `projects` | `{"node": "self", "tree": […]}` | Project or worktree added or removed, or session opened outside existing projects. The tree matches `GET /api/n/self/projects`. Linked nodes include every process's projects with `instance` naming the source. Once you have a second [space](/docs/spaces/), `spaces` on a project lists the ID of its own space, then those it is shared with. A folder that belongs to no project has none. |
+| `projects` | `{"node": "self", "tree": […]}` | Project or worktree added or removed, or session opened outside existing projects. The tree matches `GET /api/n/self/projects`. Linked nodes include every process's projects with `instance` naming the source. Once you have a second [space](/docs/spaces/), `spaces` on a project lists the ID of its own space, then those it is shared with, and `project_id` is the ID of the [project](/docs/projects/). A folder that belongs to no project has neither. |
 | `terminals` | `{"node": "self", "terminals": […]}` | Terminal starts, exits, or closes. Matches `GET /api/n/self/terminals`. |
 | `sessions` | `{"node": "self", "clock": 3}` | Creation, rename, pin, archive, deletion, or save ahead of another session. Opening, closing, changing holders, or going private also advances the clock. The page then lists the sessions again. |
 | `board` | `{"node": "self", "repository": "…", "clock": 7}` | The repository's [board](/docs/board/) changes. |
@@ -83,7 +83,7 @@ A sidebar row shows the first applicable status in this order, including for TUI
 | `Failed` | Nobody has viewed the failed last turn. |
 | `Done` | A turn finished while you viewed another session and you have not reopened it. This browser remembers across reloads. `Mark all as read` under `Done` clears the status. |
 
-Only `Action required` rows name the status at the end. `Stopping` appears there after the server closes a session until it stops. Switching sessions keeps their streams attached.
+If you have several [spaces](/docs/spaces/web/), the compact rows under `Needs you` and `Working` end with the space name. `Stopping` means the server has closed a session and is waiting for it to stop. Switching sessions keeps their streams attached.
 
 ### Open a subagent or shell command
 

@@ -329,7 +329,7 @@ caudra serve nodes revoke <id>
 - While a server runs, another `caudra serve` prints a fresh sign-in link for that server and its process ID, opens the link on a desktop, and exits with code 0, or 2 when the two versions differ.
 - [Linked processes](/docs/serve/nodes/) describes the `nodes` commands.
 
-Pairing omits `mail:control`, which lets the server change session subscriptions and groups on the [Messaging page](/docs/messaging/web/#change-memberships). Include all scopes to keep:
+Pairing omits `mail:control`, which lets the server change session subscriptions and groups on the [`Agents and topics` page](/docs/messaging/web/#change-memberships). Include all scopes to keep:
 
 ```bash
 caudra serve nodes grant <id> sessions workbench terminal browser mail mail:wake memory mail:control

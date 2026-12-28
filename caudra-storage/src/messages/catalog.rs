@@ -74,9 +74,10 @@ impl MessageLog {
         archived(self.database.connection(), name)
     }
 
-    /// Revision zero creates or adopts an exact topic, except one whose name
-    /// means a topic shared with its space. A later write must name the version
-    /// it replaces, including on archive and restore.
+    /// Revision zero creates or adopts an exact topic of a space that exists,
+    /// except one whose name means a topic shared with that space. A later
+    /// write must name the version it replaces, including on archive and
+    /// restore.
     pub fn save_topic(
         &mut self,
         name: &str,
@@ -96,6 +97,7 @@ impl MessageLog {
             .connection_mut()
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let changed = if revision == 0 {
+            spaces::check_holder(&transaction, space)?;
             if spaces::tree(&transaction)?.topic(space, plain) != name {
                 return Err(MessageLogError::TopicConflict);
             }

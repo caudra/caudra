@@ -10,8 +10,10 @@ The web UI has a sidebar for projects and sessions, [center tabs](#center-tabs) 
 On a screen 1024 pixels wide or more, the sidebar, the center tabs, and the right panel show side by side.
 
 - The sidebar's first row has the sidebar toggle, `Search everything`, and `New session`.
-- The sidebar opens on your [sessions](/docs/serve/chat/#sessions-in-the-sidebar). Select the name beside `Graph` to switch [projects or worktrees](/docs/serve/projects/#the-projects-list), or [spaces](/docs/spaces/#in-the-web-ui) once you have a second one. Select `Sessions` or press `Esc` to go back without switching.
-- With the switcher focused, the left arrow opens the project list and the right arrow returns to sessions. `Graph` stays beside the switcher. `Overview` and the `Apps` launcher sit beside `Settings` at the bottom.
+- `Needs you` and `Working` show sessions from every [space](/docs/spaces/web/). Below them, `Workspace` lists the [pages you can open](/docs/spaces/web/#pages-of-a-space).
+- Once you have a second space, switch spaces at the top. The pages then appear under `In this space` or `In all spaces`, depending on your choice.
+- Below the pages, select the name beside `Graph` to switch [projects or worktrees](/docs/serve/projects/#the-projects-list). Select `Sessions` or press `Esc` to return to [sessions](/docs/serve/chat/#sessions-in-the-sidebar) without switching.
+- With the project switcher focused, the left arrow opens the project list and the right arrow returns to sessions. `Overview` sits beside `Settings` at the bottom. When the server has apps, the [`Apps` launcher](/docs/apps/#open-an-app-ui) sits there too.
 - The button at the end of the tab bar, in the top right pane when the tabs are split, opens and closes the right panel.
 
 | Button | Effect |
@@ -26,7 +28,7 @@ On a screen 1024 pixels wide or more, the sidebar, the center tabs, and the righ
 
 | Item | Opens |
 |---|---|
-| `Inbox…`, `Messaging`, `Apps`, and `Computers`, under `Workspace` | The [inbox](/docs/messaging/web/#the-inbox-in-the-web-ui), and the `Messaging`, `Apps`, and `Computers` [server pages](#server-pages) |
+| `Inbox…` and `Spaces`, under `Workspace` | The [inbox](/docs/messaging/web/#the-inbox-in-the-web-ui) and the [overview of spaces](/docs/spaces/web/#read-the-tree-of-spaces) |
 | `Preferences` | A dialog for this browser alone: `Theme`, `Effects`, `Open finished artifacts beside the chat`, and `Notifications`, as [Accessibility and appearance](#accessibility-and-appearance) describes |
 | `Manage` | A dialog that lists the server's pages and dialogs by what they affect, as the next table shows |
 | `Keyboard shortcuts` | The [shortcut list](#keyboard-shortcuts) |
@@ -36,9 +38,9 @@ On a screen 1024 pixels wide or more, the sidebar, the center tabs, and the righ
 |---|---|
 | `Server node` | `Server settings` and `Models` of the server's own machine |
 | `Across nodes` | [`Nodes`](/docs/serve/nodes/), `Usage`, and the [`Provider accounts`](#provider-accounts-dialog) dialog |
-| `Hub` | [`Spaces`](/docs/spaces/web/), `Providers`, `MCP servers`, `Env & secrets`, `Skills & prompts`, `Memory`, `Projects`, [`Devices`](/docs/serve/sign-in/#devices), [`Session hosts`](/docs/serve/#session-hosts), `Integrations`, `caudra connect`, [`Webhooks`](/docs/serve/sign-in/#webhooks) while the hub's mail is available, and `Restart server…` |
+| `Hub` | [`Spaces`](/docs/spaces/web/), `Providers`, `MCP servers`, `Variables`, `Skills & prompts`, `Projects`, [`Devices`](/docs/serve/sign-in/#devices), `Integrations`, `caudra connect`, [`Session hosts`](/docs/serve/#session-hosts) while the server uses them, [`Webhooks`](/docs/serve/sign-in/#webhooks) while the hub's mail is available, and `Restart server…` |
 | `This browser` | `Notifications` and `Preferences` |
-| `Workspace` | `Messaging`, `Apps`, and `Computers` |
+| `Workspace` | `Memory`, `Agents and topics`, `Computers`, `Apps`, `Secrets`, `Limits and budget`, and `Activity` |
 
 - A spent [budget](/docs/spaces/limits/#set-a-budget) also waits in the inbox. Raise the budget for good, or let the work wait until the budget starts over.
 - The search field in `Manage` matches page names and other words for them, so `machines` finds `Nodes`.
@@ -46,12 +48,16 @@ On a screen 1024 pixels wide or more, the sidebar, the center tabs, and the righ
 
 ### Collapsed sidebar
 
-A collapsed sidebar keeps the toggle, `Search everything`, `New session`, and `Settings` in a narrow rail.
+The collapsed sidebar shows a narrow rail. From top to bottom it holds:
 
-- Under the first three come `Graph`, which works as it does in the full sidebar, and a folder button. The folder button opens the project list. Its corner shows the most pressing [status](/docs/serve/events/#session-status) of the sessions outside the picked row.
-- Between the folder button and `Settings`, the rail shows an icon for each session in `Action required`, `Pinned`, `Working`, and `Done`, in the list's order. When none of them holds the open session, a speech bubble icon at the end marks it.
-- A number at an icon's corner counts the session's running subagents, and a dot means it has shell commands running.
-- Point at an icon, or move the keyboard focus to it, to open the same card that a [row](/docs/serve/events/#session-status) shows. Select a subagent or the count of shell commands in the card to show it in the session's chat. Click the icon to open the session.
+- The sidebar toggle, `Search everything`, and `New session`.
+- The space switcher if you have several spaces, then the `Needs you` count if anything needs you. Select the count to see the full list.
+- Icons for `Memory`, `Agents and topics`, `Computers`, `Apps`, `Secrets`, `Limits and budget`, and `Activity`.
+- `Graph` and a folder button that opens the project list.
+- Session icons in the order `Needs you`, `Working`, `Pinned`, and `Done`. A speech bubble follows them if the open session is in `Recent`.
+- `Settings`.
+
+A number on a session icon counts running subagents. A dot means the session has shell commands running. Point at the icon or focus it to open the same card that a [session row](/docs/serve/events/#session-status) shows. Select a subagent or the count of shell commands in the card to show it in the chat. Click the icon to open the session.
 
 ### Right panel
 
@@ -74,7 +80,8 @@ Below 1024 pixels wide, on phones and most tablets, the page shows one panel at 
 - `Tabs` shows the center tabs. Its bar shows the open tab, with the sidebar toggle before it and `Menu` at the end, which holds `Search everything` and `New session`.
 - The number beside the tab counts the open tabs of every pane. Tap it to list them, pinned ones first, then pick one, close one, or touch and hold one for its menu. `New tab` sits above the list. Touch and hold the tab in the bar for its menu.
 - Every other panel has the toggle and `Menu` at the ends of its top row. `Files` and `Changes` have no title row, because the bottom bar shows which panel is open, and their `?` button sits beside `Search`.
-- The sidebar opens as a sheet. Drag the sheet to the left to close it. While the sheet is closed, the toggle shows what its sessions other than the open one do: the icon of their most pressing [status](/docs/serve/events/#session-status), how many sessions have it when more than one does, a robot icon with the number of running subagents, and a dot while shell commands run.
+- The sidebar opens as a sheet. Its list of pages starts folded on a phone. If you have several spaces, you can also switch between them in the header of a space page. Drag the sheet to the left to close it.
+- While the sheet is closed, the toggle shows what its sessions other than the open one do: the icon of their most pressing [status](/docs/serve/events/#session-status), how many sessions have it when more than one does, a robot icon with the number of running subagents, and a dot while shell commands run.
 - The `Session menu` at the end of the status line below the message box holds `Side question`, `Controls`, `Rename session`, `Open in terminal`, and the full directory.
 - Swipe in from the left edge to go from a panel back to `Tabs`, or from `Tabs` to the sidebar.
 - On any touch screen, buttons and rows have touch targets of at least 44 pixels.
@@ -109,7 +116,7 @@ Select a dialog or sheet title to fold it and read the page behind it. The page 
 
 Screen readers announce a question from the agent when it arrives and the reply once the turn ends, rather than each streamed word. When the system asks for reduced motion, the page skips its animations.
 
-`Preferences` in the `Settings` menu holds two choices, and this browser remembers both. Each change applies at once:
+Choose `Settings` > `Preferences` to change the appearance of the web UI in this browser. Each change applies at once:
 
 | Setting | Values | Effect |
 |---|---|---|
@@ -117,6 +124,8 @@ Screen readers announce a question from the agent when it arrives and the reply 
 | `Effects` | `Auto`, `Full`, or `Reduced` | `Reduced` replaces the blur behind dialogs and sheets with a plain dark backdrop and skips animations. `Auto` picks `Reduced` when the system asks for reduced transparency, or when the browser has no GPU and draws on the CPU. `Full` keeps blurs and animations anyway |
 
 On a CPU-only browser, terminals run without WebGL even with `Full`. The UI uses system fonts.
+
+`Preferences` also lets you turn off [`Open finished artifacts beside the chat`](/docs/serve/previews/#artifacts) and open [`Notifications`](/docs/serve/sign-in/#browser-notifications).
 
 ## Keyboard shortcuts
 
@@ -128,7 +137,7 @@ Press `?` or select `Keyboard shortcuts` in the `Settings` menu to list the shor
 | `Mod+K` | Search sessions, messages, docs, files, and actions |
 | `Mod+/` | Search the [built-in docs](#built-in-docs) |
 | `Mod+Alt+ArrowDown` or `Mod+Alt+ArrowUp` | Open the next or previous session, in the sidebar's order |
-| `Mod+Shift+ArrowDown` | Open the next session in `Action required` |
+| `Mod+Shift+ArrowDown` | Open the next session in `Needs you` |
 | `ArrowUp`, `ArrowDown`, `Home`, or `End` | Move between sessions while a sidebar row has the focus |
 | `F2` | Rename the focused session |
 | `E` | Archive the focused session |
@@ -182,7 +191,7 @@ The `Search everything` button opens the same palette as `Mod+K`. Arrow keys sel
 | `Docs` | The five best sections of the [built-in docs](#built-in-docs) |
 | `Files` | File names in the current worktree |
 | `Projects` | Without a worktree, the Git checkouts whose names match. Choosing one picks it as the sidebar does |
-| Actions | Start the query with `>` to find an action, such as `Open Devices`, `Open Preferences`, `Theme: Dark`, or `Effects: Reduced`. Each word must match the action's name or another word for it, so `> machines` finds `Open Nodes` |
+| Actions | Start with `>` to find an action, such as `Open Devices`, `Open Preferences`, `Theme: Dark`, or `Effects: Reduced`. A page action such as `Open Agents and topics` uses the open space. Each word must match the action's name or another word for it, so `> machines` finds `Open Nodes` |
 
 ## Connection and links
 
@@ -214,11 +223,11 @@ The page loads scripts, styles, images, and fonts only from the server, and conn
 
 ## Server pages
 
-`Messaging` and `Apps` in the [`Settings` menu](#settings-menu), the pages in `Manage`, `Notifications` in `Preferences`, and the same names in the command palette open the server's pages in place of the workspace.
+Open a page of a space in the sidebar. For server settings, choose [`Settings` > `Manage`](#settings-menu). The command palette opens both kinds of page. `Preferences` also opens `Notifications`.
 
-- The workspace keeps its tabs, terminals, and drafts behind the pages. `Workspace` at the top returns to the session you left, and so does a keyboard shortcut that acts on the workspace.
-- A list of the pages runs down the left side, or across the top on a phone. `All apps` on [Home](#home) opens `Apps` too.
-- Opening a page moves keyboard focus to its title. The browser tab names the page and, on a node's pages, the machine.
+- The workspace keeps its tabs, terminals, and drafts. To return from a space page, choose `Close page` or tap `Tabs` on a phone. On a settings page, choose `Workspace` at the top or use a keyboard shortcut that acts on the workspace.
+- Settings pages list the other settings down the left side, or across the top on a phone. If you have several spaces, [check which ones can use an entry](/docs/spaces/web/#check-access-in-settings) under its name.
+- Opening a page moves keyboard focus to its title. On a settings page the browser tab names the page and, on a node's pages, the machine.
 
 Each page has its own address, so Back, a reload, and a link reopen it:
 
@@ -231,19 +240,23 @@ Each page has its own address, so Back, a reload, and a link reopen it:
 | `/nodes/<id>/providers` | One machine's [providers](/docs/serve/node-settings/#node-providers) and their accounts, and on a paired node, the custom providers its managing hub lends it and the [hub provider accounts](/docs/serve/hub/#hub-provider-accounts) it may borrow |
 | `/nodes/<id>/settings/<section>` | One machine's [settings](/docs/serve/node-settings/#node-settings). `/nodes/<id>/settings` opens the first section, and `Server settings` opens `/nodes/self/settings` |
 | `/nodes/<id>/mcp` | One machine's [MCP servers](/docs/serve/node-settings/#node-mcp-servers), and on a paired node, the servers its managing hub lends it |
-| `/nodes/<id>/env` | One machine's [variables and secrets](/docs/serve/node-settings/#node-env-and-secrets), and on a paired node, the entries its managing hub lends it |
+| `/nodes/<id>/env` | One machine's [variables](/docs/serve/node-settings/#node-env-and-secrets) and, on a paired node, its secrets and the entries its managing hub lends it |
 | `/nodes/<id>/memory` | One machine's [memory collections](/docs/memory/global/#the-memory-page) and notes |
-| `/hub/spaces` | The [Spaces page](/docs/spaces/web/): every space, its limits, what it holds, and what it has spent |
-| `/hub/providers` | The accounts the server keeps and [lends](/docs/serve/hub/#hub-provider-accounts) to nodes, `Sign in`, and its custom providers |
+| `/spaces` | The [overview of spaces](/docs/spaces/web/#read-the-tree-of-spaces). Older links to `/hub/spaces` still open the overview or the space they name |
+| `/spaces/<id>/memory`, `/spaces/<id>/agents`, `/spaces/<id>/computers`, `/spaces/<id>/apps`, `/spaces/<id>/secrets` | The [pages of one space](/docs/spaces/web/#pages-of-a-space). The ID stays the same when you rename or move the space |
+| `/spaces/<id>/limits`, `/spaces/<id>/activity` | `Limits and budget` and `Activity`. `/spaces/<id>` opens `Limits and budget` |
+| `/hub/providers` | The accounts the server keeps and [lends](/docs/serve/hub/#hub-provider-accounts) to nodes, `Sign in`, custom providers, and access to models |
 | `/hub/mcp` | The server's own MCP servers, which ones it may [lend](/docs/serve/hub/#hub-mcp-servers), and the nodes each one is assigned to |
-| `/hub/env` | The server's own variables and secrets, and the [entries it lends](/docs/serve/hub/#hub-env-and-secrets) to nodes |
+| `/hub/env` | The server's variables and the [entries it lends](/docs/serve/hub/#hub-env-and-secrets) to nodes |
+| `/hub/secrets` | The server's [secrets](/docs/secrets/#manage-secrets) and [browser profiles](/docs/serve/browser/#browser-profiles) across spaces |
+| `/hub/library` | The [hub library](/docs/serve/hub-library/) of skills, prompts, and commands |
 | `/hub/memory` | The server's [memory collections](/docs/memory/global/#the-memory-page) and their notes, and the nodes that sync each shared collection. `/hub/memory/<collection>` opens one collection, `/hub/memory/<collection>/notes/<name>` one note, and `/hub/memory?view=activity` the [activity](/docs/memory/global/#the-memory-page) of every collection |
 | `/hub/projects` | The [projects](/docs/projects/#hubs-and-nodes) of the server and the nodes it manages, each machine's folders, and the folders and merges that wait for a decision |
 | `/hub/devices` | The signed-in [devices](/docs/serve/sign-in/#devices) |
 | `/hub/integrations` | The server's [integrations](/docs/integrations/) |
 | `/hub/apps` | The server's [apps](/docs/apps/page/), their health, and `/hub/apps/<name>` for each app's triggers, runs, tools, and revisions |
 | `/hub/computers` | The server's [computers](/docs/computers/), and `/hub/computers/self/<name>` for each one's details and terminals |
-| `/hub/messaging` | The [Messaging page](/docs/messaging/web/#the-messaging-page): the inbox, participants, topics, work, activity, and map of agent messaging across every machine |
+| `/hub/messaging` | [`Agents and topics`](/docs/messaging/web/#the-messaging-page) across all spaces, including `Overview`, `Inbox`, and `Map` |
 | `/hub/connect` | The [caudra connect](/docs/connect/#set-up) status and setup |
 | `/hub/push` | Whether this browser shows the server's [notifications](/docs/serve/sign-in/#browser-notifications), and the button that turns them on or off |
 
@@ -384,13 +397,13 @@ The page saves its panes and their tabs in this browser, one layout for each pro
 
 - Picking a row puts the shown layout aside and shows that row's layout, or that row's [Home](#home) the first time. Nothing closes or stops when you switch.
 - Each browser tab keeps the layout of the row it picked.
-- When you open a session that neither the picked row lists nor its tabs hold, from search, a link, or Back, the page picks a row that lists it. Of those rows, it picks the one whose tabs you saw last, else the session's worktree. With `All projects` or a [space](/docs/spaces/#in-the-web-ui) picked, a session opens without switching.
+- When you open a session that neither the picked row lists nor its tabs hold, from search, a link, or Back, the page picks a row that lists it. Of those rows, it picks the one whose tabs you saw last, else the session's worktree. The session opens without switching if you picked `All projects` or no row in the selected [space](/docs/spaces/#in-the-web-ui) holds it.
 - When [`Open in terminal`](/docs/serve/terminals/) moves a session into a terminal, its chat leaves every layout.
 - A removed project or worktree takes its layout with it.
 
 ## Home
 
-Home is the first tab of its pane in every layout, and each layout has exactly one. Home shows only what the picked row in the sidebar holds.
+Home is the first tab of its pane in every layout, and each layout has exactly one. Its projects and sessions follow the row you pick in the sidebar.
 
 - Home cannot be closed, unpinned, dragged, split, or moved to another pane.
 - Its tab shows a house. Point at it to read `Home` and the picked row's name. Below 1024 pixels wide, the list of tabs spells out `Home`.
@@ -408,14 +421,14 @@ Home shows these lists, each hidden while empty:
 
 | List | Shows |
 |---|---|
-| `Needs you` | The sessions waiting on an approval, a secret, an answer, or a finished plan, held up by a [model provider](/docs/serve/chat/#model-provider-problems), or stopped by a failure, the most pressing first. Then the [apps](/docs/apps/page/#health) whose health is `Failing`, `Outcome unknown`, `Needs setup`, or `Limited`, with the main reason, whichever row you picked. Click an app to open its page in place of the workspace |
+| `Needs you` | `See all` opens the full list. Below it are sessions waiting on you, held up by a [model provider](/docs/serve/chat/#model-provider-problems), or stopped by a failure, the most pressing first. Then come reviews, quotas and sign-ins, and the [apps](/docs/apps/page/#health) of every space whose health is `Failing`, `Outcome unknown`, `Needs setup`, or `Limited`, with the main reason. Click an app to open its page |
 | `Working` | The sessions running a turn, the latest to start first. The heading counts them, such as `Working · 2` |
 | `Resume` | Up to eight of the newest other sessions |
 | `Commit graph` | When the row holds a single checkout, its ten newest commits on their lanes. Click one to open it, or `Open graph` for the whole graph |
 | `Projects & worktrees` | When the row holds more than one checkout, each checkout with what its sessions do, newest work first. A worktree that a session added follows the checkout where that session works, indented, and its chip opens that session. Click a row to pick it in the sidebar. Its `New session` button opens a `New session` tab there. Its `⋯` menu has `Open board`, `Open graph`, and `Open terminal` |
 
 - `Needs you`, `Working`, and `Resume` show three rows each, and `Projects & worktrees` shows five. `Show all` lists the rest.
-- With a [space](/docs/spaces/#in-the-web-ui) picked, `Needs you` and `Working` still show the sessions of every space.
+- On Home, `Needs you` and `Working` list sessions from every [space](/docs/spaces/#in-the-web-ui) in the picked project or worktree. The sidebar lists them across all projects.
 - When Home's pane is at least 896 pixels wide at the default text size, `Commit graph` or `Projects & worktrees` shows in a second column beside the sessions. Otherwise Home shows one column.
 
 These lists start folded to one line that sums them up. Click a line to open it, and this browser remembers which you left open.
@@ -424,7 +437,7 @@ These lists start folded to one line that sums them up. Click a line to open it,
 |---|---|
 | `Recent files` | The five files this browser opened last in the picked row, newest first. A preview counts once you keep it open. A file deleted from disk leaves the list |
 | `Board cards` | The cards still open on the boards of the listed repositories, newest change first. Click one to open it on its board |
-| `Apps` | Every [app](/docs/apps/) on the server while at least one is installed, the least healthy first, with its health unless it is `OK`, its last run, and its next trigger. Click an app to open its UI in a tab, or its page in place of the workspace when it has no UI. `All apps` opens the [Apps page](/docs/apps/page/) |
+| `Apps` | [Apps](/docs/apps/) in or shared with the open space or any space inside it, the least healthy first, with their health unless it is `OK`, last run, and next trigger. Click an app to open its UI in a tab, or its page when it has no UI. `All apps` opens the [Apps page](/docs/apps/page/) for the open space |
 | `Machines` | Each paired machine and whether it is online, once you have paired one. Click one to open its page |
 
 - A row opens in a new tab and leaves Home where it is. A row from another machine shows the machine's name.

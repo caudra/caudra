@@ -10,8 +10,8 @@ The agents of a [space](/docs/spaces/) see only the [computers](/docs/computers/
 A computer belongs to one space, together with its terminals. Screenshots and files that an agent saved from it stay with the space of that agent, also after you move the computer or stop sharing it.
 
 - A computer that an agent creates belongs to the space of that agent.
-- A computer that you create belongs to `General`. `caudra space move computer devbox Acme` moves it to `Acme`.
-- A clone belongs to the space of the computer it was made from, and is shared with nobody.
+- A new computer belongs to the open space in the web UI or to `General` from the command line. `caudra space move computer devbox Acme` moves it to `Acme`.
+- A clone belongs to the space of the original by default. Caudra shares it with nobody.
 - A computer that [moves to another machine](/docs/computers/#move-and-copy-computers) keeps its space and the spaces it is shared with. A copy on another machine belongs to the space of the original, and is shared with nobody.
 - Once you use spaces, limits or pauses, agents on the hub can use the computers of a linked machine only if the machine [applies the hub's spaces](/docs/spaces/#spaces-on-linked-machines). You can always use them.
 
@@ -47,7 +47,9 @@ A [session in a computer](/docs/computers/sessions/) follows the limits and the 
 
 The profile of a project belongs to the space of the project. If you share a project that uses no named profile, agents of the other space use the same cookies and logins. If you share it for reading, they can read open pages but cannot open or click anything.
 
-A named profile belongs to `General` until you move it, as in `caudra space move browser_profile work Acme`. Agents of other spaces do not see it unless you share it. If their project uses it, they work in the project's own profile instead, without its logins.
+A new [named profile](/docs/serve/browser/#browser-profiles) belongs to the open space in the web UI or to `General` from the command line. Under `All spaces`, choose `Space` in the form. To move a profile, run `caudra space move browser_profile work Acme`.
+
+Agents of other spaces do not see the profile unless you share it. If their project uses it, they work in the project's own profile instead, without its logins.
 
 If a space limits websites, the tabs its agents open load nothing from other websites. Pages in those tabs also cannot use what Caudra cannot check:
 

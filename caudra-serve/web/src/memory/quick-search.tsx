@@ -7,6 +7,7 @@ import { Input } from "#web/components/ui/input"
 import { NodePicker, useListedNodes } from "#web/fleet/node-picker"
 import { keyContext } from "#web/lib/keybindings"
 import { useMemoryNavigate } from "#web/memory/links"
+import { ItemPlace, useHeld } from "#web/spaces/page-scope"
 import { answered, searchQuery, shownReply, useMemorySearch, type MemorySearch } from "@/headless/use-memory-search"
 import { HUB_MEMORY, LOCAL_PREFIX, MAX_SEARCH_QUERY, type CollectionHit, type Highlights, type MemoryCollection, type MemoryOwner, type NoteHit } from "@/memory/api"
 import { highlightParts, movedActive, resultKey, searchResults, type SearchResult } from "@/memory/search"
@@ -53,9 +54,16 @@ function useSlashFocus(field: RefObject<HTMLInputElement | null>) {
   }, [field])
 }
 
+interface RowProps<Hit> {
+  hit: Hit
+  collections: readonly MemoryCollection[]
+  /** Which space it is from. */
+  place: ReactNode
+}
+
 /** A collection found by its name or one of its rules. Its title is the one the pages show, a project's own memory by
  * its project's name, marked where the name matched. */
-function CollectionRow({ hit, collections }: { hit: CollectionHit; collections: readonly MemoryCollection[] }) {
+function CollectionRow({ hit, collections, place }: RowProps<CollectionHit>) {
   const { match } = hit
   const title = hit.kind === "local" ? localName(hit, collections) : hit.id
   return (
@@ -67,6 +75,7 @@ function CollectionRow({ hit, collections }: { hit: CollectionHit; collections: 
         </span>
         <span className="shrink-0 text-xs text-muted-foreground">{hit.kind === "local" ? LOCAL_SECTION : SHARED_SECTION} · {noteCount(hit.note_count)}</span>
       </span>
+      <span className="pl-6 empty:hidden">{place}</span>
       {match.field !== "name" && (
         <span className="line-clamp-2 pl-6 text-xs text-muted-foreground">
           <span className="font-medium">{MATCHED_IN[match.field]}: </span>
@@ -77,7 +86,7 @@ function CollectionRow({ hit, collections }: { hit: CollectionHit; collections: 
   )
 }
 
-function NoteRow({ hit, collections }: { hit: NoteHit; collections: readonly MemoryCollection[] }) {
+function NoteRow({ hit, collections, place }: RowProps<NoteHit>) {
   const { match } = hit
   const local = hit.collection.startsWith(LOCAL_PREFIX)
   const collection = collections.find((item) => item.id === hit.collection)
@@ -90,6 +99,7 @@ function NoteRow({ hit, collections }: { hit: NoteHit; collections: readonly Mem
         <span className="max-w-[40%] shrink-0 truncate text-xs text-muted-foreground" data-testid="memory-search-note-collection">{title}</span>
         <span className="shrink-0 text-xs text-muted-foreground">{local ? LOCAL_SECTION : SHARED_SECTION}</span>
       </span>
+      <span className="pl-6 empty:hidden">{place}</span>
       {match.field === "heading" && <span className="truncate pl-6 text-xs font-medium"><Highlighted text={match.text} highlights={match.highlights} /></span>}
       {match.field === "body" && (
         <>
@@ -103,25 +113,40 @@ function NoteRow({ hit, collections }: { hit: NoteHit; collections: readonly Mem
 
 /** What the panel says besides its rows: that a search runs, failed, or found nothing. The live region beside the
  * field announces the counts. */
-function SearchState({ search }: { search: MemorySearch }) {
+function SearchState({ search, space }: { search: MemorySearch; space: string | undefined }) {
   if (search.state === "failed") return <p role="alert" className="px-2 py-1.5 text-sm text-destructive" data-testid="memory-search-failed">{search.message}</p>
   if (search.state === "loading" && search.reply === null) return <p className="px-2 py-1.5 text-sm text-muted-foreground">{SEARCHING}</p>
-  if (search.state === "ready" && searchResults(search.reply).length === 0) return <p className="px-2 py-1.5 text-sm text-muted-foreground" data-testid="memory-search-empty">{noMatches(search.query)}</p>
+  if (search.state === "ready" && searchResults(search.reply).length === 0) return <p className="px-2 py-1.5 text-sm text-muted-foreground" data-testid="memory-search-empty">{noMatches(search.query, space)}</p>
   return null
+}
+
+interface QuickSearchProps {
+  owner: MemoryOwner
+  /** Every collection of `owner`, which names the results. */
+  collections: readonly MemoryCollection[]
+  /** Whose space the search on the hub looks in. */
+  at?: "page" | "sidebar"
+  className?: string
 }
 
 /** The quick search over `owner`'s memory: a field whose results open under it as you type, collections then notes,
  * each matched in its name or contents. Up and Down pick a row, Enter opens it, Escape closes the results, and `/`
- * focuses the field from anywhere on the page. */
-export function MemoryQuickSearch({ owner, collections, className }: { owner: MemoryOwner; collections: readonly MemoryCollection[]; className?: string }) {
+ * focuses the field from anywhere on the page. In a space it finds only what that space has. */
+export function MemoryQuickSearch({ owner, collections, at, className }: QuickSearchProps) {
   const id = useId()
   const field = useRef<HTMLInputElement>(null)
   const [typed, setTyped] = useState("")
   const [open, setOpen] = useState(false)
   const [active, setActive] = useState(0)
-  const search = useMemorySearch(owner, typed)
+  const { space } = useHeld(at)
+  const search = useMemorySearch(owner, typed, { space: space?.id })
   const navigate = useMemoryNavigate(owner)
   useSlashFocus(field)
+  const placeOf = (id: string) => {
+    if (owner !== HUB_MEMORY) return null
+    if (!id.startsWith(LOCAL_PREFIX)) return <ItemPlace kind="memory" id={id} />
+    return <ItemPlace kind="project" id={collections.find((collection) => collection.id === id)?.project_id ?? ""} />
+  }
   const reply = shownReply(search)
   const fresh = answered(search, typed)
   const results = searchResults(reply)
@@ -129,7 +154,7 @@ export function MemoryQuickSearch({ owner, collections, className }: { owner: Me
   const current = Math.min(active, Math.max(results.length - 1, 0))
   const optionId = (index: number) => `${id}-option-${index}`
   const activeId = shown && results.length > 0 ? optionId(current) : undefined
-  const announced = shown && fresh ? (results.length === 0 ? noMatches(searchQuery(typed)) : resultCount(results.length)) : ""
+  const announced = shown && fresh ? (results.length === 0 ? noMatches(searchQuery(typed), space?.name) : resultCount(results.length)) : ""
   useEffect(() => {
     if (activeId !== undefined) document.getElementById(activeId)?.scrollIntoView({ block: "nearest" })
   }, [activeId])
@@ -174,7 +199,7 @@ export function MemoryQuickSearch({ owner, collections, className }: { owner: Me
             data-testid="memory-search-result"
             data-kind={result.kind}
           >
-            {result.kind === "collection" ? <CollectionRow hit={result.hit} collections={collections} /> : <NoteRow hit={result.hit} collections={collections} />}
+            {result.kind === "collection" ? <CollectionRow hit={result.hit} collections={collections} place={placeOf(result.hit.id)} /> : <NoteRow hit={result.hit} collections={collections} place={placeOf(result.hit.collection)} />}
           </div>
         ))}
       </div>
@@ -221,7 +246,7 @@ export function MemoryQuickSearch({ owner, collections, className }: { owner: Me
       </span>
       {shown && (
         <div className="absolute inset-x-0 top-full z-50 mt-1 flex max-h-[min(28rem,60dvh)] flex-col overflow-y-auto overscroll-contain rounded-lg bg-popover p-1 text-popover-foreground shadow-md ring-1 ring-foreground/10" data-testid="memory-search-results">
-          <SearchState search={search} />
+          <SearchState search={search} space={space?.name} />
           <div id={`${id}-results`} role="listbox" aria-label={SEARCH_MEMORY} aria-busy={!fresh} className={cn("flex flex-col transition-opacity", !fresh && "opacity-60")}>
             {group(COLLECTIONS_GROUP, "collection")}
             {group(NOTES_GROUP, "note")}
@@ -234,14 +259,15 @@ export function MemoryQuickSearch({ owner, collections, className }: { owner: Me
   )
 }
 
-/** The row above a memory page's header: `children`, such as the way back, and the quick search. */
-export function MemoryTopBar({ owner, collections, children }: { owner: MemoryOwner; collections: readonly MemoryCollection[]; children: ReactNode }) {
+/** The row above a memory page's header: `children`, such as the way back, and the quick search. A page of one thing
+ * belongs to no space, so the search looks where the way back leads. */
+export function MemoryTopBar({ owner, collections, children }: Pick<QuickSearchProps, "owner" | "collections"> & { children: ReactNode }) {
   useListedNodes()
   return (
     <div className="flex flex-wrap items-center gap-2">
       {children}
       {owner === HUB_MEMORY && <NodePicker current={owner} section="memory" />}
-      <MemoryQuickSearch owner={owner} collections={collections} className="sm:ml-auto" />
+      <MemoryQuickSearch owner={owner} collections={collections} at={owner === HUB_MEMORY ? "sidebar" : "page"} className="sm:ml-auto" />
     </div>
   )
 }

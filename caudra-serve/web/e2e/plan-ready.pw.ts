@@ -80,7 +80,7 @@ async function expectAttention(page: Page, info: TestInfo, session: string, atte
     return
   }
   await expect(row).toHaveAttribute("data-attention", attention)
-  await expect(row.getByTestId("attention-pill")).toHaveText(PLAN_MODE)
+  await expect(row.getByTestId("session-space")).toHaveText(PLAN_MODE)
 }
 
 test("a finished plan waits under Needs you, and Implement plan runs it in Build in the same session", async ({ page }, info) => {
