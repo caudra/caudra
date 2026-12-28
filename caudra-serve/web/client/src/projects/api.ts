@@ -100,6 +100,8 @@ export interface Project {
   node?: NodeId
   /** The spaces it may be used in, its own first. Absent while there is no space besides General, and for a directory of no project. */
   spaces?: SpaceId[]
+  /** What the spaces call it, set where `spaces` is. */
+  project_id?: string
 }
 
 export function worktreeName(worktree: Worktree): string {
