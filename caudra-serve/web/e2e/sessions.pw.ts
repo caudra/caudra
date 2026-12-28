@@ -223,8 +223,9 @@ test("manage conversations, search messages, fork and finish a background turn",
     element.style.height = `${height}px`
   }, SHORT_LIST_PX)
   const search = list.getByTestId("session-search")
-  const above = (await box(pinned)).y - bottomOf(await box(search))
-  await list.evaluate((element, by) => element.scrollBy(0, by), above + BEHIND_SEARCH_PX)
+  const scrollBy = (distance: number) => list.evaluate((element, by) => element.scrollBy(0, by), distance)
+  await scrollBy((await box(search)).y - (await box(list)).y)
+  await scrollBy((await box(pinned)).y - bottomOf(await box(search)) + BEHIND_SEARCH_PX)
   await expect.poll(async () => (await box(pinned)).y).toBeLessThan(bottomOf(await box(search)))
   expect((await box(heading)).y).toBeGreaterThanOrEqual(bottomOf(await box(search)))
   await list.evaluate((element) => (element.scrollTop = element.scrollHeight))

@@ -119,7 +119,8 @@ export const TONES: Record<Attention, string> = {
 const UNDER_ACTIONS =
   "min-w-8 text-right group-hover/menu-item:invisible group-has-[:focus-visible]/menu-item:invisible group-has-[[aria-expanded=true]]/menu-item:invisible"
 /** Leaves room for the rows at the top of the list and the heading of a section, which stay above the row. */
-const BELOW_HEADING = "scroll-mt-[calc(var(--list-top,0px)+2rem)] pointer-coarse:scroll-mt-[calc(var(--list-top,0px)+2.75rem)]"
+const BELOW_HEADING =
+  "scroll-mt-[calc(var(--list-top,0px)+2rem)] max-md:scroll-mt-[calc(var(--list-top,0px)+2.75rem)] pointer-coarse:scroll-mt-[calc(var(--list-top,0px)+2.75rem)]"
 /** Over the end of the row's title line, opaque so the title never shows through. */
 const OVER_ROW =
   "absolute top-0 right-1 size-7 bg-sidebar-accent text-sidebar-accent-foreground opacity-0 hover:bg-[color-mix(in_oklch,var(--sidebar-accent),var(--sidebar-foreground)_8%)] aria-expanded:bg-[color-mix(in_oklch,var(--sidebar-accent),var(--sidebar-foreground)_8%)] dark:hover:bg-[color-mix(in_oklch,var(--sidebar-accent),var(--sidebar-foreground)_8%)] group-hover/menu-item:opacity-100 group-has-[:focus-visible]/menu-item:opacity-100 aria-expanded:opacity-100"
@@ -234,12 +235,13 @@ function RowCount({
 
 /** Scrolls the list holding `row` as little as it takes to show it, once it shows the open session.
  * Its scroll margin is the room for what stays at the top of the list and would cover it. Only that
- * list scrolls: `scrollIntoView` would also scroll a sliding sheet or the page. */
+ * list scrolls: `scrollIntoView` would also scroll a sliding sheet or the page. A hidden row leaves
+ * the list to what shows in its place. */
 export function revealRow(row: Element) {
   const list = scrollerOf(row)
-  if (!list) return
-  const shown = list.getBoundingClientRect()
   const box = row.getBoundingClientRect()
+  if (!list || box.height === 0) return
+  const shown = list.getBoundingClientRect()
   const top = shown.top + (parseFloat(getComputedStyle(row).scrollMarginTop) || 0)
   if (box.top < top) list.scrollTop -= top - box.top
   else if (box.bottom > shown.bottom) list.scrollTop += box.bottom - shown.bottom

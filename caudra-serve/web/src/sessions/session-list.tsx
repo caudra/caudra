@@ -319,8 +319,9 @@ export const useSections = (): Organized => useContext(OrganizedContext)!
  * move between their rows, and rows picked with Shift or Mod archive
  * together. A row whose menu is open or whose title is edited keeps its
  * place, so the menu or the title stays under the user while its session
- * starts or stops working. */
-export function SidebarScroller({ className, children }: { className?: string; children: ReactNode }) {
+ * starts or stops working. The sessions, the projects and the rail take
+ * turns as its `view`, and each comes back to where it was. */
+export function SidebarScroller({ className, view = "sessions", children }: { className?: string; view?: "sessions" | "projects" | "rail"; children: ReactNode }) {
   const [places, setPlaces] = useState(NONE_HELD)
   const organized = heldInPlace(useOrganized(), places)
   const shownNow = useRef(organized)
@@ -340,6 +341,10 @@ export function SidebarScroller({ className, children }: { className?: string; c
   const [selected, setSelected] = useState(NOTHING)
   const anchor = useRef<string | null>(null)
   const scroller = useRef<HTMLDivElement>(null)
+  const tops = useRef({ sessions: 0, projects: 0, rail: 0 })
+  useLayoutEffect(() => {
+    scroller.current!.scrollTop = tops.current[view]
+  }, [view])
   const clear = () => {
     anchor.current = null
     setSelected(NOTHING)
@@ -361,6 +366,9 @@ export function SidebarScroller({ className, children }: { className?: string; c
           <div
             ref={scroller}
             className={className}
+            onScroll={(event) => {
+              tops.current[view] = event.currentTarget.scrollTop
+            }}
             onKeyDown={(event) => {
               if (!event.currentTarget.contains(event.target as Node)) return
               if (event.key === "Escape") clear()

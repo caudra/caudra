@@ -144,7 +144,7 @@ export function AppSidebar(props: ComponentProps<typeof Sidebar>) {
       )}
       <HoverCardsContext.Provider value={hover.cards}>
         <div className="relative flex min-h-0 flex-1 flex-col" {...hover.list}>
-          <SidebarScroller className={cn("project-nav session-nav min-h-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain [scrollbar-gutter:stable] md:pointer-fine:[scrollbar-width:thin]", railed && "invisible")}>
+          <SidebarScroller view={railed ? "rail" : browsing ? "projects" : "sessions"} className={cn("project-nav session-nav min-h-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain [scrollbar-gutter:stable] md:pointer-fine:[scrollbar-width:thin]", railed && "invisible")}>
             {!railed && (
               <>
                 <NeedsYou />

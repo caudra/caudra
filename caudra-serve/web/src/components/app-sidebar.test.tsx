@@ -363,6 +363,34 @@ test("the search box keeps its words while the projects show, and those of a sea
   expect(box().value).toBe("build")
 })
 
+test("the sessions and the projects come back to where they were in the list they share, also from the rail", async () => {
+  const store = onlineStore()
+  const container = document.createElement("div")
+  document.body.append(container)
+  const root = createRoot(container)
+  mounted.push(root)
+  const show = (open: boolean) => act(() => root.render(sidebar(store, open)))
+  show(true)
+  const list = container.querySelector<HTMLElement>(SIDEBAR_CONTENT)!
+  const scrollTo = (top: number) => act(() => {
+    list.scrollTop = top
+    list.dispatchEvent(new Event("scroll"))
+  })
+
+  scrollTo(300)
+  click(container, SWITCHER)
+  expect(list.scrollTop).toBe(0)
+  scrollTo(40)
+  click(container, SWITCHER)
+  expect(list.scrollTop).toBe(300)
+  show(false)
+  scrollTo(0)
+  show(true)
+  expect(list.scrollTop).toBe(300)
+  click(container, SWITCHER)
+  expect(list.scrollTop).toBe(40)
+})
+
 test("the rail marks what needs you, what works, the pins and what finished unseen, and opens a session", async () => {
   const pinned = { ...listedIn("pinned", 0), pinned: true, pinOrder: 1 }
   const asks = listedIn("asks", 0)

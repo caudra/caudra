@@ -543,7 +543,7 @@ test("a working session's spinner takes the colour of the mode its agent works i
 })
 
 /** The lists in a scroller where every row lies `rowTop` below the top, and how far they scrolled from there. */
-function scrollingLists(store: AppStore, rowTop: number) {
+function scrollingLists(store: AppStore, rowTop: number, rowHeight = ROW_HEIGHT_PX) {
   const container = mount(store, <div data-testid="scroller" style={{ overflowY: "auto" }}>{LISTS}</div>)
   const list = container.querySelector<HTMLElement>('[data-testid="scroller"]')!
   let scrollTop = 0
@@ -551,7 +551,7 @@ function scrollingLists(store: AppStore, rowTop: number) {
   Object.defineProperty(list, "clientHeight", { value: LIST_BOX.height })
   Object.defineProperty(list, "scrollHeight", { value: LIST_BOX.height + ROW_BELOW_PX + ROW_HEIGHT_PX })
   list.getBoundingClientRect = () => new DOMRect(0, 0, LIST_BOX.width, LIST_BOX.height)
-  const rowBox = spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(new DOMRect(0, rowTop, LIST_BOX.width, ROW_HEIGHT_PX))
+  const rowBox = spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(new DOMRect(0, rowTop, LIST_BOX.width, rowHeight))
   return { container, scrolled: () => scrollTop, restore: () => rowBox.mockRestore() }
 }
 
@@ -580,6 +580,20 @@ test("a session that opens behind what stays at the top of the sidebar scrolls o
   try {
     act(() => store.setState({ activeSessionId: "behind" }))
     expect(scrolled()).toBe(-ROW_HEIGHT_PX)
+  } finally {
+    restore()
+  }
+})
+
+test("a session that opens while its row is hidden leaves the sidebar where it is", async () => {
+  const { store } = sessionsStore(heldAnswer, async () => onePage([listedIn("hidden", APP)]))
+  await store.getState().refreshSessions()
+  const { container, scrolled, restore } = scrollingLists(store, 0, 0)
+  container.querySelector<HTMLElement>(`${SESSION_ROW}[data-session-id="hidden"]`)!.style.scrollMarginTop = `${COVERED_PX}px`
+
+  try {
+    act(() => store.setState({ activeSessionId: "hidden" }))
+    expect(scrolled()).toBe(0)
   } finally {
     restore()
   }
