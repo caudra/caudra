@@ -205,6 +205,8 @@ test.each<[Limits["tools"], Limits["tools"], Limits["tools"]]>([
   [{ except: ["browser"] }, { except: ["browser"] }, { except: ["browser", "shell"] }],
   [{ only: ["file_read", "shell"] }, { only: ["file_read", "shell"] }, { only: ["file_read"] }],
   [{ only: ["shell"] }, { only: ["shell"] }, { only: [] }],
+  [{ only: ["file_read", "s*"] }, { only: ["file_read", "s*"] }, { only: ["file_read"] }],
+  [{ except: ["browser", "s*"] }, { except: ["browser"] }, { except: ["browser", "s*"] }],
   [{ only: ["*"] }, { only: ["*"] }, { except: ["shell"] }],
   [{ except: ["*"] }, { only: ["shell"] }, { except: ["*"] }],
 ])("the tools %j become %j once commands run, and %j once none does", (tools, running, stopped) => {

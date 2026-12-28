@@ -112,7 +112,7 @@ You can also change a limit from a chat, by [allowing what a space blocked](/doc
 - Commands you blocked one by one stay blocked with every choice.
 - If a space around this one limits its commands, the first choice is `Same as above`. The limit of the outer space holds whatever you choose here.
 - Caudra checks each command before it runs, but does not sandbox it. With `Read-only commands`, agents that can also change files on this machine can still get around the limit. `Limits and budget` warns you until `Tools` allows no tool that changes files here.
-- When a space with `Read-only commands` refuses a command, the card `Blocked by Release` in the chat says `Only read-only commands run here.` Select `Open Release` on that card to change the choice.
+- When a space with `Read-only commands` refuses a command that does more than read, the card `Blocked by Release` in the chat says `Only read-only commands run here.` Select `Open Release` on that card to change the choice.
 
 ### Check access in settings
 
@@ -156,7 +156,7 @@ Choose `Pause…` in the overview row menu to [stop work](/docs/spaces/#pause-a-
 | --- | --- |
 | `Used so far` | The tools, websites, models, provider accounts and connections that sessions used, how many sessions used each one, and a link to the first of them |
 | `Latest shell commands` | Up to ten commands that succeeded in the last five sessions that used a tool |
-| `Blocked lately` | Up to 20 refusals that would happen again now, each with its session. Those of the session that was active last come first. `Allow in Release` [lifts the limit](/docs/spaces/limits/#allow-something-from-a-chat). A command that only reads also gets `Allow read-only commands in Release`, which leaves all other commands blocked. |
+| `Blocked lately` | Up to 20 refusals that would happen again now, each with its session. Those of the session that was active last come first. `Allow in Release` [lifts the limit](/docs/spaces/limits/#allow-something-from-a-chat). If the space allows no commands, one that only reads also gets `Allow read-only commands in Release`, which leaves all other commands blocked. |
 
 - `Websites` lists the pages that agents opened or fetched. It leaves out what a page loads by itself.
 - [Linked machines](/docs/serve/nodes/) and [sessions in a computer](/docs/computers/sessions/) follow the same limits. The page leaves out what they used.

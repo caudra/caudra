@@ -102,13 +102,14 @@ export function ChoiceCards<T extends string>({ label, value, choices, onChange,
             name={id}
             checked={choice === value}
             onChange={() => onChange(choice)}
-            aria-describedby={detail && `${id}-${choice}`}
+            aria-labelledby={`${id}-${choice}`}
+            aria-describedby={detail && `${id}-${choice}-detail`}
             className="mt-0.5 size-4 shrink-0 accent-primary"
             data-testid={`${testId}-${choice}`}
           />
           <span className="flex min-w-0 flex-col gap-0.5">
-            <span className="font-medium">{label}</span>
-            {detail && <span id={`${id}-${choice}`} className="text-xs wrap-anywhere text-muted-foreground">{detail}</span>}
+            <span id={`${id}-${choice}`} className="font-medium">{label}</span>
+            {detail && <span id={`${id}-${choice}-detail`} className="text-xs wrap-anywhere text-muted-foreground">{detail}</span>}
           </span>
         </label>
       ))}

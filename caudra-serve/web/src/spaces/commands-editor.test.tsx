@@ -1,7 +1,7 @@
 import { act } from "react"
 import { afterEach, expect, test } from "bun:test"
 
-import { addressOf, click, enter, openPage, pause, saveButton, shows, testId, type, unmount } from "#web/test/spaces"
+import { addressOf, changeElsewhere, click, enter, openPage, pause, saveButton, shows, testId, testIds, type, unmount } from "#web/test/spaces"
 import type { Limits } from "@/spaces/api"
 import type { Commands } from "@/spaces/model"
 import { ALL_COMMANDS, ALL_COMMANDS_DETAIL, READ_ONLY_GETS_AROUND, removesPattern, SAME_AS_ABOVE, stillNoCommands } from "@/spaces/text"
@@ -56,6 +56,20 @@ test.each<[Commands["runs"], string | undefined, Limits]>([
   expect(saved(hub)).toEqual([{ limits: { effort: "low", blocked: [PUSH], ...limits } }])
 })
 
+test("a command that is blocked elsewhere meanwhile is shown and stays blocked", async () => {
+  const hub = spacesHub({ view: withSpace(TEST_SPACES, CLIENT, { limits: {} }), write: saves(CLIENT) })
+  const { store } = await openPage(hub, addressOf("limits", CLIENT, { edit: "commands" }))
+  await choose("read_only")
+  await changeElsewhere(hub, store, withSpace(hub.view, CLIENT, { limits: { blocked: [PUSH] } }))
+  await pause()
+  expect([testId("commands-also-blocked")?.textContent, shows("space-changed")]).toEqual(["Also blocked: git push *.", true])
+  await choose("all")
+  expect(testIds("blocked-pattern").map(({ textContent }) => textContent)).toEqual([PUSH.scope])
+  await choose("read_only")
+  await click(saveButton())
+  expect(saved(hub)).toEqual([{ limits: { read_only_commands: true, blocked: [PUSH] } }])
+})
+
 test.each<[Limits["tools"], Commands["runs"], string | undefined]>([
   [{ except: ["browser", "s*"] }, "read_only", removesPattern("s*", false)],
   [{ except: ["browser", "s*"] }, "all", removesPattern("s*", false)],
@@ -94,9 +108,10 @@ test.each([
   [false, undefined],
 ])("where agents can change files: %p, read-only commands warn %p", async (writes, warning) => {
   await open({}, { view: withSpace(TEST_SPACES, CLIENT, { writes }) })
-  expect([labelOf("all"), shows("commands-warning")]).toEqual([ALL_COMMANDS + ALL_COMMANDS_DETAIL, false])
+  const spoken = testId("commands-editor")!.querySelector('[role="status"]')
+  expect([labelOf("all"), spoken?.textContent]).toEqual([ALL_COMMANDS + ALL_COMMANDS_DETAIL, ""])
   await choose("read_only")
-  expect([testId("commands-warning")?.textContent, shows("commands-still-none")]).toEqual([warning, false])
+  expect([testId("commands-warning")?.textContent, spoken?.textContent]).toEqual([warning, warning ?? ""])
 })
 
 test.each(["all", "none"] as const)("what the server says of a blocked command stands in the editor with the choice %s", async (runs) => {

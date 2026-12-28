@@ -36,6 +36,8 @@ export interface PartValues extends Record<SetPart, ItemSet> {
 }
 /** One part of the limits of a space, by its path in the document. Only `commands` stands for several of them. */
 export type Part = keyof PartValues
+/** What a change says of a part: the whole of it, but of the commands only what it changes. */
+export type PartChange<P extends Part> = P extends "commands" ? Partial<Commands> : PartValues[P]
 
 /** Every part, in the groups and the order the page shows them. */
 export const PART_GROUPS: { title: string; parts: Part[] }[] = [
@@ -49,6 +51,8 @@ export const PARTS: Part[] = PART_GROUPS.flatMap(({ parts }) => parts)
 const isModelPart = (part: Part): part is ModelPart => Object.hasOwn(MODEL_PARTS, part)
 
 const blocksShell = (tools: ItemSet): boolean => namesIn(tools).some((name) => covering("tools", name)(SHELL)) !== "only" in tools
+
+const NO_LIMIT_ON_COMMANDS: Commands = { runs: "all", blocked: [] }
 
 /** The three limits that decide about commands, as one part: the tool that runs them, whether they may only read, and the
  * calls that are blocked one by one. */
@@ -76,12 +80,15 @@ export function patternsLost({ tools }: Limits, runs: Commands["runs"]): string[
   return namesIn(tools).filter((name) => name !== SHELL && covering("tools", name)(SHELL))
 }
 
-const withCommands = (limits: Limits, { runs, blocked }: Commands): Limits => ({
-  ...limits,
-  tools: withShell(limits.tools, runs !== "none"),
-  read_only_commands: runs === "read_only" || undefined,
-  blocked: blocked.length === 0 ? undefined : blocked,
-})
+function withCommands(limits: Limits, change: Partial<Commands>): Limits {
+  const { runs, blocked } = { ...NO_LIMIT_ON_COMMANDS, ...commandsOf(limits), ...change }
+  return {
+    ...limits,
+    tools: withShell(limits.tools, runs !== "none"),
+    read_only_commands: runs === "read_only" || undefined,
+    blocked: blocked.length === 0 ? undefined : blocked,
+  }
+}
 
 /** What `limits` say of `part` themselves, or undefined when they leave it to the spaces around. */
 export function partOf<P extends Part>(limits: Limits, part: P): PartValues[P] | undefined {
@@ -90,8 +97,8 @@ export function partOf<P extends Part>(limits: Limits, part: P): PartValues[P] |
 }
 
 /** `limits` with `value` as their `part`, or without that part when `value` is undefined. */
-export function withPart<P extends Part>(limits: Limits, part: P, value: PartValues[P] | undefined): Limits {
-  if (part === "commands") return withCommands(limits, (value as Commands | undefined) ?? { runs: "all", blocked: [] })
+export function withPart<P extends Part>(limits: Limits, part: P, value: PartChange<P> | undefined): Limits {
+  if (part === "commands") return withCommands(limits, (value as Partial<Commands> | undefined) ?? NO_LIMIT_ON_COMMANDS)
   return isModelPart(part) ? { ...limits, models: { ...limits.models, [MODEL_PARTS[part]]: value } } : { ...limits, [part]: value }
 }
 

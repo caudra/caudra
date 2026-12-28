@@ -38,7 +38,7 @@ function sayCall(tool: string, text: string, names: string[]): { said: Said; nam
 
 /** The commands a space blocks. A command from the list only fills the field, and what the field holds is added first and
  * saved after that. */
-export function BlockedEditor({ space, tools, value, onChange, above, problem }: {
+export function BlockedEditor({ space, tools, value: calls, onChange, above, problem }: {
   space: SpaceId
   tools: string[]
   value: BlockedCall[]
@@ -50,7 +50,6 @@ export function BlockedEditor({ space, tools, value, onChange, above, problem }:
 }) {
   const id = useId()
   const { lists, status } = useLists("commands", useActivity(space))
-  const [calls, setCalls] = useState(value)
   const [tool, setTool] = useState(SHELL)
   const [text, setText] = useState("")
   /** What the ways to block it are made from, which stays when one of them fills the field. */
@@ -62,7 +61,6 @@ export function BlockedEditor({ space, tools, value, onChange, above, problem }:
   const [exact, start, program] = reachesOf(from)
   const change = (next: { calls?: BlockedCall[]; text?: string; from?: string }) => {
     const now = { calls, text, ...next }
-    setCalls(now.calls)
     setText(now.text)
     if (next.from !== undefined) setFrom(next.from)
     const left = now.text.trim()
