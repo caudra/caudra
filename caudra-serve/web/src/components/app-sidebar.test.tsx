@@ -24,7 +24,7 @@ import { RECENT_SHELF, SHELF_CLOSED, SHELF_KEY, SHELF_OPEN } from "#web/sessions
 import { OVERVIEW } from "#web/spaces/space-pages"
 import { summary } from "@/apps/fixture"
 import { createAppStore, StoreContext, type AppStore } from "@/store"
-import { CLIENT } from "@/test/spaces"
+import { CAUDRA, CLIENT } from "@/test/spaces"
 import { type } from "#web/test/spaces"
 import { drag } from "#web/test/touch"
 import { AttentionContext } from "#web/attention/context"
@@ -403,7 +403,7 @@ test("the switcher and the search box stay where they are while what shows below
   expect(list.scrollTop).toBe(300)
 
   const box = container.querySelector<HTMLInputElement>(SESSION_SEARCH)!
-  for (const words of ["build", "", "test"]) {
+  for (const words of ["build", "test", ""]) {
     await type(box, words)
     scrollTo(list, 300)
     await act(async () => box.form!.requestSubmit())
@@ -417,9 +417,11 @@ test("the switcher and the search box stay where they are while what shows below
   click(container, `${SCOPE_PROJECTS} [data-testid="project"]`)
   expect(list.scrollTop).toBe(160)
 
-  scrollTo(list, 300)
-  act(() => store.setState({ space: CLIENT }))
-  expect(list.scrollTop).toBe(GROUPS_PX)
+  for (const next of [{ space: CLIENT }, { search: { words: "test", matches: [], indexing: false, error: null } }, { space: CAUDRA }, { group: null }]) {
+    scrollTo(list, 300)
+    act(() => store.setState(next))
+    expect(list.scrollTop).toBe(GROUPS_PX)
+  }
 })
 
 test("the sidebar opens from its rail where it was, or where a session opened meanwhile shows", async () => {
