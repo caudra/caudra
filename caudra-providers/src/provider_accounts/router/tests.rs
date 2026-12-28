@@ -8,6 +8,7 @@ use serde_json::json;
 use test_case::test_case;
 
 use super::*;
+use crate::OutputControls;
 use crate::provider_accounts::hub::{HubAssignment, HubProviderAccountKind, Lease};
 use crate::provider_accounts::quota::{QuotaWindow, WindowKind};
 use crate::provider_accounts::registry::test_support::{slot, snapshot, with_hub_slot};
@@ -18,6 +19,7 @@ use crate::provider_accounts::resolved::test_support::api_key_provider_account;
 use crate::provider_accounts::resolved::{CredentialSource, ProviderAccountSecret};
 use crate::provider_accounts::route::RerouteReason;
 use crate::provider_accounts::route::SelectionMode;
+use crate::timing::timed;
 
 const SLUG: &str = "test-provider";
 const PRIMARY: &str = "primary";
@@ -118,9 +120,8 @@ impl Provider for FakeProviderAccount {
         })
     }
 
-    /// Says which provider account was asked, as its [`Self::wire_request`] does.
-    fn refuses(&self, _model: &Model, _opts: &RequestOptions) -> Option<String> {
-        Some(self.name.clone())
+    fn refuses(&self, _model: &Model, opts: &RequestOptions) -> Option<String> {
+        (self.name == SECONDARY && opts.output.is_some()).then(|| self.name.clone())
     }
 
     fn wire_request(
@@ -682,8 +683,68 @@ fn a_request_is_checked_and_shown_as_an_account_the_space_allows_sends_it() {
     harness.opts.output = Some(Arc::default());
     let (router, model, opts) = (&harness.router, &harness.model, &harness.opts);
     assert_eq!(router.refuses(model, opts).as_deref(), Some(SECONDARY));
-    let shown = router.wire_request(model, &[], "", &Value::Null, opts, None);
+    let refused = router.wire_request(model, &[], "", &Value::Null, opts, None);
+    assert!(matches!(refused, Err(AgentError::Config { message }) if message == SECONDARY));
+    harness.opts.output = None;
+    let shown = router.wire_request(model, &[], "", &Value::Null, &harness.opts, None);
     assert_eq!(shown.unwrap().url, SECONDARY);
+}
+
+#[test]
+fn a_new_call_checks_the_subscription_even_if_the_key_takes_the_controls() {
+    let mut harness = Harness::new(&[SECONDARY, PRIMARY], ProviderAccountSelection::Auto);
+    harness.state.replace_snapshot(snapshot(
+        vec![
+            slot(subscription(SECONDARY), false),
+            slot(api_key_provider_account(SLUG, PRIMARY, KEY), false),
+        ],
+        ProviderAccountSelection::Auto,
+    ));
+    harness.opts.output = Some(Arc::new(OutputControls {
+        temperature: Some(0.into()),
+        ..OutputControls::default()
+    }));
+    let provider = timed(SLUG, Box::new(harness.router));
+    assert_eq!(provider.refuses(&harness.model, &harness.opts), None);
+    assert_eq!(
+        provider
+            .refuses_new_call(&harness.model, &harness.opts)
+            .as_deref(),
+        Some(SECONDARY)
+    );
+}
+
+#[test]
+fn a_preferred_accounts_refusal_does_not_stop_a_conversation_that_takes_the_controls() {
+    let mut harness = Harness::new(&[SECONDARY, PRIMARY], ProviderAccountSelection::Auto);
+    harness.block(SECONDARY);
+    harness.send(SESSION).unwrap();
+    harness.opts.space = None;
+    harness.opts.output = Some(Arc::default());
+    assert_eq!(harness.router.refuses(&harness.model, &harness.opts), None);
+    harness.send(SESSION).unwrap();
+    assert_eq!(harness.served(), [PRIMARY, PRIMARY]);
+}
+
+#[test_case(false ; "space_blocks_the_account")]
+#[test_case(true ; "retry_after_failover")]
+fn refusing_controls_does_not_switch_accounts_or_announce_a_switch(failover: bool) {
+    let mut harness = Harness::new(&[PRIMARY, SECONDARY], ProviderAccountSelection::Auto);
+    harness.send(SESSION).unwrap();
+    if failover {
+        assert_eq!(
+            harness.failover(SESSION, &refusal(STATUS_UNAUTHORIZED, None)),
+            Failover::Switched
+        );
+    } else {
+        harness.block(PRIMARY);
+    }
+    harness.opts.output = Some(Arc::default());
+    let result = harness.send(SESSION);
+    assert!(matches!(result, Err(AgentError::Config { message }) if message == SECONDARY));
+    assert_eq!(harness.served(), [PRIMARY]);
+    assert_eq!(harness.lineage_provider_account(SESSION), PRIMARY);
+    assert_eq!(harness.switches(), [None]);
 }
 
 #[test]
@@ -1027,6 +1088,52 @@ fn a_rename_elsewhere_keeps_the_conversation_on_its_provider_account() {
     );
 }
 
+#[test_case(false, false, SECONDARY ; "inherits_the_key_without_fallback")]
+#[test_case(true, false, PRIMARY ; "a_subscription_cannot_switch_to_the_key")]
+#[test_case(false, true, PRIMARY ; "the_space_blocks_the_parents_key")]
+fn the_task_quota_check_follows_its_parents_account(
+    key_first: bool,
+    block_key: bool,
+    expected: &str,
+) {
+    let mut harness = Harness::on(
+        SPENT_SLUG,
+        &[PRIMARY, SECONDARY],
+        ProviderAccountSelection::Auto,
+    );
+    let mut slots = vec![
+        slot(subscription_on(SPENT_SLUG, PRIMARY), false),
+        slot(api_key_provider_account(SPENT_SLUG, SECONDARY, KEY), false),
+    ];
+    if key_first {
+        slots.reverse();
+    }
+    harness
+        .state
+        .replace_snapshot(snapshot(slots, ProviderAccountSelection::Auto));
+    register_pool(Arc::clone(&harness.state));
+    harness.model.provider = SPENT_SLUG.into();
+    harness.block(if key_first { SECONDARY } else { PRIMARY });
+    harness.send(SESSION).unwrap();
+    harness.opts.space = None;
+    if block_key {
+        harness.block(SECONDARY);
+    }
+    let now = now_millis();
+    let until = now + HOUR_MS;
+    harness
+        .state
+        .health
+        .block(PRIMARY, until, BLOCKED_RATE_LIMITED, now);
+    let space = harness.opts.space.as_ref().map(SpaceContext::held);
+    let limits = space.as_deref().map(SpaceView::limits);
+    let key = CacheKey::task(None, CHILD);
+    let spent = across::spent_until(&harness.model, &key, None, limits);
+    harness.send(CHILD).unwrap();
+    assert_eq!(harness.last_served(), expected);
+    assert_eq!(spent, (expected == PRIMARY).then_some(until));
+}
+
 /// Every account is refused in turn, `ago` before now, `away` is how much of the other
 /// provider's quota is used, and `limits` are those of [`Harness::limit`].
 #[test_case(ProviderAccountSelection::Auto, &[PRIMARY, SECONDARY], Duration::ZERO, None, None => true ; "every_account_is_refused")]
@@ -1075,7 +1182,7 @@ fn a_model_is_spent_while_no_request_may_go_through(
     let space = harness.opts.space.as_ref().map(SpaceContext::held);
     let limits = space.as_deref().map(SpaceView::limits);
 
-    let spent = across::spent_until(&model, cross.as_ref(), limits);
+    let spent = across::spent_until(&model, &CacheKey::task(None, CHILD), cross.as_ref(), limits);
 
     assert!(spent.is_none_or(|spent| spent == until));
     spent.is_some()

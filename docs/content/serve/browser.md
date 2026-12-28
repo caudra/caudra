@@ -162,6 +162,27 @@ The browser runs inside Chromium's sandbox. On Linux, Chromium refuses to start 
 
 Agent calls, `render.screenshot`, and browser tabs report the cause and fix. Setting `allow_unsandboxed = true` under `[browser]` in the global `caudra.toml` disables the sandbox. A page that exploits Chromium then has the server user's rights. Browser tabs show a warning with the cause.
 
+### WebGL
+
+The global `[browser] webgl` setting in `caudra.toml` chooses what renders WebGL, which 3D pages need. Restart the server after you change it.
+
+| Setting | What renders WebGL |
+| --- | --- |
+| `auto` (default) | The GPU. Pages get no WebGL when Chromium cannot use one. |
+| `software` | SwiftShader, Chromium's renderer on the CPU. It works without a GPU, but 3D pages are slow and can stop answering for seconds. |
+| `off` | Nothing. The browser leaves the GPU alone. |
+
+Chromium [advises against SwiftShader](https://chromium.googlesource.com/chromium/src/+/main/docs/gpu/swiftshader.md) for untrusted pages, because it runs generated code in the GPU process. Choose `software` only when you trust every page that you and the agent open.
+
+`browser.status()` returns `webgl: { mode, renderer }` while the browser runs. `mode` is `hardware`, `software`, or `off`, and `renderer` names the graphics driver, or is `null` when `mode` is `off`.
+
+If `mode` is `off` on a Linux machine with a GPU, check that:
+
+- The server's user can open the GPU's devices, `/dev/dri/renderD*` and, for NVIDIA, `/dev/nvidia*`.
+- `libEGL.so.1` is installed. Containers often lack it. On Debian and Ubuntu, the package is `libegl1`.
+
+With `auto`, the browser uses GPU memory until it stops. On an NVIDIA RTX 4090, one blank page took about 110 MiB, and eight tabs that each drew WebGL in a 1280x800 window took about 720 MiB. Set `off` when other work needs that memory.
+
 ### User agent
 
 The global `[browser] user_agent` setting in `caudra.toml` applies to tabs, their workers, and pages `webfetch` loads in the browser.
@@ -177,7 +198,7 @@ A profile's browser starts when a project first opens a viewer or makes a browse
 
 - The agent may open `http`, `https`, `data:`, and `about:blank` URLs only.
 - Page text, titles, and console lines reach the model marked as untrusted.
-- `browser.screenshot` needs a `path`, and a relative one starts at the session's directory. Caudra writes the PNG there and returns the path and size.
+- `browser.screenshot` needs a `path`, and a relative one starts at the session's directory. Caudra writes the PNG there and returns the path, the size, and what an op [at a point](#act-at-a-point) needs.
 
 Browser calls ask for [approval](/docs/permissions/) by kind:
 
@@ -235,7 +256,7 @@ The agent works on a page in three steps: `observe` lists what it can act on, `p
 
 ### Observe a page
 
-`browser.observe()` lists the elements of a page that the agent can act on, through open shadow roots and same-origin frames. Each element has an `id` such as `e12` and a `guard`, with its role, label, value, state, position, and the ops it takes.
+`browser.observe()` lists the elements of a page that the agent can act on, through open shadow roots and [embedded frames](#act-in-an-embedded-frame). Each element has an `id` such as `e12` and a `guard`, with its role, label, value, state, position, and the ops it takes.
 
 - `observe` also returns the text in view, within a budget, and says what it left out.
 - Password and one-time code fields carry no value.
@@ -251,6 +272,7 @@ The agent works on a page in three steps: `observe` lists what it can act on, `p
 | `type` | Replaces the field's contents, including in rich text editors. |
 | `press` | Sends a key or combination such as `Control+A` or `ControlOrMeta+A`. `ControlOrMeta` means `Command` on macOS. |
 | `select`, `scroll_up`, `scroll_down`, `wait` | Selects an option, scrolls the page, or waits. |
+| `drag` | Holds the left button down from one [point](#act-at-a-point) to another. |
 
 - A changed or missing element or a page reload invalidates the target. Observe again.
 - Instead of `element` and `guard`, pass `{ label, role }`. An exact label takes precedence over a prefix. Matches include elements omitted from the observation.
@@ -258,12 +280,40 @@ The agent works on a page in three steps: `observe` lists what it can act on, `p
 
 Once the page settles, `perform` reports navigation, dialogs, new tabs, downloads, and up to 20 changed, added, or removed elements.
 
+### Act in an embedded frame
+
+`browser.observe()` also reads frames from other sites, such as a planner, a payment form, or a consent dialog that a page embeds. Elements in frame `f1` have ids such as `f1e3`. Every op, label, and upload works on them as on the page.
+
+- `frames` lists the `id`, `url`, and `origin` of each frame the agent read. The text of a frame follows a line `[frame f1 https://origin]`.
+- An observation reads up to 16 frames of at least 24 by 24 pixels. Frames in view come first, then the largest. `left_out.frames` lists the origins of the others.
+- If the agent's space [limits websites](/docs/spaces/limits/#limit-websites), it neither reads nor acts in a frame from a blocked website.
+- The agent never reads or clicks inside a captcha. `challenge: "captcha"` reports it, and the agent [hands the tab to you](#take-over-and-hand-back).
+- When a frame loads another document, its ids stop working. Observe again.
+- `browser.evaluate(expression, { frame: "f1" })` runs JavaScript in that frame.
+- `read` and `wait_for` cover the page without its frames from other sites. Use `observe` for those.
+
+### Act at a point
+
+`browser.perform(op, { at: [x, y], guard })` acts at a point of the viewport. Use it for what `observe` lists no element for, such as a canvas, a map, or a drawing.
+
+| Op | Behavior at a point |
+| --- | --- |
+| `click` | Clicks the point. |
+| `scroll_up`, `scroll_down` | Turns the mouse wheel there by `value` pixels, 100 by default. Many canvases zoom with it. |
+| `drag` | Presses at `at`, moves in steps to `to`, and releases. |
+
+- Points count in CSS pixels from the top left of the viewport, as `bbox` does.
+- `guard` is the `view_guard` from the `observe` or `screenshot` the agent read the point from. `perform` refuses when the page has navigated, scrolled, or changed its size since then.
+- A screenshot can have more pixels than the viewport. `viewport` in its answer gives the CSS size to scale a point to.
+- An approval of an op at a point outlines the point, or the area of the drag. If the page scrolls or changes its size before you approve, the op does not run, and the agent has to ask again.
+
 ### Wait for a page
 
 `browser.navigate` and `browser.open` take `wait_for: { text, selector, url, timeout_ms }` and wait after the load until the page shows it. `waited.met` says whether it did, and `browser.wait_for` answers `met: false` when its time runs out.
 
 - A wait takes one of `text`, `selector`, and `url`.
 - A selector the page cannot parse fails the call.
+- `browser.wait_for` keeps waiting while the page is too busy to answer. If its time runs out on such a page, it also returns `busy: { error, frames }`, where `frames` lists the functions the page is in.
 - A dialog ends the wait with the dialog. When the page asks before it unloads, or opens another dialog, `navigate` returns the dialog at once. The agent then answers it or leaves it to you.
 
 ### Read a page or a download
@@ -298,7 +348,7 @@ The agent never sees the original server path outside the project. Download list
 | --- | --- |
 | `max_steps` | Limits actions per call, 60 by default. |
 | `max_decisions` | Limits decisions per call, 120 by default. |
-| `allowed_origins` | Stops the run before the engine sees a page outside these origins. |
+| `allowed_origins` | Stops the run before the engine sees a page outside these origins. The run neither reads nor acts in an embedded frame from another origin, but a page image for the engine can still show it. |
 
 The result reports `status`. A run that lacks confidence stops for guidance.
 
@@ -499,8 +549,9 @@ Open the toolbar badge to clear emulation or routes without taking control.
 
 #### Stuck pages
 
-A page whose script never returns answers nothing else. A browser call that waits on such a page fails after about 6 seconds, and the error names the functions the script is in, mapped through source maps. When layout, garbage collection, or a native call blocks the page instead, the error says that and names no functions.
+A page whose script never returns answers nothing else. Most browser calls that wait on such a page fail after about 6 seconds, and the error names the functions the script is in, mapped through source maps. When layout, garbage collection, or a native call blocks the page instead, the error says that and names no functions.
 
+- `browser.wait_for` keeps waiting, for up to 60 seconds, so use it when a heavy page needs time to load.
 - A `cpu` capture and `measure` still record a stuck page. Caudra pauses the page in the debugger while the profiler starts and stops. `measure` then returns its captures with a `busy` field instead of an error.
 - `browser.stop_script({ tab })` ends the script the page runs and returns whether the page answers again. The page stays loaded.
 - Caudra does not pause a page for a `trace` capture, so a trace may hold nothing from a stuck main thread.
@@ -597,7 +648,8 @@ Caudra can import encrypted Chrome cookies when it has access to the browser's k
 The built-in browser has these limits:
 
 - Agent navigation opens any `http` or `https` URL, private and loopback addresses included. The `[web]` private-network settings apply only to [pages that `webfetch` renders](/docs/web-search/#pages-that-need-javascript).
-- `observe` lists frames from other sites in `left_out.frames` and does not reach into them.
+- In a same-origin frame with a CSS transform, such as `scale()`, element positions are off, and clicks can miss.
+- Ops at a point have no double click, right click, or modifier keys.
 - A guard covers an element's value and nearby text, so on a page that updates often, `perform` may refuse as stale and ask for a fresh observation.
 - Hidden tabs can use as much CPU as visible tabs.
 - Restarting the server ends all waits for tabs and clears their reasons and [waiting runs](#resume-a-run).

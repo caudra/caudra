@@ -216,6 +216,8 @@ const viewFixture = { tool: { name: "view_image", arguments: { path: MEDIA_FIXTU
 export const PREVIEWS_PROMPT = "Write the shared preview fixtures."
 export const PREVIEWS_REPLY = "The shared preview files are ready."
 export const ARTIFACTS_PROMPT = "Draft the release dashboard, then revise it."
+export const README_PROMPT = "What does the readme say first?"
+export const README_REPLY = "It says to read it first."
 export const VISUALS_PROMPT = "Why did p95 change between builds?"
 export const VISUALS_REPLY = "The second build finished sooner."
 export const SCROLL_VISUALS = "Compare the measurements across runs."
@@ -637,6 +639,10 @@ export const SCENARIOS: Scenario[] = [{
     { tool: { name: "code", arguments: { code: 'return await help("render")' } } },
     { tool: { name: "code", arguments: { code: visuals } } },
     { text: VISUALS_REPLY },
+  ] },
+  { prompt: README_PROMPT, turns: [
+    { tool: { name: "file_read", arguments: { filePath: "README.md" } } },
+    { text: README_REPLY },
   ] },
   { prompt: ARTIFACTS_PROMPT, turns: [
     { tool: { name: "code", arguments: { code: 'return await help("render")' } } },

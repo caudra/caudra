@@ -11,7 +11,7 @@ use caudra_providers::{
 };
 use serde_json::Value;
 
-use super::compaction::CONTINUE_AFTER_COMPACT;
+use super::compaction::CONTINUE_OPENING;
 use super::history::History;
 use crate::AgentMode;
 use crate::prompt::{
@@ -73,7 +73,7 @@ fn stalled_compactions(
                 origin: UserOrigin::Synthetic,
                 text,
                 ..
-            } if text.starts_with(CONTINUE_AFTER_COMPACT) => compactions += 1,
+            } if text.starts_with(CONTINUE_OPENING) => compactions += 1,
             HistoryItemKind::ToolCall { name, input, .. }
                 if starts_work(mode, canonical(aliases, name), input, aliases) =>
             {
@@ -136,6 +136,8 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
+    use crate::AgentConfig;
+    use crate::agent::compaction::continue_message;
     use crate::tools::{FILE_READ_TOOL_NAME, MEMORY_TOOL_NAME};
 
     const THRESHOLD: u32 = 2;
@@ -144,6 +146,8 @@ mod tests {
     const RESULT: &str = "ok";
     const PLAN_PATH: &str = "/tmp/plan.md";
     const POST_INSTRUCTIONS: &str = "Re-read plan.md";
+    /// What builds before the host attached the todo list left after a compaction.
+    const OLD_CONTINUATION: &str = "Continue if you have next steps, or stop and ask for clarification if you are unsure how to proceed. If the summary contains a todo list, restore it with todo_write and keep it updated. If you learned important project context during this session, consider saving it to memory before it's lost.";
     const WIRE_EDIT: &str = "mcp_File_edit";
     const BUILD_HEADING: &str = "# Start the work";
     const PLAN_HEADING: &str = "# Write the plan";
@@ -169,7 +173,9 @@ mod tests {
             .enumerate()
             .flat_map(|(index, step)| match step {
                 Request => vec![Message::user(REQUEST.into())],
-                Compacted => vec![Message::synthetic(CONTINUE_AFTER_COMPACT.into())],
+                Compacted => vec![Message::synthetic(
+                    continue_message(&AgentConfig::default()),
+                )],
                 Synthetic(text) => vec![Message::synthetic(text.into())],
                 Autopilot(kind) => vec![Message::autopilot_observation(
                     REQUEST.into(),
@@ -212,6 +218,7 @@ mod tests {
 
     #[test_case(vec![Request, Compacted, Compacted], AgentMode::Build => 2 ; "counts_every_compaction_since_the_request")]
     #[test_case(vec![Compacted, Request, Compacted], AgentMode::Build => 1 ; "stops_at_the_latest_request")]
+    #[test_case(vec![Request, Synthetic(OLD_CONTINUATION), Compacted], AgentMode::Build => 2 ; "a_continuation_of_an_older_build_counts")]
     #[test_case(vec![Request, Synthetic(POST_INSTRUCTIONS), Compacted], AgentMode::Build => 1 ; "other_synthetic_turns_are_not_compactions")]
     #[test_case(vec![Request, Call(FILE_READ_TOOL_NAME, json!({})), Compacted, Compacted], AgentMode::Build => 2 ; "reading_is_not_work")]
     #[test_case(vec![Request, Call(MEMORY_TOOL_NAME, json!({})), Compacted, Compacted], AgentMode::Build => 2 ; "saving_memory_is_not_work")]
@@ -240,9 +247,12 @@ mod tests {
 
     #[test]
     fn a_continuation_with_post_instructions_still_counts() {
-        let continuation = format!("{CONTINUE_AFTER_COMPACT}\n\n{POST_INSTRUCTIONS}");
+        let config = AgentConfig {
+            post_compaction_instructions: Some(POST_INSTRUCTIONS.into()),
+            ..Default::default()
+        };
         let mut history = History::new(messages(vec![Request]));
-        history.push(Message::synthetic(continuation));
+        history.push(Message::synthetic(continue_message(&config)));
         assert_eq!(stalled_compactions(&history, &AgentMode::Build, None), 1);
     }
 
@@ -265,10 +275,7 @@ mod tests {
     fn the_count_reads_across_compaction_seams(archived: Vec<Step>) -> u32 {
         let mut history = History::new(messages(archived));
         let superseded = history.item_at_message_boundary(history.len());
-        history.replace_superseding(
-            vec![Message::synthetic(CONTINUE_AFTER_COMPACT.into())],
-            superseded,
-        );
+        history.replace_superseding(messages(vec![Compacted]), superseded);
         stalled_compactions(&history, &AgentMode::Build, None)
     }
 

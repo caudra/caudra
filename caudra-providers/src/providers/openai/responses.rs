@@ -1518,6 +1518,21 @@ data: {\"error\":{\"message\":\"Our servers are currently overloaded. Please try
     }
 
     #[test]
+    fn a_response_that_failed_on_a_malformed_tool_call_is_retryable() {
+        smol::block_on(async {
+            let sse = "\
+event: response.failed\n\
+data: {\"response\":{\"error\":{\"code\":\"malformed_tool_call\",\"message\":\"The model wrote a tool call that cannot be parsed\"}}}\n\
+\n";
+
+            let (err, _) = run_sse(sse).await;
+            let err = err.unwrap_err();
+            assert_eq!(err.status(), Some(500));
+            assert!(err.is_retryable(), "{EXPECT_TRANSIENT_RETRY}");
+        })
+    }
+
+    #[test]
     fn parse_sse_response_failed() {
         smol::block_on(async {
             let sse = "\

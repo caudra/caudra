@@ -20,6 +20,7 @@ pub mod emulation;
 pub mod extensions;
 mod fetch;
 pub mod filters;
+pub mod frames;
 pub mod hold;
 mod identity;
 pub mod ladder;
@@ -45,6 +46,7 @@ pub mod supervisor;
 pub mod tabs;
 pub mod upload;
 pub mod viewer;
+mod webgl;
 pub mod wire;
 
 pub use cdp::CdpError;
@@ -54,6 +56,7 @@ pub use profile::Profile;
 pub use sandbox::{Sandbox, SandboxBlocker};
 pub use supervisor::{Launch, Supervisor};
 pub use tabs::Browser;
+pub use webgl::{Webgl, WebglMode};
 
 /// The end of the refusal a session gets on a tab the user holds for another session or for none.
 pub const USER_CONTROLS: &str = "use another tab";

@@ -64,6 +64,7 @@ import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.ChatBubbleOutline
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudOff
+import androidx.compose.material.icons.rounded.Collections
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.ListAlt
 import androidx.compose.material.icons.rounded.Mic
@@ -270,6 +271,7 @@ internal fun ChatScreen(
     val next = remember(live, route) { nextWaiting(live, route) }
     val latest = remember(live, route, current) { live.find { it.key == route } ?: current?.copy(shells = null) }
     var reviewing by rememberSaveable(session?.id) { mutableStateOf(false) }
+    var browsing by rememberSaveable(session?.id) { mutableStateOf(false) }
     var switching by remember(route) { mutableStateOf(false) }
     LaunchedEffect(state.returned) {
         val returned = state.returned ?: return@LaunchedEffect
@@ -278,7 +280,7 @@ internal fun ChatScreen(
         controller.takeReturned()
     }
     val back = { if (state.source == null || !state.sending) onBack() }
-    BackHandler(enabled = !reviewing, onBack = back)
+    BackHandler(enabled = !reviewing && !browsing, onBack = back)
     val privateTarget = state.place?.takeIf { startPrivate != null && state.sessionId == null && state.fresh == null && state.phase == Phase.Ready }
     var supported by remember(privateTarget?.key) { mutableStateOf<PrivateAccess?>(null) }
     fun leave(reason: String) {
@@ -336,6 +338,7 @@ internal fun ChatScreen(
             handoff = handoff,
             startPrivate = supported?.let { access -> startPrivate?.let { start -> { place -> start(PrivateStart(place, access, controller.models)) } } },
             onReview = current?.let { { reviewing = true } },
+            onArtifacts = { browsing = true },
             onNext = next?.let { { open(it) } },
             onFork = { fork ->
                 latest?.let { from ->
@@ -349,13 +352,16 @@ internal fun ChatScreen(
             session = latest,
             positions = positions,
             files = remember(client, server, latest?.key, latest?.cwd) { ComposerFiles(client, server, latest) },
-            presented = presented.takeIf { listed != null && !reviewing && !switching && image == null },
+            presented = presented.takeIf { listed != null && !reviewing && !browsing && !switching && image == null },
             typing = begun.takeIf { begin != null },
             follow = { if (latest != null && state.phase == Phase.Ready) FollowControl(latest) },
         )
         if (latest != null) image?.let { path ->
             ChatImage(path, { loadImage(client, server, latest, path) }) { image = null }
         }
+        if (browsing && latest != null) ArtifactsScreen(
+            state.entries, state.history, controller::earlier, { path, limit -> readProjectFile(client, server, latest, path, limit) },
+        ) { browsing = false }
     }
     if (reviewing && latest != null) {
         Box(Modifier.fillMaxSize()) {
@@ -397,6 +403,7 @@ internal fun Chat(
     presented: (suspend (Session) -> Unit)?,
     positions: ReadPositions? = null,
     files: ComposerFiles? = null,
+    onArtifacts: () -> Unit = {},
     onFork: (Fork) -> Unit = {},
     typing: (() -> Unit)? = null,
     follow: @Composable () -> Unit,
@@ -473,7 +480,8 @@ internal fun Chat(
                 else RevertDialog(entry, UNREVERT_FEATURE in state.features, enabled, { controller.revert(entry, it, ::said) }, close)
             }
             val subtitle = if (session?.status == "failed" && !state.running) "Turn failed" else project ?: state.place?.context
-            Header(state, subtitle, if (searching) ({ searching = false }) else onBack, onReview,
+            val collected = remember(state.entries, state.history) { state.history != null || state.entries.any { it.media.isNotEmpty() } }
+            Header(state, subtitle, if (searching) ({ searching = false }) else onBack, onReview, onArtifacts.takeIf { collected },
                 if (canSearch) ({ searching = !searching }) else null, onSwitch, follow)
             if (searching && canSearch) ConversationSearch(state, find, list, close = { searching = false }, earlier = controller::earlier)
             val controls = state.controls ?: state.start?.takeIf { state.sessionId == null }
@@ -629,7 +637,7 @@ internal fun VisibleResult(row: Session, state: ChatState, list: LazyListState, 
 }
 
 @Composable
-private fun Header(state: ChatState, place: String?, onBack: () -> Unit, onReview: (() -> Unit)?, onSearch: (() -> Unit)?, onSwitch: (() -> Unit)?, follow: @Composable () -> Unit) {
+private fun Header(state: ChatState, place: String?, onBack: () -> Unit, onReview: (() -> Unit)?, onArtifacts: (() -> Unit)?, onSearch: (() -> Unit)?, onSwitch: (() -> Unit)?, follow: @Composable () -> Unit) {
     val colors = MaterialTheme.colorScheme
     val status = when {
         state.phase == Phase.Connecting -> CONNECTING
@@ -663,6 +671,7 @@ private fun Header(state: ChatState, place: String?, onBack: () -> Unit, onRevie
         }
         follow()
         onSearch?.let { IconButton(it) { Icon(Icons.Rounded.Search, "Find in chat") } }
+        onArtifacts?.let { IconButton(it) { Icon(Icons.Rounded.Collections, ARTIFACTS) } }
         onReview?.let { IconButton(it) { Icon(Icons.Rounded.RateReview, REVIEW_CHANGES) } }
     }
 }

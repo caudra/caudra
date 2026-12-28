@@ -53,7 +53,7 @@ macro_rules! wire_struct {
 macro_rules! wire_unit_enum {
     (
         $(#[$meta:meta])*
-        $wire:ident from $source:ident { $($variant:ident),+ $(,)? }
+        $wire:ident from $source:ident { $($variant:ident $(| $alias:ident)*),+ $(,)? }
     ) => {
         $(#[$meta])*
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,7 +67,7 @@ macro_rules! wire_unit_enum {
 
             fn project(&self) -> $wire {
                 match self {
-                    $($source::$variant => $wire::$variant),+
+                    $($source::$variant $(| $source::$alias)* => $wire::$variant),+
                 }
             }
         }

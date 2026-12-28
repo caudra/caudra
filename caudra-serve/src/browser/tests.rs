@@ -1139,6 +1139,8 @@ fn dropping_an_in_process_call_withdraws_the_approval_it_asked_for() {
         label: Some(PAGE_BUTTON.to_owned()),
         role: None,
         approve: Some(APPROVAL_REASON.to_owned()),
+        at: None,
+        to: None,
     }));
     let deadline = Instant::now() + SOCKET_DEADLINE;
     while !asking(&status()) {
@@ -1706,6 +1708,7 @@ fn a_shared_profile_keeps_each_projects_tabs_to_itself() {
             marks: false,
             crops: Vec::new(),
             run: None,
+            origins: None,
         },
     ));
 
@@ -1754,6 +1757,7 @@ fn a_tab_opened_in_another_profile_stays_the_projects_and_the_user_can_take_it_f
         marks: false,
         crops: Vec::new(),
         run: None,
+        origins: None,
     }));
     let AgentReply::Ok(listed) = fixture.agent(&fixture.call(AgentRequest::Status)) else {
         panic!("no status for the project");
@@ -2959,6 +2963,7 @@ fn tab_summary() -> TabSummary {
         }),
         file_chooser: Some(FileChooser {
             mode: "selectMultiple".to_owned(),
+            session: String::new(),
             backend_node_id: 0,
         }),
         driving: None,

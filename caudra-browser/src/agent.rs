@@ -2,6 +2,7 @@
 //! gets back. Anything the page wrote comes back marked `untrusted`.
 
 use std::fmt;
+use std::iter;
 use std::mem;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -14,14 +15,15 @@ use tokio::time;
 use url::Url;
 
 use crate::approval::{self, APPROVAL_NEEDS_SESSION, Approval, Gate};
-use crate::capture::{CaptureError, CaptureKind, Captures};
+use crate::capture::{CaptureError, CaptureKind, CaptureSession, Captures};
 use crate::codrive::{CoDrive, RunEvent};
 use crate::deck_export::{EXPORT_NEEDS_SERVER, ExportOptions};
 use crate::emulation::{Cache, Change, NetworkSetting};
+use crate::frames::{self, FRAME_GONE, Locus, Page};
 use crate::hold::{AWAIT_SLICE, HandBack, Held};
 use crate::names;
 use crate::network::{Filter, Secrets};
-use crate::observe::{self, Op};
+use crate::observe::{self, Lens, Op};
 use crate::perform::{self, Action};
 use crate::performance::{self, Activity, CaptureOptions};
 use crate::policy::{self, RequestPolicy};
@@ -30,9 +32,9 @@ use crate::render::{self, Frame};
 use crate::routes::{Effect, Fulfill, Removal, Route};
 use crate::supervisor::Supervisor;
 use crate::tabs::{Browser, CAPTURE_DEADLINE, Naming, Settled, normalize_url};
-use crate::upload;
 use crate::wire::{Dialog, Download, Owner, TabSummary, UploadFile};
 use crate::{BrowserError, CdpError, Flavor};
+use crate::{upload, webgl};
 
 pub const DIALOG_OPEN: &str =
     "a JavaScript dialog is open and pauses the page; answer it with browser.dialog(accept)";
@@ -42,12 +44,13 @@ pub const NO_DOWNLOAD: &str = "no finished download of this project has that gui
 pub const NO_MATCH: &str = "no element of the page matches the selector";
 pub const ONE_CONDITION: &str = "a wait takes one of text, selector and url";
 pub const ONE_ACTION: &str = "measure takes exactly one of reload, navigate and perform";
+pub const NO_FRAME: &str = "frame takes the id of a frame that observe listed, such as f1";
 /// Nothing turns off what chrome-headless-shell loads ahead of a visit, and interception never sees
 /// it.
 pub const SHELL_PASSES_LIMITS: &str = "This space limits websites, but chrome-headless-shell can load pages without Caudra checking them. Install Chrome for Testing from the Browser panel of the web UI, or set [browser] executable to Chrome or Chromium";
 /// What a terminal and the server it reaches over the control socket say to each other about the
 /// agent's calls. Raise it when [`AgentCall`] or [`AgentReply`] changes shape or meaning.
-pub const AGENT_PROTOCOL_VERSION: u32 = 23;
+pub const AGENT_PROTOCOL_VERSION: u32 = 24;
 /// Where a terminal posts an [`AgentCall`], with the server's secret, below the prefix of the
 /// server's own node.
 pub const AGENT_PATH: &str = "/browser/agent";
@@ -58,6 +61,9 @@ const BLANK: &str = "about:blank";
 const DEFAULT_WAIT: Duration = Duration::from_secs(10);
 const MAX_WAIT: Duration = Duration::from_secs(60);
 const WAIT_POLL: Duration = Duration::from_millis(100);
+/// How long the page may take to tell a screenshot its size and scroll.
+const VIEW_WAIT: Duration = Duration::from_secs(1);
+const EVALUATE: &str = "Runtime.evaluate";
 /// Chromium can hold the capture after an overtaken one for about 10 s.
 const RETRY_CAPTURE_DEADLINE: Duration = Duration::from_secs(15);
 /// How long `measure` waits for its captures' files once the action ended, which keeps the call
@@ -182,8 +188,12 @@ pub enum AgentRequest {
         /// The run observing the tab it drives, which alone takes the user's steer texts.
         #[serde(default)]
         run: Option<String>,
+        /// The origins a frame may be of for the observation to read it, any when left out.
+        #[serde(default)]
+        origins: Option<Vec<String>>,
     },
-    /// Answers with the PNG; the caller writes the file.
+    /// Answers with the PNG, and with the size of the viewport and its view guard unless a dialog
+    /// is open; the caller writes the file.
     Screenshot {
         #[serde(default)]
         tab: Option<String>,
@@ -194,10 +204,11 @@ pub enum AgentRequest {
         tab: Option<String>,
         op: Op,
         /// An element id from the latest observation; the page for `press`, `scroll_*` and
-        /// `wait` when left out.
+        /// `wait` when the call names neither it nor a point.
         #[serde(default)]
         element: Option<String>,
-        /// The element's guard from that observation.
+        /// The element's guard from that observation, or for an op at a point the view guard of
+        /// what the point was read from.
         #[serde(default)]
         guard: Option<String>,
         #[serde(default)]
@@ -209,6 +220,13 @@ pub enum AgentRequest {
         /// The role of the element `label` names.
         #[serde(default)]
         role: Option<String>,
+        /// The point `click`, `scroll_*` and `drag` work at, in CSS pixels of the viewport, in
+        /// place of an element.
+        #[serde(default)]
+        at: Option<[f64; 2]>,
+        /// The point `drag` ends at.
+        #[serde(default)]
+        to: Option<[f64; 2]>,
         /// Why the user approves the op before it runs, which asks them to. The call waits up
         /// to [`AWAIT_SLICE`] for the answer, then answers `waiting` with the approval to await.
         #[serde(default)]
@@ -256,6 +274,10 @@ pub enum AgentRequest {
         #[serde(default)]
         tab: Option<String>,
         expression: String,
+        /// The frame of another origin to run it in, by the id an observation gave, in place of
+        /// the page.
+        #[serde(default)]
+        frame: Option<String>,
     },
     /// Ends the script the tab's page runs, such as a loop it is stuck in, without reloading it.
     StopScript {
@@ -658,8 +680,8 @@ impl AgentRequest {
     }
 
     /// Whether the call waits for the tab's page to answer, so that a page stuck meanwhile ends
-    /// it with why. A heap snapshot and a collection stop the page themselves, and
-    /// `capture_start` and `measure` hold a stuck page paused to record it.
+    /// it with why. `wait_for` waits such a page out, a heap snapshot and a collection stop the
+    /// page themselves, and `capture_start` and `measure` hold a stuck page paused to record it.
     fn waits_on_the_page(&self) -> bool {
         matches!(
             self,
@@ -671,7 +693,6 @@ impl AgentRequest {
                 | Self::Upload { .. }
                 | Self::Drive { .. }
                 | Self::Evaluate { .. }
-                | Self::WaitFor { .. }
                 | Self::Metrics { .. }
                 | Self::Memory { gc: false, .. }
                 | Self::Emulate { .. }
@@ -739,7 +760,7 @@ pub async fn run<'a>(
         names::parse(tab)?;
     }
     match &request {
-        AgentRequest::Status => return Ok(status(supervisor, project)),
+        AgentRequest::Status => return Ok(status(supervisor, project).await),
         AgentRequest::AwaitHandBack { tab, .. }
             if !supervisor
                 .current()
@@ -782,7 +803,8 @@ pub async fn run<'a>(
         .then(|| browser.resolve(project, request.tab()).ok())
         .flatten();
     let watcher = Arc::clone(&browser);
-    let answered = dispatch(supervisor, browser, project, &caller, request);
+    // The calls of every op together outgrow a thread's stack.
+    let answered = Box::pin(dispatch(supervisor, browser, project, &caller, request));
     let Some(tab) = watched else {
         return answered.await;
     };
@@ -802,7 +824,7 @@ async fn dispatch(
 ) -> Result<Value, BrowserError> {
     let session = caller.session;
     match request {
-        AgentRequest::Status => Ok(status(supervisor, project)),
+        AgentRequest::Status => Ok(status(supervisor, project).await),
         AgentRequest::ForgetWait { tab, .. } => Ok(json!({ "tab": tab })),
         AgentRequest::AwaitHandBack { tab, hold } => Ok(json!(
             browser
@@ -841,10 +863,16 @@ async fn dispatch(
             marks,
             crops,
             run,
+            origins,
         } => {
             let admitted = readable(&browser, project, caller, tab.as_deref())?;
-            let mut observation =
-                admitted.kept(observe::observe(&browser, &admitted.tab, marks, &crops).await)?;
+            let lens = Lens {
+                origins: origins.as_deref(),
+                policy: caller.policy.as_deref(),
+                ..Lens::default()
+            };
+            let observing = observe::observe(&browser, &admitted.tab, marks, &crops, &lens);
+            let mut observation = admitted.kept(observing.await)?;
             observation.run = browser.run_control(&admitted.tab, run.as_deref());
             Ok(json!(observation))
         }
@@ -857,9 +885,15 @@ async fn dispatch(
         }
         AgentRequest::Screenshot { tab } => {
             let admitted = readable(&browser, project, caller, tab.as_deref())?;
+            let view = view(&browser, &admitted.tab).await;
             let shot = admitted
                 .kept(screenshot(&browser, &admitted.tab, json!({ "format": "png" })).await)?;
-            Ok(json!({ "tab": admitted.tab, "png": shot["data"] }))
+            let mut answer = json!({ "tab": admitted.tab, "png": shot["data"] });
+            if let Some(page) = view {
+                answer["viewport"] = json!({ "width": page.width, "height": page.height });
+                answer["view_guard"] = json!(observe::view_guard(&page));
+            }
+            Ok(answer)
         }
         AgentRequest::Perform {
             tab,
@@ -869,6 +903,8 @@ async fn dispatch(
             value,
             label,
             role,
+            at,
+            to,
             approve,
         } => {
             let admitted = agents(&browser, project, caller, tab.as_deref()).await?;
@@ -879,6 +915,8 @@ async fn dispatch(
                 value,
                 label,
                 role,
+                at,
+                to,
             };
             match approve {
                 Some(reason) => admitted.approved(action, &reason).await,
@@ -921,11 +959,20 @@ async fn dispatch(
             let tab = browser.resolve(project, tab.as_deref())?;
             Ok(json!(browser.handoff(&tab, session, &reason)?))
         }
-        AgentRequest::Evaluate { tab, expression } => {
+        AgentRequest::Evaluate {
+            tab,
+            expression,
+            frame,
+        } => {
             let admitted = agents(&browser, project, caller, tab.as_deref()).await?;
-            let evaluated = admitted
-                .acting(evaluate(&browser, &admitted.tab, &expression))
-                .await;
+            let tab = &admitted.tab;
+            let evaluated = match frame {
+                Some(frame) => {
+                    let evaluating = evaluate_in(&browser, tab, &frame, &expression);
+                    admitted.acting(Box::pin(evaluating)).await
+                }
+                None => admitted.acting(evaluate(&browser, tab, &expression)).await,
+            };
             admitted.kept(evaluated)
         }
         AgentRequest::StopScript { tab } => {
@@ -988,9 +1035,15 @@ async fn dispatch(
                 .await?
             {
                 Settled::Dialog(dialog) => admitted.kept(Ok(paused(&admitted.tab, &dialog))),
-                Settled::Done(waited) => Ok(
-                    json!({ "tab": admitted.tab, "met": waited.met, "waited_ms": waited.waited_ms }),
-                ),
+                Settled::Done(waited) => {
+                    let mut answer = json!({ "tab": admitted.tab, "met": waited.met, "waited_ms": waited.waited_ms });
+                    if !waited.met
+                        && let Some((busy, _)) = browser.diagnose(&admitted.tab).await
+                    {
+                        answer["busy"] = busy.described();
+                    }
+                    Ok(answer)
+                }
             }
         }
         AgentRequest::Dialog { tab, accept, text } => {
@@ -1265,12 +1318,17 @@ impl Drop for Recording<'_> {
     }
 }
 
-fn status(supervisor: &Supervisor, project: &str) -> Value {
+async fn status(supervisor: &Supervisor, project: &str) -> Value {
     let browser = supervisor.current();
+    let webgl = match &browser {
+        Some(browser) => webgl::rendering(&browser.cdp).await,
+        None => None,
+    };
     json!({
         "running": browser.is_some(),
         "executable": supervisor.executable(),
         "devtools": supervisor.executable().flavor == Flavor::Full,
+        "webgl": webgl,
         "profile": supervisor.profile().name,
         "tabs": browser.as_ref().map(|browser| listed(&browser.summaries(project))).unwrap_or_default(),
         "active": browser.as_ref().and_then(|browser| browser.active(project)),
@@ -1332,7 +1390,7 @@ pub fn listed(tabs: &[TabSummary]) -> Vec<Value> {
 
 /// A tab the agent of `session` may use, and the user's takeovers of it by then.
 struct Admitted<'a> {
-    browser: &'a Browser,
+    browser: &'a Arc<Browser>,
     session: Option<&'a str>,
     tab: String,
     takeovers: u64,
@@ -1365,11 +1423,11 @@ impl Admitted<'_> {
         let id = self
             .acting(async {
                 self.browser.admit_action(&self.tab)?;
-                let (action, element) = perform::prepare(self.browser, &self.tab, action).await?;
+                let (action, subject) = perform::prepare(self.browser, &self.tab, action).await?;
                 self.kept(Ok(()))?;
                 let gate = Gate::Op {
-                    action,
-                    element: element.map(Box::new),
+                    action: Box::new(action),
+                    subject,
                 };
                 let approval = Approval::new(waiter, reason, gate, self.takeovers);
                 self.browser.ask_approval(&self.tab, approval)
@@ -1490,7 +1548,8 @@ impl Admitted<'_> {
         let mut outcome = self
             .acting(async {
                 self.browser.admit_action(tab)?;
-                let outcome = perform::perform(self.browser, tab, project, action).await?;
+                let outcome =
+                    Box::pin(perform::perform(self.browser, tab, project, action)).await?;
                 self.browser.co_drive(tab, CoDrive::stepped)?;
                 Ok(json!(outcome))
             })
@@ -1580,7 +1639,7 @@ impl Drop for Withdraw<'_> {
 /// A tab of project `project` the agent of `caller` may read: any but one the user controls or
 /// one that shows a page the caller's policy blocks.
 fn readable<'a>(
-    browser: &'a Browser,
+    browser: &'a Arc<Browser>,
     project: &str,
     caller: &Caller<'a>,
     tab: Option<&str>,
@@ -1599,7 +1658,7 @@ fn readable<'a>(
 /// A tab of project `project` the agent of `caller` controls from then on, whose requests are held
 /// to the caller's policy.
 async fn claimed<'a>(
-    browser: &'a Browser,
+    browser: &'a Arc<Browser>,
     project: &str,
     caller: &Caller<'a>,
     tab: Option<&str>,
@@ -1617,7 +1676,7 @@ async fn claimed<'a>(
 
 /// A [`claimed`] tab the agent may change, unless it shows a page the caller's policy blocks.
 async fn agents<'a>(
-    browser: &'a Browser,
+    browser: &'a Arc<Browser>,
     project: &str,
     caller: &Caller<'a>,
     tab: Option<&str>,
@@ -1650,14 +1709,66 @@ pub(crate) async fn screenshot(
     }
 }
 
+/// The page of tab `tab` as it shows before a screenshot, `None` when a dialog is open or the page
+/// is too busy to tell.
+async fn view(browser: &Browser, tab: &str) -> Option<Page> {
+    let locus = Locus::page(browser, tab).ok()?;
+    let viewed = browser.unless_dialog(tab, frames::page(browser, &locus));
+    time::timeout(VIEW_WAIT, viewed).await.ok()??.ok()
+}
+
 async fn evaluate(browser: &Browser, tab: &str, expression: &str) -> Result<Value, BrowserError> {
     let session = browser.session_of(tab)?;
-    let call = browser.cdp.call(
-        "Runtime.evaluate",
-        json!({ "expression": expression, "awaitPromise": true, "returnByValue": true, "userGesture": true }),
-        Some(&session),
-    );
-    match browser.settle(tab, call).await? {
+    let call = browser
+        .cdp
+        .call(EVALUATE, evaluation(expression), Some(&session));
+    evaluated(tab, browser.settle(tab, call).await?)
+}
+
+/// Evaluates `expression` in frame `frame` of tab `tab` as the frame's own scripts run, through a
+/// session of its own: only one with the runtime domain on hears of a frame's contexts.
+async fn evaluate_in(
+    browser: &Browser,
+    tab: &str,
+    frame: &str,
+    expression: &str,
+) -> Result<Value, BrowserError> {
+    let number = frames::numbered(frame)
+        .ok_or_else(|| BrowserError::Refused(format!("{NO_FRAME}; got {frame:?}")))?;
+    let gone = || BrowserError::Refused(format!("{frame}: {FRAME_GONE}"));
+    let locating = frames::answering(frames::locate(browser, tab, number));
+    let locus = match browser.settle(tab, locating).await? {
+        Settled::Dialog(dialog) => return Ok(paused(tab, &dialog)),
+        Settled::Done(locus) => locus,
+    };
+    let target = browser
+        .with_tab(tab, |tab| tab.target_of_session(&locus.session).to_owned())
+        .ok_or_else(|| BrowserError::NoTab(tab.to_owned()))?;
+    let mut session = CaptureSession::attach_to(browser, &target).await?;
+    session.call("Runtime.enable", json!({})).await?;
+    let context = iter::from_fn(|| session.events.try_recv().ok())
+        .map(|event| event["params"]["context"].clone())
+        .find(|context| {
+            let of = &context["auxData"];
+            of["isDefault"] == true && of["frameId"] == *locus.frame
+        })
+        .ok_or_else(gone)?;
+    let mut params = evaluation(expression);
+    params["uniqueContextId"] = context["uniqueId"].clone();
+    evaluated(
+        tab,
+        browser.settle(tab, session.call(EVALUATE, params)).await?,
+    )
+}
+
+/// The parameters of a `Runtime.evaluate` of `expression`.
+fn evaluation(expression: &str) -> Value {
+    json!({ "expression": expression, "awaitPromise": true, "returnByValue": true, "userGesture": true })
+}
+
+/// What an evaluation on `tab` answered, or the dialog that stopped it.
+fn evaluated(tab: &str, settled: Settled<Value>) -> Result<Value, BrowserError> {
+    match settled {
         Settled::Dialog(dialog) => Ok(paused(tab, &dialog)),
         Settled::Done(reply) => {
             page_exception(&reply)?;
@@ -1764,12 +1875,12 @@ mod tests {
     const OTHER_CAPTURE: &str = "cap_ba9876543210";
 
     #[test_case(json!({"action": "status"}), AgentRequest::Status ; "status")]
-    #[test_case(json!({"action": "perform", "tab": "T", "op": "type", "element": "e2", "guard": "g", "value": "hi"}), AgentRequest::Perform { tab: Some("T".to_owned()), op: Op::Type, element: Some("e2".to_owned()), guard: Some("g".to_owned()), value: Some("hi".to_owned()), label: None, role: None, approve: None } ; "perform")]
-    #[test_case(json!({"action": "perform", "op": "click", "label": "Save", "role": "button"}), AgentRequest::Perform { tab: None, op: Op::Click, element: None, guard: None, value: None, label: Some("Save".to_owned()), role: Some("button".to_owned()), approve: None } ; "perform_by_label")]
-    #[test_case(json!({"action": "perform", "op": "click", "label": "Send", "approve": "Send the reply"}), AgentRequest::Perform { tab: None, op: Op::Click, element: None, guard: None, value: None, label: Some("Send".to_owned()), role: None, approve: Some("Send the reply".to_owned()) } ; "perform_once_approved")]
-    #[test_case(json!({"action": "perform", "op": "scroll_down"}), AgentRequest::Perform { tab: None, op: Op::ScrollDown, element: None, guard: None, value: None, label: None, role: None, approve: None } ; "perform_on_the_page")]
+    #[test_case(json!({"action": "perform", "tab": "T", "op": "type", "element": "e2", "guard": "g", "value": "hi"}), AgentRequest::Perform { tab: Some("T".to_owned()), op: Op::Type, element: Some("e2".to_owned()), guard: Some("g".to_owned()), value: Some("hi".to_owned()), label: None, role: None, at: None, to: None, approve: None } ; "perform")]
+    #[test_case(json!({"action": "perform", "op": "click", "label": "Save", "role": "button"}), AgentRequest::Perform { tab: None, op: Op::Click, element: None, guard: None, value: None, label: Some("Save".to_owned()), role: Some("button".to_owned()), at: None, to: None, approve: None } ; "perform_by_label")]
+    #[test_case(json!({"action": "perform", "op": "click", "label": "Send", "approve": "Send the reply"}), AgentRequest::Perform { tab: None, op: Op::Click, element: None, guard: None, value: None, label: Some("Send".to_owned()), role: None, at: None, to: None, approve: Some("Send the reply".to_owned()) } ; "perform_once_approved")]
+    #[test_case(json!({"action": "perform", "op": "scroll_down"}), AgentRequest::Perform { tab: None, op: Op::ScrollDown, element: None, guard: None, value: None, label: None, role: None, at: None, to: None, approve: None } ; "perform_on_the_page")]
     #[test_case(json!({"action": "drive", "tab": "T", "event": {"kind": "end", "run": "brn_sign-up", "waiting": "solve the check"}}), AgentRequest::Drive { tab: Some("T".to_owned()), event: RunEvent::End { run: "brn_sign-up".to_owned(), waiting: Some("solve the check".to_owned()) } } ; "drive_ends_waiting")]
-    #[test_case(json!({"action": "observe", "marks": true, "crops": ["e1"]}), AgentRequest::Observe { tab: None, marks: true, crops: vec!["e1".to_owned()], run: None } ; "observe")]
+    #[test_case(json!({"action": "observe", "marks": true, "crops": ["e1"]}), AgentRequest::Observe { tab: None, marks: true, crops: vec!["e1".to_owned()], run: None, origins: None } ; "observe")]
     #[test_case(json!({"action": "wait_for", "text": "Done"}), AgentRequest::WaitFor { tab: None, text: Some("Done".to_owned()), selector: None, url: None, timeout_ms: None } ; "wait_for")]
     #[test_case(json!({"action": "open", "url": "a"}), AgentRequest::Open { url: "a".to_owned(), profile: None, incognito: false, name: None, wait_for: None } ; "open_in_the_projects_profile")]
     #[test_case(json!({"action": "open", "url": "a", "profile": "work", "incognito": true}), AgentRequest::Open { url: "a".to_owned(), profile: Some("work".to_owned()), incognito: true, name: None, wait_for: None } ; "open_incognito_in_a_named_profile")]
@@ -1785,7 +1896,7 @@ mod tests {
     #[test_case(json!({"action": "inspect", "capture": CAPTURE, "query": {"function": "hot"}}), AgentRequest::Inspect { capture: CAPTURE.to_owned(), query: json!({"function": "hot"}) } ; "inspect")]
     #[test_case(json!({"action": "metrics", "tab": "T"}), AgentRequest::Metrics { tab: Some("T".to_owned()) } ; "metrics")]
     #[test_case(json!({"action": "measure", "reload": true}), AgentRequest::Measure { tab: None, kinds: Vec::new(), options: CaptureOptions::default(), reload: true, navigate: None, perform: None, wait_for: None } ; "measure_a_reload")]
-    #[test_case(json!({"action": "measure", "kinds": ["cpu"], "perform": {"op": "click", "label": "Sort"}, "wait_for": {"text": "Sorted"}}), AgentRequest::Measure { tab: None, kinds: vec![CaptureKind::Cpu], options: CaptureOptions::default(), reload: false, navigate: None, perform: Some(Box::new(Action { op: Op::Click, element: None, guard: None, value: None, label: Some("Sort".to_owned()), role: None })), wait_for: Some(Until { text: Some("Sorted".to_owned()), ..Until::default() }) } ; "measure_an_op")]
+    #[test_case(json!({"action": "measure", "kinds": ["cpu"], "perform": {"op": "click", "label": "Sort"}, "wait_for": {"text": "Sorted"}}), AgentRequest::Measure { tab: None, kinds: vec![CaptureKind::Cpu], options: CaptureOptions::default(), reload: false, navigate: None, perform: Some(Box::new(Action { op: Op::Click, element: None, guard: None, value: None, label: Some("Sort".to_owned()), role: None, at: None, to: None })), wait_for: Some(Until { text: Some("Sorted".to_owned()), ..Until::default() }) } ; "measure_an_op")]
     #[test_case(json!({"action": "memory", "tab": "T"}), AgentRequest::Memory { tab: Some("T".to_owned()), gc: false } ; "memory")]
     #[test_case(json!({"action": "heap_snapshot", "gc": true}), AgentRequest::HeapSnapshot { tab: None, gc: true } ; "heap_snapshot_after_a_gc")]
     #[test_case(json!({"action": "heap_diff", "a": CAPTURE, "b": OTHER_CAPTURE}), AgentRequest::HeapDiff { a: CAPTURE.to_owned(), b: OTHER_CAPTURE.to_owned() } ; "heap_diff")]
@@ -1823,10 +1934,10 @@ mod tests {
     }
 
     #[test_case(AgentRequest::Status, true ; "status_reads")]
-    #[test_case(AgentRequest::Observe { tab: None, marks: true, crops: Vec::new(), run: None }, true ; "observe_reads")]
+    #[test_case(AgentRequest::Observe { tab: None, marks: true, crops: Vec::new(), run: None, origins: None }, true ; "observe_reads")]
     #[test_case(AgentRequest::Html { tab: None, selector: None }, true ; "html_reads")]
-    #[test_case(AgentRequest::Perform { tab: None, op: Op::Wait, element: None, guard: None, value: None, label: None, role: None, approve: None }, false ; "perform_changes")]
-    #[test_case(AgentRequest::Evaluate { tab: None, expression: "1".to_owned() }, false ; "evaluate_changes")]
+    #[test_case(AgentRequest::Perform { tab: None, op: Op::Wait, element: None, guard: None, value: None, label: None, role: None, at: None, to: None, approve: None }, false ; "perform_changes")]
+    #[test_case(AgentRequest::Evaluate { tab: None, expression: "1".to_owned(), frame: None }, false ; "evaluate_changes")]
     #[test_case(AgentRequest::Drive { tab: None, event: RunEvent::End { run: "brn_sign-up".to_owned(), waiting: None } }, false ; "drive_changes")]
     #[test_case(AgentRequest::Open { url: "a".to_owned(), profile: None, incognito: true, name: None, wait_for: None }, false ; "open_changes")]
     #[test_case(AgentRequest::CaptureStatus { capture: CAPTURE.to_owned() }, true ; "capture_status_reads")]
@@ -1849,8 +1960,8 @@ mod tests {
         assert_eq!(request.is_read_only(), read_only);
     }
 
-    #[test_case(AgentRequest::Evaluate { tab: None, expression: "1".to_owned() }, true ; "evaluate_is_watched")]
-    #[test_case(AgentRequest::WaitFor { tab: None, text: None, selector: None, url: None, timeout_ms: None }, true ; "wait_for_is_watched")]
+    #[test_case(AgentRequest::Evaluate { tab: None, expression: "1".to_owned(), frame: None }, true ; "evaluate_is_watched")]
+    #[test_case(AgentRequest::WaitFor { tab: None, text: None, selector: None, url: None, timeout_ms: None }, false ; "wait_for_is_not")]
     #[test_case(AgentRequest::Memory { tab: None, gc: false }, true ; "memory_is_watched")]
     #[test_case(AgentRequest::Memory { tab: None, gc: true }, false ; "memory_after_a_gc_is_not")]
     #[test_case(AgentRequest::HeapSnapshot { tab: None, gc: false }, false ; "heap_snapshot_is_not")]
@@ -1888,6 +1999,8 @@ mod tests {
                 value: None,
                 label: None,
                 role: None,
+                at: None,
+                to: None,
             })
         });
 

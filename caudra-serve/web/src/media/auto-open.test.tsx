@@ -3,6 +3,7 @@ import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-rout
 import { act } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
+import { readLayout, saveLayout } from "#web/lib/layout"
 import { appRouter, usePanel } from "#web/router"
 import { emptySession } from "@/chat/reducer"
 import { NO_USAGE } from "@/chat/turns"
@@ -12,6 +13,7 @@ import { useArtifactAutoOpen } from "./auto-open"
 import { ARTIFACTS_AUTO_OPEN_KEY } from "./auto-open-setting"
 
 const SESSION = "session-1"
+const OTHER_SESSION = "session-2"
 const TURN = "turn:1"
 const NEXT_TURN = "turn:2"
 const TITLE = "Build report"
@@ -51,12 +53,12 @@ function showing(items: ChatItem[], ready: boolean, turn = TURN): ChatSession {
   }
 }
 
-let closePanel = () => {}
+let unseen: readonly string[] = []
+let setPanel: ReturnType<typeof usePanel>["setPanel"] = () => {}
 
 function Watcher() {
-  useArtifactAutoOpen(false)
-  const { setPanel } = usePanel()
-  closePanel = () => setPanel("chat")
+  unseen = useArtifactAutoOpen(false)
+  setPanel = usePanel().setPanel
   return null
 }
 
@@ -127,12 +129,53 @@ test("the setting turned off leaves the panel closed", async () => {
   expect(router.state.location.search).not.toHaveProperty("panel")
 })
 
-test("a panel closed during a turn stays closed until the next turn", async () => {
+test("a panel the user closed stays closed in later turns until they open it again", async () => {
   const { router, show } = await mount(showing([], true))
   await show(showing([page("1", FIRST)], true))
-  await act(async () => closePanel())
-  await show(showing([page("1", FIRST), page("2", SECOND)], true))
+  await act(async () => setPanel("chat"))
+  await show(showing([page("2", SECOND)], true, NEXT_TURN))
   expect(router.state.location.search).toMatchObject({ panel: "chat" })
-  await show(showing([page("3", FIRST)], true, NEXT_TURN))
+  expect(readLayout(localStorage, SESSION)).toMatchObject({ artifactsClosed: true })
+
+  await act(async () => setPanel("preview"))
+  expect(readLayout(localStorage, SESSION)).not.toHaveProperty("artifactsClosed")
+})
+
+test("a panel closed before a reload stays closed after it", async () => {
+  saveLayout(localStorage, SESSION, { panel: "chat", artifactsClosed: true })
+  const { router, show } = await mount(showing([], true))
+  await show(showing([page("1", FIRST)], true))
+  expect(router.state.location.search).not.toHaveProperty("panel")
+})
+
+test("an open panel stays on the artifact it shows", async () => {
+  const { router, show } = await mount(showing([], true))
+  await show(showing([page("1", FIRST)], true))
+  await show(showing([page("1", FIRST), page("2", SECOND, "artifact", "Other")], true))
   expect(router.state.location.search).toMatchObject({ panel: "preview", artifact: REPORT_ID })
+})
+
+test("leaving a session that shows Artifacts does not count as closing it", async () => {
+  const { router } = await mount(showing([], true))
+  await act(async () => setPanel("preview"))
+  await act(async () => router.navigate({ to: "/sessions/$sessionId", params: { sessionId: OTHER_SESSION }, search: { panel: "chat" } }))
+  for (const session of [SESSION, OTHER_SESSION]) expect(readLayout(localStorage, session)).not.toHaveProperty("artifactsClosed")
+})
+
+test("what the agent makes counts as new until the panel shows it or closes", async () => {
+  localStorage.setItem(ARTIFACTS_AUTO_OPEN_KEY, "off")
+  const { show } = await mount(showing([page("0", FIRST, undefined, "Before")], true))
+  expect(unseen).toEqual([])
+  await show(showing([page("0", FIRST, undefined, "Before"), page("1", FIRST), page("2", SECOND, "inline", "Chart"), page("3", FIRST, undefined, "Other")], true))
+  expect(unseen).toEqual([REPORT_ID, "page:Chart", "page:Other"])
+  await act(async () => setPanel("preview", { artifact: REPORT_ID }))
+  expect(unseen).toEqual(["page:Chart", "page:Other"])
+  await act(async () => setPanel("chat"))
+  expect(unseen).toEqual([])
+})
+
+test("an artifact that opens the panel never counts as new", async () => {
+  const { show } = await mount(showing([], true))
+  await show(showing([page("1", FIRST)], true))
+  expect(unseen).toEqual([])
 })

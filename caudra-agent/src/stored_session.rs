@@ -1,4 +1,6 @@
-use caudra_providers::{HistoryItem, HistoryItemKind, TokenUsage, UserOrigin};
+use caudra_providers::{
+    HistoryItem, HistoryItemKind, Message, TokenUsage, UserOrigin, expand_message,
+};
 use caudra_storage::StateDir;
 use caudra_storage::efficiency::{TurnEnd, TurnOrigin};
 use caudra_storage::id::{MessageId, SessionId};
@@ -7,10 +9,10 @@ use caudra_storage::sessions::{
     SessionError, SessionOpenEvent, SessionOpenRetry, ShownOutputs,
 };
 
-use crate::ToolOutput;
 use crate::efficiency::{self, TurnMeter, TurnOwner, done_end, subagent_end};
 use crate::session_fork::{StreamEdges, UnreadEdges};
 use crate::types::{Abandonment, AgentEvent, Envelope, Provenance, TurnCompleteEvent};
+use crate::{SubagentTaskSpec, ToolOutput};
 use caudra_storage::tool_calls::ToolCallRecord;
 use caudra_storage::turn_totals::TurnTotals;
 use std::collections::{HashMap, HashSet};
@@ -23,6 +25,57 @@ pub(crate) type Selective = Projected<HistoryItem, TokenUsage, ToolOutput, Strea
 
 /// A [`Selective`] read and what a reader shows of its calls.
 pub(crate) type SelectiveShown = (Selective, ShownOutputs<ToolOutput>);
+
+/// Keeps the complete messages already in this invocation's stream. Once a message
+/// differs, every item after it needs a new parent chain too.
+pub fn record_subagent_history(
+    session: &mut StoredSession,
+    task_id: &str,
+    stream: &str,
+    messages: &[Message],
+    spec: Option<&SubagentTaskSpec>,
+) {
+    let mut stored = session
+        .subagent_messages()
+        .get(stream)
+        .map(|items| items.chunk_by(|a, b| a.group_id == b.group_id));
+    let mut items = Vec::<HistoryItem>::new();
+    for message in messages {
+        let next = expand_message(message, items.last().map(|item| item.id));
+        if let Some(group) = stored.as_mut().and_then(Iterator::next)
+            && group
+                .iter()
+                .map(|item| &item.kind)
+                .eq(next.iter().map(|item| &item.kind))
+        {
+            items.extend_from_slice(group);
+        } else {
+            stored = None;
+            items.extend(next);
+        }
+    }
+    let stream_spec = if stream == task_id {
+        spec.cloned()
+    } else {
+        keep_task_spec(session, task_id, spec, &items);
+        Some(SubagentTaskSpec::version())
+    };
+    session.set_subagent_history(stream.to_owned(), items, stream_spec);
+}
+
+/// The task's own stream keeps its original items, or the first version's if it has none.
+pub(crate) fn keep_task_spec(
+    session: &mut StoredSession,
+    task_id: &str,
+    spec: Option<&SubagentTaskSpec>,
+    fallback: &[HistoryItem],
+) {
+    let items = match session.subagent_messages().get(task_id) {
+        Some(previous) => previous.as_ref().clone(),
+        None => fallback.to_vec(),
+    };
+    session.set_subagent_history(task_id.to_owned(), items, spec.cloned());
+}
 
 /// Keeps what `event` says of how a call went beside the output the call
 /// stores, so a reload draws its row as the live session did. A call written

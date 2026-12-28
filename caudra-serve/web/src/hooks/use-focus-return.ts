@@ -2,10 +2,15 @@ import { useLayoutEffect, useRef } from "react"
 
 import { wouldOpenKeyboard } from "#web/lib/soft-keyboard"
 
-/** The button that opened the menu `element` is an item of. The item goes when its menu closes. */
-function menuTrigger(element: HTMLElement): HTMLElement | null {
-  const id = element.closest('[role="menu"]')?.getAttribute("aria-labelledby")
-  return id ? document.getElementById(id) : null
+/** Follow open menus back to their trigger. A menu's label can be a heading inside it. */
+export function invoker(): HTMLElement | null {
+  let element = document.activeElement instanceof HTMLElement ? document.activeElement : null
+  while (element) {
+    const menu = element.closest('[role="menu"]')
+    if (!menu) break
+    element = menu.id ? document.querySelector<HTMLElement>(`[aria-controls="${CSS.escape(menu.id)}"]`) : null
+  }
+  return element
 }
 
 // Radix returns focus only to its own Trigger, so a dialog opened from state records its opener.
@@ -15,8 +20,7 @@ function menuTrigger(element: HTMLElement): HTMLElement | null {
 export function useFocusReturn(open: boolean) {
   const opener = useRef<HTMLElement | null>(null)
   useLayoutEffect(() => {
-    if (open && document.activeElement instanceof HTMLElement)
-      opener.current = menuTrigger(document.activeElement) ?? document.activeElement
+    if (open) opener.current = invoker()
   }, [open])
   return (event: Event) => {
     const target = opener.current

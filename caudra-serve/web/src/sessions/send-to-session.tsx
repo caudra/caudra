@@ -8,6 +8,7 @@ import { menuParts, type MenuKind } from "#web/components/ui/menu-parts"
 import { Input } from "#web/components/ui/input"
 import { Popover, PopoverAnchor, PopoverContent, PopoverTrigger } from "#web/components/ui/popover"
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "#web/components/ui/sheet"
+import { invoker } from "#web/hooks/use-focus-return"
 import { usePhoneLayout } from "#web/hooks/use-mobile"
 import {
   attachmentsWaiting,
@@ -60,17 +61,6 @@ export function newSessionLabel(place?: string | null): string {
 function useWaiting(id: string): string | null {
   const count = useApp((state) => state.drafts[id]?.attachments.length ?? 0)
   return count > 0 ? attachmentsWaiting(count) : null
-}
-
-/** The element to give the focus back to once a picker opened from it closes: the trigger of the
- * menu it was chosen in, through any submenus, else what has the focus. */
-export function invoker(): HTMLElement | null {
-  let element = document.activeElement instanceof HTMLElement ? document.activeElement : null
-  for (let menu = element?.closest<HTMLElement>('[role="menu"]'); menu; menu = element?.closest<HTMLElement>('[role="menu"]')) {
-    const labelled = menu.getAttribute("aria-labelledby")
-    element = labelled === null ? null : document.getElementById(labelled)
-  }
-  return element
 }
 
 function CandidateRow({ candidate, id, selected, onPick, onHover }: { candidate: Candidate; id: string; selected: boolean; onPick: () => void; onHover: () => void }) {
@@ -132,7 +122,6 @@ export function SessionPickerBody({ sendTo, pick, start }: { sendTo: SendTo; pic
   return (
     <div className="flex min-h-0 flex-col gap-2">
       <Input
-        autoFocus
         role="combobox"
         aria-expanded
         aria-controls={`${prefix}-list`}
@@ -332,7 +321,7 @@ export function SendToSession({
             <>
               <button type="button" className="media-action min-w-0 rounded-r-none" title={title} aria-description={destination || undefined} disabled={disabled} onClick={add}>
                 <SendIcon aria-hidden className="size-4 shrink-0" />
-                <span className="max-w-48 truncate">{label}</span>
+                <span className="max-w-48 truncate @max-2xl/artifact:sr-only">{label}</span>
               </button>
               <PopoverTrigger asChild>
                 <button type="button" className="media-action rounded-l-none" {...chevronProps}>

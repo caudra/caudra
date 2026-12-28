@@ -100,6 +100,7 @@ const FAILED_TURN_KEEPS_ITS_LENGTH: &str = "a print run that fails records its f
 const CUSTOM_MODEL: &str = "engine/answers";
 const CONTENT_LENGTH: &str = "content-length:";
 const STRUCTURED_OUTPUT: &str = "structured_output";
+const BROKEN_CALL: &str = "the model wrote a tool call that cannot be parsed";
 const SCHEMA_NOT_SENT: &str = "every request of the run asks for the schema, tool turns included";
 
 /// A chat model the catalog prices cache reads for, so a compaction repeats the chat request on
@@ -159,8 +160,8 @@ fn home_with(experimental: &[&str]) -> TempDir {
     home
 }
 
-/// An OpenAI-compatible server that streams `deltas` in order, one per request. Joining it
-/// gives the request bodies.
+/// An OpenAI-compatible server that streams `deltas` in order, one per request, and ends the
+/// stream with one that holds an `error`. Joining it gives the request bodies.
 fn serve_chat(deltas: Vec<Value>) -> (String, thread::JoinHandle<Vec<Value>>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let base = format!("http://{}/v1", listener.local_addr().expect("address"));
@@ -189,8 +190,11 @@ fn serve_chat(deltas: Vec<Value>) -> (String, thread::JoinHandle<Vec<Value>>) {
                 } else {
                     "stop"
                 };
-                let chunk =
-                    json!({"choices": [{"index": 0, "delta": delta, "finish_reason": finish}]});
+                let chunk = if delta.get("error").is_some() {
+                    delta
+                } else {
+                    json!({"choices": [{"index": 0, "delta": delta, "finish_reason": finish}]})
+                };
                 write!(
                     stream,
                     "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {chunk}\n\ndata: [DONE]\n\n"
@@ -283,6 +287,8 @@ fn a_failed_print_run_stores_how_long_its_turn_took() {
     );
 }
 
+/// The model writes text beside its tool call, which is no answer, and one of its calls breaks
+/// off, which the server reports in the stream.
 #[test]
 fn a_print_run_with_tools_asks_for_the_schema_and_prints_the_object() {
     let home = home_with(&[]);
@@ -294,7 +300,12 @@ fn a_print_run_with_tools_asks_for_the_schema_and_prints_the_object() {
     });
     let object = json!({"number": 1});
     let (base, server) = serve_chat(vec![
-        json!({"tool_calls": [{
+        json!({"error": {
+            "type": "server_error",
+            "code": "malformed_tool_call",
+            "message": BROKEN_CALL,
+        }}),
+        json!({"content": EARLIER_TEXT, "tool_calls": [{
             "index": 0,
             "id": CALL_ID,
             "type": "function",
@@ -336,7 +347,7 @@ id = "answers"
     assert!(output.status.success(), "{said}");
     let result: Value = serde_json::from_slice(&output.stdout).expect("a JSON result");
     assert_eq!(result[STRUCTURED_OUTPUT], object);
-    for request in server.join().expect("the server answered both requests") {
+    for request in server.join().expect("the server answered every request") {
         assert!(request["tools"].is_array(), "{request}");
         assert_eq!(
             request["response_format"]["json_schema"]["schema"], schema,

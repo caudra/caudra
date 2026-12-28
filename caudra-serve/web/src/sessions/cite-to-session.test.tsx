@@ -1,4 +1,4 @@
-import { afterEach, expect, mock, test } from "bun:test"
+import { afterEach, expect, mock, spyOn, test } from "bun:test"
 import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-router"
 import { act, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
@@ -6,6 +6,10 @@ import { createRoot, type Root } from "react-dom/client"
 import { CiteSelection } from "#web/chat/cite"
 import { citedRange } from "#web/chat/cite-source"
 import { CITE_LABEL, QUOTE_ELSEWHERE } from "@/chat/cite-words"
+import { emptySession } from "@/chat/reducer"
+import { ChatRowMenu } from "#web/chat/row-menu"
+import { fixedTranscript, ServicesContext, TranscriptContext } from "@/chat/transcript"
+import type { MessageItem } from "@/chat/types"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import type { Project, ProjectSession } from "@/projects/api"
 import type { Source } from "@/sessions/source"
@@ -26,9 +30,12 @@ const APP: Project = { id: "app", root: ROOT, name: "app", worktrees: null, sess
 const FILE: Source = { kind: "file", node: SELF_NODE, root: ROOT, path: PATH }
 
 const mounted: Root[] = []
-afterEach(() => {
+// Radix restores focus in a task after unmount.
+const settleFocus = () => act(() => new Promise<void>((resolve) => setTimeout(resolve)))
+afterEach(async () => {
   mock.restore()
   for (const root of mounted.splice(0)) act(() => root.unmount())
+  await settleFocus()
   document.getSelection()?.removeAllRanges()
   document.body.replaceChildren()
 })
@@ -126,6 +133,37 @@ test("the cite shortcut opens the picker when no session can take the selection,
 
   expect(document.querySelector(`input[aria-label="${SEARCH_SESSIONS}"]`)).not.toBeNull()
   expect(opened()).toEqual([])
+})
+
+test.each(["desktop", "phone"])("a quote from a row returns focus to its button after Escape and a pick on %s", async (layout) => {
+  if (layout === "phone") spyOn(window, "matchMedia").mockImplementation((media) => ({ matches: true, media, addEventListener() {}, removeEventListener() {} }) as unknown as MediaQueryList)
+  const reply: MessageItem = { type: "message", role: "agent", key: "agent:reply", text: QUOTE }
+  const transcript = fixedTranscript({ ...emptySession(OPEN.id, null), entities: { [reply.key]: reply } })
+  const { quoted } = await mount(
+    <ServicesContext value={{ sessionId: OPEN.id }}>
+      <TranscriptContext value={transcript}>
+        <ChatRowMenu rowKey={reply.key} label="Reply" facts={[]} placement="gutter" />
+      </TranscriptContext>
+    </ServicesContext>
+  )
+  const trigger = document.querySelector<HTMLElement>('[data-testid="row-details"]')!
+  const key = (element: Element, key: string) => element.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }))
+  for (const action of ["escape", "pick"]) {
+    await act(async () => void key(trigger, "Enter"))
+    const quote = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((item) => item.textContent === QUOTE_ELSEWHERE)!
+    await act(async () => { quote.focus(); quote.click() })
+    await settleFocus()
+    const search = document.querySelector(`input[aria-label="${SEARCH_SESSIONS}"]`)!
+    expect(rows()).toEqual([OTHER.id])
+    if (layout === "desktop") expect(document.activeElement === search).toBe(true)
+    await act(async () => {
+      if (action === "escape") key(search, "Escape")
+      else document.querySelector<HTMLElement>(`[data-session-id="${OTHER.id}"]`)!.click()
+    })
+    await settleFocus()
+    expect(document.activeElement === trigger).toBe(true)
+    expect(quoted(OTHER.id)).toEqual(action === "escape" ? [] : [QUOTE])
+  }
 })
 
 test("Quote in another session lists every session but the chat's own, and adds the quote to the one picked", async () => {

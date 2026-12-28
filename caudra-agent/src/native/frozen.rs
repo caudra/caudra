@@ -58,7 +58,9 @@ pub fn assert_every_variant(name: &str, sampled: BTreeSet<String>, variants: &[&
 
 #[cfg(test)]
 mod tests {
+    use caudra_storage::usage_ledger::LedgerPurpose;
     use strum::VariantNames;
+    use test_case::test_case;
 
     use super::super::buffer::{WireBufferChange, WireBufferUpdate};
     use super::super::directory::{WireBlockKind, WireDirectory, WirePaneState};
@@ -76,10 +78,11 @@ mod tests {
     };
     use super::super::stream::WireFrameRef;
     use super::super::tasks::WireTaskSections;
-    use super::super::{WireEvent, WireFrame};
+    use super::super::{Project, WireEvent, WireFrame, WireLedgerPurpose};
     use super::*;
 
     const FROZEN: &str = include_str!("wire-v1.json");
+    const V2: &str = include_str!("wire-v2.json");
     const RETIRED_HOST_SECTIONS: &str =
         r#"{"queue_generation": 7, "task_epoch": 3, "btw_ready": true}"#;
     const RETIRED_PEER_SECTION: &str = r#"{"peer": {"registration": {"session_id": "CgvcNK4trPyzzTFvaHx9k",
@@ -103,7 +106,7 @@ mod tests {
 
     #[test]
     fn every_event_reads_back_as_frozen() {
-        let sampled = [FROZEN, include_str!("wire-v2.json")]
+        let sampled = [FROZEN, V2]
             .into_iter()
             .flat_map(|samples| {
                 read_back::<WireFrame>(samples, "WireFrame", |frame| {
@@ -112,6 +115,21 @@ mod tests {
             })
             .collect();
         assert_every_variant("WireEvent", sampled, WireEvent::VARIANTS);
+    }
+
+    #[test]
+    fn every_ledger_purpose_reads_back_as_frozen() {
+        let sampled = read_back::<WireLedgerPurpose>(V2, "WireLedgerPurpose", Value::as_str);
+        assert_every_variant("WireLedgerPurpose", sampled, WireLedgerPurpose::VARIANTS);
+    }
+
+    #[test_case(LedgerPurpose::Embedding, WireLedgerPurpose::Decision ; "embedding")]
+    #[test_case(LedgerPurpose::Structured, WireLedgerPurpose::Extract ; "structured")]
+    fn a_newer_ledger_purpose_crosses_v2_as_a_known_one(
+        purpose: LedgerPurpose,
+        wire: WireLedgerPurpose,
+    ) {
+        assert_eq!(purpose.project(), wire);
     }
 
     #[test]

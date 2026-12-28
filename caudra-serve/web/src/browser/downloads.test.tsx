@@ -4,7 +4,7 @@ import { createRoot, type Root } from "react-dom/client"
 
 import { COPY_PATH, DOWNLOAD_FILE, DownloadsButton, NOT_ATTACHABLE, OPEN_DOWNLOAD, attachmentOf, type DownloadActions } from "#web/browser/downloads"
 import { receivedDownload, type BrowserDownload } from "#web/browser/model"
-import { SAVE_TO_PROJECT } from "#web/media/artifacts-panel"
+import { SAVE_TO_PROJECT } from "#web/media/artifact-actions"
 import { ADD_TO_SESSION } from "#web/sessions/send-to-session"
 
 declare global {

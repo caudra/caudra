@@ -5685,6 +5685,7 @@ mod tests {
     const BROWSER_TABLE: &str = "[browser]";
     const BROWSER_EXECUTABLE: &str = "[browser]\nexecutable = \"/opt/chrome/chrome\"\n";
     const BROWSER_UNSANDBOXED: &str = "[browser]\nallow_unsandboxed = true\n";
+    const BROWSER_SOFTWARE_WEBGL: &str = "[browser]\nwebgl = \"software\"\n";
     const PRIVATE_HOSTS_ENTRY: &str = "allow_private_hosts = ['localhost:3000']";
     const PRIVATE_NETWORKS_ENTRY: &str = "allow_private_networks = ['loopback']";
     const PROJECT_WEB_ERROR: &str =
@@ -6767,6 +6768,7 @@ mod tests {
 
     #[test_case(BROWSER_EXECUTABLE ; "an_executable")]
     #[test_case(BROWSER_UNSANDBOXED ; "allow_unsandboxed")]
+    #[test_case(BROWSER_SOFTWARE_WEBGL ; "software_webgl")]
     #[test_case(BROWSER_TABLE ; "an_empty_table")]
     fn a_project_browser_table_is_refused(project: &str) {
         let mut global: RawConfig = toml::from_str(BROWSER_EXECUTABLE).unwrap();

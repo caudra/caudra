@@ -34,7 +34,7 @@ use caudra_browser::{
     Browser, BrowserError, Flavor, Found, Launch, Profile, Sandbox, Supervisor, TabNames,
 };
 use caudra_config::WebUserAgent;
-use caudra_config::browser::FilterList;
+use caudra_config::browser::{BrowserWebgl, FilterList};
 use caudra_storage::StateDir;
 use caudra_storage::browser_profiles::{BrowserProfile, ProfileRemoval};
 use caudra_storage::id::SessionId;
@@ -279,6 +279,8 @@ pub(crate) struct Browsers {
     extensions: Vec<PathBuf>,
     /// `[browser] user_agent`: what every profile's browser tells sites it is.
     user_agent: WebUserAgent,
+    /// `[browser] webgl`: what renders WebGL in every profile's browser.
+    webgl: BrowserWebgl,
     /// The titles of the sessions that wait for a tab the user holds.
     names: Mutex<SessionNames>,
     /// The tab names every profile's browser draws from, so none repeats while the server runs.
@@ -345,6 +347,7 @@ impl Browsers {
             filtering: Arc::default(),
             extensions: Vec::new(),
             user_agent: WebUserAgent::Auto,
+            webgl: BrowserWebgl::Auto,
             names: Mutex::default(),
             tab_names: TabNames::default(),
         }
@@ -383,6 +386,12 @@ impl Browsers {
     /// Has every profile's browser tell sites it is what `user_agent` says.
     pub(crate) fn identifying(mut self, user_agent: WebUserAgent) -> Self {
         self.user_agent = user_agent;
+        self
+    }
+
+    /// Has every profile's browser render WebGL as `webgl` says.
+    pub(crate) fn rendering(mut self, webgl: BrowserWebgl) -> Self {
+        self.webgl = webgl;
         self
     }
 
@@ -903,6 +912,7 @@ impl Browsers {
             sandbox: self.sandbox.clone(),
             names: self.tab_names.clone(),
             user_agent: self.user_agent.clone(),
+            webgl: self.webgl,
         }
     }
 

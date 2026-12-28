@@ -76,6 +76,7 @@ internal data class ToolCall(
     val scriptPreview: Boolean = false,
     val liveLines: Int? = null,
     val refusals: List<SpaceBlock> = emptyList(),
+    val media: List<ShownMedia> = emptyList(),
 ) : Entry
 
 internal fun blockText(block: JSONObject?): String = when (block?.text("type")) {
@@ -514,6 +515,7 @@ internal class Transcript(private val page: String = "", private val stored: Boo
             existing?.body is ToolBody.Calls || existing?.body is ToolBody.Snippet -> null
             else -> rawResult(update)
         }
+        val documents = meta?.optJSONArray("documents")
         val output = toolOutput(update, structured)
         val arguments = update.opt("rawInput") as? JSONObject
         val hints = meta?.optJSONObject("card")?.let(CardHints::parse) ?: previous?.hints
@@ -556,6 +558,7 @@ internal class Transcript(private val page: String = "", private val stored: Boo
                 else -> toolBody(structured)
             },
             refusals = if (structured != null) outputRefusals(structured) else existing?.refusals.orEmpty(),
+            media = if (structured != null || documents != null) toolMedia(structured, documents) else existing?.media.orEmpty(),
         )
         if (position == null) put(call) else replace(position, call)
         val chars = ((call.body as? ToolBody.Media)?.image as? ToolImage.Inline)?.data?.length

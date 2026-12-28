@@ -12,6 +12,7 @@ use caudra_browser::agent;
 use caudra_browser::discover::{Places, discover};
 use caudra_browser::tabs::Files;
 use caudra_browser::{Launch, Profile, Sandbox, Supervisor, TabNames};
+use caudra_config::browser::BrowserWebgl;
 use caudra_config::{WebUserAgent, proxy_route};
 use caudra_decision::HttpDecisionClient;
 use tempfile::TempDir;
@@ -101,6 +102,7 @@ fn supervisor(state: &Path) -> Option<Arc<Supervisor>> {
         sandbox: Sandbox::of_this_machine(ALLOW_UNSANDBOXED),
         names: TabNames::default(),
         user_agent: WebUserAgent::Auto,
+        webgl: BrowserWebgl::Auto,
     }))
 }
 
@@ -207,6 +209,7 @@ fn a_run_fills_and_sends_a_form_in_chromium() {
             AgentRequest::Evaluate {
                 tab: None,
                 expression: "document.body.innerText".to_owned(),
+                frame: None,
             },
         ))
         .unwrap();
@@ -344,6 +347,7 @@ fn calibrate_against_the_live_engine() {
             AgentRequest::Evaluate {
                 tab: None,
                 expression: "document.body.innerText".to_owned(),
+                frame: None,
             },
         ))
         .unwrap();
