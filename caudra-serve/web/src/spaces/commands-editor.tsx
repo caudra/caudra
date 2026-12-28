@@ -4,7 +4,7 @@ import { Notice } from "#web/components/surfaces/notice"
 import { BlockedEditor } from "#web/spaces/blocked-editor"
 import { ChoiceCards } from "#web/spaces/parts"
 import type { SpaceView } from "@/spaces/api"
-import type { Commands } from "@/spaces/model"
+import { patternsLost, type Commands } from "@/spaces/model"
 import {
   ALL_COMMANDS,
   ALL_COMMANDS_DETAIL,
@@ -15,6 +15,7 @@ import {
   READ_ONLY_COMMANDS,
   READ_ONLY_GETS_AROUND,
   readOnlyDetail,
+  removesPattern,
   stillNoCommands,
 } from "@/spaces/text"
 
@@ -43,6 +44,7 @@ export function CommandsEditor({ space, several, tools, value = { runs: "all", b
     onChange(now.runs === "all" && now.blocked.length === 0 ? undefined : now, unfinished)
   }
   const blocking = around.find((outer) => outer.value.runs === "none")?.space.name
+  const lost = patternsLost(space.limits, runs)
   return (
     <div className="flex flex-col gap-3" data-testid="commands-editor">
       <ChoiceCards
@@ -56,6 +58,7 @@ export function CommandsEditor({ space, several, tools, value = { runs: "all", b
         onChange={(runs) => change({ runs })}
         testId="commands"
       />
+      {lost.length > 0 && <Notice tone="warning" data-testid="commands-lost">{lost.map((entry) => <p key={entry}>{removesPattern(entry, runs === "none")}</p>)}</Notice>}
       {runs === "read_only" && blocking !== undefined && <p className="text-xs text-muted-foreground" data-testid="commands-still-none">{stillNoCommands(blocking)}</p>}
       {runs === "read_only" && blocking === undefined && space.writes && <Notice tone="warning" data-testid="commands-warning">{READ_ONLY_GETS_AROUND}</Notice>}
       {runs === "read_only" && blocked.length > 0 && <p className="text-xs text-muted-foreground" data-testid="commands-also-blocked">{alsoBlocked(blocked)}</p>}

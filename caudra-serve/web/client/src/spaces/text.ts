@@ -78,6 +78,8 @@ export const NO_COMMANDS_DETAIL = "Agents here cannot use shell on this machine.
 export const READ_ONLY_GETS_AROUND = "Caudra checks each command before it runs, but does not sandbox it. Agents here can also change files on this machine, so they can still get around this limit."
 /** `outer` is a space around that allows no commands, which holds whatever is chosen here. */
 export const stillNoCommands = (outer: string) => `${outer} allows no commands, so none run here either.`
+/** A choice of commands takes the pattern `entry` from the tools, which `allowed` or blocked more of them than the shell. */
+export const removesPattern = (entry: string, allowed: boolean) => `This removes ${entry} from ${partTitle("tools")}. Everything it ${allowed ? "allowed is blocked" : "blocked is allowed again"}.`
 /** `calls` are the ones a space blocks one by one, which hold whatever else its commands may do. */
 export const alsoBlocked = (calls: BlockedCall[]) => `Also blocked: ${listText(calls.map(commandText))}.`
 export const limitsSaved = (space: string) => `Saved the limits of ${space}.`

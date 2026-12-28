@@ -70,6 +70,12 @@ function withShell(tools: ItemSet | undefined, allowed: boolean): ItemSet | unde
   return next.length === 0 ? undefined : { except: next }
 }
 
+/** The patterns of `tools` that go once commands run as `runs` says, although they hold for other tools than the shell too. */
+export function patternsLost({ tools }: Limits, runs: Commands["runs"]): string[] {
+  if (tools === undefined || blocksShell(tools) === (runs === "none") || namesIn(tools).includes(EVERYTHING)) return []
+  return namesIn(tools).filter((name) => name !== SHELL && covering("tools", name)(SHELL))
+}
+
 const withCommands = (limits: Limits, { runs, blocked }: Commands): Limits => ({
   ...limits,
   tools: withShell(limits.tools, runs !== "none"),

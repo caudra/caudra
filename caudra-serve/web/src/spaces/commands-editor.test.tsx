@@ -4,7 +4,7 @@ import { afterEach, expect, test } from "bun:test"
 import { addressOf, click, enter, openPage, pause, saveButton, shows, testId, type, unmount } from "#web/test/spaces"
 import type { Limits } from "@/spaces/api"
 import type { Commands } from "@/spaces/model"
-import { ALL_COMMANDS, ALL_COMMANDS_DETAIL, READ_ONLY_GETS_AROUND, SAME_AS_ABOVE, stillNoCommands } from "@/spaces/text"
+import { ALL_COMMANDS, ALL_COMMANDS_DETAIL, READ_ONLY_GETS_AROUND, removesPattern, SAME_AS_ABOVE, stillNoCommands } from "@/spaces/text"
 import { CANARY, CLIENT, refused, saves, spacesHub, TEST_SPACES, UNPROCESSABLE, withSpace, type SpacesHub } from "@/test/spaces"
 
 const PUSH = { tool: "shell", scope: "git push *" }
@@ -54,6 +54,19 @@ test.each<[Commands["runs"], string | undefined, Limits]>([
   expect(testId("commands-also-blocked")?.textContent).toBe(said)
   await click(saveButton())
   expect(saved(hub)).toEqual([{ limits: { effort: "low", blocked: [PUSH], ...limits } }])
+})
+
+test.each<[Limits["tools"], Commands["runs"], string | undefined]>([
+  [{ except: ["browser", "s*"] }, "read_only", removesPattern("s*", false)],
+  [{ except: ["browser", "s*"] }, "all", removesPattern("s*", false)],
+  [{ only: ["file_read", "s*"] }, "none", removesPattern("s*", true)],
+  [{ except: ["browser", "shell"] }, "read_only", undefined],
+  [{ except: ["*"] }, "read_only", undefined],
+])("with the tools %j the choice %s says that it takes a pattern away: %p", async (tools, runs, said) => {
+  await open({ tools })
+  expect(shows("commands-lost")).toBe(false)
+  await choose(runs)
+  expect(testId("commands-lost")?.textContent).toBe(said)
 })
 
 test("a command that is typed and not added keeps Save off until another choice takes its field away", async () => {
