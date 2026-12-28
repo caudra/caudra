@@ -69,20 +69,26 @@ pub struct History {
 }
 
 impl History {
+    /// The conversation alone, for a compaction to rewrite.
     pub(super) fn staged(&self) -> Self {
         Self {
             snapshot: self.snapshot.clone(),
             messages: self.messages.clone(),
-            mirror: None,
-            todos: self.todos.clone(),
-            todos_call: self.todos_call.clone(),
-            plan_written: self.plan_written,
+            ..Self::default()
         }
     }
 
     pub(crate) fn install(&mut self, mut staged: Self) {
         staged.mirror = self.mirror.take();
         *self = staged;
+        self.publish();
+    }
+
+    /// Swaps in the conversation a compaction rewrote. The todo list and the
+    /// plan flag stay, since a summary changes neither.
+    pub(super) fn install_compacted(&mut self, staged: Self) {
+        self.snapshot = staged.snapshot;
+        self.messages = staged.messages;
         self.publish();
     }
 

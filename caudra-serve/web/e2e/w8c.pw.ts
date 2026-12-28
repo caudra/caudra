@@ -7,6 +7,7 @@ import { promisify } from "node:util"
 import { CITE_FOLLOWUP, CITE_FOLLOWUP_REPLY, CITE_PROMPT, CITE_QUOTE, CITE_REPLY } from "./model"
 import { chooseTab } from "./tabs"
 import { CITE_LABEL, CITE_PROMPT as CITE_PROMPT_LABEL, CITE_REPLY as CITE_REPLY_LABEL, QUOTE_ELSEWHERE } from "../client/src/chat/cite-words"
+import { SEARCH_SESSIONS } from "../client/src/sessions/send-to"
 import { addedToast, addToSession, startSession } from "./actions"
 import { appAction } from "./menus"
 
@@ -189,6 +190,15 @@ test("a quote from a chat goes to another session picked for it, which shows", a
   const reply = page.getByTestId("agent-message").filter({ hasText: CITE_REPLY })
   await expect(reply).toBeVisible()
   await expect(page.getByTestId("chat").filter({ visible: true })).toHaveAttribute("data-busy", "false")
+
+  const trigger = reply.getByTestId("row-details")
+  await trigger.click()
+  await page.getByRole("menuitem", { name: QUOTE_ELSEWHERE, exact: true }).click()
+  const search = page.getByRole("dialog").getByRole("combobox", { name: SEARCH_SESSIONS })
+  await expect(search).toBeVisible()
+  if (!phone) await expect(search).toBeFocused()
+  await page.keyboard.press("Escape")
+  await expect(trigger).toBeFocused()
 
   if (phone) await select(reply, CITE_QUOTE)
   else await reply.getByText(CITE_REPLY).click({ clickCount: 3 })

@@ -11,12 +11,11 @@ use caudra_config::providers::ProvidersConfig;
 
 use super::health::QUOTA_STALE;
 use super::policy::{self, Assessment, Candidate};
-use super::registry::{
-    PoolSnapshot, SlugState, peer_state, percent, pool_status_within, slug_state,
-};
+use super::registry::{PoolSnapshot, SlugState, peer_state, percent, quota_state};
 use super::route::{ProviderAccountTier, Reroute, RerouteReason};
 use crate::model::{Model, ModelPurpose};
 use crate::model_registry;
+use crate::types::CacheKey;
 
 const SPEC_SEPARATOR: char = '/';
 
@@ -285,34 +284,23 @@ pub(crate) fn weigh(departure: &Departure, cross: &CrossRoute) -> Option<Reroute
     })
 }
 
-/// When `model`'s quota comes back, in Unix milliseconds, while the provider
-/// account a new conversation held to `limits` gets waits for it and no
-/// provider of `cross` takes over. `None` where a request may go through: only
-/// a refusal counts, as an account at its limit may still serve, and only a
-/// recent one, as the quota may have come back early. Blocks on storage.
+/// When the task's account regains quota, in Unix milliseconds. Returns `None`
+/// if routing under `limits` finds another account or provider, or if the
+/// account hasn't refused a request recently enough to be sure it is still
+/// out of quota. Blocks on storage.
 pub fn spent_until(
     model: &Model,
+    key: &CacheKey,
     cross: Option<&CrossRoute>,
     limits: Option<&EffectiveLimits>,
 ) -> Option<u64> {
-    let pool = pool_status_within(&model.provider, Some(&model.id), limits).ok()?;
-    let state = slug_state(&model.provider).ok()?;
-    let snapshot = state.snapshot();
-    let name = match state.pinned(&snapshot, limits) {
-        Some(name) => name.as_str(),
-        None => {
-            let next = pool.next.as_ref().filter(|next| next.exhausted)?;
-            next.name.as_str()
-        }
-    };
-    let account = pool
-        .provider_accounts
-        .iter()
-        .find(|account| account.name == name)?;
-    let refused_ago = Duration::from_millis(state.now_ms().saturating_sub(account.observed_at));
+    let state = quota_state(&model.provider).ok()?;
+    let now = state.now_ms();
+    let account = state.exhausted_task_account(key, &model.id, limits, now)?;
+    let refused_ago = Duration::from_millis(now.saturating_sub(account.observed_at));
     let until = account
         .blocked_until
-        .filter(|_| refused_ago < QUOTA_STALE)?;
+        .filter(|until| *until > now && refused_ago < QUOTA_STALE)?;
     let departure = Departure {
         state: &state,
         model_id: &model.id,

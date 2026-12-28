@@ -610,6 +610,11 @@ pub trait Provider: Send + Sync {
         Some(refusal(model, control, NOT_SENT))
     }
 
+    /// Why a call with no conversation yet cannot use the requested controls.
+    fn refuses_new_call(&self, model: &Model, opts: &RequestOptions) -> Option<String> {
+        self.refuses(model, opts)
+    }
+
     /// The request [`Self::stream_message`] just sent for the same inputs,
     /// ready to re-send with no output. `None` when the provider cannot warm
     /// its cache that way, or not for this request.

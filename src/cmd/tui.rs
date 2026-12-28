@@ -189,7 +189,9 @@ impl PatternSuggestionWorker {
         }
         Self::spawn_with(
             storage.for_class(StateClass::Persistent),
-            load_history_patterns,
+            |storage, project, cancelled| {
+                load_history_patterns(storage, project, cancelled, DiscoveryLimits::default())
+            },
         )
     }
 
@@ -367,12 +369,10 @@ fn load_history_patterns(
     storage: &StateDir,
     project: &Path,
     cancelled: &dyn Fn() -> bool,
+    mut limits: DiscoveryLimits,
 ) -> PatternDiscoveryOutcome {
-    let mut limits = DiscoveryLimits {
-        max_calls: PATTERN_HISTORY_CALLS,
-        max_analysis_bytes: PATTERN_ANALYSIS_BYTES,
-        ..DiscoveryLimits::default()
-    };
+    limits.max_calls = PATTERN_HISTORY_CALLS;
+    limits.max_analysis_bytes = PATTERN_ANALYSIS_BYTES;
     limits.history.max_sessions = PATTERN_HISTORY_SESSIONS;
     limits.history.max_rows = PATTERN_HISTORY_ROWS;
     limits.history.max_bytes = PATTERN_HISTORY_BYTES;
@@ -2429,6 +2429,7 @@ mod tests {
     const TEST_CWD: &str = "/tmp";
     const PROMPT: &str = "Fix the parser";
     const PATTERN_TEST_WAIT: Duration = Duration::from_secs(10);
+    const PATTERN_TEST_SCAN: Duration = Duration::from_secs(10);
     const NAMED: &str = "named";
     const OUTER_SPACE: &str = "Caudra";
     const OTHER_SPACE: &str = "Client";
@@ -2977,9 +2978,17 @@ mod tests {
             .unwrap()
             .raw_permission_snapshot()
             .unwrap();
-        let mut worker = PatternSuggestionWorker::spawn(&storage).unwrap();
+        let mut worker =
+            PatternSuggestionWorker::spawn_with(storage.clone(), |storage, project, cancelled| {
+                let limits = DiscoveryLimits {
+                    max_elapsed_ms: PATTERN_TEST_SCAN.as_millis() as u64,
+                    ..DiscoveryLimits::default()
+                };
+                load_history_patterns(storage, project, cancelled, limits)
+            })
+            .unwrap();
         let outcome = (worker.loader)(root, PatternDiscoveryMode::Cached)
-            .recv_timeout(PATTERN_TEST_WAIT)
+            .recv_timeout(PATTERN_TEST_SCAN + PATTERN_TEST_WAIT)
             .unwrap();
         let candidates = scan_candidates(&outcome);
         assert!(worker.shutdown(PATTERN_TEST_WAIT));

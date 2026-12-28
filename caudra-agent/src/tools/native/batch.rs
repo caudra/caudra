@@ -10,6 +10,7 @@
 use std::borrow::Cow;
 use std::mem;
 use std::path::Path;
+use std::slice;
 use std::sync::{Arc, LazyLock, Mutex};
 
 use serde_json::{Map, Value};
@@ -20,7 +21,9 @@ use crate::tools::registry::{
     ExecFuture, HeaderFuture, HeaderResult, ParseError, Tool, ToolExecResult, ToolFailure,
     ToolInvocation,
 };
-use crate::tools::schema::{ParamSchema, Property, to_json_schema, validate};
+use crate::tools::schema::{
+    ParamKind, ParamSchema, Property, coerce_str_to, to_json_schema, validate,
+};
 use crate::tools::{DescriptionContext, ToolContext, ToolEffect};
 use crate::types::{
     BatchProgressEvent, BatchToolEntry, BatchToolStatus, Provenance, ToolDoneEvent, ToolOutput,
@@ -488,10 +491,17 @@ pub fn child_parent(id: &str) -> Option<&str> {
 /// The `(tool, params)` of every child a batch called with `input` ran, read
 /// from a call already in history. Empty when the batch refused its input.
 pub fn child_calls(input: &Value) -> Vec<(String, Value)> {
-    let Some(calls) = input.get(CALLS_FIELD).and_then(Value::as_array) else {
+    let Some(sent) = input.get(CALLS_FIELD) else {
         return Vec::new();
     };
+    // As `validate` coerces it, without a log line on every read.
+    let parsed = sent.as_str().and_then(|text| {
+        coerce_str_to(text, ParamKind::Array).or_else(|| coerce_str_to(text, ParamKind::Object))
+    });
+    let calls = parsed.as_ref().unwrap_or(sent);
     calls
+        .as_array()
+        .map_or(slice::from_ref(calls), Vec::as_slice)
         .iter()
         .map(normalize)
         .collect::<Result<Vec<_>, _>>()
@@ -1297,6 +1307,17 @@ mod tests {
     fn a_functions_prefixed_nested_batch_is_caught_too() {
         let child = normalized(json!({ "tool": "functions.batch", "tool_calls": [] })).unwrap();
         assert_eq!(child.rejection, Some(NESTED_ERROR));
+    }
+
+    #[test_case(json!([child(PATTERN)]) ; "a_list")]
+    #[test_case(json!(json!([child(PATTERN)]).to_string()) ; "a_list_sent_as_a_string")]
+    #[test_case(child(PATTERN) ; "one_call_without_a_list")]
+    #[test_case(json!(child(PATTERN).to_string()) ; "one_call_sent_as_a_string")]
+    fn a_stored_batch_names_the_calls_it_ran(sent: Value) {
+        assert_eq!(
+            child_calls(&calls(sent)),
+            [(READ.to_owned(), json!({ "path": PATTERN }))]
+        );
     }
 
     #[test]

@@ -122,6 +122,8 @@ use caudra_agent::permissions::{
     PermissionResourceSelector, PermissionRuleRecord, RuleOrigin,
 };
 
+use caudra_agent::prompt::TODO_LIST_PROMPT;
+
 use caudra_agent::restart::held_notice;
 
 use caudra_agent::secrets::scope::{ForeignEntry, remember};
@@ -164,8 +166,8 @@ use caudra_agent::types::{
 };
 
 use caudra_agent::{
-    BatchProgressEvent, BatchToolEntry, BatchToolStatus, CallStage, CancelMap, CancelToken,
-    ConversationControl, DoneReason, EventSender, GoalResult, GoalStatus, GoalVerdict,
+    BatchProgressEvent, BatchToolEntry, BatchToolStatus, COMPACTION_ANCHOR, CallStage, CancelMap,
+    CancelToken, ConversationControl, DoneReason, EventSender, GoalResult, GoalStatus, GoalVerdict,
     HistorySnapshot, ImageMediaType, McpConfigErrors, McpPromptInfo, McpServerInfo,
     McpServerStatus, McpSnapshot, McpSnapshotReader, SettingsChange, SharedBuf, SubagentActivity,
     SubagentProgress, TaskProvenance, TextOutput, ToolAccounting, ToolDoneEvent, ToolOutput,
@@ -195,8 +197,8 @@ use caudra_providers::provider::{BoxFuture, Provider};
 
 use caudra_providers::{
     AgentError, Billing, ContentBlock, HistoryItem, HistoryItemKind, Message, ProviderEvent,
-    RequestOptions, Role, StopReason, StreamResponse, THINKING_USAGE, TaskEventOrigin, TokenUsage,
-    UserOrigin, expand_message, merge_history_items, project_messages,
+    RequestOptions, Role, StandingReminderKind, StopReason, StreamResponse, THINKING_USAGE,
+    TaskEventOrigin, TokenUsage, UserOrigin, expand_message, merge_history_items, project_messages,
 };
 
 use caudra_storage::StateClass;
@@ -2234,6 +2236,10 @@ fn ending_on_reply() -> Vec<Message> {
         Message::user(FORK_FIRST_PROMPT.into()),
         fork_reply(FORK_FIRST_REPLY),
     ]
+}
+
+fn todo_reminder() -> Message {
+    Message::standing_reminder(TODO_LIST_PROMPT.into(), StandingReminderKind::OpenTodos)
 }
 
 fn forked_by_command(app: &mut App) -> ForkedSession {

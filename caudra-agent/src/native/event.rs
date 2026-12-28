@@ -14,7 +14,9 @@ use caudra_providers::{
 use caudra_storage::commission_spans::CommissionSpan;
 use caudra_storage::goal_log::GoalEvaluationOutcome;
 use caudra_storage::id::MessageId;
+use caudra_storage::present;
 use caudra_storage::sessions::{StoredSubagentTaskSpec, UnrecordedCall};
+use caudra_storage::usage_ledger::LedgerPurpose;
 use serde::{Deserialize, Serialize};
 use strum::VariantNames;
 
@@ -206,6 +208,8 @@ pub enum WireEvent {
         provider: String,
         model: String,
         purpose: WireLedgerPurpose,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        exact_purpose: Option<String>,
         #[serde(rename = "account")]
         provider_account: Option<String>,
     },
@@ -377,12 +381,30 @@ pub enum WireEvent {
     },
     RequestWait {
         wait: Option<Box<RequestWait>>,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        stall: Option<Option<Box<ProviderStall>>>,
     },
     ProviderStall(Option<Box<ProviderStall>>),
     CommissionSpan(Box<CommissionSpan>),
 }
 
 impl WireEvent {
+    /// Only a whole frame can be skipped. Inside another event, Preview 3 needs a
+    /// known tag even for a stall. A present but null `stall` reports recovery.
+    pub(super) fn nested(event: &AgentEvent) -> Box<Self> {
+        Box::new(match event {
+            AgentEvent::ProviderStall(stall) => Self::RequestWait {
+                wait: None,
+                stall: Some(stall.clone()),
+            },
+            _ => event.project(),
+        })
+    }
+
     /// Whether a reader that does not know this event may skip it. Only
     /// events that feed counters and never change what a front end draws or
     /// decides are optional, and the two that say where an early call ended
@@ -834,15 +856,21 @@ impl Project for AgentEvent {
                 model,
                 purpose,
                 provider_account,
-            } => WireEvent::ModelUsage {
-                usage: *usage,
-                cost: *cost,
-                billing: *billing,
-                provider: provider.clone(),
-                model: model.clone(),
-                purpose: purpose.project(),
-                provider_account: provider_account.clone(),
-            },
+            } => {
+                let fallback = purpose.project();
+                WireEvent::ModelUsage {
+                    usage: *usage,
+                    cost: *cost,
+                    billing: *billing,
+                    provider: provider.clone(),
+                    model: model.clone(),
+                    purpose: fallback,
+                    exact_purpose: LedgerPurpose::from_wire(fallback)
+                        .is_ok_and(|known| known != *purpose)
+                        .then(|| purpose.storage_name().to_owned()),
+                    provider_account: provider_account.clone(),
+                }
+            }
             Self::CacheWarmEpisode(episode) => WireEvent::CacheWarmEpisode(episode.project()),
             Self::CacheHitSamples(samples) => WireEvent::CacheHitSamples(samples.project()),
             Self::TokenCalibration(calibration) => {
@@ -1073,7 +1101,10 @@ impl Project for AgentEvent {
                 total: *total,
                 cache: *cache,
             },
-            Self::RequestWait { wait } => WireEvent::RequestWait { wait: wait.clone() },
+            Self::RequestWait { wait } => WireEvent::RequestWait {
+                wait: wait.clone(),
+                stall: None,
+            },
             Self::ProviderStall(stall) => WireEvent::ProviderStall(stall.clone()),
             Self::CommissionSpan(span) => WireEvent::CommissionSpan(span.clone()),
         }
@@ -1301,6 +1332,7 @@ impl FromWire for AgentEvent {
                 provider,
                 model,
                 purpose,
+                exact_purpose,
                 provider_account,
             } => Self::ModelUsage {
                 usage,
@@ -1308,7 +1340,10 @@ impl FromWire for AgentEvent {
                 billing,
                 provider,
                 model,
-                purpose: FromWire::from_wire(purpose)?,
+                purpose: exact_purpose
+                    .as_deref()
+                    .and_then(LedgerPurpose::from_storage_name)
+                    .unwrap_or(LedgerPurpose::from_wire(purpose)?),
                 provider_account,
             },
             WireEvent::CacheWarmEpisode(episode) => {
@@ -1536,8 +1571,11 @@ impl FromWire for AgentEvent {
                 total,
                 cache,
             },
-            WireEvent::RequestWait { wait } => Self::RequestWait { wait },
-            WireEvent::ProviderStall(stall) => Self::ProviderStall(stall),
+            WireEvent::RequestWait { wait, stall: None } => Self::RequestWait { wait },
+            WireEvent::RequestWait {
+                stall: Some(stall), ..
+            }
+            | WireEvent::ProviderStall(stall) => Self::ProviderStall(stall),
             WireEvent::CommissionSpan(span) => Self::CommissionSpan(span),
         })
     }
@@ -1558,7 +1596,6 @@ pub(crate) mod tests {
     };
     use caudra_storage::token_calibration::StoredCalibration;
     use caudra_storage::tool_ledger::ToolOutcome;
-    use caudra_storage::usage_ledger::LedgerPurpose;
     use serde_json::{Value, json};
     use test_case::test_case;
 
@@ -1651,6 +1688,18 @@ pub(crate) mod tests {
                 text: text.to_owned(),
                 style: SpanStyle::Default,
             }],
+        }
+    }
+
+    fn model_usage(purpose: LedgerPurpose) -> AgentEvent {
+        AgentEvent::ModelUsage {
+            usage: usage(),
+            cost: Some(COST),
+            billing: Billing::Api,
+            provider: PROVIDER.to_owned(),
+            model: MODEL.to_owned(),
+            purpose,
+            provider_account: None,
         }
     }
 
@@ -2072,15 +2121,7 @@ pub(crate) mod tests {
             AgentEvent::DecisionPending(Box::new(pending_decision())),
             AgentEvent::DecisionSettled(Box::new(pending_decision())),
             AgentEvent::TurnComplete(Box::new(turn_complete())),
-            AgentEvent::ModelUsage {
-                usage: usage(),
-                cost: Some(COST),
-                billing: Billing::Api,
-                provider: PROVIDER.to_owned(),
-                model: MODEL.to_owned(),
-                purpose: LedgerPurpose::Title,
-                provider_account: None,
-            },
+            model_usage(LedgerPurpose::Title),
             AgentEvent::CacheWarmEpisode(Box::new(cache_warm_episode())),
             AgentEvent::CacheHitSamples(vec![HitSamples {
                 provider: PROVIDER.to_owned(),
@@ -2366,6 +2407,39 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_known_usage_purpose_needs_no_second_name() {
+        let sent = wire_json(&envelope(model_usage(LedgerPurpose::Title)));
+        assert!(
+            sent["envelope"]["event"]["body"]
+                .get("exact_purpose")
+                .is_none()
+        );
+    }
+
+    #[test_case(LedgerPurpose::Embedding, LedgerPurpose::Decision ; "embedding")]
+    #[test_case(LedgerPurpose::Structured, LedgerPurpose::Extract ; "structured")]
+    fn a_new_usage_purpose_round_trips_alongside_its_fallback(
+        purpose: LedgerPurpose,
+        fallback: LedgerPurpose,
+    ) {
+        let mut sent = wire_json(&envelope(model_usage(purpose)));
+        let event = &mut sent["envelope"]["event"];
+        let read = |event: &Value| {
+            let wire = serde_json::from_value(event.clone()).unwrap();
+            let AgentEvent::ModelUsage { purpose, .. } = AgentEvent::from_wire(wire).unwrap()
+            else {
+                panic!("expected model usage");
+            };
+            purpose
+        };
+        assert_eq!(event["body"]["purpose"], fallback.storage_name());
+        assert_eq!(read(event), purpose);
+        assert_eq!(event["body"]["exact_purpose"], purpose.storage_name());
+        event["body"]["exact_purpose"] = json!("future_purpose");
+        assert_eq!(read(event), fallback);
+    }
+
+    #[test]
     fn every_event_variant_reverses_to_what_was_projected() {
         for event in samples() {
             let sent = envelope(event);
@@ -2544,6 +2618,35 @@ pub(crate) mod tests {
             "{:?}",
             read.event
         );
+    }
+
+    #[test_case(true ; "stalled")]
+    #[test_case(false ; "recovered")]
+    fn a_nested_stall_uses_a_tag_preview_three_reads(stalled: bool) {
+        let stall = stalled.then(|| {
+            Box::new(ProviderStall {
+                provider: PROVIDER.to_owned(),
+                model: MODEL.to_owned(),
+                cause: StallCause::Spent,
+                message: TEXT.to_owned(),
+                until_ms: None,
+            })
+        });
+        let nested = || Box::new(AgentEvent::ProviderStall(stall.clone()));
+        for event in [
+            aside_step(AsideStepKind::Event(nested())),
+            AgentEvent::LearnerActivity(Box::new(LearnerActivity {
+                run_id: 1,
+                step: LearnerStep::Event(nested()),
+            })),
+        ] {
+            let sent = wire_json(&envelope(event));
+            let nested = &sent["envelope"]["event"]["body"]["step"]["Event"];
+            assert_eq!(nested["type"], "request_wait");
+            let wire = serde_json::from_value(nested.clone()).unwrap();
+            let read = AgentEvent::from_wire(wire).unwrap();
+            assert!(matches!(read, AgentEvent::ProviderStall(value) if value == stall));
+        }
     }
 
     #[test]
