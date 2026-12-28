@@ -997,6 +997,13 @@ impl Provider for RoutedProvider {
         refusal
     }
 
+    fn refuses_new_call(&self, model: &Model, opts: &RequestOptions) -> Option<String> {
+        opts.output.as_ref()?;
+        self.preferred_instance(&model.id, opts.space.as_ref())
+            .ok()?
+            .refuses(model, opts)
+    }
+
     fn wire_request(
         &self,
         model: &Model,

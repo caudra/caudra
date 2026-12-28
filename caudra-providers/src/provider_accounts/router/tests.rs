@@ -8,6 +8,7 @@ use serde_json::json;
 use test_case::test_case;
 
 use super::*;
+use crate::OutputControls;
 use crate::provider_accounts::hub::{HubAssignment, HubProviderAccountKind, Lease};
 use crate::provider_accounts::quota::{QuotaWindow, WindowKind};
 use crate::provider_accounts::registry::test_support::{slot, snapshot, with_hub_slot};
@@ -18,6 +19,7 @@ use crate::provider_accounts::resolved::test_support::api_key_provider_account;
 use crate::provider_accounts::resolved::{CredentialSource, ProviderAccountSecret};
 use crate::provider_accounts::route::RerouteReason;
 use crate::provider_accounts::route::SelectionMode;
+use crate::timing::timed;
 
 const SLUG: &str = "test-provider";
 const PRIMARY: &str = "primary";
@@ -686,6 +688,30 @@ fn a_request_is_checked_and_shown_as_an_account_the_space_allows_sends_it() {
     harness.opts.output = None;
     let shown = router.wire_request(model, &[], "", &Value::Null, &harness.opts, None);
     assert_eq!(shown.unwrap().url, SECONDARY);
+}
+
+#[test]
+fn a_new_call_checks_the_subscription_even_if_the_key_takes_the_controls() {
+    let mut harness = Harness::new(&[SECONDARY, PRIMARY], ProviderAccountSelection::Auto);
+    harness.state.replace_snapshot(snapshot(
+        vec![
+            slot(subscription(SECONDARY), false),
+            slot(api_key_provider_account(SLUG, PRIMARY, KEY), false),
+        ],
+        ProviderAccountSelection::Auto,
+    ));
+    harness.opts.output = Some(Arc::new(OutputControls {
+        temperature: Some(0.into()),
+        ..OutputControls::default()
+    }));
+    let provider = timed(SLUG, Box::new(harness.router));
+    assert_eq!(provider.refuses(&harness.model, &harness.opts), None);
+    assert_eq!(
+        provider
+            .refuses_new_call(&harness.model, &harness.opts)
+            .as_deref(),
+        Some(SECONDARY)
+    );
 }
 
 #[test]
