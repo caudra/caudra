@@ -2,6 +2,7 @@ import { ArrowRightLeftIcon, RotateCwIcon, type LucideIcon } from "lucide-react"
 import { useState, type ReactNode } from "react"
 
 import { EFFORT_OPTION, MODEL_OPTION } from "@/acp/wire"
+import type { ChatSession } from "@/chat/types"
 import { optionChoices, RETRY_NOW_LABEL, RETRYING_NOW_TEXT, retryWaitText, SWITCH_NOW, SWITCHED_TEXT } from "@/controls/model"
 import { useControl, type Said } from "@/headless/use-control"
 import { Notice } from "#web/components/surfaces/notice"
@@ -9,6 +10,7 @@ import { Button } from "#web/components/ui/button"
 import { controlsOf, useApp } from "@/store"
 
 const KEEP = ""
+const NO_OPTIONS: ChatSession["configOptions"] = []
 
 export function SaidLine({ said }: { said: Said }) {
   if (said === null) return null
@@ -39,7 +41,7 @@ export const SELECT_STYLE = "h-9 max-md:h-11 pointer-coarse:h-11 min-w-0 flex-1 
 /** Changes the model or effort of the conversation, or of task `taskId`,
  * while it runs. */
 export function LiveSwitch({ sessionId, taskId, ready }: { sessionId: string; taskId?: string; ready: boolean }) {
-  const options = useApp((state) => state.sessions[sessionId]?.configOptions ?? [])
+  const options = useApp((state) => state.sessions[sessionId]?.configOptions ?? NO_OPTIONS)
   const settings = useApp((state) => (taskId === undefined ? controlsOf(state, sessionId).runtime.settings : null))
   const liveSwitch = useApp((state) => state.liveSwitch)
   const [model, setModel] = useState(KEEP)
