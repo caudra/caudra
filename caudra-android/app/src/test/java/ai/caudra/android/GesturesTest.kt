@@ -64,22 +64,25 @@ class GesturesTest {
         assertEquals(SideClaim.Yield, sideClaim(Offset(2f, 9f), 8f))
     }
 
-    @Test fun sessionSwipeActsOnlyPastItsDistanceAndWhereAllowed() {
-        assertEquals(SwipeSide.Left, swipeSide(-96f, 96f, left = true, right = true))
-        assertEquals(SwipeSide.Right, swipeSide(120f, 96f, left = true, right = true))
-        assertNull(swipeSide(-95f, 96f, left = true, right = true))
-        assertNull("A session that can't be archived", swipeSide(-200f, 96f, left = false, right = true))
+    private fun side(travel: Float, velocity: Float = 0f, left: Boolean = true) = swipeSide(travel, velocity, 100f, 500f, left, right = true)
+
+    @Test fun aSwipeActsOnlyPastItsDistanceAndWhereAllowed() {
+        assertEquals(SwipeSide.Left, side(-100f))
+        assertEquals(SwipeSide.Right, side(120f))
+        assertNull(side(-99f))
+        assertNull("A session that can't be archived", side(-200f, left = false))
         assertEquals(-20f, swipeShown(-100f, left = false, right = true))
         assertEquals(-100f, swipeShown(-100f, left = true, right = false))
     }
 
-    @Test fun shortSwipeRevealsMoreOncePastHalfItsButton() {
-        assertFalse(revealed(revealOffset(0f, -44f, 88f), 88f))
-        assertTrue(revealed(revealOffset(0f, -45f, 88f), 88f))
-        assertTrue(revealed(revealOffset(-88f, 43f, 88f), 88f))
-        assertFalse(revealed(revealOffset(-88f, 44f, 88f), 88f))
-        assertEquals(-88f, revealOffset(0f, -200f, 88f))
-        assertEquals(0f, revealOffset(0f, 50f, 88f))
+    @Test fun aFlickActsEarlyAndAFingerMovingBackTakesTheSwipeBack() {
+        assertEquals(SwipeSide.Left, side(-40f, velocity = -500f))
+        assertEquals(SwipeSide.Right, side(40f, velocity = 500f))
+        assertNull("Too short", side(-39f, velocity = -5_000f))
+        assertNull("Too slow", side(-40f, velocity = -499f))
+        assertNull("The other way", side(-40f, velocity = 5_000f))
+        assertNull(side(-200f, velocity = 500f))
+        assertEquals(SwipeSide.Left, side(-200f, velocity = 499f))
     }
 
     @Test fun sessionsOpenOnWaitingOnlyWhileSomethingWaits() {

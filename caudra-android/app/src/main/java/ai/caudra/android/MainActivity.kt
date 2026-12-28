@@ -117,6 +117,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 class MainActivity : GuardedActivity() {
     private val model by viewModels<HubModel>()
@@ -295,9 +297,11 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server, spaces: 
     }
     var overlay by rememberSaveable { mutableStateOf<Overlay?>(null) }
     var fromInbox by rememberSaveable { mutableStateOf(false) }
-    val sessions = remember(state.sessions, state.seen) {
+    var archiving by remember { mutableStateOf(emptySet<String>()) }
+    LaunchedEffect(state.sessions) { archiving = archiving intersect state.sessions.orEmpty().mapTo(HashSet()) { it.key } }
+    val sessions = remember(state.sessions, state.seen, archiving) {
         val seen = state.seen
-        if (seen == null) state.sessions else state.sessions?.map { if (seen.isNew(it)) it.copy(unseen = true) else it }
+        state.sessions?.filterNot { it.key in archiving }?.map { if (seen?.isNew(it) == true) it.copy(unseen = true) else it }
     }
     val holder = rememberSaveableStateHolder()
     val chatState = key(selected, destinationKey, draftGeneration) { rememberSaveableStateHolder() }
@@ -316,12 +320,12 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server, spaces: 
     var terminalList by remember { mutableIntStateOf(0) }
     fun terminals() { terminalList++; overlay = Overlay.Terminals }
     val actions = remember { SessionActions(model.client, server) }
-    var saving by remember { mutableStateOf(false) }
+    val changing = remember { Mutex() }
     fun change(row: Session, action: SessionChange, undo: Boolean = false) {
-        if (saving || state.offline) return
-        saving = true
+        if (state.offline) return
         snackbar.currentSnackbarData?.dismiss()
-        scope.launch {
+        if (action == SessionChange.Archive) archiving = if (undo) archiving - row.key else archiving + row.key
+        scope.launch { changing.withLock {
             try {
                 val label = when (action) {
                     SessionChange.Pin -> {
@@ -343,12 +347,11 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server, spaces: 
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
+                archiving -= row.key
                 model.refresh()
                 scope.launch { snackbar.showSnackbar("Couldn’t confirm the change. Check the session list.") }
-            } finally {
-                saving = false
             }
-        }
+        } }
     }
     val launches = model.launches(server)
     val board = launches.route
@@ -589,7 +592,7 @@ private fun Dashboard(model: HubModel, state: HubState, server: Server, spaces: 
                                             projects = false
                                             filter = it
                                             select(Tab.Workspace)
-                                        }, state.terminal?.title, { overlay = Overlay.ResumeTerminal }, state.refreshing, ::reload)
+                                        }, state.terminal?.title, { overlay = Overlay.ResumeTerminal }, state.refreshing, ::reload) { row, action -> change(row, action) }
                                         else -> Workspace(sessions, filter, { filter = it }, ::open, { row, action -> change(row, action) },
                                             { overlay = Overlay.Archived }, workspaceTarget, { workspaceTarget = it }, projectRefresh, { selected = null; files = it }, initialProjects = projects, board = ::openBoard,
                                             refreshing = state.refreshing, pull = ::reload) {

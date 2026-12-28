@@ -73,23 +73,15 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.compositionLocalOf
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clipToBounds
-import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
-import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalHapticFeedback
-import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.SpanStyle
@@ -97,10 +89,8 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import kotlin.math.sign
 import kotlinx.coroutines.CancellationException
 
-private val SWIPE_DISTANCE = 96.dp
 private const val ARCHIVE = "Archive"
 private const val PIN = "Pin"
 private const val UNPIN = "Unpin"
@@ -175,7 +165,8 @@ private fun RefreshableList(refreshing: Boolean, refresh: () -> Unit, padding: P
 
 @Composable
 internal fun Home(sessions: List<Session>, last: String?, open: (Session) -> Unit, show: (Filter) -> Unit,
-    terminal: String? = null, resume: (() -> Unit)? = null, refreshing: Boolean = false, refresh: () -> Unit = {}) {
+    terminal: String? = null, resume: (() -> Unit)? = null, refreshing: Boolean = false, refresh: () -> Unit = {},
+    change: ((Session, SessionChange) -> Unit)? = null) {
     val (lead, sections) = remember(sessions, last) { highlights(sessions, last) }
     val waiting = sessions.count { it.group == Filter.Waiting }
     RefreshableList(refreshing, refresh, PaddingValues(start = 20.dp, end = 20.dp, bottom = 108.dp)) {
@@ -189,7 +180,7 @@ internal fun Home(sessions: List<Session>, last: String?, open: (Session) -> Uni
         if (lead == null) {
             item { Text("Start a chat to put an agent to work. Requests for your input will appear here.", color = MaterialTheme.colorScheme.onSurfaceVariant) }
         } else {
-            item(lead.key) { Priority(lead) { open(lead) } }
+            item(lead.key) { SwipeSession(lead, change, Modifier.animateItem(), RoundedCornerShape(28.dp)) { Priority(lead, it) { open(lead) } } }
         }
         fun section(group: Filter, rows: List<Session>) {
             if (group != Filter.Waiting || rows.size > 2) item(group) {
@@ -204,7 +195,7 @@ internal fun Home(sessions: List<Session>, last: String?, open: (Session) -> Uni
                     if (rows.size > PREVIEW_ROWS) TextButton({ show(group) }) { Text("See all") }
                 }
             }
-            items(rows.take(PREVIEW_ROWS), key = { it.key }) { SessionRow(it, open, grouped = true) }
+            items(rows.take(PREVIEW_ROWS), key = { it.key }) { SessionRow(it, open, change, Modifier.animateItem(), grouped = true) }
         }
         sections[Filter.Waiting]?.let { section(Filter.Waiting, it) }
         if (terminal != null && resume != null) item("terminal") {
@@ -255,7 +246,7 @@ private fun Heading(label: String) {
 }
 
 @Composable
-private fun Priority(session: Session, open: () -> Unit) {
+private fun Priority(session: Session, arrange: ((Session, SessionChange) -> Unit)?, open: () -> Unit) {
     val follow = LocalSessionFollows.current?.action(session)
     val menu = remember(session.key, session.host) { mutableStateOf(false) }
     val waiting = session.group == Filter.Waiting
@@ -264,7 +255,7 @@ private fun Priority(session: Session, open: () -> Unit) {
     Card(shape = RoundedCornerShape(28.dp), colors = CardDefaults.cardColors(
         containerColor = if (waiting) colors.tertiaryContainer else colors.primaryContainer,
         contentColor = if (waiting) colors.onTertiaryContainer else colors.onPrimaryContainer)) {
-        Column(Modifier.fillMaxWidth().sessionClicks(open, menu.takeIf { follow != null }).padding(20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Column(Modifier.fillMaxWidth().sessionClicks(open, menu.takeIf { follow != null || arrange != null }).padding(20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(if (session.status == "failed") Icons.Rounded.ErrorOutline else if (waiting) Icons.Rounded.FrontHand else Icons.Rounded.ChatBubbleOutline, null, Modifier.size(20.dp))
                 Spacer(Modifier.width(8.dp))
@@ -287,7 +278,7 @@ private fun Priority(session: Session, open: () -> Unit) {
                         Icon(Icons.AutoMirrored.Rounded.ArrowForward, null, Modifier.padding(start = 12.dp).size(18.dp))
                     }
                 }
-                if (follow != null) SessionActions(session, menu, follow)
+                if (follow != null || arrange != null) SessionActions(session, menu, follow, arrange)
             }
         }
         if (steps != null) Box(Modifier.padding(start = 20.dp, end = 20.dp, bottom = 16.dp)) { StepLine(steps) }
@@ -342,52 +333,21 @@ private fun SessionActions(session: Session, menu: MutableState<Boolean>, follow
     }
 }
 
-private class SwipeAction(val label: String, val icon: ImageVector, val run: () -> Unit)
-
 @Composable
-private fun SwipeRow(left: SwipeAction?, right: SwipeAction?, content: @Composable () -> Unit) {
-    val slide = rememberSlide()
-    val distance = with(LocalDensity.current) { SWIPE_DISTANCE.toPx() }
-    val actions by rememberUpdatedState(left to right)
-    val side by remember { derivedStateOf { slide.offset.sign } }
-    val armed by remember(distance) { derivedStateOf { swipeSide(slide.offset, distance, actions.first != null, actions.second != null) != null } }
-    val haptics = LocalHapticFeedback.current
-    LaunchedEffect(armed) { if (armed) haptics.performHapticFeedback(HapticFeedbackType.GestureThresholdActivate) }
-    val colors = MaterialTheme.colorScheme
-    Box(Modifier.clipToBounds()) {
-        (if (side < 0) left else if (side > 0) right else null)?.let { action ->
-            Row(Modifier.matchParentSize().background(if (armed) colors.primaryContainer else colors.surfaceContainer).clearAndSetSemantics {}
-                .padding(horizontal = 16.dp), Arrangement.spacedBy(8.dp, if (side < 0) Alignment.End else Alignment.Start), Alignment.CenterVertically) {
-                val tint = if (armed) colors.onPrimaryContainer else colors.onSurfaceVariant
-                Icon(action.icon, null, Modifier.size(20.dp), tint)
-                Text(action.label, color = tint, style = MaterialTheme.typography.labelLarge)
-            }
-        }
-        val swipes = left != null || right != null
-        Box(Modifier.graphicsLayer { translationX = swipeShown(slide.offset, left != null, right != null) }
-            .then(if (swipes) Modifier.background(colors.surface).pointerInput(distance) {
-                detectSideSwipe({ slide.move(slide.offset + it) }) { lifted ->
-                    val (leftAction, rightAction) = actions
-                    val chosen = if (lifted) swipeSide(slide.offset, distance, leftAction != null, rightAction != null) else null
-                    slide.settle(0f)
-                    when (chosen) {
-                        SwipeSide.Left -> leftAction?.run?.invoke()
-                        SwipeSide.Right -> rightAction?.run?.invoke()
-                        null -> Unit
-                    }
-                }
-            } else Modifier)) { content() }
-    }
-}
-
-@Composable
-private fun SessionRow(session: Session, open: (Session) -> Unit, change: ((Session, SessionChange) -> Unit)? = null,
-    preview: Boolean = false, grouped: Boolean = false, query: String = "", place: Place? = null) {
+private fun SwipeSession(session: Session, change: ((Session, SessionChange) -> Unit)?, modifier: Modifier, shape: Shape = RectangleShape,
+    content: @Composable (((Session, SessionChange) -> Unit)?) -> Unit) {
     val arrange = change?.takeIf { session.canArrange }
     SwipeRow(
         arrange?.takeIf { session.archivable }?.let { act -> SwipeAction(ARCHIVE, Icons.Rounded.Archive) { act(session, SessionChange.Archive) } },
         arrange?.let { act -> SwipeAction(session.pinLabel, Icons.Rounded.PushPin) { act(session, SessionChange.Pin) } },
-    ) {
+        modifier, shape,
+    ) { content(arrange) }
+}
+
+@Composable
+private fun SessionRow(session: Session, open: (Session) -> Unit, change: ((Session, SessionChange) -> Unit)? = null, modifier: Modifier = Modifier,
+    preview: Boolean = false, grouped: Boolean = false, query: String = "", place: Place? = null) {
+    SwipeSession(session, change, modifier) { arrange ->
         Column {
             SessionRowContent(session, open, arrange, preview, grouped, query.trim(), place)
             if (!preview) session.steps?.let {
@@ -567,6 +527,6 @@ internal fun Workspace(sessions: List<Session>, filter: Filter, changeFilter: (F
                 val count = if (matches.size == 1) "1 match" else "${matches.size} matches"
                 TextButton({ changeFilter(Filter.All) }) { Text("Show $count across all statuses") }
             } else Text("No matching sessions", color = MaterialTheme.colorScheme.onSurfaceVariant)
-        } else items(visible, key = { it.key }) { SessionRow(it, open, change, query = query, place = locations[it.key]) }
+        } else items(visible, key = { it.key }) { SessionRow(it, open, change, Modifier.animateItem(), query = query, place = locations[it.key]) }
     }
 }

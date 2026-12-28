@@ -2,11 +2,15 @@ package ai.caudra.android
 
 import ai.caudra.android.chat.EntryRow
 import ai.caudra.android.chat.Message
+import ai.caudra.android.chat.QUOTE
 import ai.caudra.android.chat.Role
+import ai.caudra.android.chat.ToolCall
+import ai.caudra.android.chat.ToolStatus
 import ai.caudra.android.network.Session
 import ai.caudra.android.workspace.Catalog
 import ai.caudra.android.workspace.Place
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.lazy.LazyColumn
@@ -40,6 +44,7 @@ import org.junit.Rule
 import org.junit.Test
 
 private const val CONTENT = "content"
+private const val COPY = "Copy as Markdown"
 private const val SWIPE_MILLIS = 300L
 
 class NavigationGesturesTest {
@@ -193,17 +198,51 @@ class NavigationGesturesTest {
         }
     }
 
-    @Test fun shortSwipeLeftRevealsMoreForTheRowActions() {
-        val reply = "A reply to act on"
-        ui.setContent { CaudraTheme { Box { EntryRow(Message("a", Role.Agent, reply), { error("No output") }, true, {}, {}) } } }
-        ui.onNodeWithText(reply).performTouchInput { swipe(center, center - Offset(20.dp.toPx(), 0f), SWIPE_MILLIS) }
-        ui.onNodeWithText("More").assertDoesNotExist()
-        ui.onNodeWithText(reply).performTouchInput { swipe(center, center - Offset(70.dp.toPx(), 0f), SWIPE_MILLIS) }
-        ui.onNodeWithText("More").performClick()
-        ui.onNodeWithText("Copy as Markdown").assertIsDisplayed()
+    @Test fun homeRowsArchiveLeftAndPinRightLikeTheWorkspace() {
+        val changes = mutableListOf<Pair<String, SessionChange>>()
+        val lead = Session("1", "self", "Lead session", "", "", "idle", 3L, canArrange = true)
+        val recent = lead.copy(id = "2", title = "Recent session", updated = 2L)
+        val working = lead.copy(id = "3", title = "Working session", status = "working", updated = 1L)
+        ui.setContent { CaudraTheme {
+            Home(listOf(lead, recent, working), lead.key, { error("Opened a session") }, {}, change = { row, change -> changes += row.title to change })
+        } }
+        fun drag(title: String, distance: Float) = ui.onNodeWithText(title).performScrollTo().performTouchInput {
+            swipe(center, center + Offset(distance * 120.dp.toPx(), 0f), SWIPE_MILLIS)
+        }
+        drag(lead.title, 1f)
+        drag(recent.title, -1f)
+        drag(working.title, -1f)
+        ui.runOnIdle { assertEquals(listOf(lead.title to SessionChange.Pin, recent.title to SessionChange.Archive), changes) }
     }
 
-    @Test fun longMessagesRevealActionsWhereTheFingerSwiped() {
+    @Test fun swipingAMessageLeftOpensItsActionsWithoutAnotherTap() {
+        val reply = "A reply to act on"
+        ui.setContent { CaudraTheme { Box { EntryRow(Message("a", Role.Agent, reply), { error("No output") }, true, {}, {}) } } }
+        ui.onNodeWithText(reply).performTouchInput { swipe(center, center - Offset(30.dp.toPx(), 0f), SWIPE_MILLIS) }
+        ui.onNodeWithText(COPY).assertDoesNotExist()
+        ui.onNodeWithText(reply).performTouchInput { swipe(center, center - Offset(90.dp.toPx(), 0f), SWIPE_MILLIS) }
+        ui.onNodeWithText(COPY).assertIsDisplayed()
+    }
+
+    @Test fun swipingRightQuotesMessagesAndSpringsBackOnToolCards() {
+        val quoted = mutableListOf<String>()
+        val code = "val answer = 42"
+        val call = ToolCall("c", "file_read", "read", ToolStatus.Failed, outcome = "timeout")
+        ui.setContent { CaudraTheme { Column {
+            EntryRow(Message("a", Role.Agent, "Look:\n\n```kotlin\n$code\n```"), { error("No output") }, true, quoted::add, {})
+            EntryRow(call, { error("No output") }, true, quoted::add, {})
+        } } }
+        fun drag(text: String) = ui.onNodeWithText(text, substring = true).performTouchInput {
+            swipe(centerLeft, centerLeft + Offset(100.dp.toPx(), 0f), SWIPE_MILLIS)
+        }
+        drag("Look:")
+        drag(code)
+        drag("Timed out")
+        ui.runOnIdle { assertEquals(2, quoted.size) }
+        ui.onNodeWithText(COPY).assertDoesNotExist()
+    }
+
+    @Test fun longMessagesOpenTheirActionsWhereTheFingerSwiped() {
         val message = Message("long", Role.User, "A line in a long message\n\n".repeat(80))
         ui.setContent { CaudraTheme {
             LazyColumn(Modifier.fillMaxSize().testTag(CONTENT)) {
@@ -212,9 +251,8 @@ class NavigationGesturesTest {
         } }
         ui.onNodeWithTag(CONTENT).performTouchInput {
             val start = Offset(center.x, 70.dp.toPx())
-            swipe(start, start - Offset(76.dp.toPx(), 0f), SWIPE_MILLIS)
+            swipe(start, start - Offset(90.dp.toPx(), 0f), SWIPE_MILLIS)
         }
-        ui.onNodeWithText("More").assertIsDisplayed().performClick()
-        ui.onNodeWithText("Cite in composer").assertIsDisplayed()
+        ui.onNodeWithText(QUOTE).assertIsDisplayed()
     }
 }

@@ -442,6 +442,7 @@ internal fun Chat(
             val canSearch = ask == null && state.entries.isNotEmpty() && state.source == null
             var passages by remember(state.sessionId) { mutableStateOf<List<PassageSource>?>(null) }
             val context = LocalContext.current
+            val composer = remember { FocusRequester() }
             fun insert(text: String): Boolean {
                 val combined = if (draft.text.isEmpty()) text else draft.text + DRAFT_SEPARATOR + text
                 val problem = attachmentError(combined, draft.files)
@@ -452,6 +453,10 @@ internal fun Chat(
                 onDraft(draft.copy(text = combined))
                 searching = false
                 return true
+            }
+            fun quote(text: String) {
+                val typing = !searching && state.source == null && held == null
+                if (insert(text) && typing) composer.requestFocus()
             }
             if (ask == null && !state.sending) passages?.let { sources ->
                 PassageSheet(sources, notes, onNotes, compose = {
@@ -497,7 +502,6 @@ internal fun Chat(
             }
             val planWaits = session?.blocker == PLAN_BLOCKER && !state.running
             var chosen by rememberSaveable { mutableStateOf<String?>(null) }
-            val composer = remember { FocusRequester() }
             if (typing != null && (state.place != null || state.phase != Phase.Connecting)) {
                 TypeAtOnce(composer, typing)
             }
@@ -522,7 +526,7 @@ internal fun Chat(
                     state.entries.isEmpty() && state.phase is Phase.Offline -> Centered { Text("Reconnect to load this conversation.") }
                     state.entries.isEmpty() && state.history == null && !state.running -> Centered { Text("Send a message to get started.") }
                     else -> CompositionLocalProvider(LocalDelegations provides agents) {
-                        Conversation(state, list, searching, controller::earlier, { insert(it) }, { passages = it }, find, reading.marker, waitActions(state, controller), changes, controller::output)
+                        Conversation(state, list, searching, controller::earlier, ::quote, { passages = it }, find, reading.marker, waitActions(state, controller), changes, controller::output)
                     }
                 }
             }
@@ -656,7 +660,7 @@ private fun Header(state: ChatState, place: String?, onBack: () -> Unit, onRevie
         val switch = if (onSwitch == null) Modifier else Modifier.clickable(onClickLabel = "Switch session", onClick = onSwitch)
         Column(Modifier.weight(1f).then(switch).heightIn(min = 48.dp).padding(start = 4.dp), verticalArrangement = Arrangement.Center) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(state.title, Modifier.weight(1f, fill = false), style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(previewText(state.title), Modifier.weight(1f, fill = false), style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 if (onSwitch != null) Icon(Icons.Rounded.ExpandMore, null, Modifier.size(20.dp))
             }
             if (status.isNotEmpty()) {
