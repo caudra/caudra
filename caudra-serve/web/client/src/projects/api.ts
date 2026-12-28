@@ -100,7 +100,7 @@ export interface Project {
   node?: NodeId
   /** The spaces it may be used in, its own first. Absent while there is no space besides General, and for a directory of no project. */
   spaces?: SpaceId[]
-  /** What the spaces call it, set where `spaces` is. */
+  /** The ID of the project its folder belongs to, as spaces and memory name it. Comes with `spaces`, except from older machines. */
   project_id?: string
 }
 
