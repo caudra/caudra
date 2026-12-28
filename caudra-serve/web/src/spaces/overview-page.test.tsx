@@ -119,11 +119,12 @@ test.each([
   expect([shows(dialog), document.activeElement === more(CLIENT)]).toEqual([false, true])
 })
 
-test.each<[string, () => Promise<void>]>([
-  ["a new space", () => click(testId("space-new-start"))],
-  ["a space", () => pickFromMenu(more(RELEASE), asking(ADD_ITEMS))],
-])("what %s can take is read as the dialog opens, and what was known is offered meanwhile", async (_, open) => {
-  const hub = spacesHub({ items: BEFORE })
+test.each<[string, SpacesView, () => Promise<void>]>([
+  ["the first space", ONLY_GENERAL, () => click(testId("space-new-start", testId("spaces-empty")!))],
+  ["a new space", TEST_SPACES, () => click(testId("space-new-start"))],
+  ["a space", TEST_SPACES, () => pickFromMenu(more(RELEASE), asking(ADD_ITEMS))],
+])("what %s can take is read as the dialog opens, and what was known is offered meanwhile", async (_, view, open) => {
+  const hub = spacesHub({ view, items: BEFORE })
   await openPage(hub, OVERVIEW)
   const answer = Promise.withResolvers<SpaceItems>()
   hub.answers[SPACE_ITEMS_PATH] = answer.promise
