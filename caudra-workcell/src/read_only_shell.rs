@@ -8,6 +8,7 @@
 //! Deciding what a word means from its raw text is what leaked `$HOME`, then a
 //! brace expansion, so the decoding is not repeated here.
 
+use std::io::ErrorKind;
 use std::iter;
 use std::path::{Component, Path, PathBuf};
 
@@ -186,7 +187,6 @@ const GIT_READ_FLAGS: &[&str] = &[
     "--always",
     "--name-only",
     "--no-index",
-    "--stdin",
     "--normalize",
     "--allow-onelevel",
     "--contains",
@@ -598,6 +598,9 @@ const FIND_TEXT_TESTS: &[&str] = &[
     "-wholename",
     "-xtype",
 ];
+const DF: &str = "df";
+/// Writes what the machine still holds in memory to its disks.
+const DF_DENIED_FLAGS: &[&str] = &["--sync"];
 const SORT: &str = "sort";
 /// `-o`, `-T`, and `--compress-program` write or run something, and
 /// `--files0-from` and `--random-source` read a path nobody reviewed, so all
@@ -662,6 +665,8 @@ const PS_REFUSAL: &str = "`ps` shows the commands of every space.";
 const SPELL_OUT: &str = "Name each path in full, as a word of its own.";
 const DEVICE_REFUSAL: &str = "is a device or a pipe. Reading it can take input that another \
      program waits for. Name only files and folders.";
+const UNFOLLOWED_REFUSAL: &str = "leads where Caudra can't follow it. Shorten it, or read the \
+     file with file_read.";
 const LEAVING_REFUSAL: &str = "can leave the folders it names through a link or a submodule. \
      Name single files, or drop the flag that follows them.";
 const REPOSITORY_REFUSAL: &str = "Run git in a checkout, or read the files with file_read.";
@@ -682,8 +687,8 @@ pub(crate) const SHELL_STATE_VARIABLES: &[&str] = &[
 /// same is true of `sed`, which is why `sed` is recognized by its script rather
 /// than by its flags and is not in the list below.
 const READ_ONLY_COMMANDS: &[&str] = &[
-    "[", "basename", "cat", "cd", "df", "dirname", ECHO, "head", LS, PS, "pwd", "readlink",
-    "realpath", "stat", TAIL, "test", "true", "uname", "which",
+    "[", "basename", "cat", "cd", "dirname", ECHO, "head", LS, PS, "pwd", "readlink", "realpath",
+    "stat", TAIL, "test", "true", "uname", "which",
 ];
 /// Commands that open what they name and nothing below it, unless one of
 /// `RECURSIVE_FLAGS` says so. Every other command counts as one that opens
@@ -698,7 +703,7 @@ const NAMED_ONLY: &[&str] = &[
     "comm",
     "cut",
     "date",
-    "df",
+    DF,
     "dirname",
     ECHO,
     "file",
@@ -1215,6 +1220,7 @@ fn only_reads(executable: &str, arguments: &[&str]) -> Result<(), NotReadOnly> {
                     }))
         }
         FIND => !runs_flagged_command(FIND, arguments) && !denies(arguments, FIND_DENIED_FLAGS),
+        DF => !denies(arguments, DF_DENIED_FLAGS),
         SED => sed_only_prints(arguments),
         "date" => arguments.iter().all(|argument| {
             matches!(*argument, "-u" | "--utc" | "--universal") || argument.starts_with('+')
@@ -1298,12 +1304,19 @@ fn check_commands(facts: &ShellFacts, permissions: &PermissionManager) -> Result
         .check_reads(opened.resources(&permissions.project_cwd()))
         .map_err(|refusal| NotRead::Closed(refusal.to_string()))?;
     // Only now, because this tells what is in a folder.
-    match opened.paths().find(|path| is_device(path)) {
-        Some(device) => Err(NotRead::Unproven(format!(
-            "`{}` {DEVICE_REFUSAL}",
-            device.display()
-        ))),
+    match opened.paths().find_map(|path| Some((path, doubt(path)?))) {
+        Some((path, reason)) => Err(NotRead::Unproven(format!("`{}` {reason}", path.display()))),
         None => Ok(()),
+    }
+}
+
+/// Why opening `path` may do something else than read what the walls judged.
+/// They take a path for its own text where something keeps Caudra from
+/// following it, which is right only when nothing is there.
+fn doubt(path: &Path) -> Option<&'static str> {
+    match path.canonicalize() {
+        Err(error) if error.kind() != ErrorKind::NotFound => Some(UNFOLLOWED_REFUSAL),
+        _ => is_device(path).then_some(DEVICE_REFUSAL),
     }
 }
 
@@ -1974,9 +1987,9 @@ mod tests {
     use super::{
         CODE_TOOL, CONTROL_FLOW_REFUSAL, CommandPaths, DEVICE_REFUSAL, DYNAMIC_REFUSAL, FILE_TOOLS,
         FIND, GIT, LEAVING_REFUSAL, NotRead, NotReadOnly, PS_REFUSAL, REDIRECT_REFUSAL,
-        REFUSAL_LEAD, REPOSITORY_REFUSAL, RG, ReadRoots, SED, SPELL_OUT, UNPARSED_REFUSAL,
-        WEB_TOOL, WRAPPER_REFUSAL, check_commands, command_paths, confined_read, is_read_only,
-        refusal, scope_is_read_only, shell_read_only_verdict, untold,
+        REFUSAL_LEAD, REPOSITORY_REFUSAL, RG, ReadRoots, SED, SPELL_OUT, UNFOLLOWED_REFUSAL,
+        UNPARSED_REFUSAL, WEB_TOOL, WRAPPER_REFUSAL, check_commands, command_paths, confined_read,
+        is_read_only, refusal, scope_is_read_only, shell_read_only_verdict, untold,
     };
     use crate::pattern_analysis::shell_facts;
     use caudra_agent::permissions::PermissionManager;
@@ -1993,6 +2006,10 @@ mod tests {
     use workcell::shell::{ShellCommandAnalysis, ShellCommandScope, ShellWord};
 
     const PROJECT: &str = "/home/dev/project";
+    #[cfg(target_os = "linux")]
+    const LONGEST_PATH: usize = 4096;
+    #[cfg(target_os = "linux")]
+    const LONGEST_NAME: usize = 255;
     const DENIAL_IS_LOAD_BEARING: &str = "a denied flag must keep disqualifying its command";
     const COMMAND_SEPARATOR: &str = " && ";
     const NOTES: &str = "notes.md";
@@ -2047,6 +2064,7 @@ mod tests {
     #[test_case("git stash list -- --output=.git/config", Err(NotReadOnly::UnsupportedInvocation); "git_stash_writing_from_behind_two_dashes")]
     #[test_case("git stash list -- -O../patterns -p", Err(NotReadOnly::UnsupportedInvocation); "git_stash_reading_from_behind_two_dashes")]
     #[test_case("git blame -- notes.md --output=.git/config", Err(NotReadOnly::UnsupportedInvocation); "git_blame_writing_from_behind_two_dashes")]
+    #[test_case("git rev-list --stdin", Err(NotReadOnly::UnsupportedInvocation); "git_reading_flags_from_its_input")]
     #[test_case("git log -- ./-x", Ok(()); "a_path_that_starts_with_a_dash")]
     #[test_case("git cat-file HEAD:notes.md --textconv", Err(NotReadOnly::UnsupportedInvocation); "git_textconv_behind_the_object")]
     #[test_case("grep -n -- --flag src", Ok(()); "a_pattern_behind_two_dashes")]
@@ -2054,6 +2072,7 @@ mod tests {
     #[test_case("grep --label -- -R needle src", Err(NotReadOnly::UnsupportedInvocation); "grep_following_links_behind_a_label")]
     #[test_case("du --exclude -- -L src", Err(NotReadOnly::UnsupportedInvocation); "du_following_links_behind_a_pattern")]
     #[test_case("uniq notes.md -c", Err(NotReadOnly::UnsupportedInvocation); "uniq_that_may_write_what_follows_its_file")]
+    #[test_case("df --sync", Err(NotReadOnly::UnsupportedInvocation); "df_that_writes_to_the_disks_first")]
     #[test_case("cat notes.md > out.txt", Ok(()); "redirect_is_not_a_scope_fact")]
     #[test_case("cat .env", Ok(()); "protected_path_is_not_a_scope_fact")]
     #[test_case("cat /etc/shadow", Ok(()); "confinement_is_not_a_scope_fact")]
@@ -3127,6 +3146,16 @@ mod tests {
         assert!(refusal_of(command).is_some(), "{command}");
     }
 
+    #[cfg(target_os = "linux")]
+    fn output_of(command: &str, folder: &Path) -> String {
+        let run = Command::new("bash")
+            .args(["-c", command])
+            .current_dir(folder)
+            .output()
+            .expect("bash");
+        String::from_utf8_lossy(&run.stdout).into_owned()
+    }
+
     /// A process that Caudra starts sees another folder there than Caudra.
     #[cfg(target_os = "linux")]
     #[test_case("cat /proc/self/cwd/../closed/notes.md"; "the_folder_it_runs_in")]
@@ -3140,15 +3169,54 @@ mod tests {
         let neighbors = Neighbors::new();
         let open = neighbors.base.join(OPEN);
         symlink("/proc/self/cwd/../closed/notes.md", open.join("process.md")).expect("link");
-        let read = Command::new("bash")
-            .args(["-c", command])
-            .current_dir(&open)
-            .output()
-            .expect("bash");
 
-        assert_eq!(String::from_utf8_lossy(&read.stdout).trim_end(), "needle");
+        assert_eq!(output_of(command, &open).trim_end(), "needle");
         let checked = neighbors.check(command);
         assert!(matches!(checked, Err(NotRead::Closed(_))), "{checked:?}");
+    }
+
+    /// Behind a link that is short itself.
+    #[cfg(target_os = "linux")]
+    fn a_link_in_a_folder_too_deep_for_a_path(open: &Path, closed: &Path) -> String {
+        let name = "n".repeat(LONGEST_NAME);
+        let mut folder = open.to_path_buf();
+        for depth in 0..=LONGEST_PATH / LONGEST_NAME {
+            let deeper = folder.join(&name);
+            fs::create_dir(&deeper).expect("folder");
+            folder = open.join(depth.to_string());
+            symlink(deeper, &folder).expect("link");
+        }
+        let link = folder.join(NOTES);
+        symlink(closed.join(NOTES), &link).expect("link");
+        format!("cat {}", link.display())
+    }
+
+    /// Git reads its name up to the zero byte.
+    #[cfg(target_os = "linux")]
+    fn a_checkout_with_a_zero_byte_in_its_name(open: &Path, closed: &Path) -> String {
+        fs::write(closed.join("needle"), "").expect("file");
+        let config = format!(
+            "[core]\n\trepositoryformatversion = 0\n\tworktree = {}\0\n",
+            closed.display()
+        );
+        fs::write(open.join(".git/config"), config).expect("config");
+        "git ls-files -o".into()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test_case(a_link_in_a_folder_too_deep_for_a_path; "a_link_in_a_folder_too_deep_for_a_path")]
+    #[test_case(a_checkout_with_a_zero_byte_in_its_name; "a_checkout_with_a_zero_byte_in_its_name")]
+    fn a_line_may_not_open_what_caudra_cannot_follow(prepare: fn(&Path, &Path) -> String) {
+        let neighbors = Neighbors::new();
+        let [open, closed] = [OPEN, CLOSED].map(|folder| neighbors.base.join(folder));
+        let command = prepare(&open, &closed);
+        assert!(output_of(&command, &open).contains("needle"));
+
+        let checked = neighbors.check(&command);
+        assert!(
+            matches!(&checked, Err(NotRead::Unproven(refusal)) if refusal.contains(UNFOLLOWED_REFUSAL)),
+            "{checked:?}"
+        );
     }
 
     /// The walls would judge another name than the one the command opens.

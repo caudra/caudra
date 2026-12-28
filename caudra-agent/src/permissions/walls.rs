@@ -575,6 +575,10 @@ fn entry(shelf: &Path, path: &Path) -> Option<(PathBuf, String)> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use std::fs::Permissions;
+    #[cfg(unix)]
+    use std::os::unix::fs::{PermissionsExt, symlink};
     use std::process::Command;
 
     use caudra_config::PermissionsConfig;
@@ -586,6 +590,8 @@ mod tests {
     use caudra_storage::serve_record::serve_record_path;
     use caudra_storage::sessions::{LedgerEntry, SessionDatabase, StoredTokenUsage};
     use caudra_storage::usage_ledger::LedgerPurpose;
+    #[cfg(unix)]
+    use rustix::process::geteuid;
     use tempfile::TempDir;
     use test_case::test_case;
 
@@ -608,6 +614,9 @@ mod tests {
     const MODEL: &str = "test/model";
     const IDENTITY: [&str; 4] = ["-c", "user.name=T", "-c", "user.email=t@example.test"];
     const SECRET: &str = "the fee is 40";
+    /// The mode of a folder that nobody may enter.
+    #[cfg(unix)]
+    const LOCKED: u32 = 0o600;
     /// Print [`SECRET`] from a commit and from a checkout.
     const SHOW: &[&str] = &["show", "HEAD:notes.md"];
     const DIFF: &[&str] = &["diff"];
@@ -866,7 +875,7 @@ mod tests {
     fn no_space_follows_a_link_into_a_process() {
         let fixture = Fixture::new();
         let link = fixture.base.join("ours/link");
-        std::os::unix::fs::symlink("/proc/self/cwd/../cwd", &link).unwrap();
+        symlink("/proc/self/cwd/../cwd", &link).unwrap();
         let read = read(&fixture.walls(fixture.caudra), &link.join(NOTE));
         assert!(matches!(read, Err(WallError::Closed(place)) if place == Path::new(OWN_PROCESS)));
     }
@@ -887,7 +896,7 @@ mod tests {
 
     #[cfg(unix)]
     fn a_linked_git_directory(peek: &Path, theirs: &Path) {
-        std::os::unix::fs::symlink(theirs.join(GIT_MARKER), peek.join(GIT_MARKER)).unwrap();
+        symlink(theirs.join(GIT_MARKER), peek.join(GIT_MARKER)).unwrap();
     }
 
     fn a_shared_git_directory(peek: &Path, theirs: &Path) {
@@ -1010,16 +1019,70 @@ mod tests {
         );
     }
 
-    #[test]
-    fn git_does_not_pass_over_a_broken_repository_into_one_of_another_space() {
+    fn a_file_for(folder: &Path) {
+        fs::remove_dir_all(folder).unwrap();
+        fs::write(folder, "").unwrap();
+    }
+
+    #[cfg(unix)]
+    fn a_locked_folder_for(folder: &Path) {
+        fs::remove_dir_all(folder).unwrap();
+        fs::create_dir(folder).unwrap();
+        fs::set_permissions(folder, Permissions::from_mode(LOCKED)).unwrap();
+    }
+
+    #[test_case(|inner| fs::remove_file(inner.join("HEAD")).unwrap(); "without_its_head")]
+    #[test_case(|inner| a_file_for(&inner.join("objects")); "with_a_file_for_its_objects")]
+    #[cfg_attr(unix, test_case(|inner| a_locked_folder_for(&inner.join("objects")); "with_locked_objects"))]
+    #[cfg_attr(unix, test_case(|inner| a_locked_folder_for(&inner.join("refs")); "with_locked_refs"))]
+    fn git_does_not_pass_over_a_broken_repository_into_one_of_another_space(damage: fn(&Path)) {
+        #[cfg(unix)]
+        if geteuid().is_root() {
+            eprintln!("skipped: running as root, which enters any folder");
+            return;
+        }
         let fixture = Fixture::new();
         let [ours, inner] = ["ours", "ours/inner"].map(|folder| fixture.base.join(folder));
         commit_a_secret(&ours);
         assert!(fixture.git_may_run_in(&inner, fixture.client));
-        fs::remove_file(inner.join(".git/HEAD")).unwrap();
+        damage(&inner.join(GIT_MARKER));
 
         assert!(git(&inner, SHOW).contains(SECRET));
         assert!(!fixture.git_may_run_in(&inner, fixture.client));
+    }
+
+    #[cfg(unix)]
+    #[test_case(itself, "index"; "its_index")]
+    #[test_case(itself, "info"; "what_it_is_told")]
+    #[test_case(itself, "info/exclude"; "what_it_ignores")]
+    #[test_case(itself, "logs"; "its_logs")]
+    #[test_case(itself, "logs/HEAD"; "the_log_of_its_head")]
+    #[test_case(itself, "objects/pack"; "its_packs")]
+    #[test_case(itself, "packed-refs"; "its_packed_refs")]
+    #[test_case(itself, "refs"; "its_refs")]
+    #[test_case(a_linked_checkout, "packed-refs"; "what_a_linked_checkout_shares")]
+    #[test_case(a_linked_checkout, "worktrees/linked/index"; "what_a_linked_checkout_has_alone")]
+    fn git_does_not_follow_a_link_into_a_repository_of_another_space(
+        checkout: fn(&Path) -> PathBuf,
+        entry: &str,
+    ) {
+        let fixture = Fixture::new();
+        let [peek, theirs] = ["plain/peek", "theirs"].map(|folder| fixture.base.join(folder));
+        fs::create_dir(&peek).unwrap();
+        git(&peek, &["init", "-q"]);
+        commit(&peek);
+        let checkout = checkout(&peek);
+        let [link, target] =
+            [&peek, &theirs].map(|repository| repository.join(GIT_MARKER).join(entry));
+        if link.exists() {
+            fs::rename(&link, link.with_extension("lost")).unwrap();
+        }
+        symlink(target, link).unwrap();
+
+        assert_eq!(
+            [fixture.caudra, fixture.client].map(|space| fixture.git_may_run_in(&checkout, space)),
+            [false, true]
+        );
     }
 
     #[test_case("plain" => true; "a_folder_outside_every_repository")]
@@ -1221,7 +1284,7 @@ mod tests {
     fn a_folder_behind_a_link_has_the_notes_of_the_one_it_leads_to() {
         let fixture = Fixture::new();
         let link = fixture.base.join("link");
-        std::os::unix::fs::symlink(fixture.base.join("plain"), &link).unwrap();
+        symlink(fixture.base.join("plain"), &link).unwrap();
         let manager = mgr_with(PermissionsConfig::default(), link);
         let [_, notes] = project_document_dirs(&fixture.state, &manager.project_cwd());
         let note = [resource(File, &notes.join(NOTE), Read)];
@@ -1424,7 +1487,7 @@ mod tests {
         let folder = fixture.base.join(to).join("folder");
         fs::create_dir(&folder).unwrap();
         let link = fixture.base.join(from).join("link");
-        std::os::unix::fs::symlink(folder, &link).unwrap();
+        symlink(folder, &link).unwrap();
         assert!(matches!(
             read(&fixture.walls(fixture.caudra), &link.join("..").join(NOTE)),
             Err(WallError::Closed(_))

@@ -3,7 +3,7 @@
 //! to ask about each.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use caudra_storage::paths::normalize_path;
 use gix::bstr::ByteSlice;
@@ -27,6 +27,18 @@ const CONFIG_FILE: &str = "config";
 /// The configuration of one checkout among several of its repository.
 const CHECKOUT_CONFIG_FILE: &str = "config.worktree";
 const WORKTREE_KEY: &str = "core.worktree";
+/// What else git reads in a repository, wherever a link leads it. `hooks` is
+/// absent: many people link it to a folder of their own.
+const LINKABLE: [&str; 8] = [
+    "index",
+    "info",
+    "info/exclude",
+    "logs",
+    "logs/HEAD",
+    "objects/pack",
+    "packed-refs",
+    REFS_DIR,
+];
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
 
 /// Every folder git reads when it runs in `folder`, none outside a repository,
@@ -65,10 +77,15 @@ fn opened_through(marker: &Path, root: &Path) -> Option<Vec<PathBuf>> {
         git_dir.clone()
     };
     // Git looks further up when it does not take this one for a repository.
-    if !is_head(&git_dir.join(HEAD_FILE)) || !common.join(REFS_DIR).is_dir() {
+    let enters = |folder: &str| common.join(folder).join(Component::CurDir).is_dir();
+    if !is_head(&git_dir.join(HEAD_FILE)) || !enters(REFS_DIR) || !enters(OBJECTS_DIR) {
         return None;
     }
     let mut opened = vec![root.to_path_buf(), git_dir.clone(), common.clone()];
+    for folder in [&git_dir, &common] {
+        let entries = LINKABLE.iter().map(|entry| folder.join(entry));
+        opened.extend(entries.filter(|entry| entry.is_symlink()));
+    }
     opened.extend(object_stores(&common.join(OBJECTS_DIR))?);
     for config in [common.join(CONFIG_FILE), git_dir.join(CHECKOUT_CONFIG_FILE)] {
         opened.extend(worktrees(&config, &git_dir)?);

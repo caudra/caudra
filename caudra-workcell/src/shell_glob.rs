@@ -8,14 +8,17 @@ use std::{
 
 use globset::Glob;
 
-const GLOB_CHARACTERS: [char; 3] = ['*', '?', '['];
+const GLOB_CHARACTERS: [char; 3] = ['*', ANY_CHARACTER, CLASS_OPEN];
 /// `!` negates a class, and outside one bash and globset both read it as
 /// itself.
 const WILDCARDS: &str = "*?!";
 const LITERAL_PUNCTUATION: &str = "._/+@:,=-";
 const FLAG_PREFIX: char = '-';
+const ANY_CHARACTER: char = '?';
 const CLASS_OPEN: char = '[';
 const CLASS_CLOSE: char = ']';
+/// The length of a range that goes on, as in `0-9-_`.
+const LONGER_RANGE: usize = 5;
 const SEPARATOR: char = '/';
 const FILESYSTEM_ROOT: &str = "/";
 const HIDDEN_PREFIX: &str = ".";
@@ -45,6 +48,19 @@ pub(crate) fn safe_glob(word: &str) -> bool {
             character => literal(character) || WILDCARDS.contains(character),
         })
         && !in_class
+        && !word
+            .split(CLASS_OPEN)
+            .filter_map(|text| text.split_once(CLASS_CLOSE))
+            .any(|(class, _)| range_goes_on(class))
+}
+
+/// Whether a class goes on with `-` behind a range, as in `[0-9-_]`. That is a
+/// character of its own for bash, and a longer range for globset.
+fn range_goes_on(class: &str) -> bool {
+    class
+        .as_bytes()
+        .windows(LONGER_RANGE)
+        .any(|text| matches!(text, [_, b'-', _, b'-', _]))
 }
 
 fn literal(character: char) -> bool {
@@ -62,7 +78,8 @@ pub(crate) struct Expansion {
 /// The expansion of `pattern` run from `workdir` with bash's default options:
 /// no dotglob, so only a component that starts with `.` matches a name that
 /// does, and no component crosses `/`. Each directory's matches come in sorted
-/// order.
+/// order. A name beyond ASCII counts as a match of `?` and of a class, because
+/// there globset compares bytes, and bash characters in most languages.
 ///
 /// `None` when the expansion reads more than `MAX_SCANNED_ENTRIES` entries or
 /// yields more than `MAX_MATCHES` words, when globset cannot read a component,
@@ -75,7 +92,7 @@ pub(crate) fn expand_glob(pattern: &str, workdir: &Path) -> Option<Expansion> {
     };
     let mut budget = MAX_SCANNED_ENTRIES;
     let mut listed = Vec::new();
-    let matches = pattern
+    let mut matches = pattern
         .split(SEPARATOR)
         .filter(|component| !component.is_empty())
         .try_fold(vec![PathBuf::from(start)], |words, component| {
@@ -91,6 +108,12 @@ pub(crate) fn expand_glob(pattern: &str, workdir: &Path) -> Option<Expansion> {
             };
             (expanded.len() <= MAX_MATCHES).then_some(expanded)
         })?;
+    // Bash compares bytes too in some languages. It may then match none of
+    // these names, and pass the pattern itself.
+    let beyond_ascii = |word: &PathBuf| !word.as_os_str().as_encoded_bytes().is_ascii();
+    if matches.iter().any(beyond_ascii) {
+        matches.push(pattern.into());
+    }
     Some(Expansion { listed, matches })
 }
 
@@ -103,6 +126,7 @@ fn matching_entries(
     budget: &mut usize,
 ) -> Option<Vec<PathBuf>> {
     let matcher = Glob::new(component).ok()?.compile_matcher();
+    let one_character = component.contains([ANY_CHARACTER, CLASS_OPEN]);
     let hidden = component.starts_with(HIDDEN_PREFIX);
     if hidden && matcher.is_match(PARENT_DIRECTORY) {
         return None;
@@ -122,11 +146,9 @@ fn matching_entries(
             names
                 .into_iter()
                 .filter(|name| {
-                    (hidden
-                        || !name
-                            .as_encoded_bytes()
-                            .starts_with(HIDDEN_PREFIX.as_bytes()))
-                        && matcher.is_match(name)
+                    let text = name.as_encoded_bytes();
+                    (hidden || !text.starts_with(HIDDEN_PREFIX.as_bytes()))
+                        && (matcher.is_match(name) || (one_character && !text.is_ascii()))
                 })
                 .map(|name| directory.join(name)),
         );
@@ -162,6 +184,9 @@ mod tests {
     #[test_case("src/[a/b]*" => false; "a_separator_inside_a_class")]
     #[test_case("src/[ab*" => false; "an_unclosed_class")]
     #[test_case("src/a]*" => false; "a_stray_class_end")]
+    #[test_case("log[0-9-_].txt" => false; "a_dash_behind_a_range")]
+    #[test_case("log[0-9-].txt" => true; "a_dash_at_the_end_of_a_class")]
+    #[test_case("a-b-c/*" => true; "dashes_outside_a_class")]
     fn a_safe_glob_is_literal_text_with_wildcards(word: &str) -> bool {
         safe_glob(word)
     }
@@ -183,6 +208,19 @@ mod tests {
         assert_eq!(
             expand_glob(pattern, root.path()).map(|expansion| expansion.matches),
             expected.map(|words| words.iter().map(PathBuf::from).collect())
+        );
+    }
+
+    #[test_case("./?.md", &["./ü.md", "./?.md"]; "a_question_mark")]
+    #[test_case("./[!a-z].md", &["./ü.md", "./[!a-z].md"]; "a_class")]
+    #[test_case("./a*", &[]; "no_star")]
+    fn a_name_beyond_ascii_may_match_what_stands_for_one_character(pattern: &str, words: &[&str]) {
+        let root = tempfile::tempdir().expect("root");
+        fs::write(root.path().join("ü.md"), FIXTURE).expect("file");
+        let expansion = expand_glob(pattern, root.path()).expect("an expansion");
+        assert_eq!(
+            expansion.matches,
+            words.iter().map(PathBuf::from).collect::<Vec<_>>()
         );
     }
 
