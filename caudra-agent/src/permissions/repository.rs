@@ -37,16 +37,17 @@ pub fn opened_by_git(folder: &Path) -> Option<Vec<PathBuf>> {
         if marker.symlink_metadata().is_ok() {
             return opened_through(&marker, root);
         }
-        // A folder with a `HEAD` can be a repository without a checkout.
-        if root
-            .join(HEAD_FILE)
-            .symlink_metadata()
-            .is_ok_and(|entry| !entry.is_dir())
-        {
+        if may_be_bare(root) {
             return None;
         }
     }
     Some(Vec::new())
+}
+
+/// Whether git may take `folder` itself for a repository without a checkout.
+fn may_be_bare(folder: &Path) -> bool {
+    let holds = |entry: &str| folder.join(entry).symlink_metadata().is_ok();
+    holds(HEAD_FILE) && (holds(COMMONDIR_FILE) || (holds(OBJECTS_DIR) && holds(REFS_DIR)))
 }
 
 /// What git reads through the `.git` at `marker` in the checkout `root`.

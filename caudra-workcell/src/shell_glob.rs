@@ -55,7 +55,7 @@ fn literal(character: char) -> bool {
 pub(crate) struct Expansion {
     /// The folders it lists on the way.
     pub(crate) listed: Vec<PathBuf>,
-    /// The paths it passes. None at all means it passes the pattern itself.
+    /// The words it passes. None at all means it passes the pattern itself.
     pub(crate) matches: Vec<PathBuf>,
 }
 
@@ -65,29 +65,28 @@ pub(crate) struct Expansion {
 /// order.
 ///
 /// `None` when the expansion reads more than `MAX_SCANNED_ENTRIES` entries or
-/// yields more than `MAX_MATCHES` paths, when globset cannot read a component,
+/// yields more than `MAX_MATCHES` words, when globset cannot read a component,
 /// or when a component matches `..`, which bash before 5.2 lists.
 pub(crate) fn expand_glob(pattern: &str, workdir: &Path) -> Option<Expansion> {
     let start = if pattern.starts_with(SEPARATOR) {
-        Path::new(FILESYSTEM_ROOT)
+        FILESYSTEM_ROOT
     } else {
-        workdir
+        ""
     };
     let mut budget = MAX_SCANNED_ENTRIES;
     let mut listed = Vec::new();
     let matches = pattern
         .split(SEPARATOR)
         .filter(|component| !component.is_empty())
-        .try_fold(vec![start.to_path_buf()], |paths, component| {
+        .try_fold(vec![PathBuf::from(start)], |words, component| {
             let expanded = if component.contains(GLOB_CHARACTERS) {
-                let entries = matching_entries(component, &paths, &mut budget)?;
-                listed.extend(paths);
-                entries
+                listed.extend(words.iter().map(|word| workdir.join(word)));
+                matching_entries(component, &words, workdir, &mut budget)?
             } else {
-                paths
+                words
                     .into_iter()
-                    .map(|path| path.join(component))
-                    .filter(|path| path.symlink_metadata().is_ok())
+                    .map(|word| word.join(component))
+                    .filter(|word| workdir.join(word).symlink_metadata().is_ok())
                     .collect()
             };
             (expanded.len() <= MAX_MATCHES).then_some(expanded)
@@ -95,11 +94,12 @@ pub(crate) fn expand_glob(pattern: &str, workdir: &Path) -> Option<Expansion> {
     Some(Expansion { listed, matches })
 }
 
-/// The entries of `directories` one glob component matches, charging every
-/// entry read to `budget`.
+/// The entries of `directories` in `workdir` one glob component matches,
+/// charging every entry read to `budget`.
 fn matching_entries(
     component: &str,
     directories: &[PathBuf],
+    workdir: &Path,
     budget: &mut usize,
 ) -> Option<Vec<PathBuf>> {
     let matcher = Glob::new(component).ok()?.compile_matcher();
@@ -109,7 +109,7 @@ fn matching_entries(
     }
     let mut matches = Vec::new();
     for directory in directories {
-        let Ok(entries) = fs::read_dir(directory) else {
+        let Ok(entries) = fs::read_dir(workdir.join(directory)) else {
             continue;
         };
         let mut names = Vec::new();
@@ -137,6 +137,7 @@ fn matching_entries(
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::path::PathBuf;
 
     use test_case::test_case;
 
@@ -181,7 +182,7 @@ mod tests {
 
         assert_eq!(
             expand_glob(pattern, root.path()).map(|expansion| expansion.matches),
-            expected.map(|paths| paths.iter().map(|path| root.path().join(path)).collect())
+            expected.map(|words| words.iter().map(PathBuf::from).collect())
         );
     }
 

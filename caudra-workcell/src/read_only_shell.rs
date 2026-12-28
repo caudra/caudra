@@ -28,7 +28,7 @@ use workcell::shell::{
 };
 
 use crate::pattern_analysis::{CommandFacts, NULL_DEVICE, ShellFacts, shell_facts};
-use crate::shell_glob::{Expansion, expand_glob};
+use crate::shell_glob::expand_glob;
 
 const VERSION_FLAG: &str = "--version";
 const VERSION_ONLY: &[&str] = &[VERSION_FLAG];
@@ -98,9 +98,10 @@ const GIT_CAT_FILE_FLAGS: &[&str] = &["-p", "-t", "-s", "-e"];
 /// Short flags whose value travels glued to them, as in `-U5`, `-M50%`, and
 /// `-Sneedle`.
 const GIT_GLUED_FLAGS: &[&str] = &["-U", "-M", "-C", "-B", "-S", "-G", "-n"];
-/// Subcommands with a short flag whose value is a file they read. Git prints
-/// lines of either file, in its matches or its errors.
-const GIT_FILE_FLAGS: &[(&str, &str)] = &[("blame", "-S"), ("grep", PATTERN_FILE_FLAG)];
+/// Subcommands with a short flag whose value is a file they read, and the
+/// letters of their other flags with a value. Git prints lines of either file,
+/// in its matches or its errors.
+const GIT_FILE_FLAGS: &[(&str, char, &str)] = &[("blame", 'S', ""), ("grep", 'f', "ABCem")];
 const GIT_READ_FLAGS: &[&str] = &[
     "--oneline",
     "--short",
@@ -319,43 +320,118 @@ const GREP_OPTIONS: Options = Options::switches(
 );
 /// Only what finds the search pattern among ripgrep's words: its flags are
 /// judged by `RG_DENIED_FLAGS`. A flag missing here leaves the pattern
-/// unplaced, and then every word is confined like a path. A flag listed as
-/// taking a value that does not would make a path the pattern, so only the
-/// certain ones are, and `-f` is not: its value is a file to read.
+/// unplaced, and then every word is confined like a path. `--file` and
+/// `--ignore-file` are missing for that, because their values are files to
+/// read, and so is every flag that follows links or starts a program.
 const RG_OPTIONS: Options = Options::switches(
-    "0FHINPSUVabcilnopqsuvwx.",
+    "0FHINPSUVabchilnopqsuvwx.",
     &[
+        "--auto-hybrid-regex",
+        "--binary",
+        "--block-buffered",
+        "--byte-offset",
         "--case-sensitive",
         "--column",
         "--count",
         "--count-matches",
+        "--crlf",
+        "--debug",
         "--files",
         "--files-with-matches",
         "--files-without-match",
         "--fixed-strings",
         "--glob-case-insensitive",
         "--heading",
+        "--help",
         "--hidden",
+        "--ignore",
         "--ignore-case",
+        "--ignore-dot",
+        "--ignore-exclude",
+        "--ignore-file-case-insensitive",
+        "--ignore-files",
+        "--ignore-global",
+        "--ignore-messages",
+        "--ignore-parent",
+        "--ignore-vcs",
+        "--include-zero",
         "--invert-match",
         "--json",
+        "--line-buffered",
         "--line-number",
+        "--line-regexp",
+        "--max-columns-preview",
+        "--messages",
+        "--mmap",
         "--multiline",
+        "--multiline-dotall",
+        "--no-auto-hybrid-regex",
+        "--no-binary",
+        "--no-block-buffered",
+        "--no-byte-offset",
+        "--no-column",
+        "--no-config",
+        "--no-context-separator",
+        "--no-crlf",
+        "--no-encoding",
         "--no-filename",
+        "--no-fixed-strings",
+        "--no-follow",
+        "--no-glob-case-insensitive",
         "--no-heading",
+        "--no-hidden",
         "--no-ignore",
+        "--no-ignore-dot",
+        "--no-ignore-exclude",
+        "--no-ignore-file-case-insensitive",
+        "--no-ignore-files",
+        "--no-ignore-global",
+        "--no-ignore-messages",
+        "--no-ignore-parent",
         "--no-ignore-vcs",
+        "--no-include-zero",
+        "--no-invert-match",
+        "--no-json",
+        "--no-line-buffered",
         "--no-line-number",
+        "--no-max-columns-preview",
+        "--no-messages",
+        "--no-mmap",
+        "--no-multiline",
+        "--no-multiline-dotall",
+        "--no-one-file-system",
+        "--no-pcre2",
+        "--no-pcre2-unicode",
+        "--no-pre",
+        "--no-require-git",
+        "--no-search-zip",
+        "--no-sort-files",
+        "--no-stats",
+        "--no-text",
+        "--no-trim",
+        "--no-unicode",
         "--null",
+        "--null-data",
+        "--one-file-system",
         "--only-matching",
+        "--passthru",
         "--pcre2",
+        "--pcre2-unicode",
+        "--pcre2-version",
         "--pretty",
         "--quiet",
+        "--require-git",
         "--smart-case",
+        "--sort-files",
         "--stats",
+        "--stop-on-nonmatch",
         "--text",
+        "--trace",
         "--trim",
+        "--type-list",
+        "--unicode",
         "--unrestricted",
+        "--version",
         "--vimgrep",
         "--with-filename",
         "--word-regexp",
@@ -369,28 +445,90 @@ const RG_OPTIONS: Options = Options::switches(
         "--color",
         "--colors",
         "--context",
+        "--context-separator",
+        "--dfa-size-limit",
         "--encoding",
         "--engine",
+        "--field-context-separator",
+        "--field-match-separator",
         "--glob",
+        "--hyperlink-format",
         "--iglob",
         "--max-columns",
         "--max-count",
         "--max-depth",
         "--max-filesize",
+        "--path-separator",
+        "--regex-size-limit",
         "--regexp",
         "--replace",
         "--sort",
         "--sortr",
         "--threads",
         "--type",
+        "--type-add",
+        "--type-clear",
         "--type-not",
     ],
 );
 /// Flags that give grep or ripgrep its patterns some other way, or none at
 /// all, so that its first operand is a path.
 const PATTERN_SOURCES: &[&str] = &["-e", "-f", "--regexp", "--file", "--files", "--type-list"];
-/// Only what finds the folders among the words of `ls`, all of whose flags read.
-const LS_OPTIONS: Options = Options::switches("1ACFRSadhilrstu", &["--all", "--recursive"]);
+/// Only what finds the folders among the words of `ls`, all of whose flags
+/// read. `-D`, `-I`, `-T`, and `-w` are absent, because each takes a value on
+/// one system and none on another.
+const LS_OPTIONS: Options = Options::switches(
+    "1ABCFGHLNQRSUXZabcdfghiklmnopqrstuvx",
+    &[
+        "--all",
+        "--almost-all",
+        "--author",
+        "--classify",
+        "--color",
+        "--context",
+        "--dereference",
+        "--dereference-command-line",
+        "--dereference-command-line-symlink-to-dir",
+        "--directory",
+        "--dired",
+        "--escape",
+        "--file-type",
+        "--full-time",
+        "--group-directories-first",
+        "--hide-control-chars",
+        "--human-readable",
+        "--hyperlink",
+        "--ignore-backups",
+        "--inode",
+        "--kibibytes",
+        "--literal",
+        "--no-group",
+        "--numeric-uid-gid",
+        "--quote-name",
+        "--recursive",
+        "--reverse",
+        "--show-control-chars",
+        "--si",
+        "--size",
+        "--zero",
+    ],
+)
+.valued(
+    "",
+    &[
+        "--block-size",
+        "--format",
+        "--hide",
+        "--ignore",
+        "--indicator-style",
+        "--quoting-style",
+        "--sort",
+        "--tabsize",
+        "--time",
+        "--time-style",
+        "--width",
+    ],
+);
 const FIND: &str = "find";
 /// Flags that follow links or read a list of paths nobody reviewed, beside
 /// those that run a command or write, which `command_flag` finds.
@@ -398,6 +536,47 @@ const FIND_DENIED_FLAGS: &[&str] = &["-L", "-H", "-files0-from"];
 /// What can stand first in a `find` that names no folder: an option or a part
 /// of its expression.
 const FIND_WITHOUT_START: [char; 3] = ['-', '(', '!'];
+/// Keeps `find` from following links, as it does anyway.
+const FIND_STAYS: &str = "-P";
+/// Names a folder to start in to the BSD `find`, also in the same word.
+const FIND_START_FLAG: &str = "-f";
+/// Parts of an expression whose value is no file. The ones that compare with a
+/// file are absent.
+const FIND_TEXT_TESTS: &[&str] = &[
+    "-amin",
+    "-atime",
+    "-cmin",
+    "-context",
+    "-ctime",
+    "-fstype",
+    "-gid",
+    "-group",
+    "-ilname",
+    "-iname",
+    "-inum",
+    "-ipath",
+    "-iregex",
+    "-iwholename",
+    "-links",
+    "-lname",
+    "-maxdepth",
+    "-mindepth",
+    "-mmin",
+    "-mtime",
+    "-name",
+    "-path",
+    "-perm",
+    "-printf",
+    "-regex",
+    "-regextype",
+    "-size",
+    "-type",
+    "-uid",
+    "-used",
+    "-user",
+    "-wholename",
+    "-xtype",
+];
 const SORT: &str = "sort";
 /// `-o`, `-T`, and `--compress-program` write or run something, and
 /// `--files0-from` and `--random-source` read a path nobody reviewed, so all
@@ -1008,7 +1187,15 @@ fn check_commands(facts: &ShellFacts, permissions: &PermissionManager) -> Result
     }
     permissions
         .check_reads(opened.resources(&permissions.project_cwd()))
-        .map_err(|refusal| NotRead::Closed(refusal.to_string()))
+        .map_err(|refusal| NotRead::Closed(refusal.to_string()))?;
+    // Only now, because this tells what is in a folder.
+    match opened.paths().find(|path| is_device(path)) {
+        Some(device) => Err(NotRead::Unproven(format!(
+            "`{}` {DEVICE_REFUSAL}",
+            device.display()
+        ))),
+        None => Ok(()),
+    }
 }
 
 /// What the commands of a line open: a path alone, or all that is below it too.
@@ -1040,21 +1227,17 @@ impl Opened {
         let leaves = leaves_its_folders(executable, &arguments);
         for directory in directories {
             let CommandPaths {
+                listed,
                 mut paths,
                 git_folder,
             } = command_paths(scope, &command.globs, &command.reads, directory)?;
-            if let Some(device) = paths.iter().find(|path| is_device(path)) {
-                return Err(format!("`{}` {DEVICE_REFUSAL}", device.display()));
-            }
             if leaves && (!names_start || paths.iter().any(|path| path.is_dir())) {
                 return Err(format!("`{}` {LEAVING_REFUSAL}", scope.source));
             }
+            // Ahead of what the globs match, so that no refusal names a file of
+            // a closed folder.
             self.alone.push(directory.clone());
-            // Ahead of the matches, so that no refusal names a file of a
-            // closed folder. Bash expands a glob where it runs, not where git does.
-            for pattern in command.globs.iter().flatten() {
-                self.alone.extend(expand(pattern, directory)?.listed);
-            }
+            self.alone.extend(listed);
             if let Some(folder) = &git_folder {
                 self.whole.extend(opened_by_git(folder).ok_or_else(|| {
                     format!(
@@ -1075,12 +1258,15 @@ impl Opened {
             opened.append(&mut paths);
         }
         // A name that is not UTF-8 reaches the walls as another name.
-        let told = |path: &PathBuf| path.to_str().is_some();
-        if self.alone.iter().chain(&self.whole).all(told) {
+        if self.paths().all(|path| path.to_str().is_some()) {
             Ok(())
         } else {
             Err(untold(&scope.source))
         }
+    }
+
+    fn paths(&self) -> impl Iterator<Item = &PathBuf> {
+        self.alone.iter().chain(&self.whole)
     }
 
     fn resources(&self, cwd: &Path) -> Vec<PermissionResource> {
@@ -1113,7 +1299,8 @@ fn opens_whole_folders(executable: &str, arguments: &[&str]) -> bool {
 fn names_its_start(executable: &str, arguments: &[&str]) -> bool {
     if executable == FIND {
         return arguments
-            .first()
+            .iter()
+            .find(|word| **word != FIND_STAYS)
             .is_some_and(|word| !word.starts_with(FIND_WITHOUT_START));
     }
     let text = text_arguments(executable, arguments);
@@ -1360,13 +1547,28 @@ fn attaches(arguments: &[&str], flag: &str) -> bool {
 
 /// Whether git reads a file that no word of its own names.
 fn git_hides_a_file(arguments: &[&str]) -> bool {
-    arguments
-        .split_first()
-        .is_some_and(|(subcommand, arguments)| {
-            GIT_FILE_FLAGS
-                .iter()
-                .any(|(reader, flag)| reader == subcommand && attaches(arguments, flag))
-        })
+    let Some((subcommand, arguments)) = arguments.split_first() else {
+        return false;
+    };
+    let Some((_, file, valued)) = GIT_FILE_FLAGS.iter().find(|(name, ..)| name == subcommand)
+    else {
+        return false;
+    };
+    let mut words = arguments.iter();
+    while let Some(word) = words.next() {
+        let flag = word
+            .strip_prefix('-')
+            .filter(|cluster| !cluster.starts_with('-'))
+            .unwrap_or_default()
+            .trim_start_matches(|letter| letter != *file && !valued.contains(letter));
+        if flag.len() == 1 {
+            // It takes the next word, whatever that looks like.
+            words.next();
+        } else if flag.starts_with(*file) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Whether a command only reads, and only where reading needs no approval:
@@ -1399,6 +1601,8 @@ pub(crate) fn confined_read(
 /// What a command opens when it runs.
 #[derive(Debug, PartialEq, Eq)]
 struct CommandPaths {
+    /// The folders Bash lists to expand its globs.
+    listed: Vec<PathBuf>,
     paths: Vec<PathBuf>,
     /// Where git looks for the repository it reads.
     git_folder: Option<PathBuf>,
@@ -1416,14 +1620,23 @@ fn command_paths(
     workdir: &Path,
 ) -> Result<CommandPaths, String> {
     let untold_command = || untold(&scope.source);
+    let executable = scope.executable.as_str();
     let arguments = reviewed_arguments(scope, globs).ok_or_else(untold_command)?;
     let mut paths = reads
         .iter()
         .map(|path| named_path(path, workdir))
         .collect::<Result<Vec<_>, _>>()?;
+    let mut text = text_arguments(executable, &arguments);
     let mut git_folder = None;
-    match scope.executable.as_str() {
+    match executable {
         CD => paths.push(cd_target(&arguments, workdir).ok_or_else(untold_command)?),
+        FIND if arguments
+            .iter()
+            .take_while(|word| word.starts_with('-'))
+            .any(|word| hides_in_cluster(word, FIND_START_FLAG)) =>
+        {
+            return Err(untold_command());
+        }
         GIT => {
             let (moves, rest) = read_git_globals(&arguments)
                 .filter(|(_, rest)| !git_hides_a_file(rest))
@@ -1435,16 +1648,32 @@ fn command_paths(
                 .try_fold(workdir.to_path_buf(), |folder, moved| {
                     named_path(moved, &folder)
                 })?;
-            let globals: Vec<_> = (0..arguments.len() - rest.len()).collect();
-            paths.extend(argument_paths(&arguments, globs, &globals, &folder)?);
+            text.extend(0..arguments.len() - rest.len());
             git_folder = Some(folder);
         }
-        executable => {
-            let text = text_arguments(executable, &arguments);
-            paths.extend(argument_paths(&arguments, globs, &text, workdir)?);
+        _ => {}
+    }
+    // Bash expands a glob where it runs, not where git does.
+    let folder = git_folder.as_deref().unwrap_or(workdir);
+    let mut listed = Vec::new();
+    for (index, pattern) in globs.iter().enumerate() {
+        let Some(pattern) = pattern else { continue };
+        let expansion = expand_glob(pattern, workdir).ok_or_else(|| untold(pattern))?;
+        listed.extend(expansion.listed);
+        // It passes the pattern itself where nothing matches.
+        if !expansion.matches.is_empty() {
+            text.push(index);
+        }
+        for name in expansion.matches {
+            paths.push(named_path(name, folder)?);
         }
     }
-    Ok(CommandPaths { paths, git_folder })
+    paths.extend(argument_paths(&arguments, &text, folder)?);
+    Ok(CommandPaths {
+        listed,
+        paths,
+        git_folder,
+    })
 }
 
 fn untold(word: &str) -> String {
@@ -1469,7 +1698,6 @@ fn cd_target(arguments: &[&str], current: &Path) -> Option<PathBuf> {
 /// The paths every argument but the `text` ones can name.
 fn argument_paths(
     arguments: &[&str],
-    globs: &[Option<&str>],
     text: &[usize],
     workdir: &Path,
 ) -> Result<Vec<PathBuf>, String> {
@@ -1478,27 +1706,29 @@ fn argument_paths(
         if text.contains(&index) {
             continue;
         }
-        if glob_at(globs, index).is_some() {
-            paths.extend(glob_paths(argument, workdir)?);
-        } else {
-            for part in argument_parts(argument) {
-                paths.push(named_path(part, workdir)?);
-            }
-            paths.extend(names_with_separators(argument, workdir));
+        for part in argument_parts(argument) {
+            paths.push(named_path(part, workdir)?);
         }
+        paths.extend(names_with_separators(argument, workdir));
     }
     Ok(paths)
 }
 
 /// The arguments a command takes as text rather than as paths: what `echo`,
 /// `printf`, and `tr` print or translate, the variables and options `unset`
-/// and `set` name, the pattern grep or ripgrep looks for, and a value a flag
-/// takes from the next word. A value that names a file is never among them,
-/// because no grammar here lists a flag taking one. A `sed` script needs no
-/// place here: the only ones admitted are line numbers.
+/// and `set` name, the pattern grep or ripgrep looks for, what `find` compares
+/// with, and a value a flag takes from the next word. A value that names a file
+/// is never among them, because no grammar here lists a flag taking one. A
+/// `sed` script needs no place here: the only ones admitted are line numbers.
+/// Where a `cd` leads is for `cd_target` to tell.
 fn text_arguments(executable: &str, arguments: &[&str]) -> Vec<usize> {
-    if matches!(executable, ECHO | PRINTF | TR | UNSET | SET) {
+    if matches!(executable, CD | ECHO | PRINTF | TR | UNSET | SET) {
         return (0..arguments.len()).collect();
+    }
+    if executable == FIND {
+        return (1..arguments.len())
+            .filter(|&index| FIND_TEXT_TESTS.contains(&arguments[index - 1]))
+            .collect();
     }
     let parsed = operand_options(executable).and_then(|options| options.parse(arguments));
     let Some(Parsed {
@@ -1518,20 +1748,6 @@ fn text_arguments(executable: &str, arguments: &[&str]) -> Vec<usize> {
         text.extend(first);
     }
     text
-}
-
-/// Bash passes what a glob matches, or the pattern itself when nothing does.
-fn glob_paths(pattern: &str, workdir: &Path) -> Result<Vec<PathBuf>, String> {
-    let matches = expand(pattern, workdir)?.matches;
-    if matches.is_empty() {
-        Ok(vec![workdir.join(pattern)])
-    } else {
-        Ok(matches)
-    }
-}
-
-fn expand(pattern: &str, workdir: &Path) -> Result<Expansion, String> {
-    expand_glob(pattern, workdir).ok_or_else(|| untold(pattern))
 }
 
 /// The parts of an argument that can each name a path. A flag carrying an
@@ -1612,8 +1828,9 @@ fn glob_at<'a>(globs: &[Option<&'a str>], index: usize) -> Option<&'a str> {
 /// replaces the base with it, and a path inside the project is inside the
 /// project however it was spelled. Text cannot see through a symlink either,
 /// so whoever judges the path has to resolve it.
-fn named_path(word: &str, workdir: &Path) -> Result<PathBuf, String> {
-    let components: Vec<Component> = Path::new(word).components().collect();
+fn named_path(word: impl AsRef<Path>, workdir: &Path) -> Result<PathBuf, String> {
+    let word = word.as_ref();
+    let components: Vec<Component> = word.components().collect();
     let climbs_out_of_nothing = components
         .iter()
         .rposition(|component| *component == Component::ParentDir)
@@ -1622,8 +1839,9 @@ fn named_path(word: &str, workdir: &Path) -> Result<PathBuf, String> {
                 .join(components[..=last].iter().collect::<PathBuf>())
                 .exists()
         });
-    if word.starts_with(HOME_PREFIX) || climbs_out_of_nothing {
-        Err(untold(word))
+    let text = word.to_string_lossy();
+    if text.starts_with(HOME_PREFIX) || climbs_out_of_nothing {
+        Err(untold(&text))
     } else {
         Ok(workdir.join(word))
     }
@@ -1633,7 +1851,7 @@ fn named_path(word: &str, workdir: &Path) -> Result<PathBuf, String> {
 mod tests {
     use std::fs;
     #[cfg(unix)]
-    use std::os::unix::fs::symlink;
+    use std::os::unix::{fs::symlink, net::UnixListener};
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
@@ -2166,6 +2384,9 @@ mod tests {
     #[test_case("git show HEAD:.env" => false ; "protected_revision_path")]
     #[test_case("rg --file=.env needle" => false ; "protected_attached_operand")]
     #[test_case("git grep -f/etc/passwd" => false ; "a_pattern_file_attached_to_its_flag")]
+    #[test_case("git grep -efoo -- src" => true ; "a_pattern_that_holds_the_letter_of_that_flag")]
+    #[test_case("find . -path /etc/passwd" => true ; "a_pattern_for_find")]
+    #[test_case("find . -newer /etc/passwd" => false ; "a_file_find_compares_with")]
     #[test_case("git blame -S/etc/passwd notes.md" => false ; "a_revision_file_attached_to_its_flag")]
     #[test_case("git log -S/etc/passwd" => true ; "a_searched_change_is_not_a_path")]
     #[test_case("grep -rn /api/ src" => true ; "a_grep_pattern_is_not_a_path")]
@@ -2222,6 +2443,7 @@ mod tests {
         assert_eq!(
             opened(command),
             Ok(CommandPaths {
+                listed: Vec::new(),
                 paths: words.iter().map(|word| folder.join(word)).collect(),
                 git_folder: Some(folder.into()),
             })
@@ -2238,18 +2460,17 @@ mod tests {
     }
 
     fn opened(command: &str) -> Result<CommandPaths, String> {
+        opened_in(Path::new(PROJECT), command)
+    }
+
+    fn opened_in(workdir: &Path, command: &str) -> Result<CommandPaths, String> {
         let program = parse_bash(command).expect("program");
-        let contexts = assumed_contexts(&program, Path::new(PROJECT));
+        let contexts = assumed_contexts(&program, workdir);
         let facts = shell_facts(&program, &contexts);
         let [command] = facts.commands.as_slice() else {
             panic!("expected one command, got {}", facts.commands.len());
         };
-        command_paths(
-            &command.scope,
-            &command.globs,
-            &command.reads,
-            Path::new(PROJECT),
-        )
+        command_paths(&command.scope, &command.globs, &command.reads, workdir)
     }
 
     /// Models restate the directory they are already in and then read, 1,422
@@ -2524,7 +2745,29 @@ mod tests {
         Err(NotRead::Closed(format!("{} {refusal}", path.display())))
     }
 
+    #[test]
+    fn git_reads_what_a_glob_matches_from_where_it_was_moved() {
+        let neighbors = Neighbors::new();
+        let open = neighbors.base.join(OPEN);
+        let folder = open.join("src");
+        assert_eq!(
+            opened_in(&open, "git -C src log -- n*"),
+            Ok(CommandPaths {
+                listed: vec![open],
+                paths: [NOTES, "log", "--"].map(|word| folder.join(word)).into(),
+                git_folder: Some(folder),
+            })
+        );
+    }
+
     #[test_case("ls -la"; "a_listing")]
+    #[test_case("ls -lL notes.md"; "a_listing_of_a_file_through_links")]
+    #[test_case("pwd && basename notes.md && dirname src/lib.rs && readlink notes.md && realpath notes.md && which ls && uname -a && df . && true"; "names")]
+    #[test_case("tail -n 5 notes.md && stat notes.md && test -f notes.md && [ -d src ] && echo found"; "other_reads_of_a_file")]
+    #[test_case("wc -l notes.md && file notes.md && sort -u notes.md && uniq -c notes.md && cut -c1 notes.md && nl -ba notes.md && paste notes.md notes.md && tr a b < notes.md"; "text_tools")]
+    #[test_case("cmp notes.md src/lib.rs && comm notes.md src/lib.rs && diff notes.md src/lib.rs && md5sum notes.md && sha1sum notes.md && sha256sum notes.md"; "comparisons")]
+    #[test_case("du -sh && tree src && sed -n 1,5p notes.md && date -u && printf '%s' x"; "sizes_and_slices")]
+    #[test_case("command -v rg && type rg && set -e && unset NAME"; "builtins")]
     #[test_case("cat notes.md src/lib.rs | head -3"; "a_pipe")]
     #[test_case("cat < notes.md"; "an_input_redirect")]
     #[test_case("cat src/*"; "a_glob")]
@@ -2532,11 +2775,18 @@ mod tests {
     #[test_case("rg needle src && rg needle && grep -rn needle"; "searches")]
     #[test_case("find . -name lib.rs"; "find")]
     #[test_case("git log -3 && git -C src diff"; "git")]
+    #[test_case("git status && git show && git blame notes.md && git shortlog -s && git describe --tags && git ls-files && git ls-tree HEAD"; "git_on_files_and_commits")]
+    #[test_case("git rev-parse HEAD && git rev-list --count HEAD && git merge-base a b && git name-rev HEAD && git show-ref && git for-each-ref && git check-ignore x && git check-ref-format refs/heads/a"; "git_on_names")]
+    #[test_case("git branch --show-current && git branch -a && git tag --list && git reflog && git reflog show -3 && git stash list && git stash show -p && git worktree list && git cat-file -p HEAD"; "git_lists")]
+    #[test_case("git grep -efoo -- src && git grep -nefoo && git grep -e '-> Self' src && git grep -e -form"; "git_with_a_pattern_in_a_flag")]
     #[test_case("cd .. && ls -ltr"; "beside_a_closed_folder")]
     #[test_case("cd .. && cat open/notes.md && grep needle open/notes.md"; "a_file_named_from_there")]
     #[test_case("cd .. && rg needle open && rg --files open && rg -e needle open"; "ripgrep_from_there")]
+    #[test_case("cd .. && rg --no-ignore-parent --type-add 'x:*.x' needle open"; "ripgrep_with_rare_flags_from_there")]
     #[test_case("cd .. && grep -rn needle open && find open -name x"; "other_searches_from_there")]
+    #[test_case("cd .. && find open -name closed && find -P open -name x"; "find_with_a_name_that_is_closed")]
     #[test_case("cd .. && du -sh open && tree open && ls -R open"; "listings_from_there")]
+    #[test_case("cd .. && ls -Rv open && ls -R --sort time open"; "listings_with_rare_flags_from_there")]
     fn a_line_may_read_what_is_open(command: &str) {
         assert_eq!(Neighbors::new().check(command), Ok(()));
     }
@@ -2547,12 +2797,16 @@ mod tests {
     #[test_case("git -C src log -- ../closed/n*", CLOSED; "a_glob_for_git_that_runs_elsewhere")]
     #[test_case("cat < ../closed/notes.md", "closed/notes.md"; "an_input_redirect")]
     #[cfg_attr(unix, test_case("cat link.md", "closed/notes.md"; "a_link"))]
+    #[cfg_attr(unix, test_case("ls -L link.md", "closed/notes.md"; "a_listing_of_what_a_link_names"))]
+    #[cfg_attr(unix, test_case("nl -s link* notes.md", "closed/notes.md"; "a_glob_in_the_place_of_a_value"))]
+    #[cfg_attr(unix, test_case("rg -g x link* src", "closed/notes.md"; "a_glob_in_the_place_of_a_pattern"))]
     #[test_case("test -f ../closed/notes.md", "closed/notes.md"; "whether_there_is_a_file")]
     #[test_case("rg --file=../closed/notes.md", "closed/notes.md"; "a_file_of_patterns")]
     #[test_case("cd ../closed && ls", CLOSED; "a_move")]
     #[test_case("ls ../closed", CLOSED; "a_listing")]
     #[test_case("rg needle ../closed", CLOSED; "a_search")]
     #[test_case("find ../closed -name x", CLOSED; "find")]
+    #[test_case("find . -samefile ../closed/notes.md", "closed/notes.md"; "a_file_find_compares_with")]
     #[test_case("du -sh ../closed", CLOSED; "a_size")]
     #[test_case("git -C ../closed log -3", CLOSED; "git_moved_there")]
     #[test_case("git -C lent log", "closed/.git"; "a_git_file_that_leads_there")]
@@ -2562,6 +2816,18 @@ mod tests {
         assert_eq!(
             neighbors.check(command),
             closed(&neighbors.base.join(path), CLOSED_REFUSAL)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_refusal_does_not_tell_of_a_device_in_a_closed_folder() {
+        let neighbors = Neighbors::new();
+        let folder = neighbors.base.join(CLOSED);
+        let _socket = UnixListener::bind(folder.join("socket")).expect("socket");
+        assert_eq!(
+            neighbors.check("cat ../closed/s*"),
+            closed(&folder, CLOSED_REFUSAL)
         );
     }
 
@@ -2618,6 +2884,12 @@ mod tests {
     #[test_case("cat '~/notes.md'", SPELL_OUT; "a_quoted_home")]
     #[test_case("cat missing/../notes.md", SPELL_OUT; "a_climb_out_of_a_missing_folder")]
     #[test_case("git grep -f../closed/notes.md", SPELL_OUT; "a_file_of_patterns_for_git")]
+    #[test_case("git grep -nf../closed/notes.md", SPELL_OUT; "such_a_file_behind_another_flag")]
+    #[test_case("git grep -5f../closed/notes.md", SPELL_OUT; "such_a_file_behind_a_number")]
+    #[test_case("git grep -e -- -f../closed/notes.md", SPELL_OUT; "such_a_file_behind_two_dashes")]
+    #[test_case("git grep needle -- -f../closed/notes.md", SPELL_OUT; "a_name_that_looks_like_such_a_flag")]
+    #[test_case("find -f../closed -name x", SPELL_OUT; "a_folder_attached_to_a_flag_of_find")]
+    #[test_case("find -X -f open -f../closed", SPELL_OUT; "such_a_folder_behind_another")]
     #[test_case("git blame -S../closed/notes.md notes.md", SPELL_OUT; "a_file_of_revisions")]
     #[test_case("rg -f../closed/notes.md", FILE_TOOLS; "a_file_of_patterns_for_ripgrep")]
     #[test_case("wc --files0-from=notes.md", FILE_TOOLS; "a_file_of_names")]

@@ -985,6 +985,43 @@ mod tests {
         fixture.git_may_run_in(&fixture.base.join(folder), fixture.caudra)
     }
 
+    #[test_case(None => true; "a_bare_repository")]
+    #[test_case(Some("HEAD") => false; "one_without_its_head")]
+    #[test_case(Some("objects") => false; "one_without_its_objects")]
+    #[test_case(Some("refs") => false; "one_without_its_refs")]
+    fn git_does_not_run_where_it_finds_a_repository_without_a_checkout(lost: Option<&str>) -> bool {
+        let fixture = Fixture::new();
+        let folder = fixture.base.join("plain");
+        git(&folder, &["init", "-q", "--bare"]);
+        if let Some(part) = lost {
+            fs::rename(folder.join(part), folder.join("lost")).unwrap();
+        }
+
+        let finds = Command::new("git")
+            .arg("-C")
+            .arg(&folder)
+            .args(["rev-parse", "--git-dir"])
+            .output()
+            .unwrap()
+            .status
+            .success();
+        assert_eq!(fixture.git_may_run_in(&folder, fixture.caudra), !finds);
+        finds
+    }
+
+    #[test]
+    fn git_does_not_run_where_a_folder_poses_as_a_linked_checkout() {
+        let fixture = Fixture::new();
+        let [peek, theirs] = ["plain", "theirs"].map(|folder| fixture.base.join(folder));
+        commit_a_secret(&theirs);
+        fs::write(peek.join("HEAD"), git(&theirs, &["rev-parse", "HEAD"])).unwrap();
+        let shared = theirs.join(GIT_MARKER);
+        fs::write(peek.join("commondir"), shared.to_str().unwrap()).unwrap();
+
+        assert!(git(&peek, SHOW).contains(SECRET));
+        assert!(!fixture.git_may_run_in(&peek, fixture.caudra));
+    }
+
     /// What `[Caudra, Client, a third space]` may open of a folder `inside` one
     /// of theirs that Caudra matched with a project of the third by itself.
     #[test_case("ours/new" => [true, false, true]; "a_folder_the_user_bound")]
