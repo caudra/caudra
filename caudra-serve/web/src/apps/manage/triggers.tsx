@@ -1,4 +1,5 @@
-import { useState } from "react"
+import { useState, type MouseEvent } from "react"
+import { cn } from "cn"
 import { CalendarClockIcon, ChevronDownIcon, ChevronRightIcon, WebhookIcon } from "lucide-react"
 import { toast } from "sonner"
 
@@ -79,6 +80,11 @@ function TriggerCard({ app, trigger, setPaused, openRun }: { app: string; trigge
   const [open, setOpen] = useState(false)
   const { text, detail } = describe(app, trigger)
   const Chevron = open ? ChevronDownIcon : ChevronRightIcon
+  const toggle = ({ currentTarget }: MouseEvent<HTMLElement>) => {
+    const card = currentTarget.closest("li")
+    setOpen(!open)
+    if (open) requestAnimationFrame(() => card?.scrollIntoView({ block: "nearest" }))
+  }
   return (
     <ListCard
       icon={trigger.kind === "schedule" ? CalendarClockIcon : WebhookIcon}
@@ -112,8 +118,8 @@ function TriggerCard({ app, trigger, setPaused, openRun }: { app: string; trigge
           </span>
         )}
       </div>
-      <Sticky className="-mb-1.25 flex py-1 [--sticky-surface:var(--card)]">
-        <Button size="xs" variant="ghost" className="pointer-coarse:min-h-11" aria-expanded={open} onClick={() => setOpen(!open)} data-testid="trigger-history-toggle">
+      <Sticky className={cn("-mb-1.25 flex py-1 [--sticky-surface:var(--card)]", !open && "static data-stuck:border-transparent")}>
+        <Button size="xs" variant="ghost" className="pointer-coarse:min-h-11" aria-expanded={open} onClick={toggle} data-testid="trigger-history-toggle">
           <Chevron aria-hidden />
           {HISTORY}
         </Button>

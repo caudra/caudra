@@ -1,4 +1,4 @@
-import { useId, useState, type ReactNode } from "react"
+import { useEffect, useId, useRef, useState, type ReactNode } from "react"
 import { useParams } from "@tanstack/react-router"
 import { ArrowLeftIcon, FolderInputIcon, LoaderCircleIcon, PencilIcon, PlusIcon, RotateCcwIcon, SaveIcon, ScanSearchIcon, SearchIcon, Trash2Icon, UsersIcon, XIcon } from "lucide-react"
 
@@ -174,6 +174,11 @@ function Notes({ owner, page, bulk }: { owner: MemoryOwner; page: MemoryCollecti
   const shown = matchingNotes(detail.notes, query, order, reply?.notes)
   const searching = search.state === "loading"
   const chosenShown = shown.filter(({ note }) => bulk.chosen.has(note.name)).length
+  const field = useRef<HTMLInputElement>(null)
+  // A search typed far down the list can shorten it so much that it ends above the view, and the field with it.
+  useEffect(() => {
+    if (document.activeElement === field.current) field.current?.scrollIntoView({ block: "nearest" })
+  }, [shown.length])
   return (
     <Section
       title={noteCount(detail.notes.length)}
@@ -197,7 +202,7 @@ function Notes({ owner, page, bulk }: { owner: MemoryOwner; page: MemoryCollecti
             )}
             <div className="relative min-w-40 flex-1">
               <SearchIcon aria-hidden className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
-              <Input type="search" aria-label={SEARCH_NOTES} placeholder={search.state === "unsupported" ? FILTER_NOTES_HINT : SEARCH_NOTES_HINT} maxLength={MAX_SEARCH_QUERY} value={query} onChange={(event) => setQuery(event.target.value)} className="pl-8 pointer-coarse:min-h-11" data-testid="memory-note-filter" />
+              <Input ref={field} type="search" aria-label={SEARCH_NOTES} placeholder={search.state === "unsupported" ? FILTER_NOTES_HINT : SEARCH_NOTES_HINT} maxLength={MAX_SEARCH_QUERY} value={query} onChange={(event) => setQuery(event.target.value)} className="pl-8 pointer-coarse:min-h-11" data-testid="memory-note-filter" />
               {searching && <LoaderCircleIcon aria-hidden className="pointer-events-none absolute top-1/2 right-8 size-4 -translate-y-1/2 animate-spin text-muted-foreground motion-reduce:animate-none" />}
             </div>
             <Select value={order} onValueChange={(picked) => setOrder(picked as NoteOrder)}>
