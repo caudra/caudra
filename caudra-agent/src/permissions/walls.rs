@@ -49,11 +49,10 @@ use crate::scratch::PREVIEWS_DIRECTORY;
 use crate::tools::resolve_path;
 use crate::worktree::WORKTREES_DIR;
 
-/// Where Linux shows its processes.
+/// Where Linux shows its processes, each in a folder named by its number.
 const PROCESSES: &str = "/proc";
-/// What it shows there of what a process was given and holds, such as the secrets
-/// in the environment of a command another space runs.
-const PROCESS_FILES: [&str; 3] = ["cmdline", "environ", "mem"];
+/// The folder there of the process that looks.
+const OWN_PROCESS: &str = "/proc/self";
 /// What is in the configuration directory besides [`CONFIG_FILES`].
 const OTHER_CONFIGURATION: [&str; 6] = [
     INSTRUCTION_FILES[0],
@@ -467,6 +466,7 @@ impl Walls {
             .cloned()
             .chain(entries)
             .chain(ephemeral_roots_below(path))
+            .chain([PathBuf::from(OWN_PROCESS)])
             .chain(projects)
             .filter(|root| root != path && root.starts_with(path))
             .any(|root| !lets(self.access(&root), reading) && root.exists())
@@ -492,8 +492,12 @@ impl Walls {
     }
 }
 
+/// Whether `path` is in what Linux shows of a process, such as the secrets in
+/// the environment of a command another space runs.
 fn shows_a_process(path: &Path) -> bool {
-    path.starts_with(PROCESSES) && PROCESS_FILES.iter().any(|file| path.ends_with(file))
+    path.starts_with(OWN_PROCESS)
+        || entry(Path::new(PROCESSES), path)
+            .is_some_and(|(_, name)| name.bytes().all(|digit| digit.is_ascii_digit()))
 }
 
 fn lets(access: Option<Access>, reading: bool) -> bool {
@@ -558,8 +562,8 @@ mod tests {
     use super::*;
     use crate::StoredSession;
     use crate::permissions::enforce::EvaluationContext;
-    use crate::permissions::filesystem_permission_resource;
     use crate::permissions::tests::{mgr_with, project_read_request};
+    use crate::permissions::{filesystem_permission_resource, opened_by_git};
     use crate::projects;
     use crate::spaces::tests::space;
     use crate::tools::native::plan::PlanAccess;
@@ -570,6 +574,11 @@ mod tests {
     const COLLECTION: &str = "recipes";
     const REMOTE: &str = "https://example.test/ours.git";
     const MODEL: &str = "test/model";
+    const IDENTITY: [&str; 4] = ["-c", "user.name=T", "-c", "user.email=t@example.test"];
+    const SECRET: &str = "the fee is 40";
+    /// Print [`SECRET`] from a commit and from a checkout.
+    const SHOW: &[&str] = &["show", "HEAD:notes.md"];
+    const DIFF: &[&str] = &["diff"];
     const YEAR_MS: u64 = 365 * 24 * 60 * 60 * 1000;
 
     /// Three spaces that look at the same files: `caudra` holds the project
@@ -619,9 +628,7 @@ mod tests {
             let theirs = project("theirs", client, &["theirs", "ours/inner"]);
             let api = project("api", client, &[]);
             let theirs_root = base.join("theirs");
-            let identity = ["-c", "user.name=T", "-c", "user.email=t@example.test"];
-            let commit = ["commit", "-q", "--allow-empty", "-m", "init"];
-            git(&theirs_root, &[identity.as_slice(), &commit].concat());
+            commit(&theirs_root);
             git(
                 &theirs_root,
                 &["worktree", "add", "-q", "--detach", "../linked/theirs"],
@@ -672,6 +679,13 @@ mod tests {
                 .unwrap()
         }
 
+        /// Whether an agent of `space` may search every folder git opens in `folder`.
+        fn git_may_run_in(&self, folder: &Path, space: SpaceId) -> bool {
+            let walls = self.walls(space);
+            opened_by_git(folder)
+                .is_some_and(|opened| opened.iter().all(|folder| search(&walls, folder).is_ok()))
+        }
+
         fn share_theirs(&self, access: Option<Access>) {
             SessionDatabase::open_state(&self.state)
                 .unwrap()
@@ -712,7 +726,18 @@ mod tests {
         }
     }
 
-    fn git(directory: &Path, args: &[&str]) {
+    fn commit(repository: &Path) {
+        let commit = ["commit", "-q", "--allow-empty", "-m", "change"];
+        git(repository, &[IDENTITY.as_slice(), &commit].concat());
+    }
+
+    fn commit_a_secret(repository: &Path) {
+        fs::write(repository.join(NOTE), SECRET).unwrap();
+        git(repository, &["add", NOTE]);
+        commit(repository);
+    }
+
+    fn git(directory: &Path, args: &[&str]) -> String {
         let output = Command::new("git")
             .arg("-C")
             .arg(directory)
@@ -724,6 +749,7 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
+        String::from_utf8(output.stdout).unwrap()
     }
 
     fn notes_of(folder: &Path) -> PathBuf {
@@ -790,11 +816,173 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test_case("self/environ" => [false, false]; "its_environment")]
     #[test_case("thread-self/cmdline" => [false, false]; "its_arguments")]
+    #[test_case("1/status" => [false, false]; "what_else_is_told_of_it")]
+    #[test_case("1" => [false, false]; "its_folder")]
     #[test_case("cpuinfo" => [true, true]; "nothing_of_a_process")]
     fn no_space_opens_what_a_process_was_given(file: &str) -> [bool; 2] {
         let fixture = Fixture::new();
         let file = Path::new(PROCESSES).join(file);
         [fixture.caudra, GENERAL].map(|space| read(&fixture.walls(space), &file).is_ok())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test_case(PROCESSES => [false, false]; "every_process")]
+    #[test_case("/proc/sys/kernel" => [true, true]; "a_folder_beside_them")]
+    fn no_space_searches_the_processes(folder: &str) -> [bool; 2] {
+        let fixture = Fixture::new();
+        [fixture.caudra, GENERAL]
+            .map(|space| search(&fixture.walls(space), Path::new(folder)).is_ok())
+    }
+
+    fn a_git_file(peek: &Path, theirs: &Path) {
+        let lead = format!("gitdir: {}", theirs.join(GIT_MARKER).display());
+        fs::write(peek.join(GIT_MARKER), lead).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn a_linked_git_directory(peek: &Path, theirs: &Path) {
+        std::os::unix::fs::symlink(theirs.join(GIT_MARKER), peek.join(GIT_MARKER)).unwrap();
+    }
+
+    fn a_shared_git_directory(peek: &Path, theirs: &Path) {
+        git(peek, &["init", "-q"]);
+        let lead = theirs.join(GIT_MARKER);
+        fs::write(peek.join(".git/commondir"), lead.to_str().unwrap()).unwrap();
+    }
+
+    fn borrowed_objects(peek: &Path, theirs: &Path) {
+        borrow(peek, theirs.join(".git/objects").to_str().unwrap());
+        take_the_commit(peek, theirs);
+    }
+
+    fn objects_borrowed_twice(peek: &Path, theirs: &Path) {
+        let between = peek.join("between");
+        fs::create_dir(&between).unwrap();
+        borrow(&between, "../../../../theirs/.git/objects");
+        borrow(peek, "../../between/.git/objects");
+        take_the_commit(peek, theirs);
+    }
+
+    fn borrow(repository: &Path, objects: &str) {
+        git(repository, &["init", "-q"]);
+        fs::write(repository.join(".git/objects/info/alternates"), objects).unwrap();
+    }
+
+    fn take_the_commit(peek: &Path, theirs: &Path) {
+        let commit = git(theirs, &["rev-parse", "HEAD"]);
+        git(peek, &["update-ref", "HEAD", commit.trim()]);
+    }
+
+    fn a_checkout_elsewhere(peek: &Path, theirs: &Path) {
+        track_an_empty_note(peek);
+        git(peek, &["config", "core.worktree", theirs.to_str().unwrap()]);
+    }
+
+    fn one_checkout_elsewhere(peek: &Path, theirs: &Path) {
+        track_an_empty_note(peek);
+        git(peek, &["config", "extensions.worktreeConfig", "true"]);
+        let elsewhere = ["core.worktree", theirs.to_str().unwrap()];
+        git(peek, &[&["config", "--worktree"], &elsewhere[..]].concat());
+    }
+
+    fn track_an_empty_note(repository: &Path) {
+        git(repository, &["init", "-q"]);
+        fs::write(repository.join(NOTE), "").unwrap();
+        git(repository, &["add", NOTE]);
+    }
+
+    /// Whatever leads git from a folder open to all into the repository of
+    /// Client, only Client's agents may run git there.
+    #[test_case(a_git_file, SHOW; "a_git_file")]
+    #[cfg_attr(unix, test_case(a_linked_git_directory, SHOW; "a_linked_git_directory"))]
+    #[test_case(a_shared_git_directory, SHOW; "a_shared_git_directory")]
+    #[test_case(borrowed_objects, SHOW; "borrowed_objects")]
+    #[test_case(objects_borrowed_twice, SHOW; "objects_borrowed_twice")]
+    #[test_case(a_checkout_elsewhere, DIFF; "a_checkout_elsewhere")]
+    #[test_case(one_checkout_elsewhere, DIFF; "one_checkout_elsewhere")]
+    fn git_does_not_read_a_repository_of_another_space(lead: fn(&Path, &Path), words: &[&str]) {
+        let fixture = Fixture::new();
+        let [peek, theirs] = ["plain", "theirs"].map(|folder| fixture.base.join(folder));
+        commit_a_secret(&theirs);
+        lead(&peek, &theirs);
+
+        assert!(git(&peek, words).contains(SECRET));
+        assert_eq!(
+            [fixture.caudra, fixture.client].map(|space| fixture.git_may_run_in(&peek, space)),
+            [false, true]
+        );
+    }
+
+    fn itself(repository: &Path) -> PathBuf {
+        repository.to_path_buf()
+    }
+
+    fn a_folder_in_it(repository: &Path) -> PathBuf {
+        let folder = repository.join("src");
+        fs::create_dir(&folder).unwrap();
+        folder
+    }
+
+    fn a_linked_checkout(repository: &Path) -> PathBuf {
+        git(
+            repository,
+            &["worktree", "add", "-q", "--detach", "../linked"],
+        );
+        repository.with_file_name("linked")
+    }
+
+    fn a_submodule(repository: &Path) -> PathBuf {
+        let outer = repository.with_file_name("outer");
+        fs::create_dir(&outer).unwrap();
+        git(&outer, &["init", "-q"]);
+        let allowed = ["-c", "protocol.file.allow=always"];
+        let add = [
+            "submodule",
+            "--quiet",
+            "add",
+            repository.to_str().unwrap(),
+            "inside",
+        ];
+        git(&outer, &[allowed.as_slice(), &add].concat());
+        outer.join("inside")
+    }
+
+    #[test_case(itself; "a_checkout")]
+    #[test_case(a_folder_in_it; "a_folder_in_it")]
+    #[test_case(a_linked_checkout; "a_linked_checkout")]
+    #[test_case(a_submodule; "a_submodule")]
+    fn git_reads_a_repository_of_its_own_space(folder: fn(&Path) -> PathBuf) {
+        let fixture = Fixture::new();
+        let repository = fixture.base.join("ours/vendor");
+        commit_a_secret(&repository);
+        let folder = folder(&repository);
+
+        assert!(git(&folder, SHOW).contains(SECRET));
+        assert_eq!(
+            [fixture.caudra, fixture.client].map(|space| fixture.git_may_run_in(&folder, space)),
+            [true, false]
+        );
+    }
+
+    #[test]
+    fn git_does_not_pass_over_a_broken_repository_into_one_of_another_space() {
+        let fixture = Fixture::new();
+        let [ours, inner] = ["ours", "ours/inner"].map(|folder| fixture.base.join(folder));
+        commit_a_secret(&ours);
+        assert!(fixture.git_may_run_in(&inner, fixture.client));
+        fs::remove_file(inner.join(".git/HEAD")).unwrap();
+
+        assert!(git(&inner, SHOW).contains(SECRET));
+        assert!(!fixture.git_may_run_in(&inner, fixture.client));
+    }
+
+    #[test_case("plain" => true; "a_folder_outside_every_repository")]
+    #[test_case("plain/missing" => false; "a_missing_folder")]
+    #[test_case("ours/vendor/.git" => false; "a_git_directory")]
+    #[test_case("ours/vendor/.git/refs" => false; "a_folder_in_a_git_directory")]
+    fn git_runs_only_where_it_surely_finds_a_checkout_or_nothing(folder: &str) -> bool {
+        let fixture = Fixture::new();
+        fixture.git_may_run_in(&fixture.base.join(folder), fixture.caudra)
     }
 
     /// What `[Caudra, Client, a third space]` may open of a folder `inside` one
