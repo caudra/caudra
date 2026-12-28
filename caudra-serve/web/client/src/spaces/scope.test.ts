@@ -1,13 +1,13 @@
 import { expect, mock, test } from "bun:test"
 
-import { chatTab } from "@/center/model"
+import { activeTab, chatTab, focusedSession, HOME, tabId, type CenterTab } from "@/center/model"
 import type { SessionStatus } from "@/events/stream"
 import { SELF_NODE, type NodeId } from "@/lib/node"
-import type { Project } from "@/projects/api"
+import { projectGroup, type Project } from "@/projects/api"
 import { heldPath, searchPath, type ListedSession, type SessionPage } from "@/sessions/api"
 import { GENERAL, SPACES_PATH, type SpaceId, type SpacesView } from "@/spaces/api"
 import { askedSpace, inPickedSpace, projectInPickedSpace, sessionSpace } from "@/spaces/scope"
-import { GROUP_KEY, SPACE_KEY, type TokenStorage } from "@/store"
+import { GROUP_KEY, SPACE_KEY, type AppStore, type TokenStorage } from "@/store"
 import { testNodeId } from "@/test/ids"
 import { CANARY, CAUDRA, CLIENT, ONLY_GENERAL, RELEASE, spacesHub, storeOn, TEST_SPACES, testStatus } from "@/test/spaces"
 
@@ -95,6 +95,32 @@ test("picking a space asks for its sessions and lets go of the picked row, as pi
   store.getState().pickProject(ROW)
   expect([store.getState().group, store.getState().space]).toEqual([ROW, null])
   expect(picked()).toEqual([ROW, null])
+})
+
+const PORTAL_ROW = projectGroup(PORTAL)
+const CHAT = chatTab(ID, SELF_NODE)
+const README: CenterTab = { kind: "file", node: SELF_NODE, worktree: PORTAL.id, path: "README.md" }
+const pickedIn = (store: AppStore) => [store.getState().group, store.getState().space]
+
+test.each<[string, CenterTab[], string]>([
+  ["the open chat", [CHAT], ID],
+  ["a file in front of the open chat", [CHAT, README], ID],
+  ["Home, beside the chats of every project,", [HOME], "s2"],
+])("picking a space that does not have the picked project leaves %s in front, also once the page loads again", async (_, opened, chat) => {
+  const { storage } = browser()
+  const { store } = load(storage)
+  const open = (tab: CenterTab) => store.getState().openCenterTab(tab, { focus: true })
+  await store.getState().refreshSpaces()
+  store.getState().hearProjects(SELF_NODE, [PORTAL])
+  open(chatTab("s2", SELF_NODE))
+  store.getState().pickProject(PORTAL_ROW)
+  opened.forEach(open)
+
+  store.getState().pickSpace(GENERAL)
+  for (const page of [store, load(storage).store]) {
+    const { center } = page.getState()
+    expect([...pickedIn(page), focusedSession(center), activeTab(center)]).toEqual([null, GENERAL, chat, tabId(opened.at(-1)!)])
+  }
 })
 
 test("a page that loads again lists the space picked before it, and reads the spaces to tell whether it is still there", async () => {

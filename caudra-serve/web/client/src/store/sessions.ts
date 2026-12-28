@@ -1,7 +1,7 @@
 import { z } from "zod"
 import type { StateCreator } from "zustand/vanilla"
 
-import { chatTabId } from "@/center/model"
+import { activeTab, chatTabId, type CenterTab } from "@/center/model"
 import type { SessionStatus } from "@/events/stream"
 import { canonicalNodePath, nodeIdSchema, nodeOf, SELF_NODE, type NodeId } from "@/lib/node"
 import { offerUndo, type Notifier } from "@/lib/notifier"
@@ -121,7 +121,8 @@ export interface SessionsState {
   /** Lists the sessions of `group`, which this tab picks again when it
    * next loads, as does a tab that has picked none. */
   pickProject: (group: SessionGroup | null) => void
-  /** Lists the sessions of `space`, or of every space for null. A picked row stays picked while `space` holds its project. */
+  /** Lists the sessions of `space`, or of every space for null. A picked row stays picked while `space` holds its project.
+   * The open chat and the tab in front stay in any case. */
   pickSpace: (space: SpaceId | null) => void
   /** Picks a row that lists the session `id` when neither the row picked
    * nor its tabs hold it: of those, the one whose tabs showed last, else the
@@ -469,10 +470,10 @@ export function createSessionsSlice({ fetch, storage, tabStorage = storage, setT
       else storage.setItem(key, JSON.stringify(picked))
     }
 
-    /** Lists the sessions of `group`, else those of `space`, else every one. */
-    function pick(group: SessionGroup | null, space: SpaceId | null) {
+    /** Lists the sessions of `group`, else those of `space`, else every one. The tabs `kept` stay open, the last in front. */
+    function pick(group: SessionGroup | null, space: SpaceId | null, kept?: CenterTab[]) {
       restored = null
-      get().showScope(group)
+      get().showScope(group, kept)
       keep(GROUP_KEY, group)
       keep(SPACE_KEY, space)
       archiveRequest++
@@ -504,6 +505,12 @@ export function createSessionsSlice({ fetch, storage, tabStorage = storage, setT
       const { space, spaces } = get()
       if (space === null || (spaces !== null && !spaces.spaces.some(({ id }) => id === space))) return null
       return group === null || holdsRow(space, group) ? space : null
+    }
+
+    /** Lists all of `space`, which does not hold the picked row. The open chat and the tab in front stay. */
+    function pickAllOf(space: SpaceId) {
+      const { center } = get()
+      pick(null, space, [center.chat, activeTab(center)].flatMap((id) => (id === null ? [] : [center.tabs[id]!])))
     }
 
     return {
@@ -630,7 +637,9 @@ export function createSessionsSlice({ fetch, storage, tabStorage = storage, setT
       pickProject: (group) => pick(group, keptSpace(group)),
       pickSpace: (space) => {
         const { group, space: picked } = get()
-        if (space !== picked) pick(group !== null && (space === null || holdsRow(space, group)) ? group : null, space)
+        if (space === picked) return
+        if (group === null || space === null || holdsRow(space, group)) pick(group, space)
+        else pickAllOf(space)
       },
       pickScopeOf: (id) => {
         const { known, sessions } = get()
