@@ -20,6 +20,7 @@ import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -27,6 +28,7 @@ import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okhttp3.mockwebserver.Dispatcher
@@ -622,28 +624,30 @@ class ServerClientTest {
         assertTrue(requests.filter { it.getHeader("Authorization") != null }.all { it.sequenceNumber == 1 })
     }
 
+    /** Follows a stream that tells `events` until `clocks` reads `expected`. */
+    private suspend fun <T> told(events: String, clocks: StateFlow<T>, expected: T) = coroutineScope {
+        answer = { MockResponse().setBody(events + "event: sessions\ndata: {}\n\n") }
+        val following = launch { client.updates(server).collect {} }
+        withTimeoutOrNull(5_000) { clocks.first { it == expected } }
+        following.cancelAndJoin()
+        assertEquals(expected, clocks.value)
+    }
+
     @Test fun appClocksFollowSnapshotsChangesAndRemovalsAcrossReset() = runBlocking {
         client.pair(link)
         val clocks = client.appClocks(server)
-        suspend fun deliver(events: String) {
-            answer = { MockResponse().setBody(events + "event: sessions\ndata: {}\n\n") }
-            withTimeout(5_000) { client.updates(server).first() }
-        }
         val snapshot = "event: apps\ndata: [{\"app\":\"one\",\"revision\":\"v1\",\"state_clock\":1}]\n\n"
-        deliver(snapshot)
-        assertEquals(mapOf("one" to AppClock("v1", 1)), clocks.value)
-        deliver("event: apps_changed\ndata: {\"app\":\"one\",\"revision\":\"v1\",\"state_clock\":1,\"activity_clock\":2,\"health_clock\":3}\n\n")
-        assertEquals(AppClock("v1", 1, 2, 3), clocks.value["one"])
-        deliver("event: apps_changed\ndata: {\"app\":\"two\",\"revision\":\"v2\",\"state_clock\":5}\n\n" +
-            "event: apps_changed\ndata: {\"app\":\"one\",\"revision\":null,\"state_clock\":null}\n\n")
-        assertEquals(mapOf("one" to AppClock(null, null), "two" to AppClock("v2", 5)), clocks.value)
-        deliver(snapshot)
-        assertEquals(setOf("one"), clocks.value.keys)
+        told(snapshot, clocks, mapOf("one" to AppClock("v1", 1)))
+        told("event: apps_changed\ndata: {\"app\":\"one\",\"revision\":\"v1\",\"state_clock\":1,\"activity_clock\":2,\"health_clock\":3}\n\n",
+            clocks, mapOf("one" to AppClock("v1", 1, 2, 3)))
+        told("event: apps_changed\ndata: {\"app\":\"two\",\"revision\":\"v2\",\"state_clock\":5}\n\n" +
+            "event: apps_changed\ndata: {\"app\":\"one\",\"revision\":null,\"state_clock\":null}\n\n",
+            clocks, mapOf("one" to AppClock(null, null), "two" to AppClock("v2", 5)))
+        told(snapshot, clocks, mapOf("one" to AppClock("v1", 1)))
         client.reset()
         assertTrue(clocks.value.isEmpty())
         assertSame(clocks, client.appClocks(server))
-        deliver(snapshot)
-        assertEquals(AppClock("v1", 1), clocks.value["one"])
+        told(snapshot, clocks, mapOf("one" to AppClock("v1", 1)))
         client.forget(server)
         assertTrue(clocks.value.isEmpty())
         assertNotSame(clocks, client.appClocks(server))
@@ -652,11 +656,9 @@ class ServerClientTest {
     @Test fun computerClocksFollowTheStreamAndAreForgottenWithIt() = runBlocking {
         client.pair(link)
         val clocks = client.computerClocks(server)
-        val told = "event: computers\ndata: {\"node\":\"self\",\"clock\":4}\n\n" +
-            "event: computers\ndata: {\"node\":\"linked\",\"clock\":2}\n\nevent: computers\ndata: {\"node\":7}\n\n"
-        answer = { MockResponse().setBody(told + "event: sessions\ndata: {}\n\n") }
-        withTimeout(5_000) { client.updates(server).first() }
-        assertEquals(mapOf("self" to 4L, "linked" to 2L), clocks.value)
+        told("event: computers\ndata: {\"node\":\"self\",\"clock\":4}\n\n" +
+            "event: computers\ndata: {\"node\":\"linked\",\"clock\":2}\n\nevent: computers\ndata: {\"node\":7}\n\n",
+            clocks, mapOf("self" to 4L, "linked" to 2L))
         client.reset()
         assertTrue(clocks.value.isEmpty())
         assertSame(clocks, client.computerClocks(server))
