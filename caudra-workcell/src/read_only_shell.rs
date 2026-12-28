@@ -265,8 +265,9 @@ const GREP: &str = "grep";
 /// read-only agent may run. `--file` and `--exclude-from` read a path nobody
 /// reviewed, and `-R` follows every symlink it meets rather than only the ones
 /// named on the command line, which no textual check can see. All three are
-/// absent below rather than denied. A digit is a switch: `-5` is `-C 5`. So is
-/// `--context`, because the BSD one takes a value only after `=`.
+/// absent below rather than denied. A digit is a switch: `-5` is `-C 5`.
+/// `--context` is in both lists, because the BSD one takes a value only after
+/// `=`.
 const GREP_OPTIONS: Options = Options::switches(
     "EFGHIPTUZabchilnoqrsvwxyz0123456789",
     &[
@@ -309,6 +310,7 @@ const GREP_OPTIONS: Options = Options::switches(
         "--after-context",
         "--before-context",
         "--binary-files",
+        "--context",
         "--exclude",
         "--exclude-dir",
         "--group-separator",
@@ -472,8 +474,22 @@ const RG_OPTIONS: Options = Options::switches(
     ],
 );
 /// Flags that give grep or ripgrep its patterns some other way, or none at
-/// all, so that its first operand is a path.
-const PATTERN_SOURCES: &[&str] = &["-e", "-f", "--regexp", "--file", "--files", "--type-list"];
+/// all, so that its first operand is a path. The ones that name a file of
+/// patterns are in no grammar here.
+const PATTERN_SOURCES: &[&str] = &["-e", "--regexp", "--files", "--type-list"];
+/// Flags that make ripgrep list something instead of searching.
+const RG_LISTS: &[&str] = &["--files", "--type-list"];
+/// Flags that make ripgrep search all the same when they follow one of
+/// `RG_LISTS`.
+const RG_SEARCHES: &[&str] = &[
+    "-c",
+    "-l",
+    "--count",
+    "--count-matches",
+    "--files-with-matches",
+    "--files-without-match",
+    "--json",
+];
 /// Only what finds the folders among the words of `ls`, all of whose flags
 /// read. `-D`, `-I`, `-T`, and `-w` are absent, because each takes a value on
 /// one system and none on another.
@@ -911,7 +927,9 @@ const READERS: &[(&str, Options)] = &[
 
 /// A getopt command line's grammar: one-letter switches, one-letter flags that
 /// take the rest of their cluster or the next word as a value, and long flags
-/// without and with one. A long flag may always carry its value after `=`.
+/// without and with one. A long flag may always carry its value after `=`. One
+/// in both lists takes the next word on some systems only, so without an `=` it
+/// is unknown.
 struct Options {
     switches: &'static str,
     valued: &'static str,
@@ -919,17 +937,40 @@ struct Options {
     long_valued: &'static [&'static str],
 }
 
-enum Word {
+enum Word<'a> {
     Operand,
-    Flag { takes_next: bool },
+    /// `name` leaves out a value the word carries.
+    Flag {
+        name: &'a str,
+        takes_next: bool,
+    },
     Unknown,
 }
 
-/// What a getopt command line's words are: the operands, and the values flags
-/// took from the word after them.
-struct Parsed {
+/// What a getopt command line's words are: the names of the flags, the
+/// operands, and the values flags took from the word after them.
+#[derive(Default)]
+struct Parsed<'a> {
+    flags: Vec<&'a str>,
     operands: Vec<usize>,
     values: Vec<usize>,
+}
+
+impl Parsed<'_> {
+    /// Whether one of `flags` was given. Unlike `denies`, this takes no value,
+    /// operand or longer name for one.
+    fn has(&self, flags: &[&str]) -> bool {
+        self.flags.iter().any(|name| {
+            flags
+                .iter()
+                .any(|flag| name == flag || hides_in_cluster(name, flag))
+        })
+    }
+
+    /// Whether the word at `index` is ahead of every operand.
+    fn precedes_operands(&self, index: usize) -> bool {
+        self.operands.first().is_none_or(|first| index < *first)
+    }
 }
 
 impl Options {
@@ -950,33 +991,39 @@ impl Options {
         }
     }
 
-    fn word(&self, argument: &str) -> Word {
+    fn word<'a>(&self, argument: &'a str) -> Word<'a> {
         let Some(flags) = argument.strip_prefix('-').filter(|flags| !flags.is_empty()) else {
             return Word::Operand;
         };
         if flags.starts_with('-') {
-            return match argument.split_once('=') {
-                Some((name, _))
-                    if self.long.contains(&name) || self.long_valued.contains(&name) =>
-                {
-                    Word::Flag { takes_next: false }
-                }
-                None if self.long.contains(&argument) => Word::Flag { takes_next: false },
-                None if self.long_valued.contains(&argument) => Word::Flag { takes_next: true },
-                _ => Word::Unknown,
+            let (name, attached) = argument
+                .split_once('=')
+                .map_or((argument, false), |(name, _)| (name, true));
+            return match (self.long.contains(&name), self.long_valued.contains(&name)) {
+                (false, false) => Word::Unknown,
+                (true, true) if !attached => Word::Unknown,
+                (_, valued) => Word::Flag {
+                    name,
+                    takes_next: valued && !attached,
+                },
             };
         }
         for (position, letter) in flags.char_indices() {
             if self.valued.contains(letter) {
+                let value = &flags[position + letter.len_utf8()..];
                 return Word::Flag {
-                    takes_next: position + letter.len_utf8() == flags.len(),
+                    name: &argument[..argument.len() - value.len()],
+                    takes_next: value.is_empty(),
                 };
             }
             if !self.switches.contains(letter) {
                 return Word::Unknown;
             }
         }
-        Word::Flag { takes_next: false }
+        Word::Flag {
+            name: argument,
+            takes_next: false,
+        }
     }
 
     /// Whether every flag is one this grammar names. A word a flag takes as
@@ -993,34 +1040,33 @@ impl Options {
             }
             match self.word(argument) {
                 Word::Operand => taken = false,
-                Word::Flag { takes_next } => taken = takes_next,
+                Word::Flag { takes_next, .. } => taken = takes_next,
                 Word::Unknown => return false,
             }
         }
         true
     }
 
-    /// The operands and taken values, or `None` at a flag this grammar does not
-    /// name, which leaves where the operands start unknown.
-    fn parse(&self, arguments: &[&str]) -> Option<Parsed> {
-        let mut parsed = Parsed {
-            operands: Vec::new(),
-            values: Vec::new(),
-        };
+    /// What each word is, or `None` at a flag this grammar does not name, which
+    /// leaves where the operands start unknown.
+    fn parse<'a>(&self, arguments: &[&'a str]) -> Option<Parsed<'a>> {
+        let mut parsed = Parsed::default();
         let mut index = 0;
-        while let Some(argument) = arguments.get(index) {
+        while let Some(&argument) = arguments.get(index) {
             index += 1;
-            if *argument == END_OF_FLAGS {
+            if argument == END_OF_FLAGS {
                 parsed.operands.extend(index..arguments.len());
                 break;
             }
             match self.word(argument) {
                 Word::Operand => parsed.operands.push(index - 1),
-                Word::Flag { takes_next: true } if index < arguments.len() => {
-                    parsed.values.push(index);
-                    index += 1;
+                Word::Flag { name, takes_next } => {
+                    parsed.flags.push(name);
+                    if takes_next && index < arguments.len() {
+                        parsed.values.push(index);
+                        index += 1;
+                    }
                 }
-                Word::Flag { .. } => {}
                 Word::Unknown => return None,
             }
         }
@@ -1043,6 +1089,23 @@ fn operand_options(executable: &str) -> Option<&'static Options> {
         RG => Some(&RG_OPTIONS),
         executable => reader_options(executable),
     }
+}
+
+/// What the words of a command are, or `None` when that is not sure.
+fn told_words<'a>(
+    executable: &str,
+    arguments: &[&'a str],
+    globs: &[Option<&str>],
+) -> Option<Parsed<'a>> {
+    let parsed = operand_options(executable)?.parse(arguments)?;
+    // A flag takes one of the names a glob passes. Another one would be the
+    // first operand, and no word behind it is what it seems.
+    let shifts = parsed
+        .values
+        .iter()
+        .any(|&value| glob_at(globs, value).is_some() && parsed.precedes_operands(value));
+    let lists_or_searches = parsed.has(RG_LISTS) && parsed.has(RG_SEARCHES);
+    (!shifts && !lists_or_searches).then_some(parsed)
 }
 
 /// Reports whether every command in an analyzed line only observes.
@@ -1223,7 +1286,7 @@ impl Opened {
             return Err(untold(&scope.source));
         };
         let whole = opens_whole_folders(executable, &arguments);
-        let names_start = names_its_start(executable, &arguments);
+        let names_start = names_its_start(executable, &arguments, &command.globs);
         let leaves = leaves_its_folders(executable, &arguments);
         for directory in directories {
             let CommandPaths {
@@ -1296,22 +1359,20 @@ fn opens_whole_folders(executable: &str, arguments: &[&str]) -> bool {
 
 /// Whether a command surely names the folder it starts in. Without a name it
 /// starts in the one it runs in.
-fn names_its_start(executable: &str, arguments: &[&str]) -> bool {
+fn names_its_start(executable: &str, arguments: &[&str], globs: &[Option<&str>]) -> bool {
     if executable == FIND {
         return arguments
             .iter()
             .find(|word| **word != FIND_STAYS)
             .is_some_and(|word| !word.starts_with(FIND_WITHOUT_START));
     }
-    let text = text_arguments(executable, arguments);
-    operand_options(executable)
-        .and_then(|options| options.parse(arguments))
-        .is_some_and(|parsed| {
-            parsed
-                .operands
-                .iter()
-                .any(|operand| !text.contains(operand))
-        })
+    let text = text_arguments(executable, arguments, globs);
+    told_words(executable, arguments, globs).is_some_and(|parsed| {
+        parsed
+            .operands
+            .iter()
+            .any(|operand| !text.contains(operand))
+    })
 }
 
 /// Whether a command can leave the folders it names. `diff` follows every link
@@ -1626,7 +1687,7 @@ fn command_paths(
         .iter()
         .map(|path| named_path(path, workdir))
         .collect::<Result<Vec<_>, _>>()?;
-    let mut text = text_arguments(executable, &arguments);
+    let mut text = text_arguments(executable, &arguments, globs);
     let mut git_folder = None;
     match executable {
         CD => paths.push(cd_target(&arguments, workdir).ok_or_else(untold_command)?),
@@ -1721,7 +1782,7 @@ fn argument_paths(
 /// is never among them, because no grammar here lists a flag taking one. A
 /// `sed` script needs no place here: the only ones admitted are line numbers.
 /// Where a `cd` leads is for `cd_target` to tell.
-fn text_arguments(executable: &str, arguments: &[&str]) -> Vec<usize> {
+fn text_arguments(executable: &str, arguments: &[&str], globs: &[Option<&str>]) -> Vec<usize> {
     if matches!(executable, CD | ECHO | PRINTF | TR | UNSET | SET) {
         return (0..arguments.len()).collect();
     }
@@ -1730,22 +1791,17 @@ fn text_arguments(executable: &str, arguments: &[&str]) -> Vec<usize> {
             .filter(|&index| FIND_TEXT_TESTS.contains(&arguments[index - 1]))
             .collect();
     }
-    let parsed = operand_options(executable).and_then(|options| options.parse(arguments));
-    let Some(Parsed {
-        operands,
-        values: mut text,
-    }) = parsed
-    else {
+    let Some(parsed) = told_words(executable, arguments, globs) else {
         return Vec::new();
     };
-    let first = operands.first();
     // Programs that follow POSIX read no flags behind the first operand, so
     // each word there names a file.
-    if executable != RG {
-        text.retain(|value| first.is_none_or(|first| value < first));
-    }
-    if matches!(executable, GREP | RG) && !denies(arguments, PATTERN_SOURCES) {
-        text.extend(first);
+    let values = parsed.values.iter().copied();
+    let mut text: Vec<_> = values
+        .filter(|&value| executable == RG || parsed.precedes_operands(value))
+        .collect();
+    if matches!(executable, GREP | RG) && !parsed.has(PATTERN_SOURCES) {
+        text.extend(parsed.operands.first());
     }
     text
 }
@@ -1927,6 +1983,7 @@ mod tests {
     #[test_case("git log -- ./-x", Ok(()); "a_path_that_starts_with_a_dash")]
     #[test_case("git cat-file HEAD:notes.md --textconv", Err(NotReadOnly::UnsupportedInvocation); "git_textconv_behind_the_object")]
     #[test_case("grep -n -- --flag src", Ok(()); "a_pattern_behind_two_dashes")]
+    #[test_case("grep --context 3 needle src", Err(NotReadOnly::UnsupportedInvocation); "grep_with_a_value_that_may_be_the_pattern")]
     #[test_case("grep --label -- -R needle src", Err(NotReadOnly::UnsupportedInvocation); "grep_following_links_behind_a_label")]
     #[test_case("du --exclude -- -L src", Err(NotReadOnly::UnsupportedInvocation); "du_following_links_behind_a_pattern")]
     #[test_case("uniq notes.md -c", Err(NotReadOnly::UnsupportedInvocation); "uniq_that_may_write_what_follows_its_file")]
@@ -2391,7 +2448,12 @@ mod tests {
     #[test_case("git log -S/etc/passwd" => true ; "a_searched_change_is_not_a_path")]
     #[test_case("grep -rn /api/ src" => true ; "a_grep_pattern_is_not_a_path")]
     #[test_case("rg -n -t rust http://localhost src" => true ; "a_ripgrep_pattern_after_a_value")]
+    #[test_case("rg -Tmake /api/ src" => true ; "a_ripgrep_pattern_after_a_value_with_the_letter_of_a_flag")]
+    #[test_case("rg --type md /api/ src" => true ; "a_ripgrep_pattern_after_a_flag_that_starts_like_another")]
+    #[test_case("grep -rne/api/ src" => true ; "a_pattern_attached_to_its_flag")]
+    #[test_case("grep -rne/api/ /etc/passwd" => false ; "a_path_after_a_pattern_in_a_cluster")]
     #[test_case("grep -e /etc/passwd src" => true ; "a_pattern_given_by_flag")]
+    #[test_case("grep -e /etc/passwd" => true ; "a_pattern_given_by_flag_for_a_pipe")]
     #[test_case("grep needle /etc/passwd" => false ; "a_path_after_the_pattern")]
     #[test_case("grep -e needle /etc/passwd" => false ; "a_path_where_a_flag_gave_the_pattern")]
     #[test_case("grep --regexp=needle /etc/passwd" => false ; "a_path_where_a_long_flag_gave_the_pattern")]
@@ -2783,6 +2845,8 @@ mod tests {
     #[test_case("cd .. && cat open/notes.md && grep needle open/notes.md"; "a_file_named_from_there")]
     #[test_case("cd .. && rg needle open && rg --files open && rg -e needle open"; "ripgrep_from_there")]
     #[test_case("cd .. && rg --no-ignore-parent --type-add 'x:*.x' needle open"; "ripgrep_with_rare_flags_from_there")]
+    #[test_case("cd .. && rg --type md needle open && rg needle -g n* open && rg --files -g '*.md' open"; "ripgrep_with_values_from_there")]
+    #[test_case("cd .. && rg -l needle open && rg --json needle open"; "ripgrep_with_other_output_from_there")]
     #[test_case("cd .. && grep -rn needle open && find open -name x"; "other_searches_from_there")]
     #[test_case("cd .. && find open -name closed && find -P open -name x"; "find_with_a_name_that_is_closed")]
     #[test_case("cd .. && du -sh open && tree open && ls -R open"; "listings_from_there")]
@@ -2800,6 +2864,9 @@ mod tests {
     #[cfg_attr(unix, test_case("ls -L link.md", "closed/notes.md"; "a_listing_of_what_a_link_names"))]
     #[cfg_attr(unix, test_case("nl -s link* notes.md", "closed/notes.md"; "a_glob_in_the_place_of_a_value"))]
     #[cfg_attr(unix, test_case("rg -g x link* src", "closed/notes.md"; "a_glob_in_the_place_of_a_pattern"))]
+    #[test_case("rg -A 3 -g ./[ns]* ../closed", CLOSED; "a_folder_behind_two_names_for_one_value")]
+    #[test_case("grep -A 3 --label ./[ns]* ../closed/notes.md", "closed/notes.md"; "a_file_behind_two_names_for_one_value")]
+    #[test_case("nl -s ./[ns]* -w ../closed/notes.md", "closed/notes.md"; "a_value_behind_two_names_for_another")]
     #[test_case("test -f ../closed/notes.md", "closed/notes.md"; "whether_there_is_a_file")]
     #[test_case("rg --file=../closed/notes.md", "closed/notes.md"; "a_file_of_patterns")]
     #[test_case("cd ../closed && ls", CLOSED; "a_move")]
@@ -2843,7 +2910,24 @@ mod tests {
     #[test_case("rg needle"; "ripgrep")]
     #[test_case("rg -e needle"; "ripgrep_with_its_pattern_in_a_flag")]
     #[test_case("rg --files"; "ripgrep_that_lists")]
+    #[test_case("rg --files --json needle"; "ripgrep_that_searches_after_all")]
+    #[test_case("rg --files -nc needle"; "ripgrep_that_counts_after_all")]
+    #[test_case("rg --files --count needle"; "ripgrep_that_counts_lines_after_all")]
+    #[test_case("rg --files --count-matches needle"; "ripgrep_that_counts_matches_after_all")]
+    #[test_case("rg --type-list -l needle"; "ripgrep_that_names_files_after_all")]
+    #[test_case("rg --files --files-with-matches needle"; "ripgrep_that_names_files_with_matches_after_all")]
+    #[test_case("rg --files --files-without-match needle"; "ripgrep_that_names_other_files_after_all")]
+    #[test_case("rg --type md needle"; "ripgrep_with_a_flag_that_starts_like_another")]
+    #[test_case("rg -Tmake needle"; "ripgrep_with_a_value_that_holds_the_letter_of_a_flag")]
+    #[test_case("rg -g'!*.exe' needle"; "ripgrep_with_a_glob_that_holds_it")]
+    #[test_case("rg -g -e needle"; "ripgrep_with_a_value_that_looks_like_a_flag")]
+    #[test_case("rg -- --type"; "ripgrep_with_a_pattern_that_looks_like_a_flag")]
+    #[test_case("rg -- -e"; "ripgrep_with_a_pattern_that_looks_like_a_short_flag")]
     #[test_case("grep -rn needle"; "grep")]
+    #[test_case("grep -r --label -e needle"; "grep_with_a_value_that_looks_like_a_flag")]
+    #[test_case("grep -r --exclude-dir -e needle"; "grep_with_a_pattern_of_folders_that_looks_like_a_flag")]
+    #[test_case("grep -r -- -e"; "grep_with_a_pattern_that_looks_like_a_flag")]
+    #[test_case("grep -r -- --file"; "grep_with_a_pattern_that_looks_like_a_long_flag")]
     #[test_case("git grep --no-index needle"; "git_grep")]
     #[test_case("find"; "find")]
     #[test_case("find -name x"; "find_with_a_test")]
@@ -2896,6 +2980,8 @@ mod tests {
     #[test_case("git --git-dir=../closed/.git log", FILE_TOOLS; "another_git_directory")]
     #[test_case("git --work-tree=../closed diff", FILE_TOOLS; "another_checkout")]
     #[test_case("grep -R needle", FILE_TOOLS; "grep_through_links")]
+    #[test_case("cd .. && grep -rn --context 2 needle", FILE_TOOLS; "grep_with_a_value_that_may_be_the_pattern")]
+    #[test_case("cd .. && grep -rn needle --context 2", FILE_TOOLS; "grep_with_a_value_that_may_be_a_folder")]
     #[test_case("rg -L needle", FILE_TOOLS; "ripgrep_through_links")]
     #[test_case("find -L . -name x", FILE_TOOLS; "find_through_links")]
     #[test_case("find src -follow", LEAVING_REFUSAL; "find_that_follows")]

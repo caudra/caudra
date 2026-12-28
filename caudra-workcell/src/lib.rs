@@ -4867,6 +4867,7 @@ mod tests {
     #[test_case("ls caudra-highlight/* | head -30" => vec![true, true] ; "a_listing_piped_to_a_slice")]
     #[test_case("cat caudra-highlight/Cargo.toml && ls caudra-highlight/* | head -30 && wc -l caudra-highlight/src/*" => vec![true, true, true, true] ; "the_reported_line")]
     #[test_case("cat caudra-highlight/.e*" => vec![false] ; "a_dotfile_named_explicitly")]
+    #[test_case("grep -A 3 --label caudra-highlight/* /etc/passwd" => vec![false] ; "a_file_behind_two_names_for_one_value")]
     #[cfg_attr(unix, test_case("cat escape/*" => vec![false] ; "a_match_linking_out"))]
     #[cfg_attr(unix, test_case("cat linked/*" => vec![false] ; "a_glob_through_a_linked_directory"))]
     #[test_case("ls missing/*" => vec![true] ; "no_match_passes_the_pattern_inside")]
