@@ -46,6 +46,12 @@ const KERNEL_SHA256: [((&str, &str), &str); 3] = [
         "0577bf422af7c3d080b52ae25dce0d0f2a365139af34fd0870e4632f60d93384",
     ),
 ];
+/// The last x86-64 build that boots without the x86-64-v3 instructions. Drop it once the pinned
+/// release boots on every x86-64 processor again:
+/// <https://github.com/superradcompany/microsandbox/issues/2127>.
+const BASELINE_VERSION: &str = "0.7.14";
+const BASELINE_SHA256: &str = "e5480f2feb911c5d9a508559cc13e35983c9811acc2f136e24bb8040461a7a52";
+const BASELINE_FILENAME: &str = "libkrunfw-x86-64-baseline.so";
 
 #[derive(Debug, Error)]
 pub enum KernelError {
@@ -58,9 +64,10 @@ pub enum KernelError {
     #[error("the kernel download is larger than {MAX_KERNEL_BYTES} bytes")]
     TooLarge,
     #[error(
-        "the downloaded kernel has SHA-256 {actual}, but microsandbox {PREBUILT_VERSION} published {expected}"
+        "the downloaded kernel has SHA-256 {actual}, but microsandbox {version} published {expected}"
     )]
     Digest {
+        version: &'static str,
         expected: &'static str,
         actual: String,
     },
@@ -85,35 +92,84 @@ pub enum KernelStatus {
 pub struct KernelOffer {
     url: String,
     destination: PathBuf,
+    build: Build,
+}
+
+/// A libkrunfw build that a microsandbox release published.
+#[derive(Debug)]
+struct Build {
+    version: &'static str,
     sha256: &'static str,
+    filename: String,
 }
 
 /// Where the VMM looks for the kernel in `home`, and whether it is there. An installed kernel
 /// becomes the SDK's libkrunfw, the half of the runtime pair that this executable is not.
 pub fn status(home: &Path) -> Result<KernelStatus, KernelError> {
-    let destination = home.join(LIB_SUBDIR).join(libkrunfw_filename(OS));
+    let build = Build::for_host()?;
+    let destination = home.join(LIB_SUBDIR).join(&build.filename);
     if destination.is_file() {
         return Ok(KernelStatus::Installed(pair(destination)));
     }
-    let sha256 = pinned_sha256()?;
     Ok(KernelStatus::Missing(KernelOffer {
-        url: download_url()?,
+        url: build.url(),
         destination,
-        sha256,
+        build,
     }))
 }
 
 /// Where the kernel for this machine's processors downloads from.
 pub fn download_url() -> Result<String, KernelError> {
-    pinned_sha256()?;
-    Ok(libkrunfw_download_url(PREBUILT_VERSION, ARCH, OS))
+    Ok(Build::for_host()?.url())
 }
 
-fn pinned_sha256() -> Result<&'static str, KernelError> {
-    KERNEL_SHA256
-        .iter()
-        .find_map(|(known, digest)| (*known == (OS, ARCH)).then_some(*digest))
-        .ok_or(KernelError::UnsupportedArch(ARCH))
+impl Build {
+    fn for_host() -> Result<Self, KernelError> {
+        if runs_pinned_kernel() {
+            Self::pinned()
+        } else {
+            Ok(Self::baseline())
+        }
+    }
+
+    fn pinned() -> Result<Self, KernelError> {
+        let sha256 = KERNEL_SHA256
+            .iter()
+            .find_map(|(known, digest)| (*known == (OS, ARCH)).then_some(*digest))
+            .ok_or(KernelError::UnsupportedArch(ARCH))?;
+        Ok(Self {
+            version: PREBUILT_VERSION,
+            sha256,
+            filename: libkrunfw_filename(OS),
+        })
+    }
+
+    fn baseline() -> Self {
+        Self {
+            version: BASELINE_VERSION,
+            sha256: BASELINE_SHA256,
+            filename: BASELINE_FILENAME.to_owned(),
+        }
+    }
+
+    fn url(&self) -> String {
+        libkrunfw_download_url(self.version, ARCH, OS)
+    }
+}
+
+/// Whether this processor has the x86-64-v3 instructions the pinned x86-64 build uses. Without
+/// them the guest stops before its first message, and the start only times out.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn runs_pinned_kernel() -> bool {
+    is_x86_feature_detected!("bmi1")
+        && is_x86_feature_detected!("bmi2")
+        && is_x86_feature_detected!("lzcnt")
+        && is_x86_feature_detected!("movbe")
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+fn runs_pinned_kernel() -> bool {
+    true
 }
 
 impl KernelOffer {
@@ -179,7 +235,7 @@ impl KernelOffer {
     }
 
     fn install_verified(self, bytes: &[u8]) -> Result<PathBuf, KernelError> {
-        verify(bytes, self.sha256)?;
+        verify(bytes, &self.build)?;
         install(bytes, self.destination)
     }
 }
@@ -192,15 +248,19 @@ fn follow_https(attempt: Attempt) -> reqwest::redirect::Action {
     }
 }
 
-fn verify(bytes: &[u8], expected: &'static str) -> Result<(), KernelError> {
+fn verify(bytes: &[u8], build: &Build) -> Result<(), KernelError> {
     let actual = Sha256::digest(bytes)
         .iter()
         .fold(String::new(), |mut hex, byte| {
             let _ = write!(hex, "{byte:02x}");
             hex
         });
-    if actual != expected {
-        return Err(KernelError::Digest { expected, actual });
+    if actual != build.sha256 {
+        return Err(KernelError::Digest {
+            version: build.version,
+            expected: build.sha256,
+            actual,
+        });
     }
     Ok(())
 }
@@ -237,7 +297,7 @@ mod tests {
     use tempfile::TempDir;
     use test_case::test_case;
 
-    use super::{ARCH, KernelError, KernelStatus, download_url, install, status, verify};
+    use super::{ARCH, Build, KernelError, KernelStatus, download_url, install, status, verify};
 
     const KERNEL: &[u8] = b"not really a kernel";
     const KERNEL_SHA256: &str = "100d125cca4dd28597fbbbac418ec0091d3f121443803dc19156c766c432161e";
@@ -245,8 +305,12 @@ mod tests {
 
     #[test_case(KERNEL_SHA256, true; "matching digest")]
     #[test_case(OTHER_SHA256, false; "another build")]
-    fn verify_accepts_only_the_pinned_digest(expected: &'static str, accepted: bool) {
-        match verify(KERNEL, expected) {
+    fn verify_accepts_only_the_pinned_digest(sha256: &'static str, accepted: bool) {
+        let build = Build {
+            sha256,
+            ..Build::baseline()
+        };
+        match verify(KERNEL, &build) {
             Ok(()) => assert!(accepted),
             Err(KernelError::Digest { actual, .. }) => {
                 assert!(!accepted);
@@ -286,5 +350,12 @@ mod tests {
             panic!("the kernel was installed");
         };
         assert_eq!(path, installed);
+    }
+
+    #[test]
+    fn the_baseline_kernel_never_passes_for_the_pinned_one() {
+        let (pinned, baseline) = (Build::pinned().unwrap(), Build::baseline());
+        assert_ne!(baseline.filename, pinned.filename);
+        assert_ne!(baseline.url(), pinned.url());
     }
 }
