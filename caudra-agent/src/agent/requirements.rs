@@ -72,8 +72,8 @@ pub struct RequirementsInput {
     /// The section the last compaction summary carried, for when the oldest
     /// turns are missing or fall out as the transcript is cut.
     prior: Option<String>,
-    /// Whether a section came before every entry, as in a fork of a compacted
-    /// session, which holds no turn from before its summary.
+    /// Whether the items begin at a summary with a section, as in a fork of a
+    /// compacted session, which holds no turn from before it.
     missing_start: bool,
 }
 
@@ -110,11 +110,18 @@ impl RequirementsInput {
         let mut entries = Vec::new();
         let mut closing = None;
         let mut prior = None;
+        let mut started = false;
         let mut missing_start = false;
         let mut pending: HashMap<&str, Vec<AskedQuestion>> = HashMap::new();
         let mut deferred: HashMap<&str, Vec<AskedQuestion>> = HashMap::new();
         let mut last_agent: Option<&str> = None;
         for item in items {
+            // What opened the session counts even where it asks for nothing: a
+            // greeting, an image, or the call a prepared conversation begins with.
+            started |= match &item.kind {
+                HistoryItemKind::User { text, .. } => text != COMPACTION_ANCHOR,
+                kind => matches!(kind, HistoryItemKind::ToolCall { .. }),
+            };
             match &item.kind {
                 HistoryItemKind::User {
                     text,
@@ -155,7 +162,7 @@ impl RequirementsInput {
                     ..
                 } => {
                     prior = requirements_section(text).map(str::to_owned);
-                    missing_start |= entries.is_empty() && prior.is_some();
+                    missing_start |= !started && prior.is_some();
                 }
                 HistoryItemKind::AssistantText { text, .. } => {
                     if !text.trim().is_empty() {
@@ -1081,6 +1088,10 @@ mod tests {
     }
 
     #[test_case(vec![turn(FIRST), assistant(PRIOR_SECTION, true), turn(SECOND)] ; "from_the_first_turn")]
+    #[test_case(vec![turn("hello"), assistant(PRIOR_SECTION, true), turn(FIRST), turn(SECOND)] ; "from_a_greeting")]
+    #[test_case(vec![turn(""), assistant(PRIOR_SECTION, true), turn(FIRST), turn(SECOND)] ; "from_a_prompt_without_text")]
+    #[test_case(vec![user("observed", None, UserOrigin::Observation), assistant(PRIOR_SECTION, true), turn(FIRST), turn(SECOND)] ; "from_an_observation")]
+    #[test_case(vec![question_call(CALL), assistant(PRIOR_SECTION, true), turn(FIRST), turn(SECOND)] ; "from_a_call")]
     #[test_case(vec![assistant(REPLY, true), turn(FIRST), assistant(PRIOR_SECTION, true), turn(SECOND)] ; "from_a_summary_that_had_no_section")]
     fn a_transcript_within_budget_keeps_everything_and_no_seed(items: Vec<HistoryItem>) {
         let input = RequirementsInput::from_items(&items);
@@ -1094,7 +1105,7 @@ mod tests {
     }
 
     /// As in a fork of a compacted session, where nothing else tells what was asked before.
-    #[test_case(vec![assistant(PRIOR_SECTION, true), turn(FIRST)] => format!("{PRIOR_LABEL}\n{PRIOR_SECTION}\n\n[user 1]\n{FIRST}") ; "after_one_compaction")]
+    #[test_case(vec![turn(COMPACTION_ANCHOR), assistant(PRIOR_SECTION, true), turn(FIRST)] => format!("{PRIOR_LABEL}\n{PRIOR_SECTION}\n\n[user 1]\n{FIRST}") ; "after_one_compaction")]
     #[test_case(vec![assistant(PRIOR_SECTION, true), turn(FIRST), assistant(NEWER_SECTION, true), turn(SECOND)] => format!("{PRIOR_LABEL}\n{NEWER_SECTION}\n\n[user 1]\n{FIRST}\n\n[user 2]\n{SECOND}") ; "after_two_compactions")]
     fn a_transcript_that_begins_at_a_summary_leads_with_the_newest_section(
         items: Vec<HistoryItem>,
