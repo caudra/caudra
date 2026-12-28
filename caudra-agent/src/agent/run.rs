@@ -378,6 +378,9 @@ const RESUME_PROMPT: &str =
 /// Reported in place of a spec when nothing is bound to the goal evaluator.
 const UNBOUND_EVALUATOR: &str = "default";
 const REQUEST_CONTEXT_TOO_LARGE: &str = "The decorated request exceeds the model context window after context maintenance. Reduce the retained context or use a model with a larger context window.";
+/// What an Anthropic subscription calls `todo_write`. A batch keeps the name its child was
+/// sent under.
+const TODOWRITE_WIRE_NAME: &str = "mcp_Todo_write";
 /// Reminders quote the todo list one item per row, in the shape `todo_write`
 /// takes, so the model can answer with the list it read.
 const TODOS_OPEN: &str = "{\"todos\": [\n  ";
@@ -6768,23 +6771,25 @@ pub(super) fn last_shown_todos(messages: &[Message]) -> Option<Vec<TodoItem>> {
                 succeeded.insert(tool_use_id);
                 None
             }
-            ContentBlock::ToolUse { id, input, .. } if succeeded.contains(id) => {
-                todos_set_by(input)
-            }
+            ContentBlock::ToolUse {
+                id, name, input, ..
+            } if succeeded.contains(id) => todos_set_by(name, input),
             ContentBlock::Text { text } if reminds => todos_quoted_in(text),
             _ => None,
         })
     })
 }
 
-/// The todo list a call with `input` sets, itself or through its batch.
-fn todos_set_by(input: &Value) -> Option<Vec<TodoItem>> {
-    todo_write::parse_list(input).ok().or_else(|| {
-        batch::child_calls(input)
+/// The todo list a call of `tool` with `input` sets, itself or through its batch.
+fn todos_set_by(tool: &str, input: &Value) -> Option<Vec<TodoItem>> {
+    match tool {
+        TODOWRITE_TOOL_NAME | TODOWRITE_WIRE_NAME => todo_write::parse_list(input).ok(),
+        BATCH_TOOL_NAME => batch::child_calls(input)
             .iter()
             .rev()
-            .find_map(|(_, params)| todo_write::parse_list(params).ok())
-    })
+            .find_map(|(child, params)| todos_set_by(child, params)),
+        _ => None,
+    }
 }
 
 fn quoted_todos(todos: &[TodoItem]) -> Option<String> {
@@ -17598,6 +17603,11 @@ mod tests {
         answered_call(TODOWRITE_TOOL_NAME, json!({ "todos": todos }), false)
     }
 
+    fn batched_todos(tool: &str) -> Vec<Message> {
+        let child = json!({ "tool": tool, "parameters": { "todos": mixed_todos() } });
+        answered_call(BATCH_TOOL_NAME, json!({ "tool_calls": [child] }), false)
+    }
+
     #[test_case(mixed_todos(), vec![] => true ; "nothing_is_kept")]
     #[test_case(closed_todos(), vec![] => false ; "every_item_is_closed")]
     #[test_case(Vec::new(), vec![] => false ; "the_list_is_empty")]
@@ -17606,7 +17616,10 @@ mod tests {
     #[test_case(mixed_todos(), answered_call(TODOWRITE_TOOL_NAME, json!({ "todos": mixed_todos() }), true) => true ; "the_kept_call_that_would_set_it_failed")]
     #[test_case(mixed_todos(), todo_call(json!(mixed_todos())) => false ; "a_kept_call_set_it")]
     #[test_case(mixed_todos(), todo_call(json!(json!(mixed_todos()).to_string())) => false ; "a_kept_call_set_it_as_a_string")]
-    #[test_case(mixed_todos(), answered_call(BATCH_TOOL_NAME, json!({ "tool_calls": [{ "tool": TODOWRITE_TOOL_NAME, "parameters": { "todos": mixed_todos() } }] }), false) => false ; "a_kept_batch_set_it")]
+    #[test_case(mixed_todos(), answered_call(SHELL_TOOL_NAME, json!({ "todos": mixed_todos() }), false) => true ; "a_kept_call_gave_it_to_another_tool")]
+    #[test_case(mixed_todos(), batched_todos(TODOWRITE_TOOL_NAME) => false ; "a_kept_batch_set_it")]
+    #[test_case(mixed_todos(), batched_todos(TODOWRITE_WIRE_NAME) => false ; "a_kept_batch_set_it_by_its_wire_name")]
+    #[test_case(mixed_todos(), batched_todos(SHELL_TOOL_NAME) => true ; "a_kept_batch_gave_it_to_another_tool")]
     #[test_case(mixed_todos(), vec![open_todos_reminder(&mixed_todos()).unwrap()] => false ; "a_kept_reminder_quotes_it")]
     fn a_compaction_restates_a_todo_list_it_took_out_of_view(
         todos: Vec<TodoItem>,

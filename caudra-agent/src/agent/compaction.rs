@@ -177,8 +177,8 @@ impl PreparedCompaction {
         // resumed subagent starts without one, so the last list its messages show counts.
         let todos = history
             .todos()
-            .map(<[_]>::to_vec)
-            .or_else(|| last_shown_todos(history.as_slice()));
+            .map(Cow::Borrowed)
+            .or_else(|| last_shown_todos(history.as_slice()).map(Cow::Owned));
         if let Some(reminder) =
             todos.and_then(|todos| restated_todos(&todos, self.history.as_slice()))
         {
