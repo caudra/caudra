@@ -68,7 +68,9 @@ import {
   useSubagents,
 } from "#web/status/session-status"
 import { SpaceLine } from "#web/spaces/space-line"
-import { pickedHome, sessionPlace } from "@/spaces/place"
+import { useListedPlace } from "@/spaces/place"
+import { usePageShown } from "#web/spaces/space-pages"
+import { usePlaceText } from "#web/spaces/switch"
 import { machineReachable, projectsOf, useApp, type AppState } from "@/store"
 
 const SessionMenu = lazy(() => import("#web/sessions/session-actions"))
@@ -81,7 +83,7 @@ const sortedPins = new WeakMap<ListedSession[], ListedSession[]>()
 export const ARCHIVE = "Archive"
 export const SESSION_ARCHIVED = "Session archived"
 export const ARCHIVE_KEY = "e"
-export const SESSION_LIST = '[data-testid="sessions"]'
+const SESSION_LIST = '[data-testid="sidebar-scroller"]'
 export const SESSION_ROW = '[data-testid="session-row"]'
 /** Keeps the row of the session `id` where it lists until the returned
  * release runs. Null where rows never move between sections. */
@@ -116,9 +118,12 @@ export const TONES: Record<Attention, string> = {
  * once a pointer or the keyboard shows it. */
 const UNDER_ACTIONS =
   "min-w-8 text-right group-hover/menu-item:invisible group-has-[:focus-visible]/menu-item:invisible group-has-[[aria-expanded=true]]/menu-item:invisible"
+/** Leaves room for the rows at the top of the list and the heading of a section, which stay above the row. */
+const BELOW_HEADING =
+  "scroll-mt-[calc(var(--list-top,0px)+2rem)] max-md:scroll-mt-[calc(var(--list-top,0px)+2.75rem)] pointer-coarse:scroll-mt-[calc(var(--list-top,0px)+2.75rem)]"
 /** Over the end of the row's title line, opaque so the title never shows through. */
 const OVER_ROW =
-  "absolute top-0.5 right-1 size-7 bg-sidebar-accent text-sidebar-accent-foreground opacity-0 hover:bg-[color-mix(in_oklch,var(--sidebar-accent),var(--sidebar-foreground)_8%)] aria-expanded:bg-[color-mix(in_oklch,var(--sidebar-accent),var(--sidebar-foreground)_8%)] dark:hover:bg-[color-mix(in_oklch,var(--sidebar-accent),var(--sidebar-foreground)_8%)] group-hover/menu-item:opacity-100 group-has-[:focus-visible]/menu-item:opacity-100 aria-expanded:opacity-100"
+  "absolute top-0 right-1 size-7 bg-sidebar-accent text-sidebar-accent-foreground opacity-0 hover:bg-[color-mix(in_oklch,var(--sidebar-accent),var(--sidebar-foreground)_8%)] aria-expanded:bg-[color-mix(in_oklch,var(--sidebar-accent),var(--sidebar-foreground)_8%)] dark:hover:bg-[color-mix(in_oklch,var(--sidebar-accent),var(--sidebar-foreground)_8%)] group-hover/menu-item:opacity-100 group-has-[:focus-visible]/menu-item:opacity-100 aria-expanded:opacity-100"
 
 /** Opens `session` in a tab of its own on a middle click, where a click opens it in the focused one. */
 export function middleClickOpens(open: (session: ListedSession, where: "tab") => void, session: ListedSession) {
@@ -188,12 +193,21 @@ function useArchive(session: ListedSession): (() => void) | null {
     : null
 }
 
-/** Moves the focus off `row` to the row after it, else the one before, so
- * the keyboard keeps its place once `row` leaves the list. */
-function focusNeighbour(row: HTMLElement) {
-  const rows = [...(row.closest(SESSION_LIST)?.querySelectorAll<HTMLElement>(SESSION_ROW) ?? [])]
-  const at = rows.indexOf(row)
-  ;(rows[at + 1] ?? rows[at - 1])?.focus()
+/** The rows of the sidebar around `element` that nothing hides, from the top
+ * down. None around a row that stands elsewhere, as beside the tasks. */
+export function visibleRows(element: Element): HTMLElement[] {
+  const rows = element.closest(SESSION_LIST)?.querySelectorAll<HTMLElement>(SESSION_ROW) ?? []
+  return [...rows].filter((row) => row.closest("details:not([open]), [hidden]") === null)
+}
+
+/** Where the keyboard goes once the rows `leaving` leave the sidebar around
+ * `element`: the first row shown after them that stays, else the last one
+ * before them. */
+export function rowAfter(element: Element, leaving: ReadonlySet<string>): HTMLElement | null {
+  const rows = visibleRows(element)
+  const stays = (row: HTMLElement) => !leaving.has(row.dataset.sessionId!)
+  const last = rows.findLastIndex((row) => !stays(row))
+  return rows.slice(last + 1).find(stays) ?? rows.slice(0, last).findLast(stays) ?? null
 }
 
 /** `count` as an icon and a number, in words for a tooltip and a screen
@@ -219,14 +233,17 @@ function RowCount({
   )
 }
 
-/** Scrolls the list holding `element` as little as it takes to show it, once it shows the open
- * session. Only that list scrolls: `scrollIntoView` would also scroll a sliding sheet or the page. */
+/** Scrolls the list holding `row` as little as it takes to show it, once it shows the open session.
+ * Its scroll margin is the room for what stays at the top of the list and would cover it. Only that
+ * list scrolls: `scrollIntoView` would also scroll a sliding sheet or the page. A hidden row leaves
+ * the list to what shows in its place. */
 export function revealRow(row: Element) {
   const list = scrollerOf(row)
-  if (!list) return
-  const shown = list.getBoundingClientRect()
   const box = row.getBoundingClientRect()
-  if (box.top < shown.top) list.scrollTop -= shown.top - box.top
+  if (!list || box.height === 0) return
+  const shown = list.getBoundingClientRect()
+  const top = shown.top + (parseFloat(getComputedStyle(row).scrollMarginTop) || 0)
+  if (box.top < top) list.scrollTop -= top - box.top
   else if (box.bottom > shown.bottom) list.scrollTop += box.bottom - shown.bottom
 }
 
@@ -278,20 +295,27 @@ export function useSessionLabel(session: ListedSession): string {
   return sessionLabel(session, openTitle)
 }
 
-export const SessionRow = memo(function SessionRow({ session }: { session: ListedSession }) {
+/** Where `session` works, unless that is just what the picked row is called. */
+function RowPlace({ session }: { session: ListedSession }) {
+  const { space, place } = useListedPlace(session)
+  const picked = useApp((state) => state.group)
+  const projects = useApp((state) => projectsOf(state, nodeOf(session)))
+  const scope = picked !== null && nodeOf(picked) === nodeOf(session) ? placeLabel(picked.root, projects ?? []) : null
+  return (space !== null || place !== scope) && <SpaceLine space={space} rest={place} data-testid="session-place" />
+}
+
+/** `compact` takes one line, and one more for a plan, and ends with the space of the session, for the
+ * lists over every space. A click runs `visit` where the session waits for something in particular. */
+export const SessionRow = memo(function SessionRow({ session, compact = false, visit }: { session: ListedSession; compact?: boolean; visit?: () => void }) {
+  const home = usePlaceText(session)
   const updated = useClock((now) => session.updatedAt && age(session.updatedAt, now))
   const open = useApp((state) => state.open)
   const active = useApp((state) => state.activeSessionId === session.id)
+  const covered = usePageShown()
   const held = useApp((state) => !state.statusLive && Object.hasOwn(state.held, session.id))
   const pill = useApp((state) => sessionAttention(state, session.id))
   const stopping = useApp(
     (state) => Object.hasOwn(state.statuses, session.id) && state.statuses[session.id]!.stopping === true
-  )
-  const { space, place } = useApp(useShallow((state) => sessionPlace(state, session, pickedHome(state))))
-  const scope = useApp((state) =>
-    state.group !== null && nodeOf(state.group) === nodeOf(session)
-      ? placeLabel(state.group.root, projectsOf(state, nodeOf(session)) ?? [])
-      : null
   )
   const subagents = useSubagents(session.id)
   const shells = useShells(session.id)
@@ -312,7 +336,7 @@ export const SessionRow = memo(function SessionRow({ session }: { session: Liste
   const acting = menu || renaming
   useEffect(() => (acting && holdInPlace !== null ? holdInPlace(session.id) : undefined), [acting, holdInPlace, session.id])
   const archive = useArchive(session)
-  const [card, setCard] = useHoverCard(session.id)
+  const [card, setCard] = useHoverCard()
   const { hold, openChange, dismiss: dismissCard } = useHeldCard(button, card, setCard)
   const showMenu = (shown: boolean) => {
     if (shown) {
@@ -334,8 +358,8 @@ export const SessionRow = memo(function SessionRow({ session }: { session: Liste
   const content = (
     <SidebarMenuButton
       ref={button}
-      size="lg"
-      isActive={active}
+      size={compact ? "sm" : "lg"}
+      isActive={active && !covered}
       draggable={!touch && !renaming}
       onDragStart={(event) => {
         dismissCard()
@@ -350,7 +374,8 @@ export const SessionRow = memo(function SessionRow({ session }: { session: Liste
           return
         }
         selection?.clear()
-        open(session)
+        if (visit) visit()
+        else open(session)
         if (isMobile) setOpenMobile(false)
       }}
       onKeyDown={(event) => {
@@ -361,7 +386,7 @@ export const SessionRow = memo(function SessionRow({ session }: { session: Liste
           setRenaming(true)
         } else if (event.key === ARCHIVE_KEY && archive !== null) {
           event.preventDefault()
-          focusNeighbour(event.currentTarget)
+          rowAfter(event.currentTarget, new Set([session.id]))?.focus()
           archive()
         }
       }}
@@ -370,7 +395,7 @@ export const SessionRow = memo(function SessionRow({ session }: { session: Liste
       data-held={held}
       data-attention={pill ?? undefined}
       data-selected={selection?.selected.has(session.id) || undefined}
-      className="relative h-auto min-w-0 flex-1 scroll-mt-8 py-1.5 pointer-coarse:scroll-mt-14 data-selected:bg-sidebar-accent data-selected:ring-1 data-selected:ring-sidebar-ring"
+      className={cn("relative min-w-0 flex-1 data-selected:bg-sidebar-accent data-selected:ring-1 data-selected:ring-sidebar-ring", compact ? "h-auto min-h-7 py-1 text-sm pointer-coarse:min-h-11" : `h-auto py-1.5 ${BELOW_HEADING}`)}
     >
       <span className="flex min-w-0 flex-1 flex-col gap-0.5">
         <span className="flex min-w-0 items-center gap-2">
@@ -378,7 +403,13 @@ export const SessionRow = memo(function SessionRow({ session }: { session: Liste
           <span className={cn("min-w-0 flex-1 truncate", (needsUser(pill) || pill === "unseen") && "font-medium")}>
             {title}
           </span>
-          {word && (
+          {compact && (
+            <span className={cn("max-w-2/5 shrink-0 truncate text-xs font-normal text-muted-foreground", !touch && UNDER_ACTIONS)} data-testid="session-space">
+              {home}
+              {word && <span className="sr-only">{home && ", "}{word}</span>}
+            </span>
+          )}
+          {word && !compact && (
             <span
               className={cn(
                 "shrink-0 text-xs font-normal tabular-nums",
@@ -391,12 +422,12 @@ export const SessionRow = memo(function SessionRow({ session }: { session: Liste
             </span>
           )}
         </span>
-        <span className="flex min-w-0 items-center gap-2 pl-6 text-xs font-normal text-muted-foreground empty:hidden [&_svg]:size-3!">
-          {(space !== null || place !== scope) && <SpaceLine space={space} rest={place} data-testid="session-place" />}
+        {!compact && <span className="flex min-w-0 items-center gap-2 pl-6 text-xs font-normal text-muted-foreground empty:hidden [&_svg]:size-3!">
+          <RowPlace session={session} />
           <SessionHolder id={session.id} node={nodeOf(session)} quiet />
           <RowCount icon={BotIcon} count={subagents} words={subagentsLabel} testId="subagent-count" />
           <RowCount icon={SquareTerminalIcon} count={shells ?? 0} words={shellsLabel} testId="shell-count" />
-        </span>
+        </span>}
         {plan && (
           <span className="flex min-w-0 pl-6 text-xs font-normal text-muted-foreground">
             <PlanDots line={plan} hover={!touch} onEnter={dismissCard} />

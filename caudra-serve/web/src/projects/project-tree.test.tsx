@@ -34,6 +34,7 @@ import { removalPreview, REMOVAL_EFFECT, SESSIONS_TO_ARCHIVE, TABS_TO_CLOSE, TER
 import { appRouter, type AppRouter } from "#web/router"
 import type { ListedSession } from "@/sessions/api"
 import type { SpaceId } from "@/spaces/api"
+import { OVERVIEW } from "#web/spaces/space-pages"
 import { shellsLabel, subagentsLabel } from "#web/status/session-status"
 import { createAppStore, OFFLINE, StoreContext, terminalTab, type AppStore } from "@/store"
 import { CLIENT, RELEASE } from "@/test/spaces"
@@ -438,7 +439,7 @@ test("a new worktree is created on its branch, picked, and opens a chat there", 
   expect(newSession.mock.calls).toEqual([[CREATED, undefined, SELF_NODE, undefined, undefined, null]])
 })
 
-test("a new chat and a new worktree of a row ask for the space that was picked until then, as picking the row lets go of it", async () => {
+test("a new chat and a new worktree of a row ask for the space that is picked then, which stays picked", async () => {
   const created = Promise.withResolvers<Response>()
   const { store, container, newSession } = await shown([{ ...APP, spaces: [CLIENT, RELEASE] }], () => created.promise)
   const pick = (space: SpaceId) => act(() => store.getState().pickSpace(space))
@@ -446,9 +447,8 @@ test("a new chat and a new worktree of a row ask for the space that was picked u
   pick(RELEASE)
   click(container, `[data-testid="project-new-chat"]`)
   await settle()
-  expect(store.getState().space).toBeNull()
+  expect(store.getState().space).toBe(RELEASE)
 
-  pick(RELEASE)
   await choose(container, PROJECT_MENU, "new-worktree")
   type(container, '[data-testid="new-worktree-form"]', NEW_BRANCH)
   pick(CLIENT)
@@ -756,6 +756,22 @@ test("a refusal links the sessions, changed files and listed terminals it names"
 })
 
 test.each([
+  ["the picked row", LINKED_GROUP],
+  ["another row", worktreeGroup(APP.worktrees![0]!)],
+])("a link to a changed file of %s shows it in place of the page of a space", async (_, picked) => {
+  const router = routerAt(OVERVIEW)
+  const { store, container } = await shown([APP], () => Response.json(BLOCKED, { status: CONFLICT }), router)
+  act(() => store.getState().pickProject(picked))
+  await choose(container, WORKTREE_MENU, "remove-worktree")
+  click(document.body, CONFIRM_REMOVE)
+  await settle()
+
+  jumpTo(container, "login.ts")
+
+  expect(router.history.location.pathname).toBe(HOME)
+})
+
+test.each([
   ["a list", (answer: (response: Response) => void) => answer(Response.json([NOT_GIT]))],
   ["a failure", (answer: (response: Response) => void) => answer(new Response("gone\n", { status: UNAVAILABLE }))],
 ])("%s asked for before the latest list, answering after it, changes nothing", async (_, answerEarlier) => {
@@ -972,18 +988,19 @@ test("a worktree a session added sits under the linked worktree the session work
   ])
 })
 
-test.each([[32, 400, 3], [44, 400, 3], [44, 240, 2]])("revealing a nested worktree reserves its ancestors at row height %i and viewport %i", async (height, viewport, pinned) => {
+test.each([[32, 400, 0, 3], [44, 400, 0, 3], [44, 240, 0, 2], [44, 240, 60, 1]])("revealing a nested worktree reserves its ancestors at row height %i and viewport %i with %i covered at the top", async (height, viewport, covered, pinned) => {
   const { store, container } = await unfolded([NESTING])
   const nav = container.querySelector<HTMLElement>(".project-nav")!
   const header = nav.querySelector<HTMLElement>(".project-pin")!
   const target = rowOf(container, NESTED).querySelector<HTMLElement>(`button[title="${NESTED}"]`)!
   Object.defineProperty(nav, "clientHeight", { value: viewport })
+  nav.style.setProperty("--list-top", `${covered}px`)
   nav.getBoundingClientRect = () => new DOMRect(0, 100, 300, viewport)
   header.getBoundingClientRect = () => new DOMRect(0, 100, 300, height)
   target.getBoundingClientRect = () => new DOMRect(0, 110, 300, height)
   nav.scrollTop = 500
   act(() => store.getState().pickProject(worktreeGroup(NESTING.worktrees![2]!)))
-  expect(nav.scrollTop).toBe(510 - pinned * height)
+  expect(nav.scrollTop).toBe(510 - covered - pinned * height)
   expect(nav.querySelectorAll(".project-pin")).toHaveLength(3)
   expect(header.contains(nav.querySelector('[data-testid="add-project"]'))).toBe(true)
   expect(rowOf(container, FROM_MAIN).querySelector(".project-pin")).toBeNull()

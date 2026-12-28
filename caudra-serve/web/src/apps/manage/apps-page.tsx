@@ -7,8 +7,7 @@ import { useAttention } from "#web/attention/context"
 import { useAppsListing } from "@/headless/use-apps"
 import { useApp } from "@/store"
 import { EmptyState } from "#web/components/surfaces/empty-state"
-import { ListCard } from "#web/components/surfaces/list-card"
-import { Notice } from "#web/components/surfaces/notice"
+import { ListCard, RowMenu, type RowAction } from "#web/components/surfaces/list-card"
 import { StatusPill } from "#web/components/surfaces/status-pill"
 import { Button } from "#web/components/ui/button"
 import { useDocsNavigation } from "#web/docs/navigation"
@@ -16,15 +15,19 @@ import topics from "#web/docs/topics.json"
 import { docsAddress } from "@/docs/address"
 import { PageHeader } from "#web/fleet/layout"
 import { useLeaveFleet } from "#web/router"
+import { ItemPlace, PageFoot, ScopedPage, useHeld, useItemMenu, useSpacesOf } from "#web/spaces/page-scope"
+import { LoadFailed } from "#web/spaces/parts"
 import { HealthPill, When } from "./parts"
 
 export const APPS_TITLE = "Apps"
 export const APPS_DETAIL = "Apps the agent published on this server, with how each is doing, its last run and its next trigger."
-export const NO_APPS = "No apps yet. Ask the agent in a session to make one, for example an app that posts a summary of yesterday's commits every morning. Apps it publishes show here."
+export const NO_APPS = "No apps here yet. Ask the agent in a session to make one, for example an app that posts a summary of yesterday's commits every morning. Apps it publishes show here."
 export const HOW_APPS_WORK = "How apps are made"
 export const OPEN_APP = "Open"
 export const HAS_UI = "UI"
 export const LOADING_APPS = "Loading apps…"
+const NONE: AppSummary[] = []
+const nameOf = ({ name }: AppSummary) => name
 
 export function pausedText(count: number): string {
   return count === 1 ? "1 trigger paused" : `${count} triggers paused`
@@ -68,7 +71,7 @@ function AppMeta({ app }: { app: AppSummary }) {
   )
 }
 
-function AppCard({ app }: { app: AppSummary }) {
+function AppCard({ app, inSpaces }: { app: AppSummary; inSpaces: RowAction[] }) {
   const navigate = useNavigate()
   const openTab = useOpenAppTab()
   return (
@@ -81,6 +84,7 @@ function AppCard({ app }: { app: AppSummary }) {
         <>
           <HealthPill health={app.health} reasons={app.reasons} />
           {app.ui && <StatusPill size="sm" label={HAS_UI} />}
+          <ItemPlace kind="app" id={app.name} />
         </>
       }
       meta={app.description && <span className="break-words">{app.description}</span>}
@@ -91,6 +95,7 @@ function AppCard({ app }: { app: AppSummary }) {
           </Button>
         )
       }
+      menu={inSpaces.length > 0 && <RowMenu label={`Actions for ${app.name}`} actions={inSpaces} testId="app-menu" />}
       data-testid="app-row"
       data-app={app.name}
     >
@@ -99,24 +104,34 @@ function AppCard({ app }: { app: AppSummary }) {
   )
 }
 
-/** Every app the server runs, with or without a UI: how it is doing, its last run and its next trigger. */
+/** The apps the server runs, on the page of a space those it has: how each is doing, its last run and its next trigger. */
 export function AppsPage() {
-  const { listing, error } = useAppsListing(!useAttention().connected)
+  const { listing: every, error } = useAppsListing(!useAttention().connected)
+  const reread = useApp((state) => state.refreshApps)
+  const { pick } = useHeld()
+  const { actions, dialogs, keepFocus } = useItemMenu()
+  const rows = useSpacesOf("app", (every ?? NONE).map(nameOf))
+  const listing = every && pick("app", every, nameOf)
   return (
-    <>
+    <ScopedPage id="apps">
       <PageHeader title={APPS_TITLE} topic="apps-page" description={APPS_DETAIL} />
-      {error && <Notice tone="danger" role="alert">{error}</Notice>}
+      {error && <LoadFailed retry={() => void reread()} data-testid="apps-failed">{error}</LoadFailed>}
       {listing === null && !error && <p role="status" className="text-sm text-muted-foreground">{LOADING_APPS}</p>}
-      {listing?.length === 0 && (
-        <EmptyState icon={BlocksIcon} action={<HowAppsWork />} data-testid="apps-empty">
-          {NO_APPS}
-        </EmptyState>
+      {listing && (
+        <section aria-label={APPS_TITLE} tabIndex={-1} onFocus={keepFocus} className="outline-none">
+          {listing.length === 0 ? (
+            <EmptyState icon={BlocksIcon} action={<HowAppsWork />} data-testid="apps-empty">
+              {NO_APPS}
+            </EmptyState>
+          ) : (
+            <ul className="flex flex-col gap-2" data-testid="apps">
+              {listing.map((app) => <AppCard key={app.name} app={app} inSpaces={actions("app", app.name)} />)}
+            </ul>
+          )}
+        </section>
       )}
-      {listing && listing.length > 0 && (
-        <ul className="flex flex-col gap-2" data-testid="apps">
-          {listing.map((app) => <AppCard key={app.name} app={app} />)}
-        </ul>
-      )}
-    </>
+      <PageFoot rows={rows} />
+      {dialogs}
+    </ScopedPage>
   )
 }

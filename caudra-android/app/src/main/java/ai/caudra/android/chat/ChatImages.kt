@@ -61,6 +61,8 @@ import androidx.compose.ui.window.DialogWindowProvider
 import androidx.core.view.WindowCompat
 import java.net.URLDecoder
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import okhttp3.Response
 
 internal const val MAX_IMAGE_BYTES = 8L * 1024 * 1024
@@ -130,15 +132,20 @@ internal fun decodeImage(bytes: ByteArray, limit: Int = DISPLAY_LIMIT): ImageBit
     return requireNotNull(BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)).asImageBitmap()
 }
 
-internal suspend fun loadImage(client: ServerClient, server: Server, session: Session, path: String): ImageBitmap {
+internal suspend fun readProjectFile(client: ServerClient, server: Server, session: Session, path: String, limit: Long): ByteArray {
     val prefix = nodePrefix(session.node)
     val catalog = Catalog(parsePlaces(client.request(server, "GET", "$prefix/projects"), session.node, session.machine))
     val place = requireNotNull(catalog.forSession(session))
     val relative = requireNotNull(imagePath(path, place.root, session.cwd))
     val id = pathSegment(requireNotNull(place.workbenchId()))
     return client.readResource(server, "$prefix/worktrees/$id/read?path=${pathSegment(relative)}") {
-        decodeImage(imageBytes(it, it.header("x-caudra-content-hash")))
+        imageBytes(it, it.header("x-caudra-content-hash"), limit)
     }
+}
+
+internal suspend fun loadImage(client: ServerClient, server: Server, session: Session, path: String): ImageBitmap {
+    val bytes = readProjectFile(client, server, session, path, MAX_IMAGE_BYTES)
+    return withContext(Dispatchers.Default) { decodeImage(bytes) }
 }
 
 @Composable

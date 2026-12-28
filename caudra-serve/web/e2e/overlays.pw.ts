@@ -6,6 +6,7 @@ import { promisify } from "node:util"
 
 import { chatAction } from "./menus"
 import { openManage } from "./settings"
+import { REDUCED_EFFECTS } from "../src/components/effects"
 import { PHONE_LAYOUT_PX } from "../src/lib/breakpoints"
 import { showProjectList, startSession } from "./actions"
 
@@ -20,6 +21,9 @@ const FOLDED_BAR_MAX_PX = 120
 const DRAFT = "half-typed label"
 const LIGHT_SCRIM = "rgba(0, 0, 0, 0.04)"
 const CLOCK_TICKS = 20
+/** Keeps an animation at its start, where a menu is while a quick press ends. */
+const STANDSTILL = 0
+const PRESS_MS = 60
 const exec = promisify(execFile)
 
 type Runtime = { binary: string; env: Record<string, string>; project: string }
@@ -153,6 +157,24 @@ test("the inline tree opens a project removal dialog that keeps its actions visi
     dialog.getByRole("heading").first(),
     dialog.getByRole("button", { name: "Cancel", exact: true }),
   ])
+})
+
+test("a right click low on the page leaves its menu open when the button goes up", async ({ page }, info) => {
+  test.skip(info.project.name !== "desktop", "a phone holds a finger down")
+  const name = `quick-click-${info.project.name}`
+  const { runtime, root } = await fixture(name)
+  await signIn(page, runtime, root)
+  await shorten(page)
+  const project = (await showProjectList(page)).getByTestId("project").filter({ hasText: name })
+  await project.scrollIntoViewIfNeeded()
+  await page.evaluate((attribute) => document.documentElement.toggleAttribute(attribute, true), REDUCED_EFFECTS)
+  const cdp = await page.context().newCDPSession(page)
+  await cdp.send("Animation.enable")
+  await cdp.send("Animation.setPlaybackRate", { playbackRate: STANDSTILL })
+  await project.click({ button: "right", delay: PRESS_MS })
+  const menu = page.getByRole("menu")
+  await expect(menu).toBeVisible()
+  expect((await menu.boundingBox())!.y, "items are beside the pointer").toBeLessThan((await project.boundingBox())!.y)
 })
 
 test("a session row's card stays open while the pointer moves onto it, and closes when the pointer leaves", async ({ page }, info) => {

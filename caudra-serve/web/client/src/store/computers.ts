@@ -389,7 +389,7 @@ export function createComputersSlice(fetch: Fetch, storage: TokenStorage): State
         const answer = await act(node, "listing", () => api(node).launch(action), (computer, { listing }) => (computer ? { listing: placed(listing, computer) } : {}))
         copying((ids) => ids.filter((id) => id !== source))
         if (action.action === "run" && answer !== null && !isComputerRefusal(answer)) {
-          const task: LaunchedTask = { id: answer.id, name: answer.name, command: action.command.at(-1) ?? "", deadline: answer.lifecycle?.deadline_ms ?? null }
+          const task: LaunchedTask = { id: answer.id, name: answer.name, command: action.command.at(-1) ?? "", deadline: answer.lifecycle?.deadline_ms ?? null, space: action.request.space }
           set({ computerTasks: { ...get().computerTasks, [node]: [task, ...(get().computerTasks[node] ?? [])] } })
         }
         return answer

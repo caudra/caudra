@@ -7,6 +7,7 @@ import android.view.ViewGroup
 import android.widget.FrameLayout
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.aspectRatio
@@ -20,6 +21,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Fullscreen
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -99,45 +101,93 @@ internal fun ArtifactPreview(source: ArtifactSource) {
     }
 }
 
+private class LiveFrame {
+    var view by mutableStateOf<ArtifactFrame?>(null)
+    var failed by mutableStateOf(false)
+    var ready by mutableStateOf(false)
+}
+
 @Composable
-private fun LiveArtifact(source: ArtifactSource, artifacts: Artifacts, retry: () -> Unit) {
+private fun rememberLiveFrame(source: ArtifactSource, artifacts: Artifacts, accessible: Boolean, resize: (Int) -> Unit): LiveFrame {
     val context = LocalContext.current
     val dark = MaterialTheme.colorScheme.surface.luminance() < 0.5f
-    var frame by remember { mutableStateOf<ArtifactFrame?>(null) }
-    var failed by remember { mutableStateOf(false) }
-    var ready by remember { mutableStateOf(false) }
-    var height by remember { mutableIntStateOf(INITIAL_HEIGHT) }
-    var interacting by remember { mutableStateOf(false) }
-    var expanded by remember { mutableStateOf(false) }
+    val live = remember { LiveFrame() }
     LaunchedEffect(context) {
         delay(SETTLE_MS)
         try {
             val loaded = CompletableDeferred<Unit>()
             val opened = withTimeoutOrNull(LOAD_TIMEOUT) {
                 val bytes = artifacts.load(source)
-                frame = ArtifactFrame(context, bytes, source.svg, dark, { if (!expanded) height = it }, { failed = true }).also { view ->
+                live.view = ArtifactFrame(context, bytes, source.svg, dark, resize, { live.failed = true }).also { view ->
                     view.ready { loaded.complete(Unit) }
                 }
                 loaded.await()
             }
-            if (opened == null) failed = true else {
-                ready = true
+            if (opened == null) live.failed = true else {
+                live.ready = true
                 awaitCancellation()
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
-            failed = true
+            live.failed = true
         } finally {
-            frame?.close()
+            live.view?.close()
         }
     }
-    val view = frame
     SideEffect {
-        view?.theme(dark)
-        view?.importantForAccessibility = if (interacting || expanded || source.svg) View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+        live.view?.theme(dark)
+        live.view?.importantForAccessibility = if (accessible) View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
             else View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
     }
+    return live
+}
+
+/** [source] filling its place, which takes touches only once [interacting], so a pager around it can still be swiped. */
+@Composable
+internal fun ArtifactPage(source: ArtifactSource, interacting: Boolean, interact: () -> Unit) {
+    val artifacts = LocalArtifacts.current ?: return
+    val slot = remember { Any() }
+    DisposableEffect(slot) {
+        artifacts.open(slot, requested = true)
+        onDispose { artifacts.close(slot) }
+    }
+    if (slot !in artifacts) return
+    var attempt by remember { mutableIntStateOf(0) }
+    key(attempt) {
+        val live = rememberLiveFrame(source, artifacts, accessible = true) {}
+        val view = live.view
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            if (live.failed) Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Text("Couldn’t open this preview.")
+                TextButton({ attempt++ }) { Text("Retry") }
+            } else {
+                if (view != null) FrameHost(view)
+                if (!live.ready) CircularProgressIndicator()
+                else if (!interacting) TapToInteract(interact)
+            }
+        }
+    }
+}
+
+@Composable
+private fun BoxScope.TapToInteract(interact: () -> Unit) {
+    Box(Modifier.matchParentSize().clickable(role = Role.Button, onClick = interact), contentAlignment = Alignment.BottomEnd) {
+        Surface(Modifier.padding(8.dp), shape = RoundedCornerShape(20.dp), shadowElevation = 2.dp) {
+            Text("Tap to interact", Modifier.padding(horizontal = 12.dp, vertical = 8.dp), style = MaterialTheme.typography.labelLarge)
+        }
+    }
+}
+
+@Composable
+private fun LiveArtifact(source: ArtifactSource, artifacts: Artifacts, retry: () -> Unit) {
+    var height by remember { mutableIntStateOf(INITIAL_HEIGHT) }
+    var interacting by remember { mutableStateOf(false) }
+    var expanded by remember { mutableStateOf(false) }
+    val live = rememberLiveFrame(source, artifacts, interacting || expanded || source.svg) { if (!expanded) height = it }
+    val view = live.view
+    val failed = live.failed
+    val ready = live.ready
     Row(Modifier.fillMaxWidth().heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
         Title(source.title, Modifier.weight(1f))
         if (interacting && !failed) TextButton({ interacting = false }) { Text("Scroll chat") }
@@ -156,11 +206,7 @@ private fun LiveArtifact(source: ArtifactSource, artifacts: Artifacts, retry: ()
         when {
             !ready -> Text("Loading preview…")
             source.svg -> Box(Modifier.matchParentSize().clickable(role = Role.Button, onClickLabel = "Open SVG") { expanded = true })
-            !interacting -> Box(Modifier.matchParentSize().clickable(role = Role.Button) { interacting = true }, contentAlignment = Alignment.BottomEnd) {
-                Surface(Modifier.padding(8.dp), shape = RoundedCornerShape(20.dp), shadowElevation = 2.dp) {
-                    Text("Tap to interact", Modifier.padding(horizontal = 12.dp, vertical = 8.dp), style = MaterialTheme.typography.labelLarge)
-                }
-            }
+            !interacting -> TapToInteract { interacting = true }
         }
     }
     if (expanded && view != null) FullScreenDialog({ expanded = false }) {

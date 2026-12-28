@@ -13,12 +13,14 @@ use caudra_browser::wire::{
     SetExtensions, SetFilterLists,
 };
 use caudra_config::browser::FilterList;
+use caudra_storage::spaces::GENERAL;
 use http::StatusCode;
 
 use super::service::{CookieTarget, ProfileError};
 use super::{ApiError, known};
 use crate::link::spawn_blocking;
 use crate::node::NodeState;
+use crate::spaces::{UNKNOWN_SPACE_KIND, unknown_space};
 
 pub(crate) const PROFILES_PATH: &str = "/browser/profiles";
 pub(crate) const PROFILE_PATH: &str = "/browser/profiles/{name}";
@@ -64,7 +66,15 @@ impl From<ProfileError> for ApiError {
             }
             ProfileError::Cookies(_) => StatusCode::UNPROCESSABLE_ENTITY,
             ProfileError::Browser(_) => StatusCode::SERVICE_UNAVAILABLE,
-            ProfileError::Store(_) | ProfileError::Files(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            ProfileError::Space(error) if let Some(refusal) = unknown_space(error) => {
+                return Self {
+                    reason: Some(UNKNOWN_SPACE_KIND),
+                    ..Self::new(StatusCode::NOT_FOUND, refusal)
+                };
+            }
+            ProfileError::Store(_) | ProfileError::Space(_) | ProfileError::Files(_) => {
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
         };
         Self::new(status, error)
     }
@@ -89,7 +99,8 @@ async fn create(
     Json(request): Json<CreateProfile>,
 ) -> Result<(StatusCode, Json<ProfileView>), ApiError> {
     let browsers = state.projects.browsers();
-    let created = blocking(move || browsers.create_profile(&request.name)).await?;
+    let space = request.space.unwrap_or(GENERAL);
+    let created = blocking(move || browsers.create_profile(&request.name, space)).await?;
     Ok((StatusCode::CREATED, Json(created)))
 }
 

@@ -34,11 +34,12 @@ use caudra_browser::{
     Browser, BrowserError, Flavor, Found, Launch, Profile, Sandbox, Supervisor, TabNames,
 };
 use caudra_config::WebUserAgent;
-use caudra_config::browser::FilterList;
+use caudra_config::browser::{BrowserWebgl, FilterList};
 use caudra_storage::StateDir;
 use caudra_storage::browser_profiles::{BrowserProfile, ProfileRemoval};
-use caudra_storage::id::SessionId;
+use caudra_storage::id::{SessionId, SpaceId};
 use caudra_storage::sessions::{SessionDatabase, SessionError, SessionName};
+use caudra_storage::spaces::SpaceError;
 use futures_util::future::join_all;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -132,6 +133,8 @@ pub(crate) enum ProfileError {
     Busy(BrowserError),
     #[error(transparent)]
     Store(#[from] StoreError),
+    #[error(transparent)]
+    Space(#[from] SpaceError),
     #[error("could not remove the profile's files: {0}")]
     Files(#[from] io::Error),
 }
@@ -279,6 +282,8 @@ pub(crate) struct Browsers {
     extensions: Vec<PathBuf>,
     /// `[browser] user_agent`: what every profile's browser tells sites it is.
     user_agent: WebUserAgent,
+    /// `[browser] webgl`: what renders WebGL in every profile's browser.
+    webgl: BrowserWebgl,
     /// The titles of the sessions that wait for a tab the user holds.
     names: Mutex<SessionNames>,
     /// The tab names every profile's browser draws from, so none repeats while the server runs.
@@ -345,6 +350,7 @@ impl Browsers {
             filtering: Arc::default(),
             extensions: Vec::new(),
             user_agent: WebUserAgent::Auto,
+            webgl: BrowserWebgl::Auto,
             names: Mutex::default(),
             tab_names: TabNames::default(),
         }
@@ -383,6 +389,12 @@ impl Browsers {
     /// Has every profile's browser tell sites it is what `user_agent` says.
     pub(crate) fn identifying(mut self, user_agent: WebUserAgent) -> Self {
         self.user_agent = user_agent;
+        self
+    }
+
+    /// Has every profile's browser render WebGL as `webgl` says.
+    pub(crate) fn rendering(mut self, webgl: BrowserWebgl) -> Self {
+        self.webgl = webgl;
         self
     }
 
@@ -903,6 +915,7 @@ impl Browsers {
             sandbox: self.sandbox.clone(),
             names: self.tab_names.clone(),
             user_agent: self.user_agent.clone(),
+            webgl: self.webgl,
         }
     }
 
@@ -1159,9 +1172,13 @@ impl Browsers {
         profile_view(profile, assigned, running)
     }
 
-    /// Makes profile `name`, which filters with `[browser] filter_lists` and loads `[browser]
-    /// extensions`.
-    pub(crate) fn create_profile(&self, name: &str) -> Result<ProfileView, ProfileError> {
+    /// Makes profile `name` in `space`. It filters with `[browser] filter_lists` and loads
+    /// `[browser] extensions`.
+    pub(crate) fn create_profile(
+        &self,
+        name: &str,
+        space: SpaceId,
+    ) -> Result<ProfileView, ProfileError> {
         profile::check_name(name)?;
         let created = BrowserProfile {
             name: name.to_owned(),
@@ -1174,6 +1191,7 @@ impl Browsers {
             created.created_ms,
             &created.filter_lists,
             &created.extensions,
+            space,
         )? {
             return Err(ProfileError::Exists);
         }

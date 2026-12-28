@@ -9,7 +9,7 @@ import { FORM_BLOCKED } from "../src/app-frame/blocked"
 import { startSession } from "./actions"
 import { STUB_TOOL } from "./fixtures/mcp-stub"
 import { appAction } from "./menus"
-import { openServerPage } from "./settings"
+import { openSpacePage } from "./spaces"
 import { APPS_DRAFT, APPS_MCP_DRAFT, APPS_MCP_PROMPT, APPS_MCP_REPLY, APPS_PROMPT, APPS_REPUBLISH_PROMPT, APPS_REPUBLISH_REPLY } from "./model"
 
 const exec = promisify(execFile)
@@ -243,7 +243,7 @@ test("an app the agent publishes opens in a tab whose UI calls its tools, asking
   await own.page().close()
 
   if (info.project.name === "phone") return
-  await openServerPage(page, "apps")
+  await openSpacePage(page, "apps")
   await page.locator(`[data-testid="app-row"][data-app="${name}"]`).getByText(DESCRIPTION).click()
   await expect.poll(() => new URL(page.url()).pathname, "a press on the card's text opens the app's page").toBe(`/hub/apps/${name}`)
   await page.getByRole("tab", { name: "Source", exact: true }).click()

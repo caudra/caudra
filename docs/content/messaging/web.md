@@ -1,19 +1,21 @@
 ---
-title: "Messaging page and inbox"
+title: "Agents, topics and inbox"
 description: "Manage agents and subscriptions across machines, send messages, and review items in the hub's inbox."
 ---
 
-## The Messaging page
+## Agents and topics in the web UI {#the-messaging-page}
 
-In the [web UI](/docs/serve/web-ui/), open `Settings` then `Messaging` to manage sessions on the hub and every linked machine. The [server page](/docs/serve/web-ui/#server-pages) opens at `/hub/messaging`. Links from `Nodes` and individual sessions filter it to that machine or session.
+Open `Agents and topics` in the [web UI](/docs/serve/web-ui/) sidebar. With only `General`, the page opens on `Overview` at `/hub/messaging`.
 
-The header shows how current the data is and offers `Compose` and `New topic`. Choose `All machines`, `This hub`, or one node to filter the view. The filter changes only what the page shows, never who receives what you send.
+If you use [spaces](/docs/spaces/web/), choose `All spaces` for `Overview`, `Inbox` and `Map`. If you choose a space by name, the page opens on `Agents` and also shows `Topics`, `Work` and `Activity`.
+
+When hub mail is available, the header offers [`Webhooks`](/docs/messaging/programs/#webhooks-and-machine-senders), `New topic` and `Compose`. Across spaces, check when the page last updated and filter by `All machines`, `This hub` or one node. Links from `Nodes` and sessions filter by machine or session. These filters do not change who receives what you send.
 
 | View | What you can do |
 | --- | --- |
-| `Overview` (default) | Open counts for pending decisions, unread replies, and delivery problems. Check recent traffic, active agents, and machine health. |
+| `Overview` (default across spaces) | Open counts for pending decisions, unread replies, and delivery problems. Check recent traffic, active agents, and machine health. |
 | `Inbox` | Review [pending items](#the-inbox) under `Needs review`. Read [agent conversations](#message-agents-as-you) under `Messages`. |
-| `Participants` | Search live sessions and [persistent agents](/docs/messaging/#persistent-agents) by name, title, machine, or status. Use `Open session` where available. |
+| `Agents` | Search live sessions and [persistent agents](/docs/messaging/#persistent-agents) by name, title, machine, or status. Use `Open session` where available. |
 | `Topics` | Find [managed, observed, and archived topics](/docs/messaging/topics/#managed-topics), including empty ones. Check publishers, exact and wildcard subscribers, groups, latest activity, threads, and delivery outcomes. Broadcasts appear separately. |
 | `Work` | Check [consumer group](/docs/messaging/topics/#consumer-groups) patterns, members, backlogs, leases, and attempts. Review [commissions](/docs/messaging/commissions/), their state, and guidance. |
 | `Activity` | Filter direct, topic, broadcast, and work traffic by time, machine, participant, topic, and outcome. |
@@ -30,7 +32,7 @@ Navigation:
 
 ### Inspect participants and activity
 
-Use `Participants` to check who can receive mail and `Activity` to see who received a particular message.
+Use `Agents` to check who can receive mail and `Activity` to see who received a particular message. In one space, `Agents` lists its agents, agents shared with it, then sessions in that space and its inner spaces.
 
 | Selection | Details |
 | --- | --- |
@@ -41,12 +43,13 @@ Use `Participants` to check who can receive mail and `Activity` to see who recei
 
 Reading activity leaves approvals and catch-up unchanged and starts no turn.
 
-- In `Participants`, preview changes before you create, edit, pause, resume, retire, or reclaim agents as with [`caudra agents`](/docs/cli/messaging/#caudra-agents).
+- In `Agents`, create or edit an agent as with [`caudra agents`](/docs/cli/messaging/#caudra-agents). The page asks for confirmation before you pause, resume or retire an agent or reclaim its name.
+- `New agent` lets you search for a folder, model and prompt profile. For a topic such as `release.builds`, choose `This topic` or `All topics below release`. Check `New messages`, `Permission mode` and `Runs and budget` before creating the agent.
 - In `Work`, check the effects before confirming [group and work actions](/docs/cli/messaging/#consumer-groups-from-the-shell). A retry can repeat an earlier attempt's effects.
 
 ### Change memberships
 
-Use `Participants` or `Topics` to change subscriptions, consumer groups, and broadcasts for live sessions and persistent agents, including sleeping agents.
+Use `Agents` or `Topics` to change subscriptions, consumer groups, and broadcasts for live sessions and persistent agents, including sleeping agents. To change a shared agent, open the space it belongs to.
 
 For remote sessions, grant the node both `mail` and `mail:control` [scopes](/docs/serve/nodes/#node-scopes). Pairing omits `mail:control`. Add it under `Grants` on the node's page or with [`caudra serve nodes grant`](/docs/cli/subcommands/#caudra-serve). Revoking the grant stops changes that have yet to run.
 
@@ -77,8 +80,9 @@ Check the preview for:
 
 Once you have a second [space](/docs/messaging/#messaging-and-spaces), these rules apply:
 
-- A broadcast from this page reaches only the sessions in `General`, and a topic you create here belongs to `General`.
-- The page puts the name of a space other than `General` before its agents, sessions and topics.
+- A broadcast from this page reaches only sessions in `General`.
+- `New agent`, `New topic`, `Work` > `New group`, and a new topic name in `Compose` use the open space. Under `All spaces`, choose `Space` in the form. An agent keeps that choice even if Caudra cannot check its folder.
+- In `Compose`, the name of a topic shared with that space refers to the shared topic. The preview shows which space the topic belongs to.
 - The page lists a new session in a terminal only after you have typed something in it.
 
 Delivery still depends on inbound policy, [screening](/docs/permissions/#screening-received-messages), budgets, and wake limits. Normal queues, rate limits, and [chain rules](/docs/messaging/#chains-and-budgets) apply. A timeout never resends your message as a new one.
@@ -113,7 +117,7 @@ The hub collects items that need attention across all linked machines in one inb
 
 ### The inbox in the web UI
 
-Open `Settings` > `Inbox…`, or select `Needs review` under `Inbox` on the [Messaging page](#the-messaging-page). Both show the same items. `Inbox` tells you if hub mail is unavailable.
+Open `Settings` > `Inbox…`. You can see the same items under [`Agents and topics`](#the-messaging-page) > `Inbox` > `Needs review`. If you use spaces, choose `All spaces` first for that view. `Inbox` tells you if hub mail is unavailable.
 
 Each entry shows recipient, age, sender, and reason. Labels after the sender identify webhooks, scripts, and other machines.
 
@@ -152,7 +156,7 @@ Use the [API credential](/docs/serve/api/) for hub routes under `/api`. Supply a
 | --- | --- |
 | `GET /api/messaging/status` | Hub [setup check](/docs/messaging/#check-your-setup) with `facts`, `lines` containing `level` and `text`, and `passed`. Agents across machines show `wakeable` and a `reason` if false. Run `caudra message check` on each machine for screening. |
 | `GET /api/agents` | Non-retired agents with `agent`, `alias`, `revision`, and `conversation` |
-| `POST /api/agents` | Create with `definition` and optional `alias` and `node`. |
+| `POST /api/agents` | Create with `definition` and optional `alias`, `node`, and `space`, the ID of a [space](/docs/serve/api/#create-something-in-a-space). |
 | `GET /api/agents/<agent>` | Read one agent. |
 | `PATCH /api/agents/<agent>` | Replace `definition` with the current `revision`. A `definition` without `limits` keeps the agent's limits, and `"limits": {}` removes them. A stale revision returns `409 revision_conflict`. |
 | `POST /api/agents/<agent>/pause`, `…/resume`, `…/retire` | Pause, resume, or retire the agent. |

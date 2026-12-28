@@ -9,6 +9,7 @@ export const SPACES_PATH = "/api/spaces"
 export const SPACE_ITEMS_PATH = `${SPACES_PATH}/items`
 export const SPACE_HISTORY_PATH = `${SPACES_PATH}/history`
 export const SPACE_CHOICES_PATH = `${SPACES_PATH}/choices`
+export const SPACE_ACCESS_PATH = `${SPACES_PATH}/access`
 
 export type SpaceId = string
 /** The outermost space, whose limits hold in every other one. */
@@ -63,6 +64,7 @@ const setPartSchema = z.enum([
 /** A part of the limits that is a set of names, by its path in the document. */
 export type SetPart = z.infer<typeof setPartSchema>
 
+const amountSchema = z.object({ usd: z.number(), tokens: z.number() })
 const spaceSchema = z.object({
   id: z.string(),
   parent: z.string().nullable(),
@@ -77,7 +79,9 @@ const spaceSchema = z.object({
   /** Whether all levels together allow the tool `shell` here. */
   shell: z.boolean(),
   /** What the space and every space in it spent in the period of its budget, or this month without one. */
-  spent: z.object({ usd: z.number(), tokens: z.number(), per: periodSchema }),
+  spent: amountSchema.extend({ per: periodSchema }),
+  /** The same for today, this week and this month. */
+  spent_in: z.object({ day: amountSchema, week: amountSchema, month: amountSchema }),
 })
 export type SpaceView = z.infer<typeof spaceSchema>
 
@@ -123,6 +127,10 @@ const choicesSchema = z.object({
   computers_only: limitsSchema.nullable(),
 })
 export type SpaceChoices = z.infer<typeof choicesSchema>
+
+const blockersSchema = z.record(z.string(), z.record(z.string(), z.string()))
+/** The spaces that may not use a thing, each with the space whose limits block it there, for each thing blocked anywhere. */
+export type Blockers = z.infer<typeof blockersSchema>
 
 const sessionLinkSchema = z.object({ id: z.string(), title: z.string(), at: z.number() })
 const activitySchema = z.object({
@@ -194,6 +202,8 @@ export interface SpacesClient {
   history: (space: SpaceId | null, before: number | null) => Promise<SpaceHistory>
   choices: () => Promise<SpaceChoices>
   activity: (space: SpaceId) => Promise<SpaceActivity>
+  /** Where the limits block any of `items`. */
+  blockers: (part: LimitPart, items: string[]) => Promise<Blockers>
   /** Writes `edit` while the spaces are at `revision`, or only says what it would do as a preview. */
   write: (edit: SpaceEdit, at: { revision: number; preview: boolean }) => Promise<Written>
 }
@@ -241,6 +251,10 @@ export function spacesClient(fetch: Fetch, storage: TokenStorage): SpacesClient 
     history: (space, before) => read(historySchema, asked(SPACE_HISTORY_PATH, { space, before: before === null ? null : String(before) })),
     choices: () => read(choicesSchema, SPACE_CHOICES_PATH),
     activity: (space) => read(activitySchema, `${spacePath(space)}/activity`),
+    blockers: async (part, items) => {
+      const answer = await send(SPACE_ACCESS_PATH, { method: "POST", headers: { "Content-Type": JSON_TYPE }, body: JSON.stringify({ part, items }) })
+      return z.object({ blocked: blockersSchema }).parse(await answer.json()).blocked
+    },
     write: async (edit, { revision, preview }) => {
       const { method, path, into = null, body } = requestOf(edit)
       const headers: Record<string, string> = { "If-Match": `"${revision}"` }

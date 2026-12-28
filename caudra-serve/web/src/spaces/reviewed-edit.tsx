@@ -198,8 +198,10 @@ interface ReviewedDialogProps extends ChangesProps {
   destructive?: boolean
   /** The fields of the edit whose controls show their own problem. */
   fields?: string[]
-  /** For an editor with much in it. A phone shows it at full height, so it stays still while its content grows and
-   * shrinks. The editor gives way to the review until three rows of it are left, then the review does. */
+  /** For an editor with much in it. A phone shows it at full height and a larger screen from the top down, so it stays
+   * still while its content grows and shrinks. Room for
+   * the first line of the review is kept free there, so the buttons stay where they are. The editor
+   * gives way to the review until three rows of it are left, then the review does. A phone and a low window scroll both as one. */
   fill?: boolean
   /** What stays in sight below the editor while that scrolls. */
   below?: ReactNode
@@ -214,14 +216,15 @@ export function ReviewedDialog({ title, detail, action, icon = CheckIcon, destru
   const { failure } = review
   return (
     <Dialog open onOpenChange={(open) => { if (!open && !review.saving) close() }}>
-      <DialogContent className={cn("sm:max-w-lg", fill && "max-sm:h-[calc(100dvh-2rem)]")} onCloseAutoFocus={returnFocus} {...(detail === undefined && { "aria-describedby": undefined })} data-testid={testId}>
+      <DialogContent className={cn("sm:max-w-lg", fill && "max-sm:h-[calc(100dvh-2rem)] sm:top-[5dvh] sm:max-h-[90dvh] sm:translate-y-0")} onCloseAutoFocus={returnFocus} {...(detail === undefined && { "aria-describedby": undefined })} data-testid={testId}>
         <DialogHeader>
           <DialogTitle>{title}</DialogTitle>
           {detail !== undefined && <DialogDescription>{detail}</DialogDescription>}
         </DialogHeader>
-        <DialogForm noValidate onSubmit={(event) => { event.preventDefault(); void review.save() }}>
-          {children && <DialogBody className={cn("flex flex-col gap-4 *:shrink-0", fill && "min-h-33 shrink-999")}>{children}</DialogBody>}
-          <div className="-mt-4 flex max-h-[40dvh] min-h-0 flex-col overflow-y-auto *:not-empty:mt-4">
+        <DialogForm noValidate onSubmit={(event) => { event.preventDefault(); if (review.ready) void review.save() }}>
+          <div className={cn("contents", fill && "tight:-mx-4 tight:-my-1 tight:flex tight:min-h-0 tight:flex-1 tight:flex-col tight:gap-4 tight:overflow-y-auto tight:px-4 tight:py-1")}>
+          {children && <DialogBody className={cn("flex flex-col gap-4 *:shrink-0", fill && "min-h-33 shrink-999 tight:m-0 tight:flex-none tight:overflow-visible tight:p-0")}>{children}</DialogBody>}
+          <div className={cn("-mt-4 flex max-h-[40dvh] min-h-0 flex-col overflow-y-auto *:not-empty:mt-4", fill && "tight:max-h-none tight:shrink-0 tight:overflow-visible")}>
             {below}
             {review.changed && <Notice tone="warning" role="alert" data-testid="space-changed">{SPACE_CHANGED}</Notice>}
             {failure !== null && !fields.includes(failure.field ?? "") && (
@@ -235,6 +238,8 @@ export function ReviewedDialog({ title, detail, action, icon = CheckIcon, destru
               </Notice>
             )}
             <ReviewedChanges review={review} quiet={quiet} harmless={harmless} item={item} />
+          </div>
+          {fill && review.written === null && <div aria-hidden className="-mt-4 h-14.5 min-h-0 shrink-999999" />}
           </div>
           <DialogFooter>
             <Button type="button" variant="outline" className="pointer-coarse:min-h-11" disabled={review.saving} onClick={close}><XIcon aria-hidden />{CANCEL}</Button>

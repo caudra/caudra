@@ -44,7 +44,8 @@ use caudra_storage::project_registry::DecidedBy;
 use caudra_storage::sessions::{OpenSession, PermissionMode, Session, SessionDatabase};
 use caudra_storage::spaces::limits::Limits;
 use caudra_storage::spaces::{
-    Access as ItemAccess, GENERAL, ItemKind as SpaceItem, SpaceError, SpaceSpend, scoped,
+    ALL_SPACES, Access as ItemAccess, GENERAL, ItemKind as SpaceItem, SpaceError, SpaceSpend,
+    scoped,
 };
 use caudra_terminal_host::status::{BlockKind, PaneState};
 use futures_lite::future::{self, block_on};
@@ -91,6 +92,7 @@ use crate::mail_tokens::{
     MailPause, PAUSE_PATH as MAIL_PAUSE_PATH, RESUME_PATH as MAIL_RESUME_PATH,
 };
 use crate::node_instance::NodeClaim;
+use crate::spaces::UNKNOWN_SPACE_KIND;
 use crate::test_server::{Reply, TestServer, private_dir, set_budget};
 use crate::workbench::page::encoded;
 use crate::{
@@ -498,19 +500,29 @@ fn create_in(
     node: Option<String>,
     definition: AgentDefinition,
 ) -> AgentView {
+    let reply = ask_for(rig, space, alias, node, definition);
+    assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
+    serde_json::from_str(&reply.body).unwrap()
+}
+
+fn ask_for(
+    rig: &Rig,
+    space: Option<SpaceId>,
+    alias: Option<&str>,
+    node: Option<String>,
+    definition: AgentDefinition,
+) -> Reply {
     let request = CreateAgent {
         space,
         alias: alias.map(str::to_owned),
         node,
         definition,
     };
-    let reply = rig.send(
+    rig.send(
         Method::POST,
         AGENTS_PATH,
         Some(serde_json::to_value(request).unwrap()),
-    );
-    assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
-    serde_json::from_str(&reply.body).unwrap()
+    )
 }
 
 /// A space of the hub besides General.
@@ -793,6 +805,54 @@ fn a_new_agent_on_a_linked_machine_works_in_the_space_of_its_folder(
     let agent = create(rig, None, Some(id.clone()), definition(&cwd(&folder.cwd)));
 
     assert_eq!(agent.space, if follows { space } else { GENERAL });
+}
+
+#[test]
+fn an_agent_on_a_linked_machine_works_in_the_space_it_was_created_in() {
+    let folder = AgentFolder::synced();
+    let Linked { rig, node, id, .. } = &folder.linked;
+    let space = new_space(rig, SPACE);
+    let outside = folder.cwd.parent().unwrap();
+
+    let created = create_in(
+        rig,
+        Some(space),
+        Some(ALIAS),
+        Some(id.clone()),
+        definition(outside),
+    );
+
+    assert_eq!(created.space, space);
+    let agent = created.agent.id.to_string();
+    let access = Some(ItemAccess::Use);
+    folder
+        .hub
+        .spaces()
+        .share(SpaceItem::Agent, &agent, GENERAL, access, TESTER)
+        .unwrap();
+    mail(&Machine::linked(rig), &format!("{ALIAS}#{agent}"));
+    let session = folder.host.session();
+    eventually(NEVER_DELIVERED, || session.has_pending());
+    let machine = database(node.root());
+    let works_in = machine.spaces().session_space(session.session_id());
+    assert_eq!(works_in.unwrap(), Some(space));
+}
+
+#[test_case(SpaceId::generate() ; "nobody_knows")]
+#[test_case(ALL_SPACES ; "that_only_holds_limits")]
+fn no_agent_is_created_in_a_space(space: SpaceId) {
+    let rig = routing_mail(None);
+    let definition = definition(rig.hub.state_dir.persistent_path());
+
+    let refused = ask_for(&rig, Some(space), Some(ALIAS), None, definition);
+
+    assert_eq!(refused.status, StatusCode::NOT_FOUND, "{}", refused.body);
+    assert_eq!(reason(&refused), UNKNOWN_SPACE_KIND);
+    let agents = rig.send(Method::GET, AGENTS_PATH, None);
+    assert_eq!(
+        serde_json::from_str::<Value>(&agents.body).unwrap(),
+        json!([])
+    );
 }
 
 /// The hub gave it a conversation before it asked the machine.

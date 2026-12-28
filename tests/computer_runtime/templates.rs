@@ -22,7 +22,6 @@ use caudra_storage::StateDir;
 use caudra_storage::auth::now_millis;
 use caudra_storage::computers::{Claim, ComputerKind, ComputerStore, Intent, SystemState};
 use caudra_storage::id::ComputerId;
-use caudra_storage::spaces::GENERAL;
 use color_eyre::eyre::{OptionExt, Result, ensure};
 use futures_util::future::try_join;
 use microsandbox::sandbox::{NetworkPolicy, PullPolicy};
@@ -191,6 +190,7 @@ async fn copy_disk(computers: &Computers, source: &Computer) -> Result<Computer>
             revision: source.lifecycle.revision,
             name: COPY.to_owned(),
             stop: true,
+            space: None,
         })
         .await?;
     ensure!(copy.record.id != source.record.id);
@@ -270,9 +270,10 @@ async fn copy_flow(computers: &Computers, image: &str, tag: &str, state: &StateD
         home_gib: HOME_GIB,
         minutes: 5,
         firewall: Policy::restricted(Vec::new()),
+        space: None,
     };
     let manual = computers
-        .new_disposable(request.clone(), USER_CREATOR, GENERAL)
+        .new_disposable(request.clone(), USER_CREATOR)
         .await?;
     let active = firewall::listed(computers, &manual.record.name).await?;
     ensure!(
@@ -380,6 +381,7 @@ async fn registry_flow(
                 firewall: None,
                 size: size.clone(),
                 home_gib: HOME_GIB,
+                space: None,
             })
             .await?;
         let write = format!("test ! -f ~/owner && echo {name} > ~/owner && sync");

@@ -42,7 +42,7 @@ caudra space show Release
 | `--in <SPACE>` | With `new` and `set`, put the space inside this one. `--in "All spaces"` takes it back out |
 | `--mode <ask\|auto\|yolo\|none>` | With `new` and `set`, the [permission mode](/docs/spaces/#permission-mode-of-a-space) its sessions start in. `new` picks `yolo` by default. `none` leaves your own setting in place |
 | `--limits <FILE>` | With `new` and `set`, replace the limits with those in a [TOML file](/docs/spaces/limits/#write-limits-in-a-file), or in standard input for `-`. `none` removes them all, the budget included |
-| `--budget <BUDGET>` | With `new` and `set`, the [most its agents may spend](/docs/spaces/limits/#set-a-budget), such as `20/day` in US dollars or `"5000000 tokens/week"`. For a budget in dollars and in tokens at once, use `--limits` or the Spaces page. The other limits stay as they are. `none` removes the budget |
+| `--budget <BUDGET>` | With `new` and `set`, the [most its agents may spend](/docs/spaces/limits/#set-a-budget), such as `20/day` in US dollars or `"5000000 tokens/week"`. For a budget in dollars and tokens together, use `--limits` or [`Limits and budget`](/docs/spaces/web/#change-a-limit). The other limits stay as they are. `none` removes the budget |
 | `--read`, `--use` | With `share`, let the other space read only, or use it. Memory is read only by default, and everything else is shared for use |
 | `--stop` | With `share`, stop sharing |
 | `--json` | Print JSON. `export` prints TOML either way |

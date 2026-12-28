@@ -10,7 +10,7 @@ Main sessions exchange text through a [hub](#the-hub), even in separate terminal
 | Live sessions | TUI tabs, `caudra serve`, `caudra node`, and [headless sessions](/docs/headless/#cross-session-messaging) in `--print` runs, SDK streams, and standalone `caudra acp` |
 | [Persistent agents](#persistent-agents) | Sleep while their conversation is closed and wake on mail |
 | [Scripts and webhooks](/docs/messaging/programs/) | Send to sessions and persistent agents |
-| You | Use the web UI's [Messaging page](/docs/messaging/web/#the-messaging-page) to follow traffic, message agents, and change subscriptions across machines |
+| You | Use the web UI's [`Agents and topics` page](/docs/messaging/web/#the-messaging-page) to follow traffic, message agents, and change subscriptions across machines |
 
 A [hook](/docs/hooks/#events) can react to `message_received` when a message reaches its session. The model still receives the message. To send a message, the hook requests a turn and the model sends it.
 
@@ -112,7 +112,7 @@ Once you have a second [space](/docs/spaces/), sessions and agents reach only wh
 | Names | A name is unique within its space. Two spaces can each have an agent `@release` and a topic `builds`. |
 | Persistent agents | An agent belongs to the space of the project it works in. Once it has had a conversation, it [moves along](#agents-of-a-moved-project) with that project. |
 | Topics | A shared topic keeps its name. When `Acme` shares `builds` with `Client`, agents in `Client` that publish to `builds` reach the topic of `Acme`. |
-| Ingress tokens | A [webhook](/docs/messaging/programs/#webhooks-and-machine-senders) reaches only the space of its token. That is `General` unless you create the token with `--space`. |
+| Ingress tokens | A [webhook](/docs/messaging/programs/#webhooks-and-machine-senders) reaches only the space of its token. A new token belongs to the open space in the web UI or to `General` from the command line unless you pass `--space`. |
 
 You see the messages of every space. To name an agent, a topic or a consumer group outside `General`, put its space first, as in `Acme/release`. For an agent, the name alone is enough while no other space uses it.
 
@@ -142,7 +142,7 @@ sequenceDiagram
   H->>C: Deliver to the inbox
 ```
 
-For example, create a release agent on the hub's machine with [`caudra agents`](/docs/cli/messaging/#caudra-agents) or under `Participants` on the [Messaging page](/docs/messaging/web/#the-messaging-page):
+For example, create a release agent on the hub's machine with [`caudra agents`](/docs/cli/messaging/#caudra-agents) or under `Agents` on the [`Agents and topics` page](/docs/messaging/web/#the-messaging-page):
 
 ```sh
 caudra agents create --alias release --cwd /home/me/src/app
@@ -374,9 +374,9 @@ A [consumer group](/docs/messaging/topics/#consumer-groups) assigns each topic m
 
 A [commission](/docs/messaging/commissions/) requests work from another agent by messaging name and tracks it to completion.
 
-## The Messaging page
+## Agents and topics in the web UI {#the-messaging-page}
 
-Open `Settings` then [Messaging](/docs/messaging/web/) in the web UI to see sessions on the hub and every linked machine.
+Open [`Agents and topics`](/docs/messaging/web/) in the web UI sidebar. If you use spaces, choose `All spaces` for sessions on the hub and every linked machine.
 
 ## The inbox
 
@@ -493,4 +493,4 @@ Run `caudra message check` on the affected machine. Check the [inbox](/docs/mess
 | `unknown` | Read `caudra message log` before retrying. The message may have arrived. |
 | `held` | Review mail held by [policy or screening](#inbound-policy-and-screening) in `/messages` or the inbox. |
 | Archived topic refuses posts | Restore it under [Topics](/docs/messaging/topics/#managed-topics) or post elsewhere. |
-| The Messaging page cannot change a remote session | Grant the missing `mail:control` scope shown on the page. See [Change memberships](/docs/messaging/web/#change-memberships). |
+| `Agents and topics` cannot change a remote session | Grant the missing `mail:control` scope shown on the page. See [Change memberships](/docs/messaging/web/#change-memberships). |

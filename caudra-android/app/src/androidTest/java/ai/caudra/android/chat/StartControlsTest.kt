@@ -28,6 +28,7 @@ import kotlinx.coroutines.cancel
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.json.JSONObject
+import org.junit.Assert.assertTrue
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Rule
@@ -58,6 +59,24 @@ class StartControlsTest {
         ui.onNodeWithContentDescription("Session controls").performClick()
         ui.onNodeWithText(option).performClick()
         ui.onNodeWithText(choice).performScrollTo().performClick()
+    }
+
+    @Test fun aNarrowHeaderOffersArtifactsOnceTheChatHoldsOne() {
+        val media = ShownMedia("file:notes.md", MediaKind.Markdown, "notes.md", MediaRole.Made, null, MediaView.ProjectFile("notes.md"))
+        val state = mutableStateOf(ChatState(Phase.Ready, title = "Fix the release build", sessionId = "ses_1", entries = listOf(Message("user:1", Role.User, "Hello"))))
+        var opened = false
+        ui.setContent { CaudraTheme {
+            Box(Modifier.width(360.dp)) {
+                Chat(state.value, Draft(), {}, emptyList(), {}, controller, project = "caudra", onBack = {}, queue = {},
+                    handoff = null, startPrivate = null, onReview = {}, onNext = null, onSwitch = {}, session = null, presented = null,
+                    onArtifacts = { opened = true }) {}
+            }
+        } }
+        ui.onNodeWithContentDescription(ARTIFACTS).assertDoesNotExist()
+        ui.runOnIdle { state.value = state.value.copy(entries = state.value.entries + ToolCall("tool:1", "Write", "edit", ToolStatus.Done, media = listOf(media))) }
+        ui.onNodeWithText("Fix the release build").assertIsDisplayed()
+        ui.onNodeWithContentDescription(ARTIFACTS).performClick()
+        ui.runOnIdle { assertTrue(opened) }
     }
 
     @Test fun aNewSessionShowsWhatItStartsWithBeforeItExists() {

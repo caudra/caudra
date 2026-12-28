@@ -152,7 +152,7 @@ impl BoundFolders {
     /// the nearest folder around it that the user bound. What is kept for any
     /// other folder is General's. The canonical `place` is where the folder is,
     /// for one Caudra may not know.
-    pub(crate) fn keeper(&self, local_id: &str, place: Option<&Path>) -> Option<ProjectId> {
+    pub fn keeper(&self, local_id: &str, place: Option<&Path>) -> Option<ProjectId> {
         self.project_of(local_id).or_else(|| {
             let place = place.or_else(|| Some(self.unbound.get(local_id)?.as_path()))?;
             Some(self.bound_by_user(place)?.project)
@@ -199,7 +199,7 @@ pub(crate) fn holding(
 
 /// What the agents `view` holds for may do with what the project `keeper` has,
 /// or General without one.
-pub(crate) fn kept_access(view: &SpaceView, keeper: Option<ProjectId>) -> Option<Access> {
+pub fn kept_access(view: &SpaceView, keeper: Option<ProjectId>) -> Option<Access> {
     match keeper {
         Some(project) => view.access(ItemKind::Project, &project.to_string()),
         None => (view.space() == GENERAL).then_some(Access::Home),

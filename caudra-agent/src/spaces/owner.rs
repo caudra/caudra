@@ -33,7 +33,7 @@ use caudra_storage::spaces::{
 };
 use caudra_storage::{StateClass, StateDir, present};
 use color_eyre::eyre;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 use thiserror::Error;
 
 use super::{InstalledNames, open, tool_warnings, used_tool};
@@ -1059,10 +1059,61 @@ pub fn spent(spaces: &Spaces<'_>, tree: &SpaceTree, space: SpaceId) -> Result<Sp
     let budget = tree
         .get(space)
         .and_then(|space| space.limits.budget.as_ref());
-    let per = budget.map_or(BudgetPeriod::Month, |budget| budget.per);
-    let period = per.around(day_of(now_millis()));
-    let amount = spaces.spend(&tree.within(space), period)?;
-    Ok(Spent { amount, per })
+    Ok(spent_in(spaces, tree, space, day_of(now_millis()))?.against(budget))
+}
+
+/// What a space spent, with everything inside it, in each period of a budget.
+#[derive(Debug, Serialize)]
+pub struct SpentIn {
+    #[serde(serialize_with = "amount")]
+    pub day: SpaceSpend,
+    #[serde(serialize_with = "amount")]
+    pub week: SpaceSpend,
+    #[serde(serialize_with = "amount")]
+    pub month: SpaceSpend,
+}
+
+impl SpentIn {
+    /// The one of these that counts for `budget`, the month's without one.
+    pub fn against(&self, budget: Option<&Budget>) -> Spent {
+        let per = budget.map_or(BudgetPeriod::Month, |budget| budget.per);
+        let amount = match per {
+            BudgetPeriod::Day => self.day,
+            BudgetPeriod::Week => self.week,
+            BudgetPeriod::Month => self.month,
+        };
+        Spent { amount, per }
+    }
+}
+
+/// Writes [`SpaceSpend`] as clients read it.
+fn amount<S: Serializer>(spent: &SpaceSpend, serializer: S) -> Result<S::Ok, S::Error> {
+    #[derive(Serialize)]
+    struct Amount {
+        usd: f64,
+        tokens: u64,
+    }
+    Amount {
+        usd: spent.usd(),
+        tokens: spent.tokens,
+    }
+    .serialize(serializer)
+}
+
+/// What `space` spent on the day `today`, in its week and in its month.
+pub fn spent_in(
+    spaces: &Spaces<'_>,
+    tree: &SpaceTree,
+    space: SpaceId,
+    today: u64,
+) -> Result<SpentIn, SpaceError> {
+    let within = tree.within(space);
+    let spent = |per: BudgetPeriod| spaces.spend(&within, per.around(today));
+    Ok(SpentIn {
+        day: spent(BudgetPeriod::Day)?,
+        week: spent(BudgetPeriod::Week)?,
+        month: spent(BudgetPeriod::Month)?,
+    })
 }
 
 /// The command that lifts what `refusal` names, `None` unless the limits of a
@@ -1370,6 +1421,7 @@ mod tests {
     /// A change of [`Fixture`], and one a machine made before a hub managed it.
     const SECOND_CHANGE: u64 = 2;
     const DAYS_A_WEEK: u64 = 7;
+    const LONGEST_MONTH: u64 = 31;
 
     fn config(state: &StateDir) -> PathBuf {
         state.path().with_file_name(CONFIG_FILE)
@@ -2076,7 +2128,7 @@ mod tests {
             ItemKind::App => drop(database.install_app(APP).unwrap()),
             ItemKind::Memory => drop(everywhere_in(state, APP, GENERAL)),
             ItemKind::BrowserProfile => {
-                let made = database.create_browser_profile(APP, now_millis(), &[], &[]);
+                let made = database.create_browser_profile(APP, now_millis(), &[], &[], GENERAL);
                 assert!(made.unwrap());
             }
             _ => unreachable!("{kind:?}"),
@@ -2252,7 +2304,7 @@ mod tests {
             .unwrap();
         assert!(
             database
-                .create_browser_profile(PROFILE, 0, &[], &[])
+                .create_browser_profile(PROFILE, 0, &[], &[], GENERAL)
                 .unwrap()
         );
         made_agent(&fixture.state, fixture.other);
@@ -2499,5 +2551,34 @@ mod tests {
                 (1.5, 10, BudgetPeriod::Month)
             ]
         );
+    }
+
+    #[test]
+    fn spending_counts_inner_spaces_in_every_period() {
+        let fixture = Fixture::new(DecidedBy::Operator);
+        let database = open(&fixture.state).unwrap();
+        let spaces = database.spaces();
+        spaces.changed(fixture.other, |space| space.parent = Some(fixture.home));
+        let today = day_of(now_millis());
+        let every_day: Vec<DaySpend> = (today - LONGEST_MONTH..=today + LONGEST_MONTH)
+            .flat_map(|day| {
+                [(fixture.home, 1), (fixture.other, 10)].map(|(space, tokens)| DaySpend {
+                    space,
+                    day,
+                    micros: 0,
+                    tokens,
+                })
+            })
+            .collect();
+        spaces.take_spend(MACHINE, &every_day).unwrap();
+
+        let tree = spaces.tree().unwrap();
+        let spent = [fixture.home, fixture.other].map(|space| {
+            let SpentIn { day, week, month } = spent_in(&spaces, &tree, space, today).unwrap();
+            [day, week, month].map(|amount| amount.tokens)
+        });
+        let month = BudgetPeriod::Month.around(today);
+        let days = [1, DAYS_A_WEEK, month.end - month.start];
+        assert_eq!(spent, [11, 10].map(|a_day| days.map(|days| days * a_day)));
     }
 }

@@ -6,11 +6,11 @@ import { ATTENTION_LABELS } from "@/sessions/organization"
 import { stallText, weekdayTime } from "@/sessions/stall"
 import { loginEndText } from "@/provider-accounts/usage"
 import { sessionSpace } from "@/spaces/scope"
-import { placeInSpace } from "@/spaces/text"
 import { machineLabel, useApp } from "@/store"
 import { TONES, useAttention } from "#web/attention/context"
 import { groupLabel, HEADINGS, NEEDS_YOU, PRIORITIES, remaining } from "#web/attention/model"
 import { Sheet, SheetBody, SheetContent, SheetHeader, SheetTitle } from "#web/components/ui/sheet"
+import { appPlace, placeText } from "#web/spaces/switch"
 
 const BLOCKS: Record<string, string> = { permission: "Permission", auth: "Sign in", question: "Question", secret: "Secret", plan: "Plan review", provider: "Provider" }
 
@@ -18,17 +18,21 @@ function SessionTitle({ id }: { id: string }) {
   const known = useApp(state => state.known[id])
   const title = useApp(state => state.sessions[id]?.title)
   const machine = useApp(state => machineLabel(state, nodeOf(state.statuses[id] ?? state.known[id])))
+  const space = useApp(state => state.statuses[id] || state.known[id] ? placeText(state.spaces, sessionSpace(state, { id, space: known?.space })) : null)
   const cwd = useApp(state => state.sessions[id]?.cwd)
-  const folder = known?.cwd ?? cwd
-  const place = useApp(state => folder && placeInSpace(state.spaces, sessionSpace(state, { id, space: known?.space }), folder))
-  return <>{known?.title || title || id}<span className="block text-xs text-muted-foreground">{[machine, place].filter(Boolean).join(" · ")}</span></>
+  return <>{known?.title || title || id}<span className="block text-xs text-muted-foreground">{[machine, space, known?.cwd ?? cwd].filter(Boolean).join(" · ")}</span></>
+}
+
+function AppDetail({ name, reason }: Pick<Extract<Issue, { kind: "app" }>, "name" | "reason">) {
+  const space = useApp(state => appPlace(state, name))
+  return [space, reason && reasonText(reason).title].filter(Boolean).join(" · ")
 }
 
 function details(issue: Issue) {
   switch (issue.kind) {
     case "session": return { title: <SessionTitle id={issue.id} />, detail: issue.reason === "provider" && stallText(issue.stall), action: BLOCKS[issue.block ?? ""] ?? ATTENTION_LABELS[issue.reason] }
     case "review": return { title: groupLabel(issue, issue.count), action: "Review" }
-    case "app": return { title: issue.name, detail: issue.reason && reasonText(issue.reason).title, action: HEALTH[issue.health].label }
+    case "app": return { title: issue.name, detail: <AppDetail name={issue.name} reason={issue.reason} />, action: HEALTH[issue.health].label }
     case "login": {
       const { login } = issue
       return { title: [login.providerName, login.account, login.machineLabel].filter(Boolean).join(" · "), detail: `${loginEndText(login)} · ${weekdayTime(login.endsAt)}`, action: "Sign in again" }

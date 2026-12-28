@@ -19,6 +19,8 @@ use http::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+#[cfg(test)]
+use super::service::FAKE_NODE_DIGEST;
 use super::{ComputerRefusal, ComputerView, NodeBuilds, service, versioned};
 use crate::auth::Principal;
 use crate::lifetime::Lifetime;
@@ -250,6 +252,16 @@ pub(crate) fn verify_cache(digest: [u8; 32]) -> Result<NodeArchive, ComputerRefu
     pin.cached(&home::directory()?).map_err(|_| missing())
 }
 
+/// Refuses a digest whose build is not here. Tests have no build, so the one
+/// their backend names passes.
+fn check_cache(digest: [u8; 32]) -> Result<(), ComputerRefusal> {
+    #[cfg(test)]
+    if digest == FAKE_NODE_DIGEST {
+        return Ok(());
+    }
+    verify_cache(digest).map(drop)
+}
+
 fn local(
     store: &ComputerStore,
     links: &LinkHub,
@@ -392,7 +404,7 @@ pub(super) async fn apply(
         archive_sha256,
     } = action
     {
-        spawn_blocking(move || verify_cache(archive_sha256)).await??;
+        spawn_blocking(move || check_cache(archive_sha256)).await??;
         let node = NewNode {
             hub,
             host: hub,

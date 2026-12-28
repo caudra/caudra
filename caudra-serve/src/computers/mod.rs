@@ -65,7 +65,7 @@ use caudra_config::limits::Refusal;
 use caudra_link::Acting;
 use caudra_link::control::ProcessKind;
 use caudra_storage::computers::{ComputerStoreError, LifecycleError};
-use caudra_storage::id::ComputerId;
+use caudra_storage::id::{ComputerId, SpaceId};
 use http::StatusCode;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -78,6 +78,7 @@ use crate::auth::Principal;
 use crate::instance::{ServiceHost, service_host};
 use crate::link::spawn_blocking;
 use crate::node::NodeState;
+use crate::spaces::{UNKNOWN_SPACE_KIND, unknown_space};
 use crate::terminal::{Inside, TerminalInfo, TerminalRefusal};
 
 pub(crate) use agent::{CALL_TIMEOUT, command_line_routes, reply};
@@ -166,7 +167,9 @@ pub(crate) enum ComputerRefusal {
     #[error("{UNAVAILABLE_MESSAGE}")]
     Unavailable,
     #[error(transparent)]
-    Registry(#[from] RegistryError),
+    Registry(RegistryError),
+    #[error("{0}")]
+    UnknownSpace(String),
     #[error("download the computers' Linux kernel first")]
     RuntimeMissing,
     #[error(transparent)]
@@ -217,6 +220,19 @@ pub(crate) enum ComputerRefusal {
     Space(#[from] Refusal),
 }
 
+impl From<RegistryError> for ComputerRefusal {
+    fn from(error: RegistryError) -> Self {
+        let unknown = match &error {
+            RegistryError::Store(ComputerStoreError::Space(error)) => unknown_space(error),
+            _ => None,
+        };
+        match unknown {
+            Some(refusal) => Self::UnknownSpace(refusal),
+            None => Self::Registry(error),
+        }
+    }
+}
+
 impl From<JsonRejection> for ComputerRefusal {
     fn from(rejection: JsonRejection) -> Self {
         Self::Request {
@@ -255,6 +271,7 @@ impl ComputerRefusal {
             Self::ConsentRequired => (StatusCode::BAD_REQUEST, REASON_CONSENT_REQUIRED),
             Self::DeviceOnly => (StatusCode::FORBIDDEN, REASON_DEVICE_ONLY),
             Self::Space(_) => (StatusCode::FORBIDDEN, REASON_INVALID),
+            Self::UnknownSpace(_) => (StatusCode::NOT_FOUND, UNKNOWN_SPACE_KIND),
             Self::Installing => (StatusCode::CONFLICT, REASON_INSTALLING),
             Self::Archive(_) => (StatusCode::BAD_REQUEST, REASON_INVALID),
             Self::ServedElsewhere => (StatusCode::CONFLICT, REASON_SERVED_ELSEWHERE),
@@ -572,6 +589,8 @@ struct CreateBody {
     disk_gib: Option<u32>,
     network: Option<StartingNetwork>,
     project: Option<String>,
+    /// The space it belongs to, General when unset.
+    space: Option<SpaceId>,
     /// An image archive on this server's machine to load first, its first image named `image`.
     archive: Option<PathBuf>,
     #[serde(default)]
@@ -787,7 +806,7 @@ async fn create(
         network,
         firewall,
         project: body.project,
-        space: None,
+        space: body.space,
         created_by: USER_CREATOR.to_owned(),
         archive: body.archive,
         admin: body.admin,
@@ -1235,7 +1254,7 @@ mod tests {
 
     use axum::body::{Body, to_bytes};
     use caudra_computer::archive::write_test_archive;
-    use caudra_computer::backend::ImageInfo;
+    use caudra_computer::backend::{Command, ImageInfo};
     use caudra_computer::catalog::USER_LABEL;
     use caudra_computer::fake::{
         CannedExec, FAILED_CREATE, FAKE_MACHINE_CPUS, FAKE_MACHINE_MEMORY_MIB, OUT_OF_MEMORY,
@@ -1249,6 +1268,8 @@ mod tests {
     };
     use caudra_config::ComputersConfig;
     use caudra_storage::id::SessionId;
+    use caudra_storage::sessions::SessionDatabase;
+    use caudra_storage::spaces::{ALL_SPACES, GENERAL};
     use futures_util::{SinkExt, StreamExt};
     use http::Method;
     use http::Request as HttpRequest;
@@ -1268,6 +1289,7 @@ mod tests {
     use super::service::FAKE_NODE_DIGEST;
     use super::transfer::{EXPORTS, IMPORTS};
     use super::*;
+    use crate::Access;
     use crate::acp_socket::TICKET_PROTOCOL_PREFIX;
     use crate::auth::HubCaller;
     use crate::devices::DeviceId;
@@ -1326,6 +1348,10 @@ mod tests {
     const RESTART: &str = "restart";
     const DISK_ONLY_GROWS: &str = "a computer's disk only grows";
     const UPGRADE_LINE: &str = "Unpacking libc6";
+    const SPACE: &str = "Release";
+    const PROGRAM: &str = "true";
+    /// The computers of [`makers`] and what they are made from all run at once.
+    const ROOM: u32 = 8;
 
     type Socket = WebSocketStream<TcpStream>;
 
@@ -1338,6 +1364,33 @@ mod tests {
             Self {
                 server: TestServer::start(),
             }
+        }
+
+        /// A server that runs [`ROOM`] computers at a time.
+        fn roomy() -> Self {
+            let computers = ComputersConfig {
+                max_running: ROOM,
+                ..ComputersConfig::default()
+            };
+            Self {
+                server: TestServer::start_with_access(Access {
+                    computers,
+                    ..Access::default()
+                }),
+            }
+        }
+
+        /// A new space next to General.
+        fn space(&self) -> SpaceId {
+            let database = SessionDatabase::open_state(&self.server.state_dir).unwrap();
+            database.spaces().made(SPACE)
+        }
+
+        /// The space that `computer` belongs to.
+        fn home(&self, computer: &Value) -> SpaceId {
+            let store = ComputerStore::open(&self.server.state_dir).unwrap();
+            let id = serde_json::from_value(computer["id"].clone()).unwrap();
+            store.space(id).unwrap()
         }
 
         fn as_secret(&self, method: Method, path: &str, body: Option<Value>) -> Reply {
@@ -2268,6 +2321,136 @@ mod tests {
         );
     }
 
+    /// A request for each way to make a computer in `space`: its path and its body. What they
+    /// start from is in General.
+    fn makers(rig: &Rig, space: Option<SpaceId>) -> [(&'static str, Value); 7] {
+        let hanging = CannedExec {
+            hangs: true,
+            ..CannedExec::default()
+        };
+        let backend = rig.server.server.computers().fake_backend().unwrap();
+        backend.on_exec(Command::Argv(vec![PROGRAM.to_owned()]), hanging);
+        let images = json_of(&rig.as_secret(Method::GET, IMAGES_PATH, None));
+        let mut images = images.as_array().unwrap().iter();
+        let base = images.find(|image| image["id"] == DESKTOP_BASE).unwrap();
+        let digest = &base["local_digest"];
+        let size = json!({ "cpus": CPUS, "memory_mib": MEMORY_MIB, "disk_gib": DISK_GIB });
+
+        let of_template = |action: &str, mut body: Value| {
+            body["protocol"] = TEMPLATE_PROTOCOL.into();
+            body["action"] = action.into();
+            (templates::PATH, body)
+        };
+        let launch = |action: &str, mut body: Value| {
+            body["protocol"] = launches::PROTOCOL.into();
+            body["action"] = action.into();
+            (launches::PATH, body)
+        };
+        let answer = |(path, body): (&str, Value)| {
+            let reply = rig.as_secret(Method::POST, path, Some(body));
+            assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+            json_of(&reply)
+        };
+        let draft = answer(of_template(
+            "draft",
+            json!({
+                "name": NAME, "image": DESKTOP_BASE, "digest": digest,
+                "size": size, "home_gib": SMALLER_DISK_GIB,
+            }),
+        ));
+        answer((&of(STOP_PATH, NAME), Value::Null));
+        let template = &draft["computer"]["id"];
+        let on_draft = |action: &str, mut body: Value| {
+            let listed = json_of(&rig.as_secret(Method::GET, templates::PATH, None));
+            body["template"] = template.clone();
+            body["revision"] = listed["templates"][0]["revision"].clone();
+            of_template(action, body)
+        };
+        let published = &answer(on_draft("seal", json!({})))["system"];
+        let preview = answer(on_draft("preview", json!({ "system": published })));
+        let publish = on_draft("publish", json!({ "system": published, "notes": "" }));
+        let version = &answer(publish)["version"];
+
+        let source = &preview["computer"];
+        let state = &source["lifecycle"];
+        let disposable = json!({
+            "source": { "kind": "image", "image": DESKTOP_BASE, "digest": digest },
+            "size": size, "home_gib": SMALLER_DISK_GIB, "minutes": 1, "space": space,
+        });
+        let independent = json!({
+            "name": "independent", "template": template, "version": version,
+            "size": size, "home_gib": SMALLER_DISK_GIB, "space": space,
+        });
+        let mut linked = independent.clone();
+        linked["name"] = "linked".into();
+        linked["follow"] = false.into();
+        [
+            (
+                COMPUTERS_PATH,
+                json!({ "name": "created", "image": IMAGE, "space": space }),
+            ),
+            of_template("link", linked),
+            launch("independent", independent),
+            launch("start", disposable.clone()),
+            launch(
+                "run",
+                json!({ "request": disposable, "command": [PROGRAM] }),
+            ),
+            launch(
+                "clone",
+                json!({
+                    "source": source["id"], "boot": state["boot"], "revision": state["revision"],
+                    "name": "copy", "stop": true, "space": space,
+                }),
+            ),
+            (
+                nodes::PATH,
+                json!({
+                    "protocol": nodes::PROTOCOL, "action": "launch", "request": disposable,
+                    "archive_sha256": FAKE_NODE_DIGEST,
+                }),
+            ),
+        ]
+    }
+
+    #[test_case(true; "the_space_it_names")]
+    #[test_case(false; "general_when_it_names_none")]
+    fn a_new_computer_belongs_to(named: bool) {
+        let rig = Rig::roomy();
+        let device = rig.server.device_token();
+        let space = named.then(|| rig.space());
+
+        for (path, body) in makers(&rig, space) {
+            let made = rig.send(Method::POST, path, &device, Some(body.clone()));
+
+            assert!(made.status.is_success(), "{body}: {}", made.body);
+            let made = json_of(&made);
+            let computer = made.get("computer").unwrap_or(&made);
+            assert_eq!(rig.home(computer), space.unwrap_or(GENERAL), "{body}");
+        }
+    }
+
+    #[test_case(SpaceId::generate(); "nobody_knows")]
+    #[test_case(ALL_SPACES; "that_only_holds_limits")]
+    fn no_computer_is_made_in_a_space(space: SpaceId) {
+        let rig = Rig::roomy();
+        let device = rig.server.device_token();
+        let makers = makers(&rig, Some(space));
+        let count = || {
+            let listed = json_of(&rig.as_secret(Method::GET, COMPUTERS_PATH, None));
+            listed.as_array().unwrap().len()
+        };
+        let before = count();
+
+        for (path, body) in makers {
+            let refused = rig.send(Method::POST, path, &device, Some(body.clone()));
+
+            assert_eq!(refused.status, StatusCode::NOT_FOUND, "{body}");
+            assert_eq!(json_of(&refused)[REASON_FIELD], UNKNOWN_SPACE_KIND);
+        }
+        assert_eq!(count(), before);
+    }
+
     #[test]
     fn the_image_catalog_tells_whether_each_image_is_here() {
         let rig = Rig::start();
@@ -2390,11 +2573,13 @@ mod tests {
             .unwrap()
             .fail_next_create();
 
-        let accepted = rig.create(json!({ "name": NAME, "image": IMAGE }));
+        let space = rig.space();
+        let accepted = rig.create(json!({ "name": NAME, "image": IMAGE, "space": space }));
         let gone = rig.settled(NAME);
         let failed = json_of(&rig.as_secret(Method::GET, RUNTIME_PATH, None))["failed"].take();
         let retried = rig.as_secret(Method::POST, &of(RETRY_PATH, NAME), None);
         let created = rig.settled(NAME);
+        let home = rig.home(&created);
         rig.server
             .server
             .computers()
@@ -2418,12 +2603,15 @@ mod tests {
         assert_eq!(failed[0]["name"], NAME, "{failed}");
         assert_eq!(failed[0]["image"], IMAGE, "{failed}");
         assert_eq!(failed[0]["downloaded"], false, "{failed}");
+        assert_eq!(failed[0]["space"], json!(space), "{failed}");
+        assert_eq!(again[0].get("space"), None, "{again}");
         assert!(
             failed[0]["error"].as_str().unwrap().contains(FAILED_CREATE),
             "{failed}"
         );
         assert_eq!(retried.status, StatusCode::ACCEPTED, "{}", retried.body);
         assert_eq!(created["state"], RUNNING, "{created}");
+        assert_eq!(home, space);
         assert_eq!(
             dismissed.status,
             StatusCode::NO_CONTENT,

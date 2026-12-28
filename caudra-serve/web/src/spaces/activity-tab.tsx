@@ -199,7 +199,7 @@ function Usage({ view, space }: { view: SpacesView; space: SpaceView }) {
   const [allowing, setAllowing] = useState<ReturnType<typeof allowanceOf>>(null)
   const keepFocus = useKeptFocus(allowing !== null)
   return (
-    <div className="flex flex-col gap-4" onFocus={keepFocus} data-testid="space-usage">
+    <div className="flex flex-col gap-4" tabIndex={-1} onFocus={keepFocus} data-testid="space-usage">
       {failed && <LoadFailed retry={retry} data-testid="space-usage-failed">{USED_FAILED}</LoadFailed>}
       {activity === null ? !failed && <p role="status" className="text-muted-foreground">{READING_USED}</p> : (
         <>
@@ -262,11 +262,11 @@ function Changes({ space, go }: { space: SpaceView; go: Go }) {
   )
 }
 
-/** What the sessions of the space did and who changed it. While no space or limit is in use, only the latter. */
+/** What the sessions of the space did and who changed it. */
 export function ActivityTab({ view, space, go }: { view: SpacesView; space: SpaceView; go: Go }) {
   return (
     <div className="flex flex-col gap-4">
-      {view.used && <Usage view={view} space={space} />}
+      <Usage view={view} space={space} />
       <Changes space={space} go={go} />
     </div>
   )

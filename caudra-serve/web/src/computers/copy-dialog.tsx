@@ -47,6 +47,7 @@ import { Input } from "#web/components/ui/input"
 import { Field } from "#web/env/env-sections"
 import { useFocusReturn } from "#web/hooks/use-focus-return"
 import { useClock } from "#web/hooks/use-now"
+import { useHeld, useNewHome } from "#web/spaces/page-scope"
 import { CANCEL, NAME_HINT } from "./create-dialog"
 import { sentence } from "./parts"
 import { SaveFilesDialog } from "./save-files-dialog"
@@ -66,10 +67,13 @@ function useLinkedFrom(node: NodeId, computer: Computer): string | null {
 
 /** Copies `computer` into a new independent computer, stopping it first while it runs. As `keep`, it keeps a disposable
  * computer, which the node deletes once the copy is ready. Says what the copy holds and leaves out, where it runs and what
- * it costs, of the computer as it was when the dialog opened, which is the boot it copies. The copy may go on after the
- * dialog closes, and a refusal then shows as a toast. */
+ * it costs, of the computer as it was when the dialog opened, which is the boot it copies. The copy goes to the space of
+ * the computer unless the person picks another. It may go on after the dialog closes, and a refusal then shows as a
+ * toast. */
 export function CopyDialog({ node, computer: listed, keep, close }: { node: NodeId; computer: Computer; keep: boolean; close: () => void }) {
   const [computer] = useState(listed)
+  const original = useHeld().itemOf("computer", computer.id)?.home
+  const home = useNewHome({ node, original })
   const id = useId()
   const returnFocus = useFocusReturn(true)
   useWatchTemplates(node)
@@ -93,14 +97,14 @@ export function CopyDialog({ node, computer: listed, keep, close }: { node: Node
   const { lifecycle } = computer
   const kind = lifecycle?.kind ?? "independent"
   const running = isUp(computer)
-  const ready = !busy && launches && lifecycle !== null && lifecycle !== undefined && name.trim() !== ""
+  const ready = !busy && !home.gone && launches && lifecycle !== null && lifecycle !== undefined && name.trim() !== ""
   const submit = async (event: FormEvent) => {
     event.preventDefault()
     if (!ready || !lifecycle) return
     const copy = name.trim()
     setBusy(true)
     setFailure(null)
-    const answer = await launch(node, { action: "clone", source: computer.id, boot: lifecycle.boot, revision: lifecycle.revision, name: copy, stop: running })
+    const answer = await launch(node, { action: "clone", source: computer.id, boot: lifecycle.boot, revision: lifecycle.revision, name: copy, stop: running, space: home.space })
     setBusy(false)
     if (isComputerRefusal(answer)) {
       if (open.current) setFailure(answer)
@@ -127,6 +131,7 @@ export function CopyDialog({ node, computer: listed, keep, close }: { node: Node
               <DetailRow name={COPIED}>{copiedText(kind, from)}</DetailRow>
               <DetailRow name={NOT_COPIED}>{NOT_COPIED_DETAIL}</DetailRow>
             </DetailList>
+            {original !== undefined && home.field}
             <Field id={`${id}-name`} label={COPY_NAME} hint={NAME_HINT} problem={null}>
               <Input id={`${id}-name`} autoFocus value={name} disabled={busy} autoComplete="off" autoCapitalize="none" spellCheck={false} aria-describedby={`${id}-name-hint`} onChange={(event) => setName(event.target.value)} className="font-mono pointer-coarse:min-h-11" data-testid="copy-name" />
             </Field>

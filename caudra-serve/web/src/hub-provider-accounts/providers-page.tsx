@@ -1,6 +1,6 @@
-import { lazy, Suspense, useCallback, useEffect, useRef, useState, type ReactNode } from "react"
+import { lazy, Suspense, useCallback, useEffect, useId, useRef, useState, type ReactNode } from "react"
 import { Link } from "@tanstack/react-router"
-import { BinaryIcon, KeyRoundIcon, LoaderCircleIcon, MonitorIcon, NetworkIcon, ScaleIcon, ServerIcon, type LucideIcon } from "lucide-react"
+import { BinaryIcon, ChevronDownIcon, KeyRoundIcon, LoaderCircleIcon, MonitorIcon, NetworkIcon, ScaleIcon, SearchIcon, ServerIcon, type LucideIcon } from "lucide-react"
 import { cn } from "cn"
 
 import { AttentionMark } from "#web/attention/context"
@@ -12,10 +12,15 @@ import { Notice } from "#web/components/surfaces/notice"
 import { RefreshButton } from "#web/components/surfaces/panel-header"
 import { StatusPill } from "#web/components/surfaces/status-pill"
 import { Button } from "#web/components/ui/button"
+import { Input } from "#web/components/ui/input"
 import { PageHeader } from "#web/fleet/layout"
 import { HubLoginDialog, SignInAgainDialog } from "#web/hub-provider-accounts/login-dialog"
 import type { ManagedResource } from "#web/hub-provider-accounts/manage-nodes"
 import { AddProviderDialog } from "#web/hub-provider-accounts/provider-dialog"
+import { AccessFailure, ItemAccess, useItemAccess, type AccessList } from "#web/spaces/item-access"
+import { LoadFailed } from "#web/spaces/parts"
+import type { ModelCatalog } from "@/composer/catalog"
+import { NO_MATCHING_MODELS, SEARCH_MODELS } from "@/controls/model"
 import { LEND_ONLY, LEND_ONLY_DETAIL, type Thresholds } from "@/provider-accounts/usage"
 import { useFleetHubProviderAccounts, useFleetHubModels, useHubOwnProviderAccounts, useHubOwnModels } from "@/headless/use-hub-provider-accounts"
 import type { HubSide } from "@/headless/use-hub-assignments"
@@ -24,7 +29,9 @@ import { COPILOT_REVOKE_NOTE, ENDPOINT_CLASS_LABELS, freshestReading, HUB_PROVID
 import { SELF_NODE, shortNodeId } from "@/lib/node"
 import type { ModelClass } from "@/models/api"
 import { KEY_LABELS } from "@/models/form"
+import { isWholeReference } from "@/providers/form"
 import { PROVIDERS } from "@/providers/text"
+import { CHAT_MODELS_FAILED, partTitle } from "@/spaces/text"
 import { listedNodes, useApp } from "@/store"
 
 export const HUB_PROVIDERS_DETAIL =
@@ -37,10 +44,13 @@ export const HUB_MODELS_DETAIL = "Models this server defines, which it can lend 
 export const OWN_MODELS = "this server's Models tab"
 export const NO_HUB_MODELS = "This server has no decision or embedding models yet. Add one on its Models tab to lend it."
 const LOADING_HUB_MODELS = "Loading models…"
+const CHAT_MODELS = partTitle("models.chat")
 export const MANAGE_NODES = "Manage nodes…"
 const ManageNodesDialog = lazy(() => import("#web/hub-provider-accounts/manage-nodes").then((module) => ({ default: module.ManageNodesDialog })))
 const HubCustomProviders = lazy(() => import("#web/providers/providers-page").then((module) => ({ default: module.HubCustomProviders })))
 const ENDPOINT_ICONS: Record<ModelClass, LucideIcon> = { decisions: ScaleIcon, embeddings: BinaryIcon }
+const accountItem = ({ provider, provider_account }: FleetHubProviderAccount) => `${provider}:${provider_account}`
+const endpointItem = ({ name, model }: FleetHubEndpoint) => isWholeReference(model) ? null : `${name}/${model}`
 
 /** A node's label, or the start of its id once it is no longer paired. Lists the nodes as the page opens. */
 export function useNodeLabel() {
@@ -126,7 +136,7 @@ function HubOwnReading({ reading, freshest, providerAccount, thresholds, limitin
   )
 }
 
-function FleetProviderAccountCard({ providerAccount, label, hubSide, ownKnown, onChanged, onSigned }: { providerAccount: FleetHubProviderAccount; label: (node: string) => string; hubSide?: HubSide; ownKnown: boolean; onChanged: () => void; onSigned: () => void }) {
+function FleetProviderAccountCard({ providerAccount, access, label, hubSide, ownKnown, onChanged, onSigned }: { providerAccount: FleetHubProviderAccount; access: AccessList; label: (node: string) => string; hubSide?: HubSide; ownKnown: boolean; onChanged: () => void; onSigned: () => void }) {
   const on = ownKnown ? (hubSide?.on ?? providerAccount.lend_only !== true) : null
   const refusal = providerAccount.leasable ? undefined : unlendableDetail(providerAccount.unlendable)
   const signInRefused = providerAccount.hub_reading?.state === "failed" && providerAccount.hub_reading.sign_in_refused === true
@@ -174,11 +184,13 @@ function FleetProviderAccountCard({ providerAccount, label, hubSide, ownKnown, o
           {nodeReadings && freshest === null && <p className="text-xs text-muted-foreground">{NO_READING}</p>}
         </div>
       )}
+      <ItemAccess access={access} item={accountItem(providerAccount)} />
     </ListCard>
   )
 }
 
-function FleetEndpointCard({ endpoint, label, hubSide, onChanged }: { endpoint: FleetHubEndpoint; label: (node: string) => string; hubSide?: HubSide & { current: string | null }; onChanged: () => void }) {
+function FleetEndpointCard({ endpoint, access, label, hubSide, onChanged }: { endpoint: FleetHubEndpoint; access: AccessList; label: (node: string) => string; hubSide?: HubSide & { current: string | null }; onChanged: () => void }) {
+  const item = endpointItem(endpoint)
   const pills = (
     <>
       <StatusPill size="sm" label={ENDPOINT_CLASS_LABELS[endpoint.class]} />
@@ -206,12 +218,16 @@ function FleetEndpointCard({ endpoint, label, hubSide, onChanged }: { endpoint: 
       onOpened={() => setManaged(true)}
     />
   )
-  return <ListCard icon={ENDPOINT_ICONS[endpoint.class]} title={endpoint.name} pills={<>{pills}<ResourceActions>{manage}</ResourceActions></>} meta={meta} data-testid="hub-model" data-endpoint={`${endpoint.class}/${endpoint.name}`} />
+  return (
+    <ListCard icon={ENDPOINT_ICONS[endpoint.class]} title={endpoint.name} pills={<>{pills}<ResourceActions>{manage}</ResourceActions></>} meta={meta} data-testid="hub-model" data-endpoint={`${endpoint.class}/${endpoint.name}`}>
+      {item && <ItemAccess access={access} item={item} />}
+    </ListCard>
+  )
 }
 
 /** The decision and embedding models this server defines, which nodes it lends each to, and why it keeps any to itself. */
-function FleetModels({ label }: { label: (node: string) => string }) {
-  const { endpoints, failure, reload } = useFleetHubModels()
+function FleetModels({ models, access, label }: { models: ReturnType<typeof useFleetHubModels>; access: Record<ModelClass, AccessList>; label: (node: string) => string }) {
+  const { endpoints, failure, reload } = models
   const own = useHubOwnModels(reload)
   return (
     <section aria-label={HUB_MODELS} className="flex flex-col gap-2" data-testid="hub-models">
@@ -227,10 +243,65 @@ function FleetModels({ label }: { label: (node: string) => string }) {
       {endpoints?.length === 0 && <EmptyState icon={ScaleIcon}>{NO_HUB_MODELS}</EmptyState>}
       {endpoints && endpoints.length > 0 && (
         <ul className="flex flex-col gap-2">
-          {endpoints.map((endpoint) => <FleetEndpointCard key={`${endpoint.class}/${endpoint.name}`} endpoint={endpoint} label={label} hubSide={own.hubSide(endpoint.class, endpoint.name)} onChanged={reload} />)}
+          {endpoints.map((endpoint) => <FleetEndpointCard key={`${endpoint.class}/${endpoint.name}`} endpoint={endpoint} access={access[endpoint.class]} label={label} hubSide={own.hubSide(endpoint.class, endpoint.name)} onChanged={reload} />)}
         </ul>
       )}
     </section>
+  )
+}
+
+/** A catalog from the socket replaces this component. If the read finishes without one, offer another try. */
+function ReadChatModels() {
+  const connected = useApp((state) => state.chatConnection === "open")
+  const refreshModels = useApp((state) => state.refreshModels)
+  const [finished, setFinished] = useState(false)
+  useEffect(() => {
+    if (!connected || finished) return
+    let current = true
+    void refreshModels().then(() => { if (current) setFinished(true) })
+    return () => { current = false }
+  }, [connected, finished, refreshModels])
+  return connected && finished
+    ? <LoadFailed retry={() => setFinished(false)}>{CHAT_MODELS_FAILED}</LoadFailed>
+    : <p role="status" className="text-sm text-muted-foreground">{LOADING_HUB_MODELS}</p>
+}
+
+function ChatModels({ provider, models }: { provider: string; models: ModelCatalog["models"] | undefined }) {
+  const id = useId()
+  const [open, setOpen] = useState(false)
+  const [query, setQuery] = useState("")
+  const access = useItemAccess({ model: "chat" }, open && models ? models.map(({ id }) => id) : [])
+  const search = query.trim().toLowerCase()
+  const listed = open && models?.filter((model) => `${model.name} ${model.id}`.toLowerCase().includes(search))
+  const label = models ? `${CHAT_MODELS} · ${models.length}` : CHAT_MODELS
+  return (
+    <div className="min-w-0">
+      <Button size="sm" variant="ghost" className="-ml-2 font-normal text-muted-foreground pointer-coarse:min-h-11" aria-label={`${label}: ${provider}`} aria-expanded={open} aria-controls={open ? id : undefined} onClick={() => setOpen(!open)} data-testid="chat-models-fold">
+        <ChevronDownIcon aria-hidden className={cn(!open && "-rotate-90")} />{label}
+      </Button>
+      {open && !models && <div id={id} className="mt-2" data-testid="chat-models"><ReadChatModels /></div>}
+      {listed && (
+        <div id={id} className="mt-2" data-testid="chat-models">
+          <AccessFailure lists={[access]} />
+          <div className="relative">
+            <span className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-muted-foreground">
+              {access.pending ? <LoaderCircleIcon role="status" aria-label={LOADING_HUB_MODELS} className="size-4 animate-spin" /> : <SearchIcon aria-hidden className="size-4" />}
+            </span>
+            <Input type="search" aria-label={`${SEARCH_MODELS}: ${provider}`} placeholder={SEARCH_MODELS} value={query} onChange={(event) => setQuery(event.target.value)} className="pl-8 pointer-coarse:min-h-11" data-testid="chat-models-search" />
+          </div>
+          {listed.length === 0 && <p role="status" className="p-3 text-sm text-muted-foreground">{NO_MATCHING_MODELS}</p>}
+          <ul className="max-h-[50dvh] divide-y overflow-y-auto">
+            {listed.map(({ id, name }) => (
+              <li key={id} className="px-3 py-2 text-sm wrap-anywhere" data-testid="chat-model">
+                <span className="font-medium">{name}</span>
+                {name !== id && <span className="ml-2 font-mono text-xs text-muted-foreground">{id}</span>}
+                <ItemAccess access={access} item={id} />
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </div>
   )
 }
 
@@ -239,6 +310,11 @@ function FleetModels({ label }: { label: (node: string) => string }) {
 export function HubProvidersPage() {
   const [added, setAdded] = useState<string | null>(null)
   const { providerAccounts, failure, refreshFailure, refresh, reload, busy } = useFleetHubProviderAccounts()
+  const models = useFleetHubModels()
+  const endpointItems = (kind: ModelClass) => models.endpoints?.filter((entry) => entry.class === kind).map(endpointItem).filter((item) => item !== null) ?? []
+  const accounts = useItemAccess("provider_account", providerAccounts?.map(accountItem) ?? [])
+  const decisions = useItemAccess({ model: "decision" }, endpointItems("decisions"))
+  const embeddings = useItemAccess({ model: "embedding" }, endpointItems("embeddings"))
   const own = useHubOwnProviderAccounts(reload)
   const { reload: reloadOwn } = own
   const reloadBoth = useCallback(() => {
@@ -251,9 +327,19 @@ export function HubProvidersPage() {
   }, [refresh, reloadOwn])
   const label = useNodeLabel()
   const providers = new Map(providerAccounts?.map((providerAccount) => [providerAccount.provider, providerAccount.provider_name]))
+  const catalog = useApp((state) => state.modelCatalog)
+  const byProvider = new Map<string, ModelCatalog["models"]>()
+  if (accounts.view && catalog) {
+    for (const model of catalog.models) {
+      if (!providers.has(model.provider)) providers.set(model.provider, model.providerName ?? model.provider)
+      const group = byProvider.get(model.provider) ?? []
+      group.push(model)
+      byProvider.set(model.provider, group)
+    }
+  }
   const find = (provider: string, account: string): QuotaFound | null => {
     if (providerAccounts === null) return failure ? "unread" : null
-    if (!providers.has(provider)) return "missing"
+    if (!providerAccounts.some((listed) => listed.provider === provider)) return "missing"
     return providerAccounts.some((listed) => listed.provider === provider && listed.provider_account === account) ? "account" : "provider"
   }
   return (
@@ -271,34 +357,45 @@ export function HubProvidersPage() {
         }
       />
       <QuotaFocusScope scope={HUB_PAGE} find={find} refresh={refreshBoth}>
+        <AccessFailure lists={[accounts, decisions, embeddings]} />
         {refreshFailure && <Notice tone="danger" role="alert" data-testid="hub-provider-accounts-refresh-failed">{refreshFailure}</Notice>}
         {failure && <Notice tone="danger" role="alert" data-testid="hub-provider-accounts-failed">{failure}</Notice>}
         {own.failure && <Notice tone="danger" role="alert" data-testid="hub-own-provider-accounts-failed">{hubOwnProviderAccountsFailed(own.failure)}</Notice>}
         {providerAccounts === null && !failure && <p role="status" className="text-muted-foreground">{LOADING_HUB_PROVIDER_ACCOUNTS}</p>}
         {providerAccounts?.length === 0 && <EmptyState icon={KeyRoundIcon}>{NO_HUB_PROVIDER_ACCOUNTS}</EmptyState>}
-        {[...providers].map(([provider, name]) => (
-          <HubProviderGroup key={provider} provider={provider} name={name}>
-            {providerAccounts?.filter((providerAccount) => providerAccount.provider === provider).map((providerAccount) => <FleetProviderAccountCard key={`${providerAccount.kind}:${providerAccount.provider_account}`} providerAccount={providerAccount} label={label} ownKnown={own.own !== null} hubSide={providerAccount.kind === "keyless" ? undefined : own.hubSide(providerAccount.provider, providerAccount.provider_account)} onChanged={reload} onSigned={refreshBoth} />)}
-          </HubProviderGroup>
-        ))}
+        {[...providers].map(([provider, name]) => {
+          const listed = providerAccounts?.filter((entry) => entry.provider === provider) ?? []
+          return (
+            <HubProviderGroup key={provider} provider={provider} name={name} hasAccounts={listed.length > 0}>
+              {listed.length > 0 && (
+                <ul className="flex flex-col gap-2">
+                  {listed.map((providerAccount) => <FleetProviderAccountCard key={`${providerAccount.kind}:${providerAccount.provider_account}`} providerAccount={providerAccount} access={accounts} label={label} ownKnown={own.own !== null} hubSide={providerAccount.kind === "keyless" ? undefined : own.hubSide(providerAccount.provider, providerAccount.provider_account)} onChanged={reload} onSigned={refreshBoth} />)}
+                </ul>
+              )}
+              {accounts.view && (catalog === null || byProvider.has(provider)) && (
+                <ChatModels provider={name} models={byProvider.get(provider)} />
+              )}
+            </HubProviderGroup>
+          )
+        })}
         <Suspense fallback={null}>
           <HubCustomProviders key={added} added={added} changed={() => { setAdded(null); reloadBoth() }} usage={{ providerAccounts, own: own.own }} />
         </Suspense>
-        <FleetModels label={label} />
+        <FleetModels models={models} access={{ decisions, embeddings }} label={label} />
       </QuotaFocusScope>
     </>
   )
 }
 
-/** One provider's accounts on the hub's Providers page. */
-function HubProviderGroup({ provider, name, children }: { provider: string; name: string; children: ReactNode }) {
+/** One provider's accounts and chat models on the hub's Providers page. */
+function HubProviderGroup({ provider, name, hasAccounts, children }: { provider: string; name: string; hasAccounts: boolean; children: ReactNode }) {
   const focus = useQuotaFocusPool(provider)
   return (
     <section aria-label={name} className={cn("flex flex-col gap-2 rounded-lg", focus.focused && FOCUSED_RING)} {...focus.attributes}>
-      <h2 className="flex flex-wrap items-center gap-2 font-medium">{name}<AttentionMark path={`pool:${HUB_PAGE}:${provider}`} /></h2>
-      <h3 className="text-sm text-muted-foreground">{ACCOUNTS}</h3>
+      <h2 className="flex flex-wrap items-center gap-2 font-medium wrap-anywhere">{name}<AttentionMark path={`pool:${HUB_PAGE}:${provider}`} /></h2>
+      {hasAccounts && <h3 className="text-sm text-muted-foreground">{ACCOUNTS}</h3>}
       {focus.note}
-      <ul className="flex flex-col gap-2">{children}</ul>
+      {children}
     </section>
   )
 }

@@ -41,6 +41,7 @@ use caudra_storage::checkout::{self, CheckoutMember, RepositoryKey};
 use caudra_storage::id::{SessionId, SessionRef, SpaceId};
 use caudra_storage::origin_spool::OriginSpool;
 use caudra_storage::paths::home;
+use caudra_storage::project_identity::ProjectId;
 use caudra_storage::project_registry::{BindingState, ProjectRegistryError};
 use caudra_storage::sessions::{SessionDatabase, SessionError, SessionLease, SessionLocation};
 use caudra_storage::spaces::ItemKind;
@@ -627,6 +628,10 @@ pub(crate) struct Project {
     /// there is only General, and where its folder is bound to no project.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub spaces: Vec<SpaceId>,
+    /// The registry's ID of the project its folder is bound to, by which the
+    /// spaces name it. Set where `spaces` is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<ProjectId>,
     #[serde(skip)]
     repository: Option<RepositoryKey>,
 }
@@ -1219,8 +1224,8 @@ pub struct Projects {
     checkouts: OnceLock<Option<Mutex<DirWatch>>>,
     /// The code host of each checkout the last listing held.
     code_hosts: Mutex<HashMap<PathBuf, ReadCodeHost>>,
-    /// The spaces of each bound folder, as last read.
-    folder_spaces: Mutex<HashMap<String, Vec<SpaceId>>>,
+    /// The project and the spaces of each bound folder, as last read.
+    folder_spaces: Mutex<HashMap<String, (ProjectId, Vec<SpaceId>)>>,
     /// The connection the listings keep to each state database they read.
     databases: Mutex<HashMap<PathBuf, SessionDatabase>>,
     /// What a hub across a link may reach, when a hub's are all it serves.
@@ -1455,8 +1460,9 @@ impl Projects {
     }
 
     /// Runs each project's browser as `[browser]` says: its executable in place of the one
-    /// discovery finds, without Chromium's sandbox where it cannot run when it allows that, and
-    /// with its filter lists and extensions. Keeps the browser the user downloads under `cache`.
+    /// discovery finds, without Chromium's sandbox where it cannot run when it allows that, with
+    /// its filter lists and extensions, and rendering WebGL as it says. Keeps the browser the user
+    /// downloads under `cache`.
     pub fn browsing(mut self, config: BrowserConfig, cache: PathBuf) -> Self {
         self.browsers = Arc::new(
             Browsers::new(&self.storage)
@@ -1464,6 +1470,7 @@ impl Projects {
                 .filtering(config.filter_lists.unwrap_or_default())
                 .extending(config.extensions)
                 .identifying(config.user_agent.unwrap_or_default())
+                .rendering(config.webgl.unwrap_or_default())
                 .telling(self.changes.clone()),
         );
         self
@@ -1752,9 +1759,13 @@ impl Projects {
         let mut hosts = CodeHosts::after(mem::take(&mut *self.code_hosts()));
         let listed: Vec<Project> = found
             .into_iter()
-            .map(|(root, found)| Project {
-                spaces: spaces.remove(&root).unwrap_or_default(),
-                ..project(root, found, &mut hosts, &origins)
+            .map(|(root, found)| {
+                let (project_id, spaces) = spaces.remove(&root).unzip();
+                Project {
+                    spaces: spaces.unwrap_or_default(),
+                    project_id,
+                    ..project(root, found, &mut hosts, &origins)
+                }
             })
             .collect();
         *self.code_hosts() = hosts.read;
@@ -1798,12 +1809,12 @@ impl Projects {
         })
     }
 
-    /// The spaces of the project each of `roots` is bound to, none while there
+    /// The project each of `roots` is bound to and its spaces, none while there
     /// is only General. A read that fails leaves them as last read.
     fn project_spaces<'a>(
         &self,
         roots: impl Iterator<Item = &'a PathBuf>,
-    ) -> HashMap<PathBuf, Vec<SpaceId>> {
+    ) -> HashMap<PathBuf, (ProjectId, Vec<SpaceId>)> {
         let storage = self.storage.for_class(StateClass::Persistent);
         let read = self
             .read(&storage, |database| Ok(folder_spaces(database)))
@@ -3141,13 +3152,13 @@ fn locate(path: &Path) -> Option<(PathBuf, Option<RepositoryKey>)> {
     }
 }
 
-/// The spaces of the project each folder is bound to, its home first, none
+/// The project each folder is bound to and its spaces, its home first, none
 /// while there is only General. A folder goes by its binding's root, which a
 /// bare repository shares with its worktrees, and by its id, which a folder
 /// inside a marked one shares with that one.
 fn folder_spaces(
     database: &SessionDatabase,
-) -> Result<HashMap<String, Vec<SpaceId>>, ProjectRegistryError> {
+) -> Result<HashMap<String, (ProjectId, Vec<SpaceId>)>, ProjectRegistryError> {
     let spaces = database.spaces();
     if !spaces.tree()?.is_divided() {
         return Ok(HashMap::new());
@@ -3160,19 +3171,20 @@ fn folder_spaces(
             (decision.state, decision.project)
         {
             let folder = [binding.root, binding.local_id];
-            bound.push((folder, registry.canonical(project)?.to_string()));
+            bound.push((folder, registry.canonical(project)?));
         }
     }
     // Read last: an older tree puts a project created since in General.
     let tree = spaces.tree()?;
     Ok(bound
         .into_iter()
-        .flat_map(|(folder, item)| {
+        .flat_map(|(folder, project)| {
+            let item = project.to_string();
             let home = tree.home(ItemKind::Project, &item);
             let shares = tree.shares(ItemKind::Project, &item);
             let shared = shares.map(|(space, _)| space);
             let spaces: Vec<_> = [home].into_iter().chain(shared).collect();
-            folder.map(|name| (name, spaces.clone()))
+            folder.map(|name| (name, (project, spaces.clone())))
         })
         .collect())
 }
@@ -3205,6 +3217,7 @@ fn project(
         worktrees,
         sessions,
         spaces: Vec::new(),
+        project_id: None,
         repository: found.repository,
     }
 }
@@ -5829,10 +5842,11 @@ mod tests {
         let (spaces, item) = (database.spaces(), project.to_string());
         let named = |of_bound: &[SpaceId]| {
             let listed: HashMap<_, _> = (fixture.projects.list().unwrap().into_iter())
-                .map(|project| (project.root, project.spaces))
+                .map(|project| (project.root, (project.spaces, project.project_id)))
                 .collect();
-            assert_eq!(listed[&bound], of_bound);
-            assert!(listed[&unbound].is_empty());
+            let id = (!of_bound.is_empty()).then_some(project);
+            assert_eq!(listed[&bound], (of_bound.to_vec(), id));
+            assert_eq!(listed[&unbound], (Vec::new(), None));
         };
 
         spaces.changed(GENERAL, |general| {

@@ -268,9 +268,9 @@ async fn private(
                             firewall: None,
                             size,
                             home_gib,
+                            space: Some(space),
                         },
                         owner,
-                        space,
                     )
                     .await;
             }
@@ -291,9 +291,9 @@ async fn private(
                 home_gib,
                 minutes: launch.minutes.ok_or_else(invalid)?,
                 firewall: Policy::offline(),
+                space: Some(space),
             },
             owner,
-            space,
         )
         .await
 }

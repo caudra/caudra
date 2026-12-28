@@ -7,14 +7,12 @@ use axum::extract::State;
 use axum::extract::rejection::JsonRejection;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use caudra_computer::backend::{Command, ExecEvent, Size};
-use caudra_computer::firewall::Policy;
+use caudra_computer::backend::{Command, ExecEvent};
 use caudra_computer::registry::{
-    CloneRequest, Computer, Computers, DisposableRequest, ForegroundJob, RegistryError,
-    USER_CREATOR,
+    CloneRequest, Computer, Computers, DisposableRequest, ForegroundJob, IndependentRequest,
+    RegistryError, USER_CREATOR,
 };
 use caudra_storage::id::ComputerId;
-use caudra_storage::spaces::GENERAL;
 use http::StatusCode;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -39,15 +37,7 @@ const EMPTY_COMMAND: &str = "choose a foreground program and its arguments";
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Action {
     Start(DisposableRequest),
-    Independent {
-        name: String,
-        template: ComputerId,
-        version: u32,
-        size: Size,
-        home_gib: u32,
-        #[serde(default = "Policy::offline")]
-        firewall: Policy,
-    },
+    Independent(IndependentRequest),
     Clone(CloneRequest),
     RetryClone {
         source: ComputerId,
@@ -230,21 +220,10 @@ pub(super) async fn request(
             })
             .await
         }
-        Action::Independent {
-            name,
-            template,
-            version,
-            size,
-            home_gib,
-            firewall,
-        } => {
+        Action::Independent(request) => {
             service
                 .mutate(move |computers| async move {
-                    let computer = computers
-                        .independent_from_template(
-                            name, template, version, size, home_gib, firewall,
-                        )
-                        .await?;
+                    let computer = computers.independent_from_template(request).await?;
                     Ok(json!({"computer":ComputerView::from(&computer)}))
                 })
                 .await
@@ -252,9 +231,7 @@ pub(super) async fn request(
         Action::Start(request) => {
             service
                 .mutate(move |computers| async move {
-                    let computer = computers
-                        .new_disposable(request, USER_CREATOR, GENERAL)
-                        .await?;
+                    let computer = computers.new_disposable(request, USER_CREATOR).await?;
                     Ok(json!({"computer":ComputerView::from(&computer)}))
                 })
                 .await

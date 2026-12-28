@@ -29,7 +29,7 @@ caudra --name ci-watcher --topic 'ci.**' --receive-broadcasts
 | `/topics unsubscribe <pattern>...` | Remove one or more patterns. |
 | `/topics broadcast on\|off` | Opt in or out of broadcasts. |
 
-Only you control subscriptions. You can also use `This session` or `Messages` in the [peer manager](/docs/messaging/#find-peers-and-review-messages), or the [Messaging page](/docs/messaging/web/#change-memberships). Agents have no subscription tool.
+Only you control subscriptions. You can also use `This session` or `Messages` in the [peer manager](/docs/messaging/#find-peers-and-review-messages), or the [`Agents and topics` page](/docs/messaging/web/#change-memberships). Agents have no subscription tool.
 
 - Sessions save subscriptions immediately with other messaging controls, even before receiving mail, and restore them on resume.
 - Forks and new sessions inherit none. Other sessions see changes on their next discovery.
@@ -75,7 +75,7 @@ Limits:
 
 The hub catalogs managed topics with descriptions. An observed topic is outside the catalog but has a publication or an exact subscription.
 
-On the [Messaging page](/docs/messaging/web/#the-messaging-page), `New topic` adds a catalog entry and `Topics` lets you adopt observed topics. Wildcard patterns appear separately. Because subscriptions use names, the hub never renames or deletes topics.
+On the [`Agents and topics` page](/docs/messaging/web/#the-messaging-page), `New topic` adds a catalog entry and `Topics` lets you adopt observed topics. Wildcard patterns appear separately. Because subscriptions use names, the hub never renames or deletes topics.
 
 - Before archiving, check the page for known affected publishers, subscription patterns, and groups.
 - Archiving blocks new posts and thread replies from everyone, including you. The error says that the topic is archived, and the hub records no message and queues no group work.
@@ -163,6 +163,6 @@ Repeat `--group` to add memberships, including on resume. A session saves up to 
 | `/groups pause <work>` | Hold a queued item. |
 | `/groups cancel <work>` | Cancel a queued, paused, or failed item. |
 
-In the web UI, [Inbox](/docs/messaging/web/#the-inbox-in-the-web-ui) lists paused items for retry or cancellation. On the [Messaging page](/docs/messaging/web/#the-messaging-page), `Work` shows backlogs, leases, and attempts. You can also [change memberships](/docs/messaging/web/#change-memberships).
+In the web UI, [Inbox](/docs/messaging/web/#the-inbox-in-the-web-ui) lists paused items for retry or cancellation. On the [`Agents and topics` page](/docs/messaging/web/#the-messaging-page), `Work` shows backlogs, leases, and attempts. You can also [change memberships](/docs/messaging/web/#change-memberships).
 
 Membership and subscription are independent. If a subscriber takes the corresponding group item, it receives the message twice, once as a notification and once as work.

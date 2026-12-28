@@ -9,11 +9,12 @@ use caudra_storage::project_identity::ProjectId;
 use caudra_storage::project_registry::{DecidedBy, LOCAL_NODE, ProjectKind};
 use caudra_storage::sessions::SessionDatabase;
 use caudra_storage::spaces::limits::{ItemSet, Limits};
-use caudra_storage::spaces::{Access, GENERAL, ItemKind};
+use caudra_storage::spaces::{ALL_SPACES, Access, GENERAL, ItemKind};
 use test_case::test_case;
 
 use super::*;
 use crate::browser::asker::{Asker, READ_SHARE};
+use crate::spaces::UNKNOWN_SPACE_KIND;
 
 const SPACE: &str = "Release";
 const PROJECT: &str = "app";
@@ -149,6 +150,37 @@ impl Rig {
     fn status(&self) -> Value {
         self.answered(json!({ "action": "status" }))
     }
+}
+
+/// Asks for profile [`WORK_PROFILE`] in `space`.
+fn create_in(fixture: &Fixture, space: SpaceId) -> Reply {
+    let profile = json!({ "name": WORK_PROFILE, "space": space });
+    fixture.device(Method::POST, &self_path(PROFILES_PATH), Some(profile))
+}
+
+#[test]
+fn a_new_profile_belongs_to_the_space_it_names() {
+    let fixture = Fixture::without_browser();
+    let database = SessionDatabase::open_state(&fixture.server.state_dir).unwrap();
+    let space = database.spaces().made(SPACE);
+
+    let created = create_in(&fixture, space);
+
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let tree = database.spaces().tree().unwrap();
+    assert_eq!(tree.home(ItemKind::BrowserProfile, WORK_PROFILE), space);
+}
+
+#[test_case(SpaceId::generate() ; "nobody_knows")]
+#[test_case(ALL_SPACES ; "that_only_holds_limits")]
+fn no_profile_is_made_in_a_space(space: SpaceId) {
+    let fixture = Fixture::without_browser();
+
+    let refused = create_in(&fixture, space);
+
+    assert_eq!(refused.status, StatusCode::NOT_FOUND, "{}", refused.body);
+    assert_eq!(body(&refused)["reason"], UNKNOWN_SPACE_KIND);
+    assert!(fixture.profiles().is_empty());
 }
 
 #[test]

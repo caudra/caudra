@@ -13,12 +13,14 @@ import { COMPUTERS_TITLE } from "@/computers/text"
 import { fenced } from "@/computers/transfers"
 import type { FleetPick } from "@/computers/updates"
 import { docsAddress } from "@/docs/address"
-import { useNodeComputers, useWatchTemplates } from "@/headless/use-computers"
+import { useNodeComputers, useWatchedComputers, useWatchTemplates } from "@/headless/use-computers"
 import { useComputerTransfers } from "@/headless/use-computer-transfers"
 import { useComputerUpdate } from "@/headless/use-computer-updates"
 import { useNodeFirewalls } from "@/headless/use-firewalls"
 import { SELF_NODE, type NodeId } from "@/lib/node"
-import { everyMachine, machineLabel, nodeComputers, nodeOffline, useApp } from "@/store"
+import { GENERAL, type SpaceId } from "@/spaces/api"
+import { COMPUTERS_AWAY } from "@/spaces/text"
+import { everyMachine, followsSpaces, machineLabel, nodeComputers, nodeOffline, useApp } from "@/store"
 import { ActionCard } from "#web/components/surfaces/action-card"
 import { EmptyState } from "#web/components/surfaces/empty-state"
 import { Notice } from "#web/components/surfaces/notice"
@@ -30,7 +32,8 @@ import { usePhoneLayout } from "#web/hooks/use-mobile"
 import topics from "#web/docs/topics.json"
 import { PageHeader } from "#web/fleet/layout"
 import { MachineMark } from "#web/nodes/machine-mark"
-import { computersSearch, COMPUTERS_PATH, FIREWALLS_TAB, TEMPLATES_TAB, useNewComputer, useOpenTemplate, type ComputersSearch } from "./address"
+import { PageFoot, ScopedPage, useHeld, useItemMenu, useSpacesOf, type ItemMenu } from "#web/spaces/page-scope"
+import { computersSearch, FIREWALLS_TAB, TEMPLATES_TAB, useNewComputer, useOpenTemplate, type ComputersSearch } from "./address"
 import { ComputerCard, OFFLINE, OFFLINE_LISTED, OFFLINE_UNLISTED, type RowDrag, type RowSelection } from "./computer-card"
 import { ComputersBulkBar, MachineBar, selectionKeys, useMachineSelection, type ChosenComputer } from "./computer-selection"
 import { creatable, templatable } from "./creatable"
@@ -50,7 +53,7 @@ import { UpdateBanner, UpdateDialog, type UpdateRequest } from "./update-dialog"
 export { DESKTOP, OFFLINE, OFFLINE_LISTED, OFFLINE_UNLISTED } from "./computer-card"
 
 export const COMPUTERS_DETAIL = "Virtual machines on this server and the machines linked to it. Each has its own disk and terminals, and you and your agents share them."
-export const NO_COMPUTERS = "No computers yet. Each one is a Linux machine separate from its host."
+export const NO_COMPUTERS = "No computers here yet. Each one is a Linux machine separate from its host."
 const HOST_REQUIREMENTS = "To host computers, use Linux with KVM or the ARM64 build of Caudra on an Apple Silicon Mac with macOS 14 or later."
 export const NO_SERVICE = `This server does not run computers. ${HOST_REQUIREMENTS}`
 export const NO_MACHINE_SERVICE = `This machine does not run computers. ${HOST_REQUIREMENTS}`
@@ -69,7 +72,27 @@ function HowComputersWork() {
 const NO_TASKS: LaunchedTask[] = []
 export const DROP_TO_MOVE = "Drop to move here"
 
-/** The tasks this page started on `node`, then those it lists that run one, which a reload left unnamed. */
+/** The spaces whose pages have what a machine was asked for in `space`. There is none when it does not follow these spaces. */
+const askedIn = ({ space = GENERAL }: { space?: SpaceId }, follows: boolean) => (follows ? [space] : [])
+
+/** Tells the spaces whose pages have a task that this page started: those of its computer, or the one it was started in
+ * while the hub names no such computer, as at first and once it is gone. */
+function useSpacesOfTask(): (task: LaunchedTask, follows: boolean) => SpaceId[] {
+  const { spacesOf } = useHeld()
+  const items = useApp((state) => state.spaceItems?.items) ?? []
+  return (task, follows) => (items.some(({ kind, item }) => kind === "computer" && item === task.id) ? spacesOf("computer", task.id) : askedIn(task, follows))
+}
+
+/** The tasks this page started on `node`, on the page of a space only those it has. */
+function useStartedTasks(node: NodeId): LaunchedTask[] {
+  const { space } = useHeld()
+  const spacesOfTask = useSpacesOfTask()
+  const follows = useApp((state) => followsSpaces(state, node))
+  const started = useApp((state) => state.computerTasks[node] ?? NO_TASKS)
+  return space === null ? started : started.filter((task) => spacesOfTask(task, follows).includes(space.id))
+}
+
+/** The tasks `started` by this page, then those `listing` runs, which a reload left unnamed. */
 function tasksOf(started: LaunchedTask[], listing: Computer[]): LaunchedTask[] {
   const listed = listing
     .filter((computer) => computer.lifecycle?.task && !started.some((task) => task.id === computer.id))
@@ -77,28 +100,32 @@ function tasksOf(started: LaunchedTask[], listing: Computer[]): LaunchedTask[] {
   return [...started, ...listed]
 }
 
-/** Whether a computer can be chosen for the actions on many: created, not running a task, and not held by a transfer. */
-function choosable(computer: Computer): boolean {
-  return computer.state !== "creating" && !computer.lifecycle?.task && !fenced(computer)
+const idOf = ({ id }: Computer) => id
+
+/** Tells whether a computer can be chosen for the actions on many: created, not running a task, not held by a transfer, and
+ * not one that another space shares with the space of the page. */
+function useChoosable(): (computer: Computer) => boolean {
+  const { sharedIn } = useHeld()
+  return (computer) => computer.state !== "creating" && !computer.lifecycle?.task && !fenced(computer) && !sharedIn("computer", computer.id)
 }
 
-/** The keys of the computers `node` lists that can be chosen, in the list's order. */
-function sectionOf(node: NodeId, listing: Computer[] | null): string[] {
-  return (listing ?? []).filter(choosable).map((computer) => chosenKey({ node, id: computer.id }))
-}
+const keysOf = (node: NodeId, computers: Computer[]) => computers.map(({ id }) => chosenKey({ node, id }))
 
-/** The selection every machine's list shares, and dragging chosen rows onto another machine's heading. */
+/** What every machine's list shares: the selection, dragging chosen rows onto another machine's heading, and what the menu
+ * of a row offers to do with the space of its computer. */
 interface ListSelection extends ReturnType<typeof useMachineSelection> {
   drag?: (node: NodeId, computer: Computer) => RowDrag
+  inSpaces: ItemMenu["actions"]
 }
 
 /** An update the dialog asks for: of computers on one machine, null while it shows the job, or of picks on many. */
 type UpdateOpen = { node: NodeId; request: UpdateRequest | null } | { picks: FleetPick[] }
 
 function ComputerList({ node, listing, failed = [], images, reachable, selection }: { node: NodeId; listing: Computer[]; failed?: FailedCreate[]; images: ComputerImage[] | null; reachable: boolean; selection?: ListSelection }) {
-  const started = useApp((state) => state.computerTasks[node] ?? NO_TASKS)
+  const started = useStartedTasks(node)
+  const choosable = useChoosable()
   const tasks = reachable ? tasksOf(started, listing) : []
-  const section = sectionOf(node, listing)
+  const section = keysOf(node, listing.filter(choosable))
   const rowSelection = (computer: Computer): RowSelection | undefined => {
     if (!selection || !choosable(computer)) return undefined
     const key = chosenKey({ node, id: computer.id })
@@ -108,7 +135,7 @@ function ComputerList({ node, listing, failed = [], images, reachable, selection
     <ul className="flex flex-col gap-2" data-testid="computers">
       {tasks.map((task) => <TaskCard key={task.id} node={node} task={task} computer={listing.find((computer) => computer.id === task.id)} />)}
       {listing.filter((computer) => !tasks.some((task) => task.id === computer.id)).map((computer) => (
-        <ComputerCard key={computer.name} node={node} computer={computer} images={images} reachable={reachable} selection={rowSelection(computer)} drag={selection?.drag && choosable(computer) ? selection.drag(node, computer) : undefined} />
+        <ComputerCard key={computer.name} node={node} computer={computer} images={images} reachable={reachable} inSpaces={selection?.inSpaces("computer", computer.id) ?? []} selection={rowSelection(computer)} drag={selection?.drag && choosable(computer) ? selection.drag(node, computer) : undefined} />
       ))}
       {failed.map((create) => <FailedCreateCard key={create.name} node={node} failed={create} images={images} />)}
     </ul>
@@ -117,19 +144,23 @@ function ComputerList({ node, listing, failed = [], images, reachable, selection
 
 /** `node`'s computers, read while it is linked, and as last listed, offering nothing, while it is `offline`. */
 function MachineComputers({ node, offline, unavailable, selection, updating, update }: { node: NodeId; offline: boolean; unavailable: string; selection: ListSelection; updating: boolean; update: (request: UpdateRequest | null) => void }) {
-  const { listing, error, runtime, runtimeError, images } = useNodeComputers(node, !offline)
+  const { space, pick } = useHeld()
+  const choosable = useChoosable()
+  const { listing: every, error, runtime, runtimeError, images } = useNodeComputers(node, !offline)
+  const listing = every && pick("computer", every, idOf)
   useWatchTemplates(node, !offline && listing?.some((computer) => kindOf(computer) !== "independent") === true)
   useNodeFirewalls(node, !offline && listing !== null && listing.length > 0)
   const refresh = useApp((state) => state.refreshComputers)
   const retry = () => void refresh(node)
   const newComputer = useNewComputer()
   const installed = runtime?.installed ?? false
-  const failed = runtime?.failed ?? []
-  const hasTasks = useApp((state) => (state.computerTasks[node] ?? NO_TASKS).length > 0)
+  const failed = (runtime?.failed ?? []).filter(({ space: into = GENERAL }) => space === null || into === space.id)
+  const hasTasks = useStartedTasks(node).length > 0
   const machine = useApp((state) => machineLabel(state, node))
   const available = useComputerUpdate(node, !offline && listing !== null && installed)
   const dismissUpdate = useApp((state) => state.dismissComputerUpdate)
-  const section = sectionOf(node, listing)
+  const chosenFrom = (listing ?? []).filter(choosable)
+  const section = keysOf(node, chosenFrom)
   const keys = selectionKeys(selection, section)
   if (offline) {
     return (
@@ -155,7 +186,7 @@ function MachineComputers({ node, offline, unavailable, selection, updating, upd
       {listing && (listing.length + failed.length > 0 || hasTasks) && (
         <div className="flex flex-col gap-2" onKeyDown={keys}>
           {available && !updating && <UpdateBanner update={available} show={() => update(null)} dismiss={() => dismissUpdate(node)} />}
-          {section.length > 0 && <MachineBar label={selectAllComputers(machine)} section={section} selection={selection.selection} chooseAll={(on) => selection.chooseAll(section, on)} updateAll={() => update({ names: null })} />}
+          {section.length > 0 && <MachineBar label={selectAllComputers(machine)} section={section} selection={selection.selection} chooseAll={(on) => selection.chooseAll(section, on)} updateAll={() => update({ names: space && chosenFrom.map(({ name }) => name) })} />}
           <ComputerList node={node} listing={listing} failed={failed} images={images} reachable selection={selection} />
         </div>
       )}
@@ -204,12 +235,33 @@ function MachineSection({ node, selection, updating, update, drop }: { node: Nod
 }
 
 /** The computers of every machine, with one selection across them all, the bar of actions on what it chose, and the
- * dialogs those actions open. */
+ * dialogs those actions open. The page of a space leaves out a machine that has none there and takes none for it. */
 function ComputersTab({ machines, grouped }: { machines: NodeId[]; grouped: boolean }) {
   const phone = usePhoneLayout()
-  const shown = useApp(useShallow((state) => machines.flatMap((node) => nodeOffline(state, node) ? [] : sectionOf(node, nodeComputers(state, node).listing))))
-  const selection = useMachineSelection(shown)
-  const listings = useApp(useShallow((state) => machines.map((node) => nodeComputers(state, node).listing)))
+  const { space, pick, shows } = useHeld()
+  const choosable = useChoosable()
+  const menu = useItemMenu()
+  const every = useApp(useShallow((state) => machines.map((node) => nodeComputers(state, node).listing)))
+  const offline = useApp(useShallow((state) => machines.map((node) => nodeOffline(state, node))))
+  const follows = useApp(useShallow((state) => machines.map((node) => followsSpaces(state, node))))
+  const listings = every.map((listing) => listing && pick("computer", listing, idOf))
+  const spacesOfTask = useSpacesOfTask()
+  const started = useApp(useShallow((state) => machines.map((node) => state.computerTasks[node] ?? NO_TASKS)))
+  const failed = useApp(useShallow((state) => machines.map((node) => nodeComputers(state, node).runtime?.failed)))
+  const reachable = [...machines.keys()].filter((index) => every[index] && !offline[index])
+  const tasks = reachable.flatMap((index) => started[index]!.map((task) => ({ id: task.id, spaces: spacesOfTask(task, follows[index]!) })))
+  const ids = every.flatMap((listing) => (listing ?? []).map(idOf))
+  const rows = [
+    ...useSpacesOf("computer", ids).filter((_, index) => !tasks.some(({ id }) => id === ids[index])),
+    ...tasks.map(({ spaces }) => spaces),
+    ...reachable.flatMap((index) => (failed[index] ?? []).map((create) => askedIn(create, follows[index]!))),
+  ]
+  const isShown = (index: number) => space === null || follows[index]! || (listings[index] ?? []).length > 0
+  useWatchedComputers(machines.filter((_, index) => !isShown(index) && !offline[index]))
+  const haveAnswered = useApp((state) => machines.every((node, index) => every[index] !== null || offline[index] || nodeComputers(state, node).error?.reason === UNAVAILABLE))
+  const items = useApp((state) => state.spaceItems?.items) ?? []
+  const areAway = space !== null && haveAnswered && listings.every((listing) => !listing?.length) && items.some(({ kind, item }) => kind === "computer" && shows(kind, item))
+  const selection = useMachineSelection(machines.flatMap((node, index) => (offline[index] ? [] : keysOf(node, (listings[index] ?? []).filter(choosable)))))
   const labels = useApp(useShallow((state) => machines.map((node) => machineLabel(state, node))))
   const chosen: ChosenComputer[] = machines.flatMap((node, index) => (listings[index] ?? [])
     .filter((computer) => selection.selection.keys.has(chosenKey({ node, id: computer.id })))
@@ -233,7 +285,7 @@ function ComputersTab({ machines, grouped }: { machines: NodeId[]; grouped: bool
     setDragging(null)
     if (going.length > 0) setTransfer({ mode: "move", picks: going, to })
   }
-  const listSelection: ListSelection = { ...selection, ...(grouped && !phone && { drag }) }
+  const listSelection: ListSelection = { ...selection, ...(grouped && !phone && { drag }), inSpaces: menu.actions }
   const update = () => {
     const nodes = new Set(chosen.map((item) => item.node))
     const [only] = nodes
@@ -244,15 +296,15 @@ function ComputersTab({ machines, grouped }: { machines: NodeId[]; grouped: bool
   const updatingOn = (node: NodeId) => updating !== null && "node" in updating && updating.node === node
   return (
     <>
-      {grouped ? (
-        <div className="flex flex-col gap-6">
-          {machines.map((node) => (
-            <MachineSection key={node} node={node} selection={listSelection} updating={updatingOn(node)} update={updateOn(node)} drop={dragging !== null && dragging.node !== node ? () => dropOn(node) : null} />
-          ))}
-        </div>
-      ) : (
-        <MachineComputers node={SELF_NODE} offline={false} unavailable={NO_SERVICE} selection={listSelection} updating={updatingOn(SELF_NODE)} update={updateOn(SELF_NODE)} />
-      )}
+      <section aria-label={COMPUTERS_TITLE} tabIndex={-1} onFocus={menu.keepFocus} className={`flex flex-col outline-none ${grouped ? "gap-6" : "gap-4"}`}>
+        {areAway && <p className="text-sm text-muted-foreground" data-testid="computers-away">{COMPUTERS_AWAY}</p>}
+        {grouped ? machines.filter((_, index) => isShown(index)).map((node) => (
+          <MachineSection key={node} node={node} selection={listSelection} updating={updatingOn(node)} update={updateOn(node)} drop={dragging !== null && dragging.node !== node ? () => dropOn(node) : null} />
+        )) : (
+          <MachineComputers node={SELF_NODE} offline={false} unavailable={NO_SERVICE} selection={listSelection} updating={updatingOn(SELF_NODE)} update={updateOn(SELF_NODE)} />
+        )}
+      </section>
+      <PageFoot rows={rows} />
       {chosen.length > 0 && (
         <ComputersBulkBar
           chosen={chosen}
@@ -266,6 +318,7 @@ function ComputersTab({ machines, grouped }: { machines: NodeId[]; grouped: bool
         ? <FleetUpdateDialog picks={updating.picks} close={() => setUpdating(null)} />
         : <UpdateDialog node={updating.node} machine={labels[machines.indexOf(updating.node)] ?? null} request={updating.request} close={() => setUpdating(null)} />)}
       {transfer && <TransferSheet request={transfer} started={selection.clear} close={() => setTransfer(null)} />}
+      {menu.dialogs}
     </>
   )
 }
@@ -273,18 +326,21 @@ function ComputersTab({ machines, grouped }: { machines: NodeId[]; grouped: bool
 const TABS = [["computers", COMPUTERS_TAB], [TEMPLATES_TAB, TEMPLATES], [FIREWALLS_TAB, FIREWALLS]] as const
 
 /** The computers of the server's own node and of each machine linked to it, grouped by machine once any is linked, the
- * kernel's consent card while a machine's is missing, and the New computer dialog, which the address opens. */
+ * kernel's consent card while a machine's is missing, and the New computer dialog, which the address opens. The page of a
+ * space has no templates and firewalls, and makes computers only on machines that follow the spaces. */
 export function ComputersPage() {
+  const { space } = useHeld()
   const machines = useApp(useShallow(everyMachine))
-  const creatableNow = useApp(useShallow(creatable))
+  const creatableNow = useApp(useShallow((state) => creatable(state).filter((node) => space === null || followsSpaces(state, node))))
   const templatableNow = useApp(useShallow(templatable))
   const serverRuns = useApp((state) => nodeComputers(state, SELF_NODE).error?.reason !== UNAVAILABLE)
   const router = useRouter()
   const openTemplate = useOpenTemplate()
   const search = useRouterState({ select: (state) => computersSearch(state.location.search) })
-  const templates = search.tab === TEMPLATES_TAB
-  const firewalls = search.tab === FIREWALLS_TAB
-  const show = (next: ComputersSearch) => void router.navigate({ to: COMPUTERS_PATH, search: next, replace: true })
+  const tab = space === null ? search.tab : undefined
+  const templates = tab === TEMPLATES_TAB
+  const firewalls = tab === FIREWALLS_TAB
+  const show = (next: ComputersSearch) => void router.navigate({ to: ".", search: next, replace: true })
   const showCreate = (open: boolean) => show({ ...(templates && { tab: TEMPLATES_TAB }), ...(open && { create: true }) })
   const showDisposable = (open: boolean) => show(open ? { disposable: true } : {})
   const grouped = machines.length > 1
@@ -292,7 +348,7 @@ export function ComputersPage() {
   const transferShown = useApp((state) => state.transferShown)
   useComputerTransfers()
   return (
-    <>
+    <ScopedPage id="computers">
       <PageHeader
         title={COMPUTERS_TITLE}
         topic="computers"
@@ -317,8 +373,8 @@ export function ComputersPage() {
           </>
         }
       />
-      {(grouped || serverRuns) && (
-        <Tabs value={search.tab ?? "computers"} onValueChange={(value) => show(computersSearch({ tab: value }))}>
+      {(grouped || serverRuns) && space === null && (
+        <Tabs value={tab ?? "computers"} onValueChange={(value) => show(computersSearch({ tab: value }))}>
           <TabsList variant="line" className="h-10 pointer-coarse:h-11">
             {TABS.map(([value, label]) => <TabsTrigger key={value} value={value} className="pointer-coarse:min-h-11" data-testid={`computers-tab-${value}`}>{label}</TabsTrigger>)}
           </TabsList>
@@ -331,10 +387,10 @@ export function ComputersPage() {
       ) : (
         <ComputersTab machines={grouped ? machines : [SELF_NODE]} grouped={grouped} />
       )}
-      {search.create && !search.tab && creatableNow.length > 0 && <CreateComputerDialog machines={creatableNow} on={search.node} close={() => showCreate(false)} />}
-      {search.disposable && !search.tab && creatableNow.length > 0 && <StartDisposableSheet machines={creatableNow} close={() => showDisposable(false)} />}
+      {search.create && !tab && creatableNow.length > 0 && <CreateComputerDialog machines={creatableNow} on={search.node} close={() => showCreate(false)} />}
+      {search.disposable && !tab && creatableNow.length > 0 && <StartDisposableSheet machines={creatableNow} close={() => showDisposable(false)} />}
       {transferShown && <TransferDialog />}
       {search.create && templates && templatableNow.length > 0 && <NewTemplateDialog machines={templatableNow} on={search.node} close={() => showCreate(false)} created={openTemplate} />}
-    </>
+    </ScopedPage>
   )
 }

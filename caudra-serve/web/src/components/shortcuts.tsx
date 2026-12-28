@@ -52,10 +52,9 @@ import { AttentionProvider } from "#web/attention/provider"
 import { OverviewSheet } from "#web/attention/overview"
 import { InboxPanel } from "#web/inbox/inbox-panel"
 import { MESSAGING_PATH } from "#web/messaging/search"
-import { SPACES_PAGE } from "#web/spaces/search"
 import { WatchSheet } from "#web/watch/watch-sheet"
 import { usePanelToggle } from "#web/media/new-artifacts"
-import { useLeaveFleet } from "#web/router"
+import { useLeaveFleet, useSpacePageShown } from "#web/router"
 import { SELF_NODE } from "@/lib/node"
 import type { ListedSession } from "@/sessions/api"
 import { openChildOf, StoreContext, useApp } from "@/store"
@@ -66,7 +65,6 @@ import { recordVisit } from "@/sessions/visits"
 import { shownOrder, stepped } from "@/sessions/organization"
 import { RENAME_KEY } from "#web/sessions/rename-form"
 import { ARCHIVE_KEY } from "#web/sessions/session-row"
-import { inScope } from "#web/home/model"
 import { organizedIn, useOrganized } from "@/sessions/use-organized"
 import type { PickerKind } from "#web/workbench/picker"
 import { useIntegrations } from "#web/integrations/use-integrations"
@@ -268,7 +266,6 @@ export function Shortcuts({ children }: { children: ReactNode }) {
         void router.navigate({ to: "/nodes/$node/settings", params: { node: SELF_NODE } })
       },
       openIntegrations: () => show("/hub/integrations"),
-      openApps: () => show("/hub/apps"),
       openConnect: () => show("/hub/connect"),
       openPush: () => show("/hub/push"),
       openMessaging: (view) => {
@@ -277,7 +274,7 @@ export function Shortcuts({ children }: { children: ReactNode }) {
       },
       openBudget: (space) => {
         setSheet(null)
-        void router.navigate({ to: SPACES_PAGE, search: { space, edit: "budget" } })
+        void router.navigate({ to: "/spaces/$space/limits", params: { space }, search: { edit: "budget" } })
       },
       openWebhooks: () => setSheet("webhooks"),
       openInbox: () => setSheet("inbox"),
@@ -301,6 +298,7 @@ export function Shortcuts({ children }: { children: ReactNode }) {
   const shownChild = useApp((state) => (active === null ? null : openChildOf(state, active)))
   const todosShown = useApp((state) => active !== null && hasTodos(state.sessions[active], shownChild))
   const phone = usePhoneLayout()
+  const spacePage = useSpacePageShown()
   useLeaveGuard()
   useEffect(() => {
     window.addEventListener("keydown", deleteWordOnCtrlW)
@@ -317,7 +315,7 @@ export function Shortcuts({ children }: { children: ReactNode }) {
     const row = stepped(rows, active, direction)
     if (row !== null) open(row)
   }
-  const next = (direction: -1 | 1) => step(shownOrder(organizedIn(store.getState(), inScope)), direction)
+  const next = (direction: -1 | 1) => step(shownOrder(organizedIn(store.getState())), direction)
   useEffect(() => {
     if (active) recordVisit(localStorage, active)
   }, [active])
@@ -467,7 +465,7 @@ export function Shortcuts({ children }: { children: ReactNode }) {
   ]
   const bindings = keys.map((binding) => {
     const run = binding.run
-    return run && !FLEET_BINDINGS.has(binding.id) ? { ...binding, run: () => { leave(); run() } } : binding
+    return run && !FLEET_BINDINGS.has(binding.id) && !(spacePage && binding.id === "sidebar") ? { ...binding, run: () => { leave(); run() } } : binding
   })
   useEffect(() => {
     const handle = (event: KeyboardEvent) =>

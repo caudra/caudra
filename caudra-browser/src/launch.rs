@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use caudra_config::WebUserAgent;
+use caudra_config::browser::BrowserWebgl;
 use caudra_storage::{StorageError, atomic_write_permissions};
 use serde_json::{Map, Value, json};
 use tokio::process::{Child, Command};
@@ -37,6 +38,12 @@ const FLAGS: &[&str] = &[
     // to once a second, which keeps a page the agent drives from showing suggestions in time.
     "--disable-background-timer-throttling",
 ];
+/// Headless Chromium on Linux renders in software unless a flag names a backend. Without a driver
+/// this one leaves pages without WebGL, and the browser still starts.
+const GPU_WEBGL: &[&str] = &["--use-angle=gl-egl"];
+const SOFTWARE_WEBGL: &[&str] = &["--enable-unsafe-swiftshader"];
+/// Before version 159, `--disable-gpu` alone still renders WebGL with SwiftShader.
+const NO_WEBGL: &[&str] = &["--disable-gpu", "--disable-software-rasterizer"];
 const FIRST_PAGE: &str = "about:blank";
 /// Where Chromium keeps the settings it reads as it starts, below the profile's directory.
 const SETTINGS_DIR: &str = "Default";
@@ -62,7 +69,8 @@ pub(crate) struct Launched {
 }
 
 /// Starts `executable` on `profile`, ready to load `extensions` and introducing itself as
-/// `user_agent` says, writing its stderr to `log`, unless `sandbox` refuses.
+/// `user_agent` says, rendering WebGL as `webgl` says and writing its stderr to `log`, unless
+/// `sandbox` refuses.
 pub(crate) async fn launch(
     executable: &Found,
     profile: &Path,
@@ -70,10 +78,18 @@ pub(crate) async fn launch(
     sandbox: &Sandbox,
     extensions: &[PathBuf],
     user_agent: &WebUserAgent,
+    webgl: BrowserWebgl,
 ) -> Result<Launched, BrowserError> {
     let failed = |error: io::Error| BrowserError::Launch(error.to_string());
     let flag = identity::launch_flag(user_agent, &executable.path).await;
-    let mut command = command(executable, profile, sandbox, extensions, flag.as_deref())?;
+    let mut command = command(
+        executable,
+        profile,
+        sandbox,
+        extensions,
+        flag.as_deref(),
+        webgl,
+    )?;
     let settings = profile.join(SETTINGS_DIR);
     fs::create_dir_all(&settings).map_err(failed)?;
     preload_nothing(&settings.join(SETTINGS_FILE))?;
@@ -154,12 +170,22 @@ fn early_exit(executable: &Path, status: Option<ExitStatus>, output: &str, log: 
     }
 }
 
+fn webgl_flags(webgl: BrowserWebgl) -> &'static [&'static str] {
+    match webgl {
+        BrowserWebgl::Auto if cfg!(target_os = "linux") => GPU_WEBGL,
+        BrowserWebgl::Auto => &[],
+        BrowserWebgl::Software => SOFTWARE_WEBGL,
+        BrowserWebgl::Off => NO_WEBGL,
+    }
+}
+
 fn command(
     executable: &Found,
     profile: &Path,
     sandbox: &Sandbox,
     extensions: &[PathBuf],
     user_agent_flag: Option<&str>,
+    webgl: BrowserWebgl,
 ) -> Result<Command, SandboxBlocker> {
     let unsandboxed = sandbox.unsandboxed()?;
     let mut command = Command::new(&executable.path);
@@ -178,6 +204,7 @@ fn command(
         .arg(format!("--user-data-dir={}", profile.display()))
         .args(FLAGS)
         .args(probes::flags())
+        .args(webgl_flags(webgl))
         .args(extensions::flags(extensions))
         .args(user_agent_flag)
         .stdin(Stdio::null())
@@ -352,22 +379,28 @@ mod probes {
 mod tests {
     use std::path::{Path, PathBuf};
 
+    use caudra_config::browser::BrowserWebgl;
     use test_case::test_case;
 
-    use super::{NO_SANDBOX, command};
+    use super::{GPU_WEBGL, NO_SANDBOX, NO_WEBGL, SOFTWARE_WEBGL, command};
     use crate::discover::{Flavor, Found, Source};
     use crate::sandbox::{Sandbox, SandboxBlocker};
 
     const EXECUTABLE: &str = "/opt/chrome/chrome";
     const PROFILE: &str = "/tmp/profile";
 
-    fn args(sandbox: &Sandbox) -> Result<Vec<String>, SandboxBlocker> {
+    const WORKING_SANDBOX: Sandbox = Sandbox {
+        blocker: None,
+        allow_unsandboxed: false,
+    };
+
+    fn args(sandbox: &Sandbox, webgl: BrowserWebgl) -> Result<Vec<String>, SandboxBlocker> {
         let found = Found {
             path: PathBuf::from(EXECUTABLE),
             source: Source::Config,
             flavor: Flavor::Full,
         };
-        let built = command(&found, Path::new(PROFILE), sandbox, &[], None)?;
+        let built = command(&found, Path::new(PROFILE), sandbox, &[], None, webgl)?;
         Ok(built
             .as_std()
             .get_args()
@@ -381,7 +414,10 @@ mod tests {
             blocker: Some(SandboxBlocker::AppArmor),
             allow_unsandboxed: false,
         };
-        assert_eq!(args(&sandbox), Err(SandboxBlocker::AppArmor));
+        assert_eq!(
+            args(&sandbox, BrowserWebgl::Auto),
+            Err(SandboxBlocker::AppArmor)
+        );
     }
 
     #[test_case(Some(SandboxBlocker::Root), true, true ; "blocked_with_opt_in")]
@@ -396,12 +432,22 @@ mod tests {
             blocker,
             allow_unsandboxed,
         };
-        let args = args(&sandbox).unwrap();
+        let args = args(&sandbox, BrowserWebgl::Auto).unwrap();
         assert_eq!(
             args.iter().any(|arg| arg == NO_SANDBOX),
             expected,
             "{args:?}"
         );
+    }
+
+    #[cfg_attr(target_os = "linux", test_case(BrowserWebgl::Auto, GPU_WEBGL ; "auto"))]
+    #[test_case(BrowserWebgl::Software, SOFTWARE_WEBGL ; "software")]
+    #[test_case(BrowserWebgl::Off, NO_WEBGL ; "off")]
+    fn webgl_picks_what_chromium_renders_with(webgl: BrowserWebgl, expected: &[&str]) {
+        let all: Vec<&str> = [GPU_WEBGL, SOFTWARE_WEBGL, NO_WEBGL].concat();
+        let mut args = args(&WORKING_SANDBOX, webgl).unwrap();
+        args.retain(|arg| all.contains(&arg.as_str()));
+        assert_eq!(args, expected);
     }
 }
 
@@ -474,6 +520,7 @@ mod exit_tests {
     use std::os::unix::fs::PermissionsExt;
 
     use caudra_config::WebUserAgent;
+    use caudra_config::browser::BrowserWebgl;
     use tempfile::TempDir;
 
     use super::{INSTALL_LIBRARIES, launch};
@@ -504,6 +551,7 @@ mod exit_tests {
             &sandbox,
             &[],
             &WebUserAgent::default(),
+            BrowserWebgl::default(),
         )
         .await
         .err()

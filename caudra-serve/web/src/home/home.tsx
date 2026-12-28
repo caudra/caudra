@@ -16,6 +16,7 @@ import { Button } from "#web/components/ui/button"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "#web/components/ui/dropdown-menu"
 import type { OverviewCard } from "@/home/api"
 import { AppAttentionItem, AppsSection, useHomeApps } from "#web/home/apps"
+import { useInPicked } from "#web/spaces/page-scope"
 import { GraphPreview, useGraphPreview } from "#web/home/graph-preview"
 import { homeFiles, homePlaces, homeSessionRows, homeSessions, projectName, scopeName, soleCheckout, type HomeFile, type HomePlace, type HomeState } from "#web/home/model"
 import { useOverview } from "#web/home/use-overview"
@@ -37,7 +38,7 @@ import { activity, age } from "@/sessions/organization"
 import { useSessionLabel } from "#web/sessions/session-row"
 import SessionStarter from "#web/sessions/session-starter"
 import { SetupChecklist } from "#web/home/setup-checklist"
-import { pickedHome, sessionPlace } from "@/spaces/place"
+import { useListedPlace } from "@/spaces/place"
 import { machineReachable, remoteMachines, useApp } from "@/store"
 import { useWorkbenchClient } from "#web/workbench/use-worktree"
 
@@ -69,7 +70,7 @@ function SessionItem({ session }: { session: ListedSession }) {
   const open = useApp((state) => state.open)
   const title = useSessionLabel(session)
   const mark = useApp(useShallow((state) => activity(state, [session.id])))
-  const { space, place } = useApp(useShallow((state) => sessionPlace(state, session, pickedHome(state))))
+  const { space, place } = useListedPlace(session)
   return (
     <Row
       testId="home-session"
@@ -325,6 +326,8 @@ export default function Home({ id, shown }: { id: TabId; shown: boolean }) {
   }, [shown, unknown, learnSessions])
   const { overview, error } = useOverview(shown, OVERVIEW_LIMIT)
   const apps = useHomeApps(shown)
+  const inPicked = useInPicked("app")
+  const pickedApps = apps.filter(({ name }) => inPicked(name))
   const terminalRoot = inputs.group?.root ?? checkout?.place.group.root ?? null
   const actions = scopeNode === null || terminalRoot === null ? [] : placeActions("home-scope", checkout?.ref ?? null, reachable, (tab) => openCenterTab(tab, { group, focus: true }), () => void openTerminal(terminalRoot, undefined, scopeNode, group))
   const sessionRows = (rows: ListedSession[]) => rows.map((session) => <SessionItem key={session.id} session={session} />)
@@ -364,7 +367,7 @@ export default function Home({ id, shown }: { id: TabId; shown: boolean }) {
         <div className="grid min-w-0 gap-3 border-t pt-4 empty:hidden" data-testid="home-more">
           {files.length > 0 && <Folded id="files" title={RECENT_FILES} summary={count(files.length, "file")} testId="home-files" rows={files.map((file) => <FileItem key={`${file.file.node}/${file.file.worktree}/${file.file.path}`} file={file} group={group} />)} />}
           {cards !== null && cards.length > 0 && <Folded id="cards" title={BOARD_CARDS} summary={count(cards.length, "card")} testId="home-cards" rows={cards.map((card) => <CardItem key={`${card.node}/${card.repository}/${card.card}`} card={card} />)} />}
-          {apps.length > 0 && <AppsSection apps={apps} summary={count(apps.length, "app")} limit={LIST_ROWS} group={group} now={now} />}
+          {pickedApps.length > 0 && <AppsSection apps={pickedApps} summary={count(pickedApps.length, "app")} limit={LIST_ROWS} group={group} now={now} />}
           {machines.length > 0 && <Folded id="machines" title={MACHINES} summary={`${online} online`} testId="home-machines" rows={machines.map((machine) => <MachineItem key={machine.id} machine={machine} />)} />}
         </div>
       </div>

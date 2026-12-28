@@ -1,4 +1,4 @@
-import { afterEach, expect, mock, test } from "bun:test"
+import { afterAll, afterEach, expect, mock, test } from "bun:test"
 import { act, useState } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
@@ -26,7 +26,8 @@ const client = {
     return { send: (message: ClientMessage) => void sent.push(message), close: NOTHING }
   },
 }
-void mock.module("#web/browser/discovery", () => ({ ...discovery, browserFor: () => client, holdDiscovery: () => NOTHING }))
+const realDiscovery = { ...discovery }
+void mock.module("#web/browser/discovery", () => ({ ...realDiscovery, browserFor: () => client, holdDiscovery: () => NOTHING }))
 const { useBrowserPage, useConsoleLines } = await import("./use-browser")
 type BrowserSession = ReturnType<typeof useBrowserPage>
 
@@ -42,6 +43,9 @@ afterEach(() => {
   sent.length = 0
   connectedTo.length = 0
 })
+
+/** Bun keeps the mock of a module across test files, and those after this one need the real module. */
+afterAll(() => void mock.module("#web/browser/discovery", () => realDiscovery))
 
 /** Mounts a page of the browser, or the one it opens while `page` is null, and counts how often it draws. */
 async function mountPage(page: string | null = TAB.id, incognito = false) {

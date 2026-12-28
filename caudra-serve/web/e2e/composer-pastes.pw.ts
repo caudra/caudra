@@ -7,7 +7,7 @@ import { promisify } from "node:util"
 import { ACTION_LABELS, ROW_MENU_LABEL } from "../client/src/composer/lanes"
 import { pasteLabel } from "../client/src/composer/pastes"
 import { NEXT_LABEL } from "../client/src/composer/send-keys"
-import { startSession } from "./actions"
+import { pasteText, startSession } from "./actions"
 import { HOLD_PROMPT, HOLD_STATUS, UNSCRIPTED_REPLY } from "./model"
 import { trayRows } from "./queue"
 
@@ -25,15 +25,6 @@ const WHEEL_PX = 120
 const CHIP_NAME = "Edit pasted text, 3 lines"
 
 type SentPrompt = { prompt: { type: string; text?: string }[] }
-
-/** Pastes `text` into `input` through a clipboard event, as a paste from the system clipboard arrives. */
-async function pasteText(input: Locator, text: string) {
-  await input.evaluate((element, text) => {
-    const data = new DataTransfer()
-    data.setData("text/plain", text)
-    element.dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }))
-  }, text)
-}
 
 async function caretAt(input: Locator, offset: number) {
   await input.evaluate((element: HTMLTextAreaElement, offset) => element.setSelectionRange(offset, offset), offset)

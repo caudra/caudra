@@ -25,9 +25,11 @@ afterEach(() => {
 /** A list of rows sharing one hover card, counting how often each row draws. */
 function mountList() {
   const draws: Record<string, number> = {}
+  const show: Record<string, (open: boolean) => void> = {}
   let shared: HoverCards | undefined
   const Row = memo(function Row({ id }: { id: string }) {
-    const [open] = useHoverCard(id)
+    const [open, setOpen] = useHoverCard()
+    show[id] = setOpen
     draws[id] = (draws[id] ?? 0) + 1
     return <li data-open={open}>{id}</li>
   })
@@ -42,18 +44,18 @@ function mountList() {
   mounted.push(root)
   act(() => root.render(<List />))
   const open = () => [...container.querySelectorAll('li[data-open="true"]')].map(row => row.textContent)
-  return { cards: shared!, draws, open }
+  return { cards: shared!, draws, open, show }
 }
 
 test("a hover card moving between rows draws only the rows it leaves and reaches", () => {
-  const { cards, draws, open } = mountList()
+  const { cards, draws, open, show } = mountList()
   for (const id of IDS) draws[id] = 0
 
-  act(() => cards.cardFor("b")(true))
+  act(() => show.b!(true))
   expect(open()).toEqual(["b"])
-  act(() => cards.cardFor("c")(true))
+  act(() => show.c!(true))
   expect(open()).toEqual(["c"])
-  act(() => cards.cardFor("b")(false))
+  act(() => show.b!(false))
   expect(open()).toEqual(["c"])
   act(() => cards.close())
 
@@ -66,7 +68,7 @@ const DELAY_MS = 300
 /** A list of rows whose cards open after `DELAY_MS`, each row dismissing its card on click. */
 function mountCards() {
   function Row({ id }: { id: string }) {
-    const [open, setOpen] = useHoverCard(id)
+    const [open, setOpen] = useHoverCard()
     const trigger = useRef<HTMLButtonElement>(null)
     const { hold, openChange, dismiss } = useHeldCard(trigger, open, setOpen)
     return (

@@ -1,22 +1,25 @@
 import { jest } from "bun:test"
-import { createMemoryHistory, RouterContextProvider } from "@tanstack/react-router"
+import { createMemoryHistory, Match, RouterContextProvider, useRouterState } from "@tanstack/react-router"
 import { act, type ReactNode } from "react"
 import { createRoot, type Root } from "react-dom/client"
 import { toast } from "sonner"
 
+import { useKeptSpaces } from "#web/components/app-sidebar"
+import { SidebarProvider } from "#web/components/ui/sidebar"
 import { TooltipProvider } from "#web/components/ui/tooltip"
 import { appRouter } from "#web/router"
 import { PREVIEW_DELAY_MS } from "#web/spaces/reviewed-edit"
-import { SPACES_PAGE, type SpacesSearch } from "#web/spaces/search"
-import { SpacesPage } from "#web/spaces/spaces-page"
+import type { SpacesSearch } from "#web/spaces/search"
+import { pageAddress, pageNamed, type SpacePageId } from "#web/spaces/space-pages"
 import { toastsFromNow } from "#web/test/toasts"
 import type { LinkedNode } from "@/nodes/api"
-import type { SpacesView } from "@/spaces/api"
+import type { SpaceId, SpacesView } from "@/spaces/api"
 import { StoreContext, type AppStore } from "@/store"
 import { storeOn, type SpacesHub } from "@/test/spaces"
 
 /** More turns than any chain of answers and renders of these tests takes. */
 const TURNS = 20
+const LAYOUT_ROUTE = "/space-page"
 
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 const mounted: Root[] = []
@@ -27,11 +30,8 @@ export const shows = (id: string, within?: ParentNode) => testId(id, within) !==
 export const testIds = (id: string, within: ParentNode = document) => [...within.querySelectorAll<HTMLElement>(`[data-testid="${id}"]`)]
 /** What follows the name of `space` in each line that cuts the two apart. */
 export const cutAfter = (space: string, within: ParentNode = document) =>
-  [...within.querySelectorAll(".truncate")].filter(({ textContent }) => textContent === space).map(({ parentElement }) => parentElement!.lastElementChild!.textContent)
+  [...within.querySelectorAll(".truncate")].filter(({ textContent, nextElementSibling }) => textContent === space && nextElementSibling !== null).map(({ parentElement }) => parentElement!.lastElementChild!.textContent)
 export const saveButton = () => testId("space-edit-save") as HTMLButtonElement
-export const openTab = () => document.querySelector<HTMLElement>('[role="tabpanel"][data-state="active"]')
-/** The box of the tool `name` in the form of a limit. */
-export const nameBox = (name: string) => document.querySelector<HTMLElement>(`[data-testid="set-name"][data-name="${name}"]`)
 export const buttonNamed = (name: string) => [...document.querySelectorAll("button")].find(({ textContent }) => textContent === name) ?? null
 
 export async function flush() {
@@ -97,6 +97,12 @@ export const choose = async (select: HTMLElement | null, label: string) => press
 export const menuOf = async (trigger: HTMLElement | null) => labels(await actionsOf(trigger))
 export const pickFromMenu = async (trigger: HTMLElement | null, label: string) => click(labelled(await actionsOf(trigger), label))
 
+/** What the form of a new thing says below the space it goes to, and whether its button `save` is off. */
+export function saidOfNewHome(save: HTMLElement | null) {
+  const said = testId("new-thing-space")!.getAttribute("aria-describedby")
+  return [said && document.getElementById(said)!.textContent, (save as HTMLButtonElement).disabled]
+}
+
 /** A reader of what the toasts said since this call, each with whether it offers to undo it. */
 export function toastsSaid() {
   const shown = toastsFromNow()
@@ -125,10 +131,22 @@ export async function mount(hub: SpacesHub, children: ReactNode, { at = "/", nod
   return { store, router }
 }
 
-/** Opens the Spaces page at `search` of its address. */
-export function openSpaces(hub: SpacesHub, search: SpacesSearch = {}, nodes: LinkedNode[] = []) {
-  const asked = new URLSearchParams(Object.entries(search).map(([key, value]) => [key, String(value)]))
-  return mount(hub, <SpacesPage />, { at: `${SPACES_PAGE}?${asked}`, nodes })
+/** The page of a space that the address names, in its layout and beside what the sidebar keeps current for it. */
+export function SpacePage() {
+  useKeptSpaces(true)
+  const shown = useRouterState({ select: (state) => state.matches.some(({ routeId }) => routeId === LAYOUT_ROUTE) })
+  return shown && <SidebarProvider><Match routeId={LAYOUT_ROUTE} /></SidebarProvider>
+}
+
+/** The address of the page `id` of `space`, with the dialog open that `search` names. */
+export function addressOf(id: SpacePageId, space: SpaceId, search: SpacesSearch = {}) {
+  const asked = new URLSearchParams(Object.entries(search).map(([key, value]) => [key, String(value)])).toString()
+  return `${pageAddress(pageNamed(id), space)}${asked && `?${asked}`}`
+}
+
+/** Opens the page of a space at `address`. */
+export function openPage(hub: SpacesHub, address: string, nodes: LinkedNode[] = []) {
+  return mount(hub, <SpacePage />, { at: address, nodes })
 }
 
 export function unmount() {

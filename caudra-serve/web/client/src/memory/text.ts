@@ -10,19 +10,19 @@ export const LOADING_NOTE = "Loading the note…"
 export const MEMORY_UNSUPPORTED = "This node doesn't let the hub read its memory."
 export const MEMORY_READ_ONLY = "This node lets this page read its memory but not change it."
 
-export const SHARED_SECTION = "Shared"
-export const SHARED_DETAIL = "Shared collections can appear in several projects. Only the hub can change which nodes sync them."
-export const LOCAL_SECTION = "Local"
-export const LOCAL_DETAIL = "Each project has its own notes on this machine. Local notes never sync."
-export const NO_SHARED = "No shared collection yet."
-export const NO_LOCAL = "No project has notes of its own yet."
+export const SHARED_SECTION = "Collections"
+export const SHARED_DETAIL = "A collection can appear in several projects. Only the hub can change which nodes sync it."
+export const LOCAL_SECTION = "Project notes"
+export const LOCAL_DETAIL = "Each project has its own notes on this machine. They never sync."
+export const NO_SHARED = "No collections here yet."
+export const NO_LOCAL = "No project here has notes of its own yet."
 export const NO_NOTES = "No notes yet."
 export const NO_MATCH = "No note matches."
 
-export const EVERYWHERE = "Everywhere"
+export const EVERYWHERE = "Every project"
 export const NOWHERE = "No project"
 export const SENSITIVE = "Sensitive"
-export const LOCAL_BADGE = "Local"
+export const LOCAL_BADGE = LOCAL_SECTION
 /** A project's own memory whose project this page cannot name. */
 export const PROJECT_MEMORY = "A project's own memory"
 export const SYNCED_FROM_HUB = "Synced from hub"
@@ -142,7 +142,7 @@ export function placementProgress(review: NonNullable<PlacementStatus["review"]>
 export const placementWaiting = (checkout: string) => `Waiting for an idle session in ${checkout} with learning and shared memory enabled.`
 
 export const NEW_COLLECTION = "New collection"
-export const NEW_COLLECTION_DETAIL = "A shared collection lives on this hub. A note placement review starts once you create it. Choose which nodes sync it on its page."
+export const NEW_COLLECTION_DETAIL = "A collection is stored on this hub. A note placement review starts once you create it. Choose which nodes sync it on its page."
 export const NEW_NOTE = "New note"
 export const MANAGE_NODES = "Manage nodes"
 export const SHARE_DEFAULT_DETAIL = "Every node keeps a default collection of its own. A node you add sends the notes in its default to this hub, which passes them to every other node that syncs default. Move notes out of default on a node first if they should stay on that machine."
@@ -190,7 +190,8 @@ export const COLLECTIONS_GROUP = "Collections"
 export const NOTES_GROUP = "Notes"
 export const SEARCHING = "Searching…"
 export const SEARCHING_TEXT = "Searching note text…"
-export const noMatches = (query: string) => `No collection or note matches "${query}".`
+/** `space` names the only space a search looks in. */
+export const noMatches = (query: string, space?: string) => `No collection or note${space === undefined ? "" : ` in ${space}`} matches "${query}".`
 export const resultCount = (count: number) => (count === 1 ? "1 result" : `${COUNT.format(count)} results`)
 export const RESULTS_LIMITED = "Showing the best matches only. Add words to narrow the search."
 export const TEXT_MATCHES_LIMITED = "The text search found more notes than it lists. Add words to narrow it."
@@ -265,7 +266,7 @@ export const DELETE_WITH_NOTES = "Delete collection and notes"
 const NOTES_TOO_REQUIRED = "It holds notes. Confirm that they go too."
 const UNDELETABLE = "Every project sees default, so it cannot be deleted."
 export const deleteNoteDetail = (machine: string, collection: string) => collection.startsWith(LOCAL_PREFIX)
-  ? `${machine} · This affects only this project's local notes.`
+  ? `${machine} · This affects only this project's own notes.`
   : `${machine} · The deletion syncs to every node that keeps this collection.`
 export const deleteNotesTitle = (count: number) => (count === 1 ? "Delete 1 note?" : `Delete ${count} notes?`)
 

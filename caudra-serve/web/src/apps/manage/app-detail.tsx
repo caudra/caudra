@@ -22,6 +22,8 @@ import { Progress } from "#web/components/ui/progress"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "#web/components/ui/tabs"
 import { PageHeader } from "#web/fleet/layout"
 import { useAppParam, useLeaveFleet } from "#web/router"
+import { ItemPlace } from "#web/spaces/page-scope"
+import { usePageAddress } from "#web/spaces/space-pages"
 import { APP_TABS, useAppAddress, type AppTab } from "./address"
 import { useOpenAppTab } from "./apps-page"
 import { HealthPill, OPEN_INTEGRATIONS, ReasonList, When } from "./parts"
@@ -32,7 +34,7 @@ import { ToolsSection } from "./tools"
 
 const SourceSection = lazy(() => import("./source"))
 
-export const ALL_APPS = "All apps"
+export const ALL_APPS = "Apps"
 export const OPEN_UI = "Open UI"
 export const OPEN_IN_BROWSER_TAB = "Open in new browser tab"
 export const EDIT_IN_SESSION = "Edit in a session"
@@ -188,13 +190,14 @@ function Detail({ detail, runs, reload, setPaused }: { detail: AppDetail; runs: 
   const api = useApp((state) => state.appsApi)
   const refreshApps = useApp((state) => state.refreshApps)
   const navigate = useNavigate()
+  const back = usePageAddress("apps")
   const [address, setAddress] = useAppAddress()
   const [run, setRun] = useState<string | null>(null)
   const uninstall = (revision: string) =>
     void api.uninstall(detail.name, revision).then(
       () => {
         void refreshApps()
-        void navigate({ to: "/hub/apps" })
+        void navigate({ to: back })
       },
       (error: unknown) => {
         toast.error(error instanceof RevisionChanged ? UNINSTALL_MOVED : errorMessage(error))
@@ -211,6 +214,7 @@ function Detail({ detail, runs, reload, setPaused }: { detail: AppDetail; runs: 
       <PageHeader title={detail.name} topic="apps-page" description={detail.description} actions={<Actions detail={detail} uninstall={uninstall} />} />
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
         <HealthPill health={detail.health} reasons={detail.reasons} />
+        <ItemPlace kind="app" id={detail.name} />
         <span>
           Revision <code title={detail.revision}>{shortDigest(detail.revision)}</code>, active since <When at={detail.activated_at} />
         </span>
@@ -261,9 +265,10 @@ function Detail({ detail, runs, reload, setPaused }: { detail: AppDetail; runs: 
 export function AppDetailPage({ name }: { name: string }) {
   const { view, reload, setPaused } = useAppDetail(name)
   const runs = useAppRuns(name)
+  const back = usePageAddress("apps")
   return (
     <>
-      <Link to="/hub/apps" className="flex items-center gap-1 self-start text-sm text-muted-foreground hover:text-foreground pointer-coarse:min-h-11" data-testid="all-apps">
+      <Link to={back} className="flex items-center gap-1 self-start text-sm text-muted-foreground hover:text-foreground pointer-coarse:min-h-11" data-testid="all-apps">
         <ArrowLeftIcon aria-hidden className="size-4" />
         {ALL_APPS}
       </Link>

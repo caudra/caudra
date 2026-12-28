@@ -658,21 +658,23 @@ The `/api/memory` routes manage every memory collection on the server. While the
 | `DELETE /api/memory/collections/<id>` | [Delete a shared collection](#change-or-delete-a-memory-collection) |
 | `GET`, `PUT`, `DELETE /api/memory/collections/<id>/notes/<name>` | Read, write, and delete [notes](#memory-notes) |
 | `POST /api/memory/bulk` | [Move or delete notes](#memory-notes) in bulk |
+| `GET /api/memory/search?q=<text>` | Finds collections and notes by a text of up to 200 characters. `limit` is 20 by default and at most 50. `collection=<id>` searches the notes of one collection, with a `limit` of up to 200. `space=<space>` searches only what the agents of that [space](/docs/spaces/) may use. A space this server does not have gets `404 Not Found` with the `kind` `unknown_space` |
 | `GET` and `POST /api/memory/assignments` | Read and change [sync assignments](#memory-assignments) |
 
 `GET /api/memory/collections` answers `{"revision": "…", "collections": [{"id": "work", "scope": "global/work", "kind": "shared", "description", "belongs", "excludes", "sensitive", "everywhere", "targets", "created_by", "revision": 3, "note_count": 2, "bytes": 240, "members": [{"id": "<node>", "label", "online", "memory_allowed"}]}]}`, with `revision` also in the `ETag`.
 
 - A shared collection's `id` is its name.
-- Each project's own memory follows as `local:` and the base64url of its state directory's name, with `project` naming that directory and no members.
+- Each project's own memory follows as `local:` and the base64url of its state directory's name, with `project` naming that directory and no members. Once you have a second [space](/docs/spaces/), `project_id` is the ID of the [project](/docs/projects/) that the memory belongs to. The memory of a folder in no project has none and belongs to `General`.
 - A collection this server mirrors from another hub has `mirrored_from`.
 - A note's `revision` is the journal number of its current version. `origin.kind` is `session`, `external`, `import`, `learner`, `dream`, `revert`, or `synced`.
 
 ### Create a memory collection
 
-`POST /api/memory/collections` creates a shared collection from `{"name", "description", "belongs", "excludes", "sensitive", "everywhere", "targets": [{"project": "prj_…", "subpath": "…"}]}`. It answers `201 Created` with the collection, its revision in the `ETag`.
+`POST /api/memory/collections` creates a shared collection from `{"name", "description", "belongs", "excludes", "sensitive", "everywhere", "targets": [{"project": "prj_…", "subpath": "…"}], "space": "spc_…"}`. `space` is the ID of the [space](/docs/spaces/) it belongs to, `General` when it is left out. It answers `201 Created` with the collection, its revision in the `ETag`.
 
 | Status | `kind` | When |
 |---|---|---|
+| `404` | `unknown_space` | A space this server does not have |
 | `409` | `name_taken` | A name in use |
 | `409` | `cap_reached` | The server already has 32 shared collections |
 | `422` | `invalid` | An invalid draft, with the `field` at fault |

@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test"
+import { APP, summary as appSummary } from "@/apps/fixture"
 import { issues, sessionIssues } from "@/attention/issues"
 import type { LoginRisk, QuotaRisk } from "@/attention/quota"
 import type { PaneState } from "@/events/stream"
@@ -21,7 +22,8 @@ test("the sidebar counts issues rather than groups, pages, approvals or borrower
   const { groups, marks, total } = attentionIndex(issues(sessions, summary, null, [risk, risk], []))
   expect(total).toBe(5)
   expect(groups.map(group => group.label)).toEqual(["2 sessions waiting", "2 messages held", "Anthropic · 8% left"])
-  for (const path of ["settings", "manage"]) expect(marks.get(path)?.total).toBe(4)
+  expect(marks.get("settings")?.total).toBe(4)
+  expect(marks.get("manage")?.total).toBe(1)
   for (const path of ["messaging", "inbox"]) expect(marks.get(path)?.total).toBe(3)
   for (const path of ["nodes", "providers", "provider-accounts", `node:${remote}`, `node:${remote}:providers`, `pool:${remote}:anthropic`, `account:${remote}:anthropic:work (hub)`, "account:hub-page:anthropic:work"]) expect(marks.get(path)?.label).toBe("8% left")
   for (const path of ["push", "usage", "apps"]) expect(marks.has(path)).toBe(false)
@@ -39,11 +41,18 @@ test("as held reviews clear, only quota paths remain until the final reset", () 
   for (const held of [2, 1, 0]) {
     const index = attentionIndex(issues([], { ...summary, held, approvals: [] }, null, [risk], []))
     expect(index.total).toBe(held + 1)
-    expect(index.marks.get("manage")?.total).toBe(held + 1)
+    expect(index.marks.get("settings")?.total).toBe(held + 1)
+    expect(index.marks.get("manage")?.total).toBe(1)
     expect(index.marks.get("inbox")?.total ?? 0).toBe(held)
     expect(index.marks.get("nodes")?.total).toBe(1)
   }
   expect(attentionIndex(issues([], null, [], [], []))).toEqual({ groups: [], marks: new Map(), total: 0 })
+})
+
+test("a failing app marks the apps and its own page, and nothing in the settings", () => {
+  const { groups, marks } = attentionIndex(issues([], null, [appSummary({ health: "failing" })], [], []))
+  expect(groups.map(({ priority, label }) => [priority, label])).toEqual([["failure", `${APP} needs attention`]])
+  expect([...marks.keys()]).toEqual(["apps", `app:${APP}`])
 })
 
 test("a spent budget waits with the inbox's other reviews", () => {

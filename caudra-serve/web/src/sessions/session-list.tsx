@@ -1,7 +1,6 @@
 import { CheckCheckIcon, SearchIcon, XIcon } from "lucide-react"
 import { cn } from "cn"
-import { Fragment, lazy, Suspense, useCallback, useLayoutEffect, useRef, useState, type DragEvent, type FormEvent, type KeyboardEvent, type ReactNode } from "react"
-import { useShallow } from "zustand/react/shallow"
+import { createContext, Fragment, lazy, Suspense, useCallback, useContext, useLayoutEffect, useRef, useState, type DragEvent, type FormEvent, type KeyboardEvent, type ReactNode } from "react"
 
 import { Button } from "#web/components/ui/button"
 import { Input } from "#web/components/ui/input"
@@ -16,44 +15,47 @@ import {
 import { useClock } from "#web/hooks/use-now"
 import type { ListedSession, Segment, SessionMatch } from "@/sessions/api"
 import { DELETE, DeleteSessionsDialog, HELD_IN_TERMINAL, useAnyHeldInTerminal } from "#web/sessions/delete-sessions"
-import { heldInPlace, midnight, placeOf, recentGroups, shownOrder, type Place, type Section } from "@/sessions/organization"
+import { heldInPlace, midnight, placeOf, recentGroups, shownOrder, type Organized, type Place, type Section } from "@/sessions/organization"
 import { picked, selectedLabel, SelectionContext, type Selection } from "#web/sessions/selection"
 import {
   actionFailed,
   ARCHIVE,
   HoldInPlaceContext,
   PIN_DRAG_TYPE,
-  SESSION_ROW,
+  revealRow,
+  rowAfter,
   SessionRow,
+  visibleRows,
 } from "#web/sessions/session-row"
 import { RECENT_SHELF, SHELF_CLOSED, SHELF_KEY, SHELF_OPEN } from "#web/sessions/shelves"
 import { useOrganized } from "@/sessions/use-organized"
-import { inScope } from "#web/home/model"
 import { SpaceLine } from "#web/spaces/space-line"
-import { pickedHome, pickedName, sessionPlace } from "@/spaces/place"
-import { useApp } from "@/store"
+import { usePageShown } from "#web/spaces/space-pages"
+import { pickedName, useListedPlace } from "@/spaces/place"
+import { StoreContext, useApp, type AppState } from "@/store"
 
 const ArchivedRows = lazy(() => import("#web/sessions/archived"))
 
 export const NO_SESSIONS = "No sessions yet."
 export const SHOW_MORE = "Show more"
 export const SEARCH_LABEL = "Search"
-export const NEEDS_YOU = "Action required"
 export const PINNED = "Pinned"
 export const RECENT = "Recent"
-export const WORKING = "Working"
 export const DONE = "Done"
 export const MARK_ALL_READ = "Mark all as read"
 const ARCHIVED = "Archived"
 export const SELECTION = "Selected sessions"
 const CLEAR = "Clear"
 const HEADING =
-  "sticky top-0 z-1 -mx-2 flex items-center gap-1 bg-sidebar px-4 py-1 text-xs font-medium text-muted-foreground"
+  "sticky top-(--list-top,0px) z-1 -mx-2 flex items-center gap-1 bg-sidebar px-4 py-1 text-xs font-medium text-muted-foreground"
 const SEARCHING = "Searching…"
 export const INDEXING = "Indexing messages…"
 const LISTING = "Listing sessions…"
 
 export const noSessionsIn = (space: string) => `No sessions in ${space} yet.`
+
+/** Tells the sessions of one scope, or what a search found there, from any others. */
+const shownList = ({ space, group, search }: AppState): string => [space, group?.sessions, search?.words].join(" ")
 
 export function noMatches(words: string): string {
   return `No sessions match “${words}”.`
@@ -70,8 +72,8 @@ export function Note({ text, testId }: { text: string; testId?: string }) {
 export function SearchBox() {
   const searchSessions = useApp((state) => state.searchSessions)
   const clearSearch = useApp((state) => state.clearSearch)
-  const searching = useApp((state) => state.search !== null)
-  const [words, setWords] = useState("")
+  const searched = useApp((state) => state.search?.words)
+  const [words, setWords] = useState(searched ?? "")
   const submit = (event: FormEvent) => {
     event.preventDefault()
     void searchSessions(words)
@@ -94,7 +96,7 @@ export function SearchBox() {
         className="h-8 pr-8 pl-8 text-sm"
         data-testid="session-search"
       />
-      {searching && (
+      {searched !== undefined && (
         <button
           type="button"
           onClick={clear}
@@ -127,8 +129,9 @@ export function Snippet({ segments }: { segments: Segment[] }) {
 
 function MatchRow({ match }: { match: SessionMatch }) {
   const open = useApp((state) => state.open)
-  const active = useApp((state) => state.activeSessionId === match.id)
-  const { space, place } = useApp(useShallow((state) => sessionPlace(state, match, state.space ?? pickedHome(state))))
+  const covered = usePageShown()
+  const active = useApp((state) => state.activeSessionId === match.id && !covered)
+  const { space, place } = useListedPlace(match)
   return (
     <SidebarMenuItem>
       <SidebarMenuButton
@@ -294,25 +297,12 @@ function holding(rows: ListedSession[], activeId: string | null): string | null 
 const NOTHING: ReadonlySet<string> = new Set()
 const NONE_HELD: ReadonlyMap<string, Place> = new Map()
 const NO_ROWS: ListedSession[] = []
+const OrganizedContext = createContext<Organized | null>(null)
 const STEPS: Record<string, (at: number, last: number) => number> = {
   ArrowDown: (at, last) => Math.min(at + 1, last),
   ArrowUp: (at) => Math.max(at - 1, 0),
   Home: () => 0,
   End: (_at, last) => last,
-}
-
-/** The rows within `list` that no folded section hides, from the top down. */
-function visibleRows(list: HTMLElement): HTMLElement[] {
-  return [...list.querySelectorAll<HTMLElement>(SESSION_ROW)].filter((row) => row.closest("details:not([open])") === null)
-}
-
-/** Where the keyboard goes once the rows `leaving` leave `list`: the first
- * row shown after them that stays, else the last one before them. */
-function rowAfter(list: HTMLElement, leaving: ReadonlySet<string>): HTMLElement | null {
-  const rows = visibleRows(list)
-  const stays = (row: HTMLElement) => !leaving.has(row.dataset.sessionId!)
-  const last = rows.findLastIndex((row) => !stays(row))
-  return rows.slice(last + 1).find(stays) ?? rows.slice(0, last).findLast(stays) ?? null
 }
 
 /** Moves the focus between the rows shown, when it is on one of them. */
@@ -326,13 +316,28 @@ function moveFocus(event: KeyboardEvent<HTMLElement>) {
   rows[step(at, rows.length - 1)]!.focus()
 }
 
-/** The listed sessions in their sections. Arrow keys move between the
- * rows, and rows picked with Shift or Mod archive together. A row whose
- * menu is open or whose title is edited keeps its place, so the menu or
- * the title stays under the user while its session starts or stops working. */
-function OrganizedSessions() {
+/** The sessions the sidebar lists, by section. */
+export const useSections = (): Organized => useContext(OrganizedContext)!
+
+/** What scrolls in the sidebar, with every list of sessions in it. Arrow keys
+ * move between their rows, and rows picked with Shift or Mod archive
+ * together. A row whose menu is open or whose title is edited keeps its
+ * place, so the menu or the title stays under the user while its session
+ * starts or stops working.
+ *
+ * The sessions, the projects and the rail take turns as its `view`, below the
+ * rows `above` and a `bar` that stays at the top. The same sessions come back
+ * to where they were, or where one opened meanwhile shows. Other sessions, what
+ * a search found and the projects start below the bar, which does not move. */
+export function SidebarScroller({ className, view = "sessions", above, bar, children }: {
+  className?: string
+  view?: "sessions" | "projects" | "rail"
+  above?: ReactNode
+  bar?: ReactNode
+  children: ReactNode
+}) {
   const [places, setPlaces] = useState(NONE_HELD)
-  const organized = heldInPlace(useOrganized(inScope), places)
+  const organized = heldInPlace(useOrganized(), places)
   const shownNow = useRef(organized)
   useLayoutEffect(() => {
     shownNow.current = organized
@@ -347,162 +352,202 @@ function OrganizedSessions() {
         return after
       })
   }, [])
-  const reorder = useApp((state) => state.reorderPin)
-  const archive = useApp((state) => state.archiveSessions)
-  const seeSessions = useApp((state) => state.seeSessions)
-  const activeId = useApp((state) => state.activeSessionId)
-  const recentPeek = organized.recent.find((row) => row.id === activeId) ?? null
-  const more = useApp((state) => state.nextCursor !== null)
   const [selected, setSelected] = useState(NOTHING)
   const anchor = useRef<string | null>(null)
-  const list = useRef<HTMLDivElement>(null)
-  const shown = shownOrder(organized)
-  const chosen = selected.size === 0 ? NO_ROWS : shown.filter((row) => selected.has(row.id))
+  const scroller = useRef<HTMLDivElement>(null)
+  const content = useRef<HTMLDivElement>(null)
+  const head = useRef<HTMLDivElement>(null)
+  const sticky = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => {
+    const element = sticky.current
+    if (element === null) return
+    const measure = () => scroller.current!.style.setProperty("--list-top", `${element.offsetHeight}px`)
+    measure()
+    const observer = new ResizeObserver(measure)
+    observer.observe(element)
+    return () => observer.disconnect()
+  }, [view])
+  const store = useContext(StoreContext)!
+  const shown = useApp(shownList)
+  const top = useRef(0)
+  const left = useRef<{ shown: string; active: string | null; top: number } | null>(null)
+  useLayoutEffect(() => {
+    if (view === "rail") return
+    const list = scroller.current!
+    const openNow = () => store.getState().activeSessionId
+    const before = left.current
+    const start = head.current!.offsetHeight
+    const to = view === "sessions" && before?.shown === shown ? before.top : Math.min(top.current, start)
+    // Even a short list has the room to stand there.
+    content.current!.style.minHeight = `calc(100% + ${Math.min(to, start)}px)`
+    list.scrollTop = top.current = to
+    if (view === "projects") return
+    const opened = before?.active !== openNow() && visibleRows(list).find((row) => row.dataset.sessionId === openNow())
+    if (opened) revealRow(opened)
+    return () => {
+      left.current = { shown, active: openNow(), top: top.current }
+    }
+  }, [store, view, shown])
   const clear = () => {
     anchor.current = null
     setSelected(NOTHING)
   }
-  const [deleting, setDeleting] = useState<ListedSession[] | null>(null)
-  const held = useAnyHeldInTerminal(chosen)
   const selection: Selection = {
     selected,
-    chosen,
+    chosen: selected.size === 0 ? NO_ROWS : shownOrder(organized).filter((row) => selected.has(row.id)),
     pick: (id, range) => {
-      const order = visibleRows(list.current!).map((row) => row.dataset.sessionId!)
+      const order = visibleRows(scroller.current!).map((row) => row.dataset.sessionId!)
       setSelected(picked(selected, order, id, range ? anchor.current : null))
       if (!range) anchor.current = id
     },
     clear,
   }
+  return (
+    <OrganizedContext.Provider value={organized}>
+      <SelectionContext.Provider value={selection}>
+        <HoldInPlaceContext.Provider value={holdInPlace}>
+          <div
+            ref={scroller}
+            className={className}
+            onScroll={(event) => {
+              top.current = event.currentTarget.scrollTop
+            }}
+            onKeyDown={(event) => {
+              if (!event.currentTarget.contains(event.target as Node)) return
+              if (event.key === "Escape") clear()
+              else moveFocus(event)
+            }}
+            data-testid="sidebar-scroller"
+          >
+            <div ref={content}>
+              <div ref={head} hidden={view === "rail"}>{above}</div>
+              {bar && <div ref={sticky} className="sticky top-0 z-2 border-t bg-sidebar">{bar}</div>}
+              {children}
+            </div>
+          </div>
+        </HoldInPlaceContext.Provider>
+      </SelectionContext.Provider>
+    </OrganizedContext.Provider>
+  )
+}
+
+/** What to do with the rows picked together, while some are. */
+export function SelectionBar() {
+  const { chosen, clear } = useContext(SelectionContext)!
+  const archive = useApp((state) => state.archiveSessions)
+  const [deleting, setDeleting] = useState<ListedSession[] | null>(null)
+  const held = useAnyHeldInTerminal(chosen)
+  return (
+    <>
+      {chosen.length > 0 && (
+        <div role="toolbar" aria-label={SELECTION} className="mx-2 mb-1 flex items-center gap-1 rounded-md bg-sidebar-accent px-2 py-1 text-xs" data-testid="selection">
+          <span className="flex-1">{selectedLabel(chosen.length)}</span>
+          <Button
+            size="sm"
+            variant="ghost"
+            className="h-6 text-xs"
+            onClick={() => {
+              clear()
+              void archive(chosen).catch(actionFailed)
+            }}
+            data-testid="archive-selected"
+          >
+            {ARCHIVE}
+          </Button>
+          <span title={held ? HELD_IN_TERMINAL : undefined}>
+            <Button
+              size="sm"
+              variant="ghost"
+              className="h-6 text-xs text-destructive"
+              disabled={held}
+              onClick={() => setDeleting(chosen)}
+              data-testid="delete-selected"
+            >
+              {DELETE}
+            </Button>
+          </span>
+          <Button size="sm" variant="ghost" className="h-6 text-xs" onClick={clear}>
+            {CLEAR}
+          </Button>
+        </div>
+      )}
+      {deleting && <DeleteSessionsDialog rows={deleting} close={() => setDeleting(null)} />}
+    </>
+  )
+}
+
+/** The pins, what finished unseen and the rest, each in its section. */
+function OrganizedSessions() {
+  const { pinned, done, recent } = useSections()
+  const reorder = useApp((state) => state.reorderPin)
+  const seeSessions = useApp((state) => state.seeSessions)
+  const activeId = useApp((state) => state.activeSessionId)
+  const recentPeek = recent.find((row) => row.id === activeId) ?? null
+  const more = useApp((state) => state.nextCursor !== null)
   const showMore = more && (
     <SidebarMenu>
       <ShowMore />
     </SidebarMenu>
   )
   return (
-    <SelectionContext.Provider value={selection}>
-      <HoldInPlaceContext.Provider value={holdInPlace}>
-        <div
-          ref={list}
-          data-testid="sessions"
-          className="space-y-3"
-          onKeyDown={(event) => {
-            if (!event.currentTarget.contains(event.target as Node)) return
-            if (event.key === "Escape") clear()
-            else moveFocus(event)
+    <div data-testid="sessions" className="space-y-3">
+      {pinned.length > 0 && (
+        <Shelf
+          name="pinned"
+          label={PINNED}
+          count={pinned.length}
+          holdsOpen={holding(pinned, activeId)}
+          onDragOver={(event) => {
+            if (event.dataTransfer.types.includes(PIN_DRAG_TYPE)) event.preventDefault()
+          }}
+          onDrop={(event) => {
+            const id = event.dataTransfer.getData(PIN_DRAG_TYPE)
+            if (id) {
+              event.preventDefault()
+              void reorder(id, null).catch(actionFailed)
+            }
           }}
         >
-          {chosen.length > 0 && (
-            <div
-              role="toolbar"
-              aria-label={SELECTION}
-              className="sticky top-0 z-10 flex items-center gap-1 rounded-md bg-sidebar-accent px-2 py-1 text-xs"
-              data-testid="selection"
-            >
-              <span className="flex-1">{selectedLabel(chosen.length)}</span>
-              <Button
-                size="sm"
-                variant="ghost"
-                className="h-6 text-xs"
-                onClick={() => {
-                  clear()
-                  void archive(chosen).catch(actionFailed)
-                }}
-                data-testid="archive-selected"
-              >
-                {ARCHIVE}
-              </Button>
-              <span title={held ? HELD_IN_TERMINAL : undefined}>
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  className="h-6 text-xs text-destructive"
-                  disabled={held}
-                  onClick={() => setDeleting(chosen)}
-                  data-testid="delete-selected"
-                >
-                  {DELETE}
-                </Button>
-              </span>
-              <Button size="sm" variant="ghost" className="h-6 text-xs" onClick={clear}>
-                {CLEAR}
-              </Button>
-            </div>
-          )}
-          {deleting && <DeleteSessionsDialog rows={deleting} close={() => setDeleting(null)} />}
-          {organized.needs.length > 0 && (
-            <section aria-label={NEEDS_YOU} data-section="needs">
-              <h3 className={HEADING}>
-                <SectionHeading label={NEEDS_YOU} count={organized.needs.length} />
-              </h3>
-              <Rows items={organized.needs} />
-            </section>
-          )}
-          {organized.pinned.length > 0 && (
-            <Shelf
-              name="pinned"
-              label={PINNED}
-              count={organized.pinned.length}
-              holdsOpen={holding(organized.pinned, activeId)}
-              onDragOver={(event) => {
-                if (event.dataTransfer.types.includes(PIN_DRAG_TYPE)) event.preventDefault()
+          <Rows items={pinned} />
+        </Shelf>
+      )}
+      {done.length > 0 && (
+        <section aria-label={DONE} data-section="done">
+          <h3 className={HEADING}>
+            <SectionHeading label={DONE} count={done.length} />
+            <Button
+              size="xs"
+              variant="ghost"
+              className="-my-0.5 ml-auto font-normal text-muted-foreground pointer-coarse:h-11"
+              onClick={(event) => {
+                const ids = done.map((row) => row.id)
+                const next = event.detail === 0 ? rowAfter(event.currentTarget, new Set(ids)) : null
+                seeSessions(ids)
+                next?.focus()
               }}
-              onDrop={(event) => {
-                const id = event.dataTransfer.getData(PIN_DRAG_TYPE)
-                if (id) {
-                  event.preventDefault()
-                  void reorder(id, null).catch(actionFailed)
-                }
-              }}
+              data-testid="mark-all-read"
             >
-              <Rows items={organized.pinned} />
-            </Shelf>
-          )}
-          {organized.working.length > 0 && (
-            <Shelf name="working" label={WORKING} count={organized.working.length} holdsOpen={holding(organized.working, activeId)}>
-              <Rows items={organized.working} />
-            </Shelf>
-          )}
-          {organized.done.length > 0 && (
-            <section aria-label={DONE} data-section="done">
-              <h3 className={HEADING}>
-                <SectionHeading label={DONE} count={organized.done.length} />
-                <Button
-                  size="xs"
-                  variant="ghost"
-                  className="-my-0.5 ml-auto font-normal text-muted-foreground pointer-coarse:h-11"
-                  onClick={(event) => {
-                    const ids = organized.done.map((row) => row.id)
-                    const next = event.detail === 0 ? rowAfter(list.current!, new Set(ids)) : null
-                    seeSessions(ids)
-                    next?.focus()
-                  }}
-                  data-testid="mark-all-read"
-                >
-                  <CheckCheckIcon aria-hidden />
-                  {MARK_ALL_READ}
-                </Button>
-              </h3>
-              <Rows items={organized.done} />
-            </section>
-          )}
-          {organized.recent.length > 0 ? (
-            <Shelf
-              name={RECENT_SHELF}
-              label={RECENT}
-              count={organized.recent.length}
-              defaultOpen={false}
-              peek={recentPeek && <Rows items={[recentPeek]} />}
-            >
-              <RecentRows items={organized.recent} />
-              {showMore}
-            </Shelf>
-          ) : (
-            showMore
-          )}
-        </div>
-      </HoldInPlaceContext.Provider>
-    </SelectionContext.Provider>
+              <CheckCheckIcon aria-hidden />
+              {MARK_ALL_READ}
+            </Button>
+          </h3>
+          <Rows items={done} />
+        </section>
+      )}
+      {recent.length > 0 ? (
+        <Shelf
+          name={RECENT_SHELF}
+          label={RECENT}
+          count={recent.length}
+          peek={recentPeek && <Rows items={[recentPeek]} />}
+        >
+          <RecentRows items={recent} />
+          {showMore}
+        </Shelf>
+      ) : (
+        showMore
+      )}
+    </div>
   )
 }
 
@@ -520,16 +565,14 @@ function ArchivedSessions() {
 
 /** The newest sessions of the picked scope, a page at a time, or what a
  * search found. A page can hold none of the scope's sessions and still
- * not be the last, so the list is empty only once no page is left. An empty
- * space still lists what waits on the user or works in the others. */
+ * not be the last, so the list is empty only once no page is left. */
 export function SessionList() {
   const listed = useApp((state) => state.listed)
-  const scope = useApp((state) => state.group?.sessions ?? state.space ?? "all")
+  const shown = useApp(shownList)
   const space = useApp(pickedName)
   const searching = useApp((state) => state.search !== null)
   const listError = useApp((state) => state.listError)
   const more = useApp((state) => state.nextCursor !== null)
-  const empty = listed?.length === 0 && !more
   return (
     <SidebarGroup>
       {searching && <SidebarGroupLabel>{SEARCH_LABEL}</SidebarGroupLabel>}
@@ -540,13 +583,16 @@ export function SessionList() {
           <Note text={listError} testId="list-error" />
         ) : listed === null ? (
           <Note text={LISTING} />
+        ) : listed.length === 0 && !more ? (
+          <Note text={space === null ? NO_SESSIONS : noSessionsIn(space)} />
         ) : (
-          <>
-            {(!empty || space !== null) && <OrganizedSessions />}
-            {empty && (space === null ? <Note text={NO_SESSIONS} /> : <div className="mt-3"><Note text={noSessionsIn(space)} /></div>)}
-          </>
+          <OrganizedSessions />
         )}
-        {!searching && <ArchivedSessions key={scope} />}
+        {!searching && (
+          <SelectionContext.Provider value={null}>
+            <ArchivedSessions key={shown} />
+          </SelectionContext.Provider>
+        )}
       </SidebarGroupContent>
     </SidebarGroup>
   )

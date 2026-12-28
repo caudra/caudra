@@ -238,8 +238,8 @@ export interface CenterState {
    * put aside that showed last, whose scope it picks. A tab no layout holds
    * opens in the shown one, after picking a row that lists `cwd` when given. */
   revealCenterTab: (tab: CenterTab & { node: NodeId }, cwd?: string) => void
-  /** Puts the layout shown aside and shows the one of `scope`. */
-  showScope: (scope: SessionGroup | null) => void
+  /** Puts the layout shown aside and shows the one of `scope`, with the tabs `kept` open, the last of them in front. */
+  showScope: (scope: SessionGroup | null, kept?: CenterTab[]) => void
   /** Forgets the layouts of the scopes `gone` names, but never the one shown. */
   dropScopes: (gone: (scope: SessionGroup) => boolean) => void
   /** When the layout of `scope` was shown last, if this browser keeps one. */
@@ -508,7 +508,7 @@ export function createCenterSlice(
         }
         update((layout) => (layout.tabs[id] === undefined ? openTab(layout, tab, { focus: true }) : focusTab(layout, id)))
       },
-      showScope: (next) => {
+      showScope: (next, kept = []) => {
         if (scopeKey(next) === scopeKey(scope)) return
         const leaving = get().center
         const layouts = keepLayout(savedLayouts(), scope, leaving, now())
@@ -516,13 +516,14 @@ export function createCenterSlice(
         if (hidden.length > 0) asideIncognito[scopeKey(scope)] = { tabs: hidden, shown: isIncognitoTab(leaving.tabs[activeTab(leaving)]!) ? activeTab(leaving) : null }
         scope = next
         const stored = layouts[scopeKey(next)]?.layout ?? DEFAULT_LAYOUT
-        keepLayouts(keepLayout(layouts, next, stored, now()))
         const aside = asideIncognito[scopeKey(next)]
         delete asideIncognito[scopeKey(next)]
         const open = get().incognito.getState()
-        const layout = (aside?.tabs ?? [])
+        const own = (aside?.tabs ?? [])
           .filter((tab) => open[tab.id] !== undefined)
           .reduce((shown, tab) => openTab(shown, tab, { focus: tabId(tab) === aside!.shown }), stored)
+        const layout = kept.reduce((shown, tab) => openTab(shown, tab, { focus: true }), own)
+        keepLayouts(keepLayout(layouts, next, layout, now()))
         set({ center: layout })
       },
       dropScopes: (gone) => {

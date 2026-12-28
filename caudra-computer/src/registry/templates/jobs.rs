@@ -3,7 +3,6 @@ use std::time::Duration;
 use caudra_storage::auth::now_millis;
 use caudra_storage::computers::{ComputerStoreError, Lifecycle};
 use caudra_storage::id::ComputerId;
-use caudra_storage::spaces::GENERAL;
 use tokio::time::timeout;
 
 use super::super::OperationLock;
@@ -32,7 +31,7 @@ impl Computers {
         let job = ComputerId::generate();
         let supervisor = self.operation_lock(job, JOB_LOCK).await?;
         let computer = self
-            .launch_disposable(request, owner, GENERAL, Some(job.to_string()), None)
+            .launch_disposable(request, owner, Some(job.to_string()), None)
             .await?;
         let spec = ExecSpec {
             command,
