@@ -7,17 +7,20 @@ import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.systemGestures
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Stable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -36,6 +39,8 @@ import androidx.compose.ui.input.pointer.PointerInputChange
 import androidx.compose.ui.input.pointer.PointerInputScope
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
+import androidx.compose.ui.input.pointer.util.VelocityTracker
+import androidx.compose.ui.input.pointer.util.addPointerInputChange
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -47,6 +52,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import kotlin.math.abs
 import kotlin.math.roundToInt
+import kotlin.math.sign
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -58,7 +64,9 @@ private val PULL = 48.dp
 private val HINT_HEIGHT = 36.dp
 private const val HINT_ALPHA = 0.9f
 private const val SIDEWAYS_RATIO = 2f
-private const val RESISTANCE = 0.2f
+private const val FLICK_SHARE = 0.4f
+internal const val RESISTANCE = 0.2f
+internal val FLICK = 500.dp
 
 internal enum class EdgeTarget(val label: String) { Sessions("Sessions"), Projects("Projects"), Terminals("Terminals") }
 
@@ -194,12 +202,15 @@ internal fun sideClaim(travel: Offset, slop: Float) = when {
     else -> SideClaim.Wait
 }
 
-internal suspend fun PointerInputScope.detectSideSwipe(drag: (Float) -> Unit, start: (Float) -> Unit = {}, end: (lifted: Boolean) -> Unit) = awaitEachGesture {
+/** Follows a finger sideways. [end] gets the speed it let go with, or null where something else took the touch. */
+internal suspend fun PointerInputScope.detectSideSwipe(drag: (Float) -> Unit, start: (Float) -> Unit = {}, end: (velocity: Float?) -> Unit) = awaitEachGesture {
     val down = awaitFirstDown(requireUnconsumed = false)
+    val speed = VelocityTracker().apply { addPointerInputChange(down) }
     var travel = Offset.Zero
     while (true) {
         val change = awaitPointerEvent().changes.singleOrNull()?.takeIf { it.id == down.id } ?: return@awaitEachGesture
         if (!change.pressed || change.isConsumed) return@awaitEachGesture
+        speed.addPointerInputChange(change)
         travel += change.positionChange()
         when (sideClaim(travel, viewConfiguration.touchSlop)) {
             SideClaim.Wait -> continue
@@ -215,13 +226,20 @@ internal suspend fun PointerInputScope.detectSideSwipe(drag: (Float) -> Unit, st
     while (true) {
         val event = awaitPointerEvent()
         val change = event.changes.singleOrNull()?.takeIf { it.id == down.id }
-        when {
-            change == null || change.isConsumed -> return@awaitEachGesture end(false)
-            !change.pressed -> return@awaitEachGesture end(event.lifted())
-        }
+        if (change == null || change.isConsumed) return@awaitEachGesture end(null)
+        speed.addPointerInputChange(change)
+        if (!change.pressed) return@awaitEachGesture end(if (event.lifted()) speed.calculateVelocity().x else null)
         drag(change.positionChange().x)
         change.consume()
     }
+}
+
+/** Scrolls sideways only while something is cut off, so that the row under it still gets the swipe otherwise. */
+@Composable
+internal fun Modifier.sideScroll(): Modifier {
+    val scroll = rememberScrollState()
+    val wide by remember(scroll) { derivedStateOf { scroll.maxValue > 0 } }
+    return horizontalScroll(scroll, enabled = wide)
 }
 
 @Stable
@@ -235,10 +253,10 @@ internal class Slide(private val scope: CoroutineScope) {
         offset = to
     }
 
-    fun settle(to: Float) {
+    fun settle(to: Float, velocity: Float = 0f) {
         settling?.cancel()
         settling = scope.launch {
-            animate(offset, to, animationSpec = spring(Spring.DampingRatioNoBouncy, Spring.StiffnessMedium)) { value, _ -> offset = value }
+            animate(offset, to, velocity, animationSpec = spring(Spring.DampingRatioNoBouncy, Spring.StiffnessMedium)) { value, _ -> offset = value }
         }
     }
 }
@@ -254,12 +272,9 @@ internal enum class SwipeSide { Left, Right }
 internal fun swipeShown(travel: Float, left: Boolean, right: Boolean) =
     if ((travel < 0 && !left) || (travel > 0 && !right)) travel * RESISTANCE else travel
 
-internal fun swipeSide(travel: Float, distance: Float, left: Boolean, right: Boolean) = when {
-    left && travel <= -distance -> SwipeSide.Left
-    right && travel >= distance -> SwipeSide.Right
-    else -> null
+/** The side a swipe chooses. A flick needs only part of the [distance], and a finger that moves back when it lets go chooses none. */
+internal fun swipeSide(travel: Float, velocity: Float, distance: Float, flick: Float, left: Boolean, right: Boolean): SwipeSide? {
+    val side = if (travel < 0) SwipeSide.Left.takeIf { left } else SwipeSide.Right.takeIf { right }
+    val onward = velocity * travel.sign
+    return side.takeIf { if (abs(travel) >= distance) onward > -flick else onward >= flick && abs(travel) >= distance * FLICK_SHARE }
 }
-
-internal fun revealOffset(offset: Float, delta: Float, width: Float) = (offset + delta).coerceIn(-width, 0f)
-
-internal fun revealed(offset: Float, width: Float) = offset < -width / 2

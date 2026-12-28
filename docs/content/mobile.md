@@ -82,7 +82,16 @@ You can also tap the chat title to open the switcher. It has a `Terminals` butto
 
 For a session that works or waits for you, tap its step line to see the current task and the steps around it. The list tells you when earlier or later steps are missing.
 
-Pull down at the top of Home, Workspace, Inbox, a file list or Archived sessions to refresh. You can also tap `Refresh sessions` on Home or in Workspace. If the phone is offline, tap `Reconnect`.
+Swipe a session on Home or in `Sessions` to file it. A short, quick swipe is enough. Both changes offer `Undo`.
+
+| Swipe | What it does |
+| --- | --- |
+| Left | Archives the session. A session that works or waits for you springs back |
+| Right | Pins the session, or unpins it |
+
+The menu of a session has the same actions.
+
+When you open the app, it shows the sessions it last knew while a thin bar at the top says that it is updating. The list then follows the hub by itself. To refresh it anyway, pull down at the top of Home, Workspace, Inbox, a file list or Archived sessions, or tap `Refresh sessions`. If the phone is offline, tap `Reconnect`.
 
 ### Read and edit project files
 
@@ -170,7 +179,7 @@ Side and incognito chats show the status without the actions.
 Tap a tool call to read its output in chat, in a subagent conversation, or in a side answer. Tap its line again to close it.
 
 - Expand a `batch` or `code` call, then tap a call inside it to inspect that result.
-- Swipe left on a tool call and choose `More` > `Execution details` for timing, the working directory, and the exit code when available.
+- Swipe left on a tool call and choose `Execution details` for timing, the working directory, and the exit code when available.
 - Edits show a diff for each file.
 - Shell calls show the command and separate standard output from errors.
 - Markdown keeps its formatting, and todo lists show each item's status.
@@ -218,7 +227,9 @@ A line above the message box counts the waiting prompts, such as `2 queued`. Tap
 
 ### Row and prompt actions
 
-Swipe left on a chat row and tap `More`. With TalkBack, use the row's actions menu. With a keyboard, focus the row and press `Shift+F10`. For a prompt or reply, the menu starts with the time it was sent or created. Messages from another day also show the date.
+Swipe left on a chat row to open its actions. The menu follows your finger, so you can look at it and swipe back. Swipe right on a prompt or reply to quote it in the message box.
+
+With TalkBack, use the row's actions menu. With a keyboard, focus the row and press `Shift+F10`. For a prompt or reply, the menu starts with the time it was sent or created. Messages from another day also show the date.
 
 Choose `Review passages` in the main chat to comment on a prompt, reply, reasoning, tool input or loaded output. Tap a line. To include more lines, choose `Extend selection` and tap the other end. Tap `Add note`, write your comment and tap `Save`.
 
@@ -303,7 +314,7 @@ Tap the hub name, then `Settings` to change notifications, terminal text size, o
 
 `Privacy` controls screenshots and notification previews separately. By default, Android can take screenshots outside incognito chats and notifications show titles and details. Turn on `Screen security` to block screenshots and hide Caudra in Recents.
 
-Open `Archived sessions` to find sessions you archived.
+Tap `Archived` in `Sessions` to find sessions you archived. Swipe one either way or tap `Restore` to bring it back.
 
 ### Spaces
 
@@ -380,7 +391,7 @@ Tap `Computers` at the top of `Home` to see the computers of your hub and its li
 
 The app opens shells on the server and its linked machines. The shell keeps running when you leave the terminal or put the app in the background. When you come back, the app replays the screen but does not repeat clipboard writes, bells, or notifications.
 
-Tap `Terminals` at the top of `Home`. Choose an existing terminal or tap `New shell` and choose a directory. To stop a shell, tap its close button and confirm.
+Tap `Terminals` at the top of `Home`. Choose an existing terminal or tap `New shell` and choose a directory. To stop a shell, swipe it left or tap its close button, then confirm.
 
 Tap the title in an open terminal to switch shells. Pinch to resize text. Set the default size under `Settings` > `Terminal`.
 
@@ -474,7 +485,7 @@ A message you send while disconnected waits above the composer, and goes out whe
 - Waiting messages go out in order. A retry does not start a second turn.
 - On an older server, a message that may have gone out before the connection dropped waits for you to `Resend` or `Cancel` it.
 
-Turn on `Keep offline previews` under `Settings` > `Storage` to save recent session titles, project names, and message previews on the phone. Forgetting a hub removes its drafts and queued messages.
+`Keep offline previews` under `Settings` > `Storage` is on by default. It saves the session list and the last messages of the chats you opened most recently on the phone, so both appear while the app connects. Tool output, attachments and incognito chats are never saved. Turn it off to remove the saved copies. Forgetting a hub also removes its drafts and queued messages.
 
 ### Export diagnostics
 

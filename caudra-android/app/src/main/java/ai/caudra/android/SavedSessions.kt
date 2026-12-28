@@ -2,6 +2,7 @@ package ai.caudra.android
 
 import ai.caudra.android.chat.ReadPositions
 import ai.caudra.android.chat.StartChoices
+import ai.caudra.android.network.SAVED
 import ai.caudra.android.network.Server
 import ai.caudra.android.network.Session
 import android.content.Context
@@ -21,9 +22,11 @@ internal data class SavedSessions(val saved: Long, val rows: List<Session>) {
     fun encode(): String {
         val entries = JSONArray()
         for (row in rows.sortedByDescending { it.updated }.take(MAX_SESSIONS)) {
-            entries.put(JSONObject().put("title", row.title.take(MAX_TITLE)).put("project", row.project.take(MAX_TITLE))
+            entries.put(JSONObject().put("id", row.id).put("node", row.node).putOpt("host", row.host).put("cwd", row.cwd)
+                .put("title", row.title.take(MAX_TITLE)).put("project", row.project.take(MAX_TITLE))
                 .put("preview", row.preview.take(MAX_PREVIEW)).put("machine", row.machine.take(MAX_TITLE))
-                .put("updated", row.updated))
+                .put("updated", row.updated).put("replied", row.hasReply).put("pinned", row.pinned).putOpt("order", row.pinOrder)
+                .put("arrange", row.canArrange).putOpt("space", row.space))
         }
         return JSONObject().put("saved", saved).put("entries", entries).toString()
     }
@@ -34,8 +37,10 @@ internal data class SavedSessions(val saved: Long, val rows: List<Session>) {
             val entries = json.getJSONArray("entries")
             SavedSessions(json.getLong("saved"), List(entries.length().coerceAtMost(MAX_SESSIONS)) { index ->
                 val row = entries.getJSONObject(index)
-                Session(index.toString(), "cached", row.getString("title"), row.getString("project"),
-                    row.getString("preview"), "idle", row.getLong("updated"), row.getString("machine"))
+                Session(row.getString("id"), row.getString("node"), row.getString("title"), row.getString("project"),
+                    row.getString("preview"), SAVED, row.getLong("updated"), row.getString("machine"), row.getString("cwd"),
+                    row.getBoolean("pinned"), (row.opt("order") as? Number)?.toLong(), row.getBoolean("arrange"), row.opt("host") as? String,
+                    hasReply = row.getBoolean("replied"), space = row.opt("space") as? String)
             })
         } catch (_: JSONException) {
             null
