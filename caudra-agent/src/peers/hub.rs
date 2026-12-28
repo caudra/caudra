@@ -3429,7 +3429,7 @@ mod tests {
     };
     use super::command::{NO_HUB_HISTORY, NOT_BOUND_HOLDER, SESSION_UNREACHABLE};
     use super::directory::directory_frame;
-    use super::owner::{INVALID_AUDIENCE, STALE_PREVIEW};
+    use super::owner::{STALE_PREVIEW, UNKNOWN_SPACE};
     use super::requests::{SENDER_REQUESTS_FULL, SESSION_PRINCIPAL, Settled};
     use super::{
         ALIAS_HELD, ALIAS_KEPT_FOR_HOLDER, ALIAS_NUMBERED, Admission, AgentPin, CHAIN_STOPPED,
@@ -6023,7 +6023,7 @@ mod tests {
 
         let preview = fixture.caller.connection.router.preview_owner(&post);
 
-        assert_eq!(smol::block_on(preview).unwrap_err(), INVALID_AUDIENCE);
+        assert_eq!(smol::block_on(preview).unwrap_err(), UNKNOWN_SPACE);
     }
 
     #[test]

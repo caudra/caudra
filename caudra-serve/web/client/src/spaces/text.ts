@@ -407,7 +407,7 @@ export function spaceBefore(view: SpacesView | null, space: SpaceId | null | und
 }
 
 /** `place` after the label of its space, as {@link spaceBefore} has it. */
-export function placeInSpace(view: SpacesView | null, space: SpaceId | null | undefined, place: string, unnamed?: SpaceId): string {
-  const label = spaceBefore(view, space, unnamed)
+export function placeInSpace(view: SpacesView | null, space: SpaceId | null | undefined, place: string): string {
+  const label = spaceBefore(view, space)
   return label === null ? place : `${label}${PLACE_SEPARATOR}${place}`
 }

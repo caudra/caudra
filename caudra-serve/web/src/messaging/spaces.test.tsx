@@ -389,17 +389,38 @@ test("only a message to a topic that does not exist asks for its space, and anot
   expect([shows("new-thing-space"), button("Preview delivery").disabled]).toEqual([false, false])
 })
 
-test("the preview of a message to a topic says whose the topic, its recipients and its work groups are, also those of General, while there are other spaces", async () => {
-  const { hub, store } = await openCaudra({ view: "topics" })
+/** Opens the preview of a message to the topic `key`, which reaches an agent of General, and an agent and a work group of Caudra. */
+async function previewTo(key: string) {
+  const page = await openCaudra({ view: "topics" })
   const to = (target: string, name: string) => ({ name, node: LAPTOP, target, patterns: ["ci.*"], may_wake: true })
-  hub.write = () => Response.json({ ...SAVED[PREVIEW_PATH] as object, topic: TOPIC, recipients: [to("agt_docs", "docs"), to("agt_qa", scopedName(CAUDRA, "qa"))], groups: [scopedName(CAUDRA, JOBS)] })
+  page.hub.write = () => Response.json({ ...SAVED[PREVIEW_PATH] as object, topic: key, recipients: [to("agt_docs", "docs"), to("agt_qa", scopedName(CAUDRA, "qa"))], groups: [scopedName(CAUDRA, JOBS)] })
   await composeToTopic()
   await type(composeTopic(), TOPIC)
   await previewMessage()
+  return page
+}
+
+test("the preview of a message to a topic says whose the topic, its recipients and its work groups are, also those of General, while there are other spaces", async () => {
+  const { store } = await previewTo(TOPIC)
 
   for (const said of [`Topic: General · ${TOPIC}`, "General · docs · Laptop", "Caudra · qa · Laptop", `Caudra · ${JOBS} · One work item`]) expect(text()).toContain(said)
   const undivided = await htmlWith(store, ONLY_GENERAL)
   for (const said of ["Topic:", "General ·"]) expect(undivided).not.toContain(said)
+})
+
+test("the preview keeps names of different spaces apart by their IDs while the spaces are not read", async () => {
+  const { store } = await previewTo(scopedName(CAUDRA, TOPIC))
+  await act(async () => store.setState({ spaces: null }))
+
+  for (const said of [`Topic: ${CAUDRA}/${TOPIC}`, `${CAUDRA}/qa · Laptop`, `${CAUDRA}/${JOBS} · One work item`]) expect(text()).toContain(said)
+})
+
+test("a message to a space that was deleted after its preview says so in its form", async () => {
+  const { hub } = await previewTo(scopedName(CAUDRA, TOPIC))
+  hub.write = () => Response.json({ reason: "messaging_refused", detail: "unknown_space" }, { status: 409 })
+  await click(button("Confirm and send"))
+
+  expect([document.querySelector('[role="dialog"] [role="alert"]')?.textContent, composeTopic()?.value]).toEqual([SPACE_GONE, TOPIC])
 })
 
 test("a message goes where its preview said, also when a topic of the name it was written to appears meanwhile", async () => {

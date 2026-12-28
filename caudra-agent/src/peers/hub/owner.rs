@@ -29,9 +29,10 @@ use super::{
 
 const OWNER_NAME: &str = "Hub owner";
 const PREVIEW_MS: u64 = 5 * 60 * 1_000;
-pub(super) const INVALID_AUDIENCE: &str = "invalid_audience";
+const INVALID_AUDIENCE: &str = "invalid_audience";
 pub(super) const STALE_PREVIEW: &str = "preview_changed";
 const UNKNOWN_RECIPIENT: &str = "unknown_recipient";
+pub(super) const UNKNOWN_SPACE: &str = "unknown_space";
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -236,7 +237,7 @@ impl<S: MailStore> MailRouter<S> {
             let tree = lock(&self.0.state).tree()?;
             let (space, name) = split_scoped(topic);
             if space == ALL_SPACES || tree.get(space).is_none() {
-                return Err(INVALID_AUDIENCE.into());
+                return Err(UNKNOWN_SPACE.into());
             }
             *topic = tree.topic(space, name);
         }

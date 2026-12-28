@@ -1,9 +1,10 @@
 import { useEffect, useId, useState } from "react"
 import { EyeIcon, SendIcon } from "lucide-react"
 
+import { PLACE_SEPARATOR } from "@/projects/api"
 import { ALL_SPACES, GENERAL } from "@/spaces/api"
 import { scopedName, splitName } from "@/spaces/names"
-import { placeInSpace } from "@/spaces/text"
+import { SPACE_GONE, spaceBefore } from "@/spaces/text"
 import { MESSAGING } from "@/store/messaging"
 import { Refused } from "@/lib/api"
 import { randomId } from "@/lib/random-id"
@@ -23,6 +24,7 @@ const REFUSALS = new Map([
   ["invalid_audience", "Choose a participant or an exact topic name."],
   ["topic_archived", "This topic is archived. Restore it before posting."],
   ["topic_conflict", "The topic changed. Review the audience again."],
+  ["unknown_space", SPACE_GONE],
 ])
 type Post = { kind: Audience; target: string; text: string; key: string }
 type Preview = {
@@ -52,10 +54,11 @@ export function Compose({ data, search, close, refresh, kind: initialKind, targe
   const messageField = useId()
   const machine = (id: string) => data.machines.find(node => node.node === id)?.machine ?? id
   const place = (space = GENERAL, node: string) => read(scopedName(space, machine(node)))
-  /** The name of a topic, participant or work group after that of its space. */
+  /** The name of a topic, participant or work group after that of its space. While the space is not known, its ID stays. */
   const named = (key: string) => {
     const { space, name } = splitName(key)
-    return placeInSpace(view, space, name, ALL_SPACES)
+    const label = spaceBefore(view, space, ALL_SPACES)
+    return label === null ? key : `${label}${PLACE_SEPARATOR}${name}`
   }
   const topic = data.topics.find(known => namesOf(known).some(name => read(name) === target))
   // A name that the page shows for no topic is looked up in the open space, or in the one picked for it.
@@ -111,7 +114,7 @@ export function Compose({ data, search, close, refresh, kind: initialKind, targe
           ) : preview ? (
             <>
               <p className="whitespace-pre-wrap break-words rounded-lg bg-muted p-3">{text}</p>
-              {view && preview.topic && <p>Topic: {named(preview.topic)}</p>}
+              {preview.topic && (view || splitName(preview.topic).space !== GENERAL) && <p>Topic: {named(preview.topic)}</p>}
               <p>{preview.recipients.length} recipients · {preview.groups.length} work groups · {preview.skipped} skipped</p>
               {preview.recipients.map(row => <div key={row.target} className="border-b pb-2">
                 <strong>{named(row.name)}</strong> · {machine(row.node)} {search.node && search.node !== row.node && <span className="font-medium text-destructive">Outside scope</span>}
