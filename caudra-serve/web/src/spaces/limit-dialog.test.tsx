@@ -101,6 +101,20 @@ test("the box of a group leaves alone what the search hides", async () => {
   }
 })
 
+test("a search for the heading of a group shows all that its box checks", async () => {
+  await open("tools", { activity: { ...NOTHING_DONE, used: [{ part: "tools", item: "shell", sessions: 2, first: FIRST }] } })
+  await click(testId("set-form-only"))
+  await type(filter(), "tools")
+  await click(group("Tools"))
+  expect(ticked()).toEqual(["shell", "file_read", "file_write"])
+})
+
+test("a wider entry does not hide that a space around blocks a name", async () => {
+  const host = "ads.example.com"
+  await open("websites", { activity: opened(host), answers: { [SPACE_ACCESS_PATH]: { blocked: { [host]: { [ALL_SPACES]: ALL_SPACES } } } }, view: withSpace(TEST_SPACES, CLIENT, { limits: { websites: { only: ["example.com"] } } }) })
+  expect(option(host)!.textContent).toBe(`${host}${coveredBy("example.com")} · ${blockedBy("All spaces")}`)
+})
+
 test("a text that only searched is no name of the limit", async () => {
   const hub = await open("models.images", { answers: IMAGES })
   await click(testId("set-form-only"))

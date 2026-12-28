@@ -33,12 +33,13 @@ function listsOf(part: SetPart | "blocked", groups: ChoiceGroup[], activity: Act
     : (activity?.used ?? []).filter((thing) => thing.part === part && (!forAgent || catalog.has(thing.item))).map(({ item, sessions }) => [item, sessionsText(sessions)] as const))
   /** The groups that one name stands for, which hold for names the catalog lacks too. */
   const wide = groups.flatMap(({ group, whole }) => (whole === undefined || part === "blocked" ? [] : [{ group, holds: covering(part, whole) }]))
+  const titleOf = (group: string) => group || (forAgent && used.size === 0 ? "" : partTitle(part))
   const entry = (id: string): Entry => {
     const { group = wide.find(({ holds }) => holds(id))?.group, label } = catalog.get(id) ?? {}
-    const note = used.get(id)
-    if (part === "profiles" || part === "skills") return { id, detail: label, note }
+    const known = { id, note: used.get(id), group: group === undefined ? undefined : titleOf(group) }
+    if (part === "profiles" || part === "skills") return { ...known, detail: label }
     const isAccount = part === "provider_accounts" && (catalog.has(id) || used.has(id))
-    return { id, name: isAccount ? id.slice(id.indexOf(":") + 1) : label, note, group }
+    return { ...known, name: isAccount ? id.slice(id.indexOf(":") + 1) : label }
   }
   const all = new Map([...first, ...used.keys(), ...catalog.keys()].map((id) => [id, entry(id)]))
   const left = new Map(all)
@@ -46,8 +47,9 @@ function listsOf(part: SetPart | "blocked", groups: ChoiceGroup[], activity: Act
   const next = (ids: Iterable<string>) => [...ids].flatMap((id) => { const entry = left.get(id); left.delete(id); return entry ?? [] })
   const lists: EntryList[] = [{ title: IN_THIS_LIMIT, entries: next(first) }, { title: USED_HERE, entries: next(used.keys()) }]
   for (const { group, names, whole } of groups) {
-    const members = whole === undefined ? [...new Set(names)].map((id) => all.get(id)!) : [...all.values()].filter((entry) => entry.group === group && entry.id !== whole)
-    lists.push({ title: group || (forAgent && used.size === 0 ? "" : partTitle(part)), entries: next(names), members, whole })
+    const title = titleOf(group)
+    const members = whole === undefined ? [...new Set(names)].map((id) => all.get(id)!) : [...all.values()].filter((entry) => entry.group === title && entry.id !== whole)
+    lists.push({ title, entries: next(names), members, whole })
   }
   return lists.filter(({ entries, whole }) => entries.length > 0 || whole !== undefined)
 }

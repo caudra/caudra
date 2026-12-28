@@ -6,7 +6,7 @@ import { entriesIn, useActivity, useBlockers, useLists } from "#web/spaces/entri
 import { EntryField, matching, type Entry, type Said } from "#web/spaces/entry-field"
 import { sayWebsite, siteOfLink } from "#web/spaces/website-entry"
 import type { ItemSet, SetPart, SpaceId } from "@/spaces/api"
-import { covering, namesIn, withNames, withoutNames } from "@/spaces/model"
+import { covering, heldBy, namesIn, withNames, withoutNames } from "@/spaces/model"
 import {
   ALL_EXCEPT_THESE,
   ALL_EXCEPT_THESE_DETAIL,
@@ -105,21 +105,13 @@ export function SetEditor({ part, space, value, onChange, unset, above, problem,
     only: { label: ONLY_THESE, detail: ONLY_THESE_DETAIL },
     except: { label: ALL_EXCEPT_THESE, detail: ALL_EXCEPT_THESE_DETAIL },
   }
-  /** Every ID the limit holds, with the entry that alone can give it up. That is undefined for one that has its own entry
-   * or the one of its group, which gives way to the names of the others. */
-  const holders = useMemo(() => {
-    const entries = names.map((name) => ({ name, covers: covering(part, name) }))
-    return new Map([...items, ...wholes].flatMap((id) => {
-      const by = entries.filter(({ covers }) => covers(id)).map(({ name }) => name)
-      return by.length > 0 ? [[id, by.find((name) => name !== id && !wholes.includes(name))] as const] : []
-    }))
-  }, [part, names, items, wholes])
+  const holders = useMemo(() => heldBy(part, names, items, wholes), [part, names, items, wholes])
   const ticked = [...holders.keys()]
   const noted = (entry: Entry): Entry => {
     const holder = holders.get(entry.id)
-    if (holder !== undefined) return { ...entry, off: true, note: coveredBy(holder) }
     const blocker = blockerOf(entry.id)
-    return blocker ? { ...entry, note: blockedBy(blocker) } : entry
+    const notes = [holder && coveredBy(holder), blocker && blockedBy(blocker)].filter(Boolean)
+    return { ...entry, off: holder !== undefined, note: notes.join(" · ") || entry.note }
   }
 
   useEffect(() => { onChange(setOf(form, names), waiting) }, [form, names, waiting])

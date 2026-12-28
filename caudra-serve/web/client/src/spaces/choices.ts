@@ -43,27 +43,38 @@ function withPattern(choices: ChoiceGroup, sign: string): ChoiceGroup {
 const asModule = ({ group, names }: ChoiceGroup): ChoiceGroup =>
   names.length > 1 && names.includes(group) ? { group, names: names.filter((name) => name !== group), whole: group } : { group, names }
 
-async function serverNames(read: () => AppState): Promise<string[]> {
-  const { servers, projects } = await read().mcpClient.read(SELF_NODE)
-  return [...servers, ...projects.flatMap((project) => project.servers)].map(({ name }) => name)
+/** Names of what this machine has, and whether those are all of them. */
+interface Installed {
+  names: string[]
+  all: boolean
 }
 
-async function appNames(read: () => AppState): Promise<string[]> {
+async function serverNames(read: () => AppState): Promise<Installed> {
+  const { servers, projects, projects_omitted, lent } = await read().mcpClient.read(SELF_NODE)
+  return {
+    names: [...servers, ...(lent?.servers ?? []), ...projects.flatMap((project) => project.servers)].map(({ name }) => name),
+    all: projects_omitted === 0 && projects.every(({ problem }) => problem === undefined),
+  }
+}
+
+async function appNames(read: () => AppState): Promise<Installed> {
   if (read().appsListing === null) await read().refreshApps()
   const { appsListing } = read()
   if (appsListing === null) throw new Error(NO_APPS)
-  return appsListing.map(({ name }) => name)
+  return { names: appsListing.map(({ name }) => name), all: true }
 }
 
 /** What this machine has in the modules whose tools carry the name of their server or app. */
-const INSTALLED: Record<string, (read: () => AppState) => Promise<string[]>> = { mcp: serverNames, apps: appNames }
+const INSTALLED: Record<string, (read: () => AppState) => Promise<Installed>> = { mcp: serverNames, apps: appNames }
 
-/** The tools of `choices` with what is installed. Without that nobody could take one thing out of the module and keep the
- * rest, so its name is then one choice among the others. */
+/** The tools of `choices` with what is installed. Without all of that nobody could take one thing out of the module and keep
+ * the rest, so its name is then one choice among the others. */
 async function withInstalled(choices: ChoiceGroup, read: () => AppState): Promise<ChoiceGroup> {
-  const { group, names } = choices
-  const installed = Object.hasOwn(INSTALLED, group) ? await INSTALLED[group]!(read).catch(() => null) : []
-  return installed === null ? choices : asModule({ group, names: [...new Set([...names, ...installed.map((name) => `${group}:${name}`)])] })
+  const { group } = choices
+  if (!Object.hasOwn(INSTALLED, group)) return asModule(choices)
+  const { names, all } = await INSTALLED[group]!(read).catch(() => ({ names: [], all: false }))
+  const known = { group, names: [...new Set([...choices.names, ...names.map((name) => `${group}:${name}`)])] }
+  return all ? asModule(known) : known
 }
 
 const connectionLabel = ({ host, account }: Connection) => (account === null ? host : `${account.login} on ${host}`)
@@ -98,7 +109,7 @@ export async function choicesFor(part: Part, read: () => AppState, node: NodeId 
     case "effort":
       return ungrouped((await state.spacesClient.choices()).efforts)
     case "mcp_servers":
-      return ungrouped(await serverNames(read))
+      return ungrouped((await serverNames(read)).names)
     case "skills":
     case "profiles": {
       const { own, hub, builtin } = (await state.libraryClient.read(node))[part]

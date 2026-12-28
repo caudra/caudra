@@ -16,6 +16,8 @@ type ModelPart = keyof typeof MODEL_PARTS
 const ANY_CASE: ReadonlySet<string> = new Set([...Object.keys(MODEL_PARTS), "repositories"])
 /** What may stand around a name that an entry holds for: a copy from the hub starts with its prefix, and a tool holds for all below it. */
 const AROUND: Partial<Record<SetPart, [before: string, after: string]>> = { skills: [`(${HUB_PREFIX})?`, ""], profiles: [`(${HUB_PREFIX})?`, ""], tools: ["", "([:.].*)?"] }
+/** What parts a tool from the names below it. */
+const BELOW = /[:.]/g
 /** What a pattern takes for more than itself, but for `*`. */
 const SIGNS = /[\\^$.|?+()[\]{}]/g
 
@@ -86,6 +88,20 @@ export function withoutNames(part: SetPart, names: string[], items: string[], kn
   const cut = names.filter(goes).map((name) => covering(part, name))
   const left = known.filter((name) => cut.some((holds) => holds(name)) && !goes(name))
   return withNames(part, names.filter((name) => !goes(name)), left)
+}
+
+/** Every one of `items` and `wholes` that `names` hold for, with the entry that alone can give it up. That is undefined for
+ * one with an entry of its own, and for one held by the name of its group in `wholes`, which gives way to the names of the
+ * others. The tools of a server or an app are no such names, so one of them can only go with its server or app. */
+export function heldBy(part: SetPart, names: string[], items: string[], wholes: string[]): Map<string, string | undefined> {
+  const entries = names.map((name) => ({ name, covers: covering(part, name), whole: wholes.includes(name) }))
+  const listed = new Set(part === "tools" ? items.filter((item) => !wholes.includes(item)) : [])
+  const around = (tool: string) => [...tool.matchAll(BELOW)].map(({ index }) => tool.slice(0, index)).find((start) => listed.has(start))
+  return new Map([...items, ...wholes].flatMap((id) => {
+    const by = entries.filter(({ covers }) => covers(id))
+    const wider = by.find(({ name, whole }) => name !== id && !whole && !covering(part, id)(name))?.name
+    return by.length > 0 ? [[id, wider ?? (by.some(({ whole }) => whole) ? around(id) : undefined)] as const] : []
+  }))
 }
 
 export function spaceOf(view: SpacesView, id: SpaceId): SpaceView | undefined {
