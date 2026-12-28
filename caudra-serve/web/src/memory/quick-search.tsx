@@ -8,7 +8,7 @@ import { NodePicker, useListedNodes } from "#web/fleet/node-picker"
 import { keyContext } from "#web/lib/keybindings"
 import { useMemoryNavigate } from "#web/memory/links"
 import { ItemPlace, useHeld } from "#web/spaces/page-scope"
-import { answered, MEMORY_SEARCH_LIMIT, searchQuery, shownReply, useMemorySearch, type MemorySearch } from "@/headless/use-memory-search"
+import { answered, searchQuery, shownReply, useMemorySearch, type MemorySearch } from "@/headless/use-memory-search"
 import { HUB_MEMORY, LOCAL_PREFIX, MAX_SEARCH_QUERY, type CollectionHit, type Highlights, type MemoryCollection, type MemoryOwner, type NoteHit } from "@/memory/api"
 import { highlightParts, movedActive, resultKey, searchResults, type SearchResult } from "@/memory/search"
 import {
@@ -17,7 +17,6 @@ import {
   LOCAL_SECTION,
   localName,
   MATCHED_IN,
-  noBestMatches,
   noMatches,
   noteCount,
   NOTES_GROUP,
@@ -30,7 +29,6 @@ import {
   SEARCHING,
   SHARED_SECTION,
 } from "@/memory/text"
-import type { ItemRef } from "@/spaces/api"
 
 /** Keys that move through the results, opening them again after Escape closed them. */
 const ARROWS = new Set(["ArrowDown", "ArrowUp"])
@@ -113,12 +111,13 @@ function NoteRow({ hit, collections, place }: RowProps<NoteHit>) {
   )
 }
 
-/** What the panel says besides its rows: that a search runs, that it failed, or in `none` that it found nothing. The live
- * region beside the field announces the counts. */
-function SearchState({ search, none }: { search: MemorySearch; none: string | null }) {
+/** What the panel says besides its rows: that a search runs, failed, or found nothing. The live region beside the
+ * field announces the counts. */
+function SearchState({ search, space }: { search: MemorySearch; space: string | undefined }) {
   if (search.state === "failed") return <p role="alert" className="px-2 py-1.5 text-sm text-destructive" data-testid="memory-search-failed">{search.message}</p>
   if (search.state === "loading" && search.reply === null) return <p className="px-2 py-1.5 text-sm text-muted-foreground">{SEARCHING}</p>
-  return none !== null && <p className="px-2 py-1.5 text-sm text-muted-foreground" data-testid="memory-search-empty">{none}</p>
+  if (search.state === "ready" && searchResults(search.reply).length === 0) return <p className="px-2 py-1.5 text-sm text-muted-foreground" data-testid="memory-search-empty">{noMatches(search.query, space)}</p>
+  return null
 }
 
 interface QuickSearchProps {
@@ -132,38 +131,30 @@ interface QuickSearchProps {
 
 /** The quick search over `owner`'s memory: a field whose results open under it as you type, collections then notes,
  * each matched in its name or contents. Up and Down pick a row, Enter opens it, Escape closes the results, and `/`
- * focuses the field from anywhere on the page. In a space it shows only what that space has, for which it asks for as many
- * matches as the server gives, as the server searches all of them. */
+ * focuses the field from anywhere on the page. In a space it finds only what that space has. */
 export function MemoryQuickSearch({ owner, collections, at, className }: QuickSearchProps) {
   const id = useId()
   const field = useRef<HTMLInputElement>(null)
   const [typed, setTyped] = useState("")
   const [open, setOpen] = useState(false)
   const [active, setActive] = useState(0)
-  const { space, shows } = useHeld(at)
-  const search = useMemorySearch(owner, typed, undefined, space === null ? undefined : MEMORY_SEARCH_LIMIT)
+  const { space } = useHeld(at)
+  const search = useMemorySearch(owner, typed, { space: space?.id })
   const navigate = useMemoryNavigate(owner)
   useSlashFocus(field)
-  /** What the spaces list a collection as: the notes of a project as that project, which is empty for those in none. */
-  const itemOf = (id: string): ItemRef => id.startsWith(LOCAL_PREFIX) ? { kind: "project", item: collections.find((collection) => collection.id === id)?.project_id ?? "" } : { kind: "memory", item: id }
-  const isHere = (id: string) => {
-    const { kind, item } = itemOf(id)
-    return space === null || shows(kind, item)
-  }
   const placeOf = (id: string) => {
-    const { kind, item } = itemOf(id)
-    return owner === HUB_MEMORY && <ItemPlace kind={kind} id={item} />
+    if (owner !== HUB_MEMORY) return null
+    if (!id.startsWith(LOCAL_PREFIX)) return <ItemPlace kind="memory" id={id} />
+    return <ItemPlace kind="project" id={collections.find((collection) => collection.id === id)?.project_id ?? ""} />
   }
-  const found = shownReply(search)
-  const reply = found && { ...found, collections: found.collections.filter(({ id }) => isHere(id)), notes: found.notes.filter(({ collection }) => isHere(collection)) }
+  const reply = shownReply(search)
   const fresh = answered(search, typed)
   const results = searchResults(reply)
-  const none = search.state !== "ready" || results.length > 0 ? null : space !== null && search.reply.truncated ? noBestMatches(space.name) : noMatches(search.query, space?.name)
   const shown = open && searchQuery(typed) !== ""
   const current = Math.min(active, Math.max(results.length - 1, 0))
   const optionId = (index: number) => `${id}-option-${index}`
   const activeId = shown && results.length > 0 ? optionId(current) : undefined
-  const announced = shown && fresh ? (none ?? resultCount(results.length)) : ""
+  const announced = shown && fresh ? (results.length === 0 ? noMatches(searchQuery(typed), space?.name) : resultCount(results.length)) : ""
   useEffect(() => {
     if (activeId !== undefined) document.getElementById(activeId)?.scrollIntoView({ block: "nearest" })
   }, [activeId])
@@ -255,12 +246,12 @@ export function MemoryQuickSearch({ owner, collections, at, className }: QuickSe
       </span>
       {shown && (
         <div className="absolute inset-x-0 top-full z-50 mt-1 flex max-h-[min(28rem,60dvh)] flex-col overflow-y-auto overscroll-contain rounded-lg bg-popover p-1 text-popover-foreground shadow-md ring-1 ring-foreground/10" data-testid="memory-search-results">
-          <SearchState search={search} none={none} />
+          <SearchState search={search} space={space?.name} />
           <div id={`${id}-results`} role="listbox" aria-label={SEARCH_MEMORY} aria-busy={!fresh} className={cn("flex flex-col transition-opacity", !fresh && "opacity-60")}>
             {group(COLLECTIONS_GROUP, "collection")}
             {group(NOTES_GROUP, "note")}
           </div>
-          {reply?.truncated && results.length > 0 && <p className="px-2 pt-1.5 pb-1 text-xs text-muted-foreground" data-testid="memory-search-limited">{RESULTS_LIMITED}</p>}
+          {reply?.truncated && <p className="px-2 pt-1.5 pb-1 text-xs text-muted-foreground" data-testid="memory-search-limited">{RESULTS_LIMITED}</p>}
         </div>
       )}
       <span role="status" className="sr-only" data-testid="memory-search-status">{announced}</span>

@@ -7,10 +7,10 @@ import { ACTIVITY_VIEW } from "#web/memory/links"
 import { pageAddress, pageNamed } from "#web/spaces/space-pages"
 import { buttonNamed, choose, click, flush, menuOf, mount, pause, pickFromMenu, shows, testId, testIds, type, unmount } from "#web/test/spaces"
 import { inSpace } from "@/env/text"
-import { MEMORY_SEARCH_LIMIT, SEARCH_DEBOUNCE_MS } from "@/headless/use-memory-search"
+import { SEARCH_DEBOUNCE_MS } from "@/headless/use-memory-search"
 import { HUB_PROJECTS_PATH } from "@/hub-projects/api"
 import { collectionPath, collectionsPath, HUB_MEMORY, searchPath, type CollectionHit, type MemoryCollection, type NoteHit } from "@/memory/api"
-import { actionsFor, DELETE, LOCAL_SECTION, MANAGE_NODES, NEW_COLLECTION, noBestMatches, noMatches, resultCount, SHARED_SECTION } from "@/memory/text"
+import { actionsFor, DELETE, LOCAL_SECTION, MANAGE_NODES, NEW_COLLECTION, noMatches, resultCount, SHARED_SECTION } from "@/memory/text"
 import { GENERAL, type SpaceId, type SpacesView } from "@/spaces/api"
 import { CANCEL, fromSpace, inAndSharedWith, MOVE_ITEM, SHARE_ITEM, stopSharingWith } from "@/spaces/text"
 import { CAUDRA, CLIENT, ONLY_GENERAL, RELEASE, spacesHub, TEST_SPACES, testItem, unknownSpace, type SpacesHub } from "@/test/spaces"
@@ -32,7 +32,8 @@ const STYLE = collection("style")
 const WEB_NOTES = collection("local:web", { kind: "local", project: "web-0123456789abcdef", project_id: WEB })
 /** Its folder belongs to no project. */
 const LAB_NOTES = collection("local:lab", { kind: "local", project: "lab-0123456789abcdef" })
-const COLLECTIONS = [collection("brand"), collection("default"), collection("release"), STYLE, LAB_NOTES, WEB_NOTES]
+const BRAND = collection("brand")
+const COLLECTIONS = [BRAND, collection("default"), collection("release"), STYLE, LAB_NOTES, WEB_NOTES]
 /** General has `default`, Caudra `style` and the project web, Release `release`. Client shares `brand` with Caudra. */
 const ITEMS = [
   testItem("memory", "default", "default"),
@@ -45,17 +46,15 @@ const FROM_CLIENT = fromSpace("Client", "read")
 
 const collectionHit = ({ id, kind, project }: MemoryCollection): CollectionHit => ({ id, kind, project, description: "", note_count: 1, match: { field: "name", text: id, highlights: [] } })
 const noteHit = ({ id }: MemoryCollection): NoteHit => ({ collection: id, name: NOTE, tokens: 1, updated_ms: 0, match: { field: "name", text: NOTE, highlights: [] } })
-/** Every collection and a note of each matches. */
-const EVERYTHING = { collections: COLLECTIONS.map(collectionHit), notes: COLLECTIONS.map(noteHit), truncated: false }
-/** Only something of Release matches. */
-const IN_RELEASE = { collections: [], notes: [noteHit(collection("release"))], truncated: false }
+/** What the search answers when these collections and a note of each match. */
+const found = (collections: MemoryCollection[]) => ({ collections: collections.map(collectionHit), notes: collections.map(noteHit), truncated: false })
 
 /** What the hub says of the {@link COLLECTIONS}. */
 const ANSWERS = {
   [COLLECTIONS_PATH]: { revision: "1", collections: COLLECTIONS },
   [collectionPath(HUB_MEMORY, STYLE.id)]: { ...STYLE, notes: [] },
   [`${collectionPath(HUB_MEMORY, NEW)}/placement-review`]: { projects: [], project: null, up_to_date: false, review: null },
-  [SEARCH_PATH]: EVERYTHING,
+  [SEARCH_PATH]: found(COLLECTIONS),
 }
 
 afterEach(unmount)
@@ -94,32 +93,31 @@ test("the search of every space says which one each match is from", async () => 
   expect(hub.read.at(-1)).toBe(searchPath(HUB_MEMORY, { q: QUERY }))
 })
 
-test("the search of a space finds only what that space has, among as many matches as the server gives", async () => {
-  const hub = await open(CAUDRA)
+test("the search of a space asks the server for what that space has, and says what of it another one shares", async () => {
+  const hub = await open(CAUDRA, { answers: { ...ANSWERS, [SEARCH_PATH]: found([BRAND, STYLE, WEB_NOTES]) } })
   await search()
 
+  expect(hub.read.at(-1)).toBe(`${SEARCH_PATH}?q=${QUERY}&space=${CAUDRA}`)
   const places = [["brand", FROM_CLIENT], ["style", undefined], ["web", undefined]]
   expect(matches()).toEqual([...places.map(([name, place]) => [name, undefined, place]), ...places.map(([name, place]) => [NOTE, name, place])])
   expect(testId("memory-search-status")?.textContent).toBe(resultCount(6))
-  expect(hub.read.at(-1)).toBe(searchPath(HUB_MEMORY, { q: QUERY, limit: MEMORY_SEARCH_LIMIT }))
 })
 
-test.each<[string, SpaceId | null, unknown, string]>([
-  ["nothing matches anywhere", null, { ...IN_RELEASE, notes: [] }, noMatches(QUERY)],
-  ["nothing in the space matches", CAUDRA, IN_RELEASE, noMatches(QUERY, "Caudra")],
-  ["the space may have matches that the server left out", CAUDRA, { ...IN_RELEASE, truncated: true }, noBestMatches("Caudra")],
-])("the search says when %s", async (_, space, answer, said) => {
-  await open(space, { answers: { ...ANSWERS, [SEARCH_PATH]: answer } })
+test.each<[string, SpaceId | null, string]>([
+  ["nothing matches anywhere", null, noMatches(QUERY)],
+  ["nothing in the space matches", CAUDRA, noMatches(QUERY, "Caudra")],
+])("the search says when %s", async (_, space, said) => {
+  await open(space, { answers: { ...ANSWERS, [SEARCH_PATH]: found([]) } })
   await search()
 
   expect([testId("memory-search-empty")?.textContent, testId("memory-search-status")?.textContent, matches()]).toEqual([said, said, []])
 })
 
 test("on the page of a collection the search looks in the picked space, where the way back leads", async () => {
-  await openStyle(RELEASE)
+  const hub = await openStyle(RELEASE)
   await search()
 
-  expect(matches().map(([name]) => name)).toEqual(["release", NOTE])
+  expect(hub.read.at(-1)).toBe(`${SEARCH_PATH}?q=${QUERY}&space=${RELEASE}`)
 })
 
 test.each<[string, SpacesView, SpaceId | null, string | null, SpaceId | undefined, string | null]>([

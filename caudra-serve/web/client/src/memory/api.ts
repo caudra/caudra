@@ -218,11 +218,14 @@ export type Highlights = z.infer<typeof highlightsSchema>
 export interface SearchQuery {
   q: string
   collection?: string
+  /** Keeps only what the agents of this space may use. Older machines ignore it. */
+  space?: SpaceId
   limit?: number
 }
-export const searchPath = (owner: MemoryOwner, { q, collection, limit }: SearchQuery) => {
+export const searchPath = (owner: MemoryOwner, { q, collection, space, limit }: SearchQuery) => {
   const params = new URLSearchParams({ q })
   if (collection !== undefined) params.set("collection", collection)
+  if (space !== undefined) params.set("space", space)
   if (limit !== undefined) params.set("limit", String(limit))
   return `${memoryRoot(owner)}/search?${params}`
 }

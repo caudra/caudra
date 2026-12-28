@@ -168,7 +168,7 @@ function Notes({ owner, page, bulk }: { owner: MemoryOwner; page: MemoryCollecti
   const [creating, setCreating] = useState(false)
   const [deleting, setDeleting] = useState<readonly string[]>([])
   const detail = page.detail!
-  const search = useMemorySearch(owner, query, detail.id, COLLECTION_SEARCH_LIMIT)
+  const search = useMemorySearch(owner, query, { collection: detail.id, limit: COLLECTION_SEARCH_LIMIT })
   const reply = shownReply(search)
   const shown = matchingNotes(detail.notes, query, order, reply?.notes)
   const searching = search.state === "loading"
