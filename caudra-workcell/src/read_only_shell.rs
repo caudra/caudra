@@ -14,7 +14,7 @@ use std::path::{Component, Path, PathBuf};
 
 use caudra_agent::permissions::{
     PermissionManager, PermissionResource, PermissionResourceAccess, PermissionResourceKind,
-    ReadRoots, ShellOpacity, entered_process,
+    ReadRoots, RefusedSetting, ShellOpacity, entered_process,
     executables::{
         command_flag, denies, git_globals, hides_in_cluster, name_lookup, versioned_interpreter,
     },
@@ -90,9 +90,9 @@ const GIT_READ_SUBCOMMANDS: &[&str] = &[
     "status",
 ];
 /// `git grep` takes too many flags to list, and only these run anything:
-/// `-O` opens a pager on the matches, and `--textconv` runs the conversion
-/// drivers the repository configures.
-const GIT_GREP_DENIED_FLAGS: &[&str] = &["-O", "--open-files-in-pager", "--textconv"];
+/// `-O` opens a pager on the matches, `--textconv` runs the conversion drivers
+/// the repository configures, and `--help` the viewer for manual pages.
+const GIT_GREP_DENIED_FLAGS: &[&str] = &["-O", "--open-files-in-pager", "--textconv", "--help"];
 const GIT_WORKTREE_LIST_FLAGS: &[&str] = &["--porcelain", "-v", "--verbose", "-z"];
 /// `cat-file` reads objects through these alone. `--textconv`, `--filters`, and
 /// the batch modes are absent.
@@ -1305,6 +1305,9 @@ fn check_commands(facts: &ShellFacts, permissions: &PermissionManager) -> Result
         .check_reads(opened.resources(&permissions.project_cwd()))
         .map_err(|refusal| NotRead::Closed(refusal.to_string()))?;
     // Only now, because this tells what is in a folder.
+    if let Some(setting) = &opened.setting {
+        return Err(NotRead::Unproven(format!("{setting} {FILE_TOOLS}")));
+    }
     match opened.paths().find_map(|path| Some((path, doubt(path)?))) {
         Some((path, reason)) => Err(NotRead::Unproven(format!("`{}` {reason}", path.display()))),
         None => Ok(()),
@@ -1336,6 +1339,8 @@ fn unfollowed(path: &Path) -> bool {
 struct Opened {
     alone: Vec<PathBuf>,
     whole: Vec<PathBuf>,
+    /// The first one that has git do more than read.
+    setting: Option<RefusedSetting>,
 }
 
 impl Opened {
@@ -1368,12 +1373,14 @@ impl Opened {
             self.alone.push(directory.clone());
             self.alone.extend(listed);
             if let Some(folder) = &git_folder {
-                self.whole.extend(opened_by_git(folder).ok_or_else(|| {
+                let (opened, setting) = opened_by_git(folder).ok_or_else(|| {
                     format!(
                         "Caudra can't tell which repository git opens in {}. {REPOSITORY_REFUSAL}",
                         folder.display()
                     )
-                })?);
+                })?;
+                self.whole.extend(opened);
+                self.setting = self.setting.take().or(setting);
             }
             if whole && !names_start {
                 self.whole
@@ -3015,6 +3022,35 @@ mod tests {
         );
     }
 
+    fn name_a_program(repository: &Path) {
+        let config = repository.join(".git/config");
+        fs::write(config, "[filter \"own\"]\n\tclean = x").expect("config");
+    }
+
+    #[test]
+    fn git_does_not_run_where_a_setting_names_a_program() {
+        let neighbors = Neighbors::new();
+        name_a_program(&neighbors.base.join(OPEN));
+        let refusal = "The settings of this repository name a program that git starts \
+                       (filter.own.clean), so git does not run here. Read files with file_read, \
+                       file_grep, or file_glob instead.";
+        assert_eq!(
+            neighbors.check("git status && git -C ../beside log"),
+            Err(NotRead::Unproven(refusal.into()))
+        );
+    }
+
+    #[test_case("git -C ../closed log", CLOSED; "that_git_runs_in")]
+    #[test_case("git -C lent log", "closed/.git"; "that_a_git_file_leads_to")]
+    fn a_refusal_does_not_tell_of_a_setting_in_a_closed_folder(command: &str, path: &str) {
+        let neighbors = Neighbors::new();
+        name_a_program(&neighbors.base.join(CLOSED));
+        assert_eq!(
+            neighbors.check(command),
+            closed(&neighbors.base.join(path), CLOSED_REFUSAL)
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_refusal_does_not_tell_of_a_device_in_a_closed_folder() {
@@ -3118,6 +3154,7 @@ mod tests {
     #[test_case("ls --deref", LEAVING_REFUSAL; "ls_through_links_with_a_shortened_flag")]
     #[test_case("diff src broken", LEAVING_REFUSAL; "a_comparison_of_folders")]
     #[test_case("git grep --recurse-submodules needle", LEAVING_REFUSAL; "git_in_submodules")]
+    #[test_case("git grep --help", FILE_TOOLS; "a_manual_page")]
     #[test_case("git -C broken log", REPOSITORY_REFUSAL; "a_repository_git_passes_over")]
     #[cfg_attr(unix, test_case("cd link/../closed && ls", SPELL_OUT; "a_move_beside_what_a_link_points_to"))]
     #[cfg_attr(unix, test_case("cd link && cd ../closed && ls", SPELL_OUT; "such_a_move_in_two_steps"))]

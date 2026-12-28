@@ -5,10 +5,13 @@
 //! space sees the rest, which holds something of every space. Everything else
 //! is open to every space. A shell runs as the user, so it passes these walls,
 //! but where only commands that read may run, those open no more than the file
-//! tools do.
+//! tools do. There no tool changes a file that names or is a program which such
+//! a command or Caudra itself then starts.
 
 use std::cell::{LazyCell, OnceCell};
 use std::collections::HashMap;
+use std::env;
+use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::iter;
@@ -36,12 +39,14 @@ use caudra_typst::packages::PackageDirs;
 use caudra_typst::templates::TEMPLATES_SUBDIR;
 use thiserror::Error;
 
+use super::repository::{global_settings, may_be_bare};
 use super::structured::is_filesystem_read_kind;
 use super::{
     PermissionManager, PermissionPolicyError, PermissionResource, PermissionResourceAccess,
     PermissionResourceKind, normalize_scope_path,
 };
 use crate::agent::INSTRUCTION_FILES;
+use crate::apps::shell_env;
 use crate::decisions::PERMISSION_QUESTION_FILE;
 use crate::library::LibraryRoots;
 use crate::projects::{
@@ -58,6 +63,17 @@ const PROCESSES: &str = "/proc";
 const OWN_PROCESS: &str = "/proc/self";
 /// How many links Linux follows in one path.
 const MAX_LINKS: usize = 40;
+const PATH_VARIABLE: &str = "PATH";
+const KEEPS_GIT: &str =
+    "No tool changes files in .git, because git runs programs that are named there.";
+const KEEPS_GIT_DIRECTORIES: &str =
+    "No tool changes files in a git directory, because git runs programs that are named there.";
+const KEEPS_COMMANDS: &str =
+    "No tool changes files in a folder of PATH, because commands run programs from there.";
+const KEEPS_SETTINGS: &str =
+    "No tool changes Caudra's settings, because Caudra runs programs that are named there.";
+const KEEPS_GIT_SETTINGS: &str =
+    "No tool changes git's global settings, because git runs programs that are named there.";
 /// What is in the configuration directory besides [`CONFIG_FILES`].
 const OTHER_CONFIGURATION: [&str; 6] = [
     INSTRUCTION_FILES[0],
@@ -88,8 +104,8 @@ enum WallError {
         .0.display()
     )]
     Claims(PathBuf),
-    #[error("{0}. No tool changes files in .git, because git runs programs that are named there.")]
-    Git(Refusal),
+    #[error("{0}. {1}")]
+    StartsPrograms(Refusal, &'static str),
     #[error(transparent)]
     Refused(#[from] Refusal),
     #[error("the projects of this machine could not be read: {0}")]
@@ -121,7 +137,7 @@ impl PermissionManager {
                 .try_for_each(|resource| walls.check(resource, &cwd))
         };
         check().map_err(|error: WallError| {
-            if let WallError::Git(refusal) = &error {
+            if let WallError::StartsPrograms(refusal, _) = &error {
                 space.refuse(refusal.clone());
             }
             PermissionPolicyError(error.to_string())
@@ -216,6 +232,7 @@ struct Walls {
     caudras: Vec<Holder>,
     /// The folders whose content Caudra offers to the agents of every space.
     offered: Vec<PathBuf>,
+    directories: Directories,
 }
 
 /// The directories Caudra keeps for itself. Some are the same one on Windows.
@@ -249,6 +266,13 @@ impl Directories {
                 let target = entry.is_symlink().then(|| resolved(&entry));
                 iter::once(entry).chain(target)
             })
+    }
+
+    /// Whether Caudra may read a setting from `path`. Where one directory holds
+    /// more than the settings, only what is named counts.
+    fn holds_settings(&self, path: &Path) -> bool {
+        (self.config != self.state && path.starts_with(&self.config))
+            || self.configuration().any(|entry| path.starts_with(entry))
     }
 
     /// The directories, and what is in them for more agents than the rest,
@@ -326,6 +350,7 @@ impl Walls {
             per_space: [state.join(REMEMBERED_SECRETS_DIR), scratch],
             caudras,
             offered: directories.offered(),
+            directories,
         }))
     }
 
@@ -349,14 +374,12 @@ impl Walls {
             )
         );
         self.check_access(path, reading)?;
-        let in_git = path
-            .iter()
-            .any(|part| part.eq_ignore_ascii_case(GIT_MARKER));
         if let Some(by) = self.view.limits().read_only_commands()
             && !reading
-            && in_git
+            && let Some(reason) = self.starts_programs(path)
         {
-            return Err(WallError::Git(Refusal::NotReadOnly { by: by.clone() }));
+            let refusal = Refusal::NotReadOnly { by: by.clone() };
+            return Err(WallError::StartsPrograms(refusal, reason));
         }
         let alone = resource.kind == PermissionResourceKind::File
             || resource
@@ -379,6 +402,30 @@ impl Walls {
             None => Err(WallError::Closed(path.to_path_buf())),
             Some(Access::Read) if !reading => Err(WallError::ReadOnly(path.to_path_buf())),
             Some(_) => Ok(()),
+        }
+    }
+
+    /// Why nobody changes `path` where only commands that read may run. A git
+    /// directory with another name ends where a checkout in it begins.
+    fn starts_programs(&self, path: &Path) -> Option<&'static str> {
+        let repository = path
+            .ancestors()
+            .find(|folder| may_be_bare(folder) || folder.join(GIT_MARKER).exists());
+        if path
+            .iter()
+            .any(|part| part.eq_ignore_ascii_case(GIT_MARKER))
+        {
+            Some(KEEPS_GIT)
+        } else if repository.is_some_and(may_be_bare) {
+            Some(KEEPS_GIT_DIRECTORIES)
+        } else if command_folders().any(|folder| path.parent() == Some(folder.as_path())) {
+            Some(KEEPS_COMMANDS)
+        } else if self.directories.holds_settings(path) {
+            Some(KEEPS_SETTINGS)
+        } else if global_settings().any(|place| path.starts_with(resolved(&place))) {
+            Some(KEEPS_GIT_SETTINGS)
+        } else {
+            None
         }
     }
 
@@ -521,6 +568,16 @@ impl Walls {
     }
 }
 
+/// The folders where Caudra and the shells it starts find a program by its name.
+fn command_folders() -> impl Iterator<Item = PathBuf> {
+    let set = shell_env().set.remove(PATH_VARIABLE).map(OsString::from);
+    [env::var_os(PATH_VARIABLE), set]
+        .into_iter()
+        .flatten()
+        .flat_map(|path| env::split_paths(&path).collect::<Vec<_>>())
+        .map(|folder| resolved(&folder))
+}
+
 /// Whether `path` is in what Linux shows of a process, such as the secrets in
 /// the environment of a command another space runs.
 fn shows_a_process(path: &Path) -> bool {
@@ -608,7 +665,9 @@ mod tests {
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::process::Command;
 
-    use caudra_config::PermissionsConfig;
+    use caudra_config::decisions::DecisionsConfig;
+    use caudra_config::shell_env::ShellEnvConfig;
+    use caudra_config::{AppsConfig, PermissionsConfig};
     use caudra_storage::auth::now_millis;
     use caudra_storage::id::SessionId;
     use caudra_storage::project_registry::{
@@ -627,6 +686,7 @@ mod tests {
     use super::PermissionResourceKind::{Directory, File};
     use super::*;
     use crate::StoredSession;
+    use crate::apps::{self, ModelAccess, ToolLists};
     use crate::permissions::enforce::EvaluationContext;
     use crate::permissions::tests::{mgr_with, project_read_request};
     use crate::permissions::{filesystem_permission_resource, opened_by_git};
@@ -748,29 +808,21 @@ mod tests {
                 .unwrap()
         }
 
-        /// The walls on Windows, where Caudra keeps its configuration, state,
-        /// data and logs in the one directory `root`.
-        fn walls_in_one_directory(&self, root: &Path, space: SpaceId) -> Walls {
-            let directories = Directories {
-                config: root.to_path_buf(),
-                state: root.to_path_buf(),
-                data: root.to_path_buf(),
-                cache: root.join("cache"),
-                logs: root.to_path_buf(),
-                scratch: self.scratch.clone(),
-            };
-            Walls {
-                caudras: directories.holders((space == GENERAL).then_some(Access::Home)),
-                offered: directories.offered(),
-                ..self.walls(space)
-            }
+        /// The walls around an agent of General for which only commands that
+        /// read may run, and around one that has no limit.
+        fn limited_and_free(&self) -> [Walls; 2] {
+            let space = SpaceContext::enter(&self.state, None, GENERAL).unwrap();
+            [only_reading(&space), space]
+                .map(|space| Walls::around(&space, &self.base).unwrap().unwrap())
         }
 
-        /// Whether an agent of `space` may search every folder git opens in `folder`.
+        /// Whether an agent of `space` may search every folder git opens in
+        /// `folder`, and git does no more than that.
         fn git_may_run_in(&self, folder: &Path, space: SpaceId) -> bool {
             let walls = self.walls(space);
-            opened_by_git(folder)
-                .is_some_and(|opened| opened.iter().all(|folder| search(&walls, folder).is_ok()))
+            opened_by_git(folder).is_some_and(|(opened, refused)| {
+                refused.is_none() && opened.iter().all(|folder| search(&walls, folder).is_ok())
+            })
         }
 
         fn share_theirs(&self, access: Option<Access>) {
@@ -810,6 +862,26 @@ mod tests {
             let notes = self.work_below_a_marker();
             git(&self.base.join("work/client/api"), &["init", "-q"]);
             notes
+        }
+    }
+
+    /// `walls` as they are on Windows, where Caudra keeps its configuration,
+    /// state, data and logs in the one directory `root`.
+    fn in_one_directory(walls: Walls, root: &Path) -> Walls {
+        let directories = Directories {
+            config: root.to_path_buf(),
+            state: root.to_path_buf(),
+            data: root.to_path_buf(),
+            cache: root.join("cache"),
+            logs: root.to_path_buf(),
+            scratch: walls.directories.scratch.clone(),
+        };
+        let general = (walls.view.space() == GENERAL).then_some(Access::Home);
+        Walls {
+            caudras: directories.holders(general),
+            offered: directories.offered(),
+            directories,
+            ..walls
         }
     }
 
@@ -1304,24 +1376,92 @@ mod tests {
         space.with_limits(ACTOR, limits).unwrap()
     }
 
-    /// Whether an agent may change the file where only commands that read may
-    /// run, and without a limit. It may always read it.
-    #[test_case(".git/config" => [false, true]; "in_a_repository")]
-    #[test_case("new/.git" => [false, true]; "that_makes_a_repository")]
-    #[test_case("new/.GIT/config" => [false, true]; "in_other_letters")]
-    #[cfg_attr(unix, test_case("linked/config" => [false, true]; "behind_a_link"))]
-    #[test_case(".gitattributes" => [true, true]; "beside_a_repository")]
-    fn no_tool_changes_what_git_runs_where_commands_only_read(file: &str) -> [bool; 2] {
+    /// Why an agent may not change `file` where only commands that read may
+    /// run. It may read it there, and change it without the limit.
+    fn kept([limited, free]: &[Walls; 2], file: &Path) -> Option<&'static str> {
+        read(limited, file).unwrap();
+        write(free, file).unwrap();
+        match write(limited, file) {
+            Ok(()) => None,
+            Err(WallError::StartsPrograms(_, reason)) => Some(reason),
+            Err(error) => panic!("{error}"),
+        }
+    }
+
+    /// Repositories in `folder`, which is one itself, whose git directories have
+    /// other names, as people name them to put checkouts beside each other.
+    fn repositories_under_other_names(folder: &Path) {
+        git(folder, &["init", "-q"]);
+        commit(folder);
+        git(
+            folder,
+            &["init", "-q", "--separate-git-dir", "store", "apart"],
+        );
+        for (git_dir, checkout, lead) in [
+            ("around/.bare", "around", "gitdir: ./.bare"),
+            ("itself", "itself", "gitdir: ."),
+        ] {
+            git(folder, &["init", "-q", "--bare", git_dir]);
+            fs::write(folder.join(checkout).join(GIT_MARKER), lead).unwrap();
+        }
+        git(folder, &["clone", "-q", "--bare", ".", "release.git"]);
+        let inside = ["worktree", "add", "-q", "--detach", "checkout"];
+        git(&folder.join("release.git"), &inside);
+    }
+
+    #[test_case(".git/config" => Some(KEEPS_GIT); "in_a_repository")]
+    #[test_case("new/.git" => Some(KEEPS_GIT); "that_makes_a_repository")]
+    #[test_case("new/.GIT/config" => Some(KEEPS_GIT); "in_other_letters")]
+    #[cfg_attr(unix, test_case("linked/config" => Some(KEEPS_GIT); "behind_a_link"))]
+    #[test_case("store/config" => Some(KEEPS_GIT_DIRECTORIES); "in_a_git_directory_beside_its_checkout")]
+    #[test_case("around/.bare/hooks/post-index-change" => Some(KEEPS_GIT_DIRECTORIES); "in_one_inside_its_checkout")]
+    #[test_case("itself/config" => Some(KEEPS_GIT_DIRECTORIES); "in_one_that_is_its_checkout")]
+    #[test_case("release.git/worktrees/checkout/config.worktree" => Some(KEEPS_GIT_DIRECTORIES); "in_what_a_linked_checkout_has_alone")]
+    #[test_case("release.git/checkout/new.md" => None; "in_a_checkout_inside_its_git_directory")]
+    #[test_case("around/new.md" => None; "beside_a_git_directory")]
+    #[test_case(".gitattributes" => None; "beside_a_repository")]
+    #[test_case("names/new.md" => None; "beside_a_file_named_head")]
+    fn no_tool_changes_what_git_runs_where_commands_only_read(file: &str) -> Option<&'static str> {
         let fixture = Fixture::new();
-        let theirs = fixture.base.join("theirs");
+        let plain = fixture.base.join("plain");
+        repositories_under_other_names(&plain);
+        fs::create_dir(plain.join("names")).unwrap();
+        fs::write(plain.join("names").join("HEAD"), "").unwrap();
         #[cfg(unix)]
-        symlink(theirs.join(GIT_MARKER), theirs.join("linked")).unwrap();
-        let space = SpaceContext::enter(&fixture.state, None, fixture.client).unwrap();
-        [only_reading(&space), space].map(|space| {
-            let walls = Walls::around(&space, &theirs).unwrap().unwrap();
-            read(&walls, &theirs.join(file)).unwrap();
-            write(&walls, &theirs.join(file)).is_ok()
-        })
+        symlink(plain.join(GIT_MARKER), plain.join("linked")).unwrap();
+        kept(&fixture.limited_and_free(), &plain.join(file))
+    }
+
+    /// The user has the shells of agents look for programs in `tools`, which is
+    /// a link to `bin`.
+    #[cfg(unix)]
+    #[test_case(|all| all.base.join("work/bin/grep") => Some(KEEPS_COMMANDS); "that_a_shell_of_an_agent_finds")]
+    #[test_case(|all| all.base.join("work/bin/notes/grep.md") => None; "in_a_folder_beside_it")]
+    #[test_case(|all| all.base.join("work/src/main.rs") => None; "of_a_project_beside_that_folder")]
+    #[test_case(|_| env::split_paths(&env::var_os(PATH_VARIABLE).unwrap()).next().unwrap().join("grep") => Some(KEEPS_COMMANDS); "that_caudra_finds")]
+    #[test_case(|all| all.config.join("mcp.toml") => Some(KEEPS_SETTINGS); "with_settings_of_caudra")]
+    #[test_case(|all| all.config.join("later.toml") => Some(KEEPS_SETTINGS); "beside_those")]
+    #[test_case(|_| home().unwrap().join(".gitconfig") => Some(KEEPS_GIT_SETTINGS); "with_settings_of_git")]
+    #[test_case(|all| all.config.with_file_name("git").join("attributes") => Some(KEEPS_GIT_SETTINGS); "with_more_of_those")]
+    fn no_tool_changes_a_program_or_its_name_where_commands_only_read(
+        file: fn(&Fixture) -> PathBuf,
+    ) -> Option<&'static str> {
+        let fixture = Fixture::new();
+        let work = fixture.base.join("work");
+        fs::create_dir(work.join("bin")).unwrap();
+        symlink("bin", work.join("tools")).unwrap();
+        let mut shell_env = ShellEnvConfig::default();
+        let tools = work.join("tools").to_str().unwrap().to_owned();
+        shell_env.set.insert(PATH_VARIABLE.to_owned(), tools);
+        apps::configure(
+            AppsConfig::default(),
+            shell_env,
+            None,
+            DecisionsConfig::default(),
+            ModelAccess::default(),
+            ToolLists::default(),
+        );
+        kept(&fixture.limited_and_free(), &file(&fixture))
     }
 
     #[test]
@@ -1555,13 +1695,14 @@ mod tests {
         let fixture = Fixture::new();
         let root = fixture.base.join("AppData");
         [fixture.caudra, GENERAL].map(|space| {
-            let walls = fixture.walls_in_one_directory(&root, space);
+            let walls = in_one_directory(fixture.walls(space), &root);
             read(&walls, &root.join(entry)).is_ok()
         })
     }
 
     /// Whether `[Caudra, General]` may read and write a setting by its own name
-    /// and by the one it leads to.
+    /// and by the one it leads to. Where only commands that read may run, nobody
+    /// writes it.
     #[cfg(unix)]
     #[test_case("mcp.toml"; "a_file")]
     #[test_case("providers/own.toml"; "a_file_in_a_folder")]
@@ -1574,7 +1715,7 @@ mod tests {
         let entry = Path::new(file).iter().next().unwrap();
         symlink(dotfiles.join(entry), config.join(entry)).unwrap();
         let open = |space| {
-            let walls = fixture.walls_in_one_directory(&config, space);
+            let walls = in_one_directory(fixture.walls(space), &config);
             write(&walls, &dotfiles.join(NOTE)).unwrap();
             [&config, &dotfiles].map(|folder| {
                 [read, write].map(|attempt| attempt(&walls, &folder.join(file)).is_ok())
@@ -1585,6 +1726,17 @@ mod tests {
             [fixture.caudra, GENERAL].map(open),
             [[[false; 2]; 2], [[true; 2]; 2]]
         );
+        let walls = fixture
+            .limited_and_free()
+            .map(|walls| in_one_directory(walls, &config));
+        let kept_in = |folder: &Path| kept(&walls, &folder.join(file));
+        assert_eq!(
+            [&*config, &*dotfiles].map(kept_in),
+            [Some(KEEPS_SETTINGS); 2]
+        );
+        for beside in [&dotfiles, &config.join(WORKTREES_DIR)] {
+            assert_eq!(kept(&walls, &beside.join(NOTE)), None);
+        }
     }
 
     #[cfg(unix)]

@@ -3,7 +3,8 @@
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::Path;
+use std::os::unix::fs::symlink;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use caudra_config::CODE_TOOL_NAME;
@@ -13,12 +14,12 @@ use http::Method;
 use serde_json::{Value, json};
 use test_case::test_case;
 
-use super::eventually;
 use super::space_hub::{
-    DONE, EMBEDDER, Hub, INNER, JUDGE, MODEL, OUTER, OWNER, REQUEST_TOKENS, SIBLING, Step, VECTOR,
-    VERDICT, project_of, run,
+    DONE, EMBEDDER, GENERAL, Hub, INNER, JUDGE, MODEL, OUTER, OWNER, REQUEST_TOKENS, SIBLING, Step,
+    VECTOR, VERDICT, project_of, run,
 };
 use super::spaces::{CODE_FIELD, returned, snippet, write_app};
+use super::{CONFIG_HOME, NAMESPACE, eventually};
 
 const PROMPT: &str = "Look around.";
 const NOTE: &str = "note.md";
@@ -27,6 +28,8 @@ const NO_LISTING: &str = "[tools]\nexcept = [\"file_glob\"]\n";
 const BLOCKED: &str = "The space \\\"Caudra\\\" blocks the tool file_glob";
 pub(super) const ONLY_READING: &str = "read_only_commands = true\n";
 const NOT_READING: &str = "allows only commands that read";
+const GIT_SETTINGS: &str = "No tool changes git's global settings";
+const SETTINGS: &str = "No tool changes Caudra's settings";
 const WALLED: &str = "is not open to the agents of this space";
 const PAUSED: &str = "is paused";
 const RELEASE_PAUSED: &str = r#"The space "Release" is paused"#;
@@ -249,6 +252,38 @@ fn a_space_runs_only_commands_that_read() {
     let made = ["before", "direct", "aside", "batched", "delegated"];
     let made = made.map(|name| folder.join(name).exists());
     assert_eq!(made, [true, false, false, false, false]);
+}
+
+/// They name programs that git and Caudra start later, by whatever name a tool finds them.
+#[test]
+fn no_tool_changes_global_settings_where_commands_only_read() {
+    let hub = Hub::start();
+    let project = hub.folder(GENERAL);
+    let config = hub.home.0.path().join(CONFIG_HOME);
+    let linked = project.join("gitconfig");
+    fs::create_dir(config.join("git")).expect("git's folder");
+    symlink(&linked, config.join("git/config")).expect("a link");
+    run(&mut hub.limit(GENERAL, ONLY_READING));
+    let files = [
+        linked,
+        config.join("git/attributes"),
+        config.join(NAMESPACE).join("mcp.toml"),
+        project.join(NOTE),
+    ];
+    let write = |file: &PathBuf| {
+        let input = json!({"filePath": file, "content": CONTENT});
+        Step::call("file_write", input)
+    };
+
+    let (mut acp, session) = hub.open(GENERAL, MODEL);
+    hub.model.play(files.iter().map(write));
+    acp.prompt(&session, PROMPT);
+
+    let answers = hub.model.answers();
+    assert_eq!(files.map(|file| file.exists()), [false, false, false, true]);
+    for (answer, refusal) in answers.iter().zip([GIT_SETTINGS, GIT_SETTINGS, SETTINGS]) {
+        assert!(answer.contains(refusal), "{answer}");
+    }
 }
 
 #[test]

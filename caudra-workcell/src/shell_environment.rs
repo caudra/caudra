@@ -1,11 +1,13 @@
 //! What a local shell command receives beyond Workcell's fixed allowlist, and how the
 //! environment tool describes it to the model by name only.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::env;
 use std::ffi::OsString;
 
 use caudra_agent::lent_env::{HubLayer, LentRow, LentStatus};
 use caudra_agent::origin_capture::{SESSION_VARIABLE, push_git_config};
+use caudra_agent::permissions::needed_settings;
 use caudra_agent::secrets::SessionSecrets;
 use caudra_agent::shell_environment::lent_rows;
 use caudra_agent::tools::ToolContext;
@@ -13,6 +15,7 @@ use caudra_config::shell_env::ShellEnvConfig;
 use caudra_config::shell_visible_environment;
 use caudra_storage::id::SessionId;
 use workcell::shell::ShellEnvironment;
+use workcell_tool_contract::shell_env::command_environment;
 
 use crate::pattern_analysis::NULL_DEVICE;
 
@@ -28,12 +31,15 @@ pub(crate) const BUILT_IN_ONLY: &str =
 const GIT_VARIABLES: &str = "GIT_";
 /// Names a file of flags for `rg`, and one of them runs a program.
 const RIPGREP_FLAGS: &str = "RIPGREP_CONFIG_PATH";
-/// Keep git from writing its index and from asking another host for objects.
+/// Keep git from writing its index, from asking another host for objects, and
+/// from the settings of the user and the machine, which can name programs.
 /// Older versions know only some of them.
-const GIT_READS: [(&str, &str); 3] = [
+const GIT_READS: [(&str, &str); 5] = [
     ("GIT_OPTIONAL_LOCKS", "0"),
     ("GIT_NO_LAZY_FETCH", "1"),
     ("GIT_ALLOW_PROTOCOL", "none"),
+    ("GIT_CONFIG_NOSYSTEM", "1"),
+    ("GIT_CONFIG_GLOBAL", NULL_DEVICE),
 ];
 /// Win over what a repository sets: git runs no monitor, no hook, and nothing to verify a signature
 /// or to make a merge again, keeps its index, takes no other folder for a repository, and stays out
@@ -65,11 +71,16 @@ pub(crate) fn local_shell_environment(
 }
 
 /// Has the programs of a line that only reads take no settings from `overlay`,
-/// and git the ones that keep it to reading.
+/// and git the ones that keep it to reading, beside those it can't work without.
 pub(crate) fn keep_to_reading(overlay: &mut Vec<(String, OsString)>) {
+    let environment: HashMap<_, _> = command_environment(overlay, |name| env::var_os(name))
+        .into_iter()
+        .collect();
+    let needed = needed_settings(|name| environment.get(name).cloned());
     overlay.retain(|(name, _)| !name.starts_with(GIT_VARIABLES) && name != RIPGREP_FLAGS);
     overlay.extend(GIT_READS.map(|(name, value)| (name.to_owned(), value.into())));
-    push_git_config(overlay, 0, GIT_SETTINGS);
+    let fixed = GIT_SETTINGS.map(|(name, value)| (name, value.into()));
+    push_git_config(overlay, 0, needed.into_iter().chain(fixed));
 }
 
 /// Names and counts, never values: `DOCKER_HOST, AWS_* (3 names), SSH_AUTH_SOCK (unset),
@@ -139,6 +150,10 @@ fn summary(
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    #[cfg(unix)]
+    use std::fs;
+    #[cfg(unix)]
+    use std::process::Command;
 
     use caudra_agent::lent_env::{HubChoice, LentEntry, LentKind, LentVariables, OwnSource};
     use caudra_agent::secrets::{SecretValue, SecretVaults};
@@ -197,6 +212,30 @@ mod tests {
         keep_to_reading(&mut overlay);
 
         assert_eq!(overlay.contains(&given), kept);
+    }
+
+    /// Git reads a repository of another owner only where the user trusts it.
+    #[cfg(unix)]
+    #[test_case("[safe]\n\tdirectory = *" => true; "trusted")]
+    #[test_case("" => false; "not_trusted")]
+    fn git_still_learns_which_folders_the_user_trusts(settings: &str) -> bool {
+        let home = TempDir::new().unwrap();
+        fs::write(home.path().join(".gitconfig"), settings).unwrap();
+        let mut overlay = vec![("HOME".to_owned(), home.path().into())];
+        keep_to_reading(&mut overlay);
+        let git = |command: &str, owner_differs: &str| {
+            Command::new("git")
+                .arg(command)
+                .current_dir(home.path())
+                .env_clear()
+                .envs(command_environment(&overlay, |name| env::var_os(name)))
+                .env("GIT_TEST_ASSUME_DIFFERENT_OWNER", owner_differs)
+                .output()
+                .is_ok_and(|output| output.status.success())
+        };
+
+        assert!(git("init", "0"));
+        git("status", "1")
     }
 
     #[test]

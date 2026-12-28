@@ -106,7 +106,7 @@ mod read_roots;
 pub use read_roots::ReadRoots;
 pub mod rebind;
 mod repository;
-pub use repository::opened_by_git;
+pub use repository::{RefusedSetting, needed_settings, opened_by_git};
 mod walls;
 pub use paths::{
     BOUNDARY_UNVERIFIABLE_PREFIX, normalize_scope_path, physical_boundary_check, scope_matches,

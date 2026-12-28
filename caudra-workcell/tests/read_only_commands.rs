@@ -1,12 +1,12 @@
-//! Commands of an agent that may only run commands that read, with the `git` on `PATH`, in a
-//! repository that names programs for git to run.
+//! Commands of an agent that may only run commands that read, with the `git` on `PATH`, where a
+//! repository or its user names programs for git to run.
 #![cfg(unix)]
 
 #[cfg(all(test, caudra_dev_dylib))]
 extern crate dev_dylib;
 
 use std::fs::{self, File, Permissions};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime};
@@ -27,9 +27,15 @@ const FOLDER: &str = "folder";
 /// The subject of a commit that only a submodule has.
 const NEWS: &str = "beacon";
 const STATUS: &str = "git status --short";
+const STATUS_IN_FOLDER: &str = "git -C folder status --short";
 const LOG: &str = "git log";
 const PGP: &str = "PGP SIGNATURE";
 const HOME: &str = "HOME";
+const DIFF: &str = "git diff";
+const USER_SETTINGS: &str = ".gitconfig";
+const REPOSITORY_SETTINGS: &str = "project/.git/config";
+/// Settings that an agent may write, because nothing tells that git reads them.
+const SHARED_SETTINGS: &str = "project/shared";
 const EXTERNAL_DIFF: &str = "GIT_EXTERNAL_DIFF";
 const FSMONITOR: &str = "core.fsmonitor";
 const EXECUTABLE: u32 = 0o755;
@@ -77,6 +83,21 @@ impl Project {
         for (setting, value) in settings {
             self.git(&["config", setting, value]);
         }
+    }
+
+    /// Sets `setting` in the settings at `file`, below the home folder.
+    fn set(&self, file: &str, setting: &str, value: &str) {
+        let file = self.home.path().join(file);
+        fs::create_dir_all(file.parent().expect("a folder")).expect("its folder");
+        self.git(&["config", "--file", &file.to_string_lossy(), setting, value]);
+    }
+
+    fn change_the_note(&self) {
+        fs::write(self.root.join(NOTE), "").expect("a change");
+    }
+
+    fn write_attributes(&self, attributes: &str) {
+        fs::write(self.root.join(".gitattributes"), attributes).expect("attributes");
     }
 
     /// Gives the note another time and the same text, so that git reads it again and notes that in
@@ -190,7 +211,7 @@ fn a_signature(project: &mut Project, kind: &str) {
 
 /// A merge that git makes again to show it, with a program for what both sides changed.
 fn a_merge(project: &mut Project) {
-    fs::write(project.root.join(".gitattributes"), "* merge=own").expect("attributes");
+    project.write_attributes("* merge=own");
     project.git(&["checkout", "-q", "-b", "side"]);
     project.commit_a_note(&project.root, "theirs");
     project.git(&["checkout", "-q", "-"]);
@@ -217,11 +238,57 @@ fn a_submodule_with_a_monitor(project: &mut Project) {
     project.git(&["-C", FOLDER, "config", FSMONITOR, &project.program()]);
 }
 
+fn a_submodule_that_git_looks_into(project: &mut Project) {
+    a_submodule_with_a_monitor(project);
+    project.set("project/.gitmodules", "submodule.folder.ignore", "none");
+}
+
 fn a_variable(project: &mut Project) {
     let program = project.program();
     let settings = &mut project.ctx.config.shell_env.set;
     settings.insert(EXTERNAL_DIFF.into(), program);
-    fs::write(project.root.join(NOTE), "").expect("a change");
+    project.change_the_note();
+}
+
+fn a_diff(project: &mut Project, settings: &str) {
+    project.set(settings, "diff.external", &project.program());
+    project.change_the_note();
+}
+
+fn a_diff_in_an_included_file(project: &mut Project) {
+    project.configure(&[("include.path", "../shared")]);
+    a_diff(project, SHARED_SETTINGS);
+}
+
+fn a_diff_behind_a_link(project: &mut Project) {
+    let [settings, shared] =
+        [REPOSITORY_SETTINGS, SHARED_SETTINGS].map(|file| project.home.path().join(file));
+    fs::rename(&settings, &shared).expect("the settings elsewhere");
+    symlink(shared, settings).expect("a link");
+    a_diff(project, SHARED_SETTINGS);
+}
+
+/// A script of the project that turns the note into text.
+fn a_conversion(project: &mut Project) {
+    project.script(&project.root.join("show"));
+    project.configure(&[("diff.own.textconv", "./show")]);
+    project.write_attributes("* diff=own");
+    project.change_the_note();
+}
+
+/// A script of the project that git runs on the note before it compares it.
+fn a_filter(project: &mut Project, settings: &str) {
+    project.script(&project.root.join("clean"));
+    project.set(settings, "filter.own.clean", "./clean");
+    project.write_attributes("* filter=own");
+    project.age_the_note();
+}
+
+fn a_filter_of_a_linked_checkout(project: &mut Project) {
+    project.git(&["worktree", "add", "-q", FOLDER]);
+    project.configure(&[("extensions.worktreeConfig", "true")]);
+    project.root.push(FOLDER);
+    a_filter(project, "project/.git/worktrees/folder/config.worktree");
 }
 
 fn a_folder_that_looks_like_a_repository(project: &mut Project) {
@@ -230,20 +297,13 @@ fn a_folder_that_looks_like_a_repository(project: &mut Project) {
         fs::create_dir_all(folder.join(inner)).expect("a folder of a repository");
     }
     fs::write(folder.join("HEAD"), "ref: refs/heads/main\n").expect("its HEAD");
-    let config = folder.join("config");
     for (setting, value) in [
         ("core.repositoryformatversion", "0"),
         ("core.bare", "false"),
         ("core.worktree", ".."),
         (FSMONITOR, &project.program()),
     ] {
-        project.git(&[
-            "config",
-            "--file",
-            &config.to_string_lossy(),
-            setting,
-            value,
-        ]);
+        project.set("project/folder/config", setting, value);
     }
 }
 
@@ -256,8 +316,17 @@ fn a_folder_that_looks_like_a_repository(project: &mut Project) {
 #[test_case(|project| a_signature(project, "SSH SIGNATURE"), LOG, true; "a_signature_with_an_ssh_key")]
 #[test_case(a_merge, "git show -m", true; "a_merge")]
 #[test_case(a_submodule_with_a_monitor, STATUS, true; "a_submodule_with_a_monitor")]
-#[test_case(a_variable, "git diff", true; "a_variable")]
-#[test_case(a_folder_that_looks_like_a_repository, "git -C folder status --short", false; "a_folder_that_looks_like_a_repository")]
+#[test_case(a_submodule_that_git_looks_into, STATUS, false; "a_submodule_that_git_looks_into")]
+#[test_case(a_variable, DIFF, true; "a_variable")]
+#[test_case(|project| a_diff(project, USER_SETTINGS), DIFF, true; "a_diff_of_the_user")]
+#[test_case(|project| a_diff(project, ".config/git/config"), DIFF, true; "a_diff_of_the_user_in_another_file")]
+#[test_case(a_diff_in_an_included_file, DIFF, false; "a_diff_in_an_included_file")]
+#[test_case(a_diff_behind_a_link, DIFF, false; "a_diff_behind_a_link")]
+#[test_case(a_conversion, DIFF, false; "a_conversion")]
+#[test_case(|project| a_filter(project, USER_SETTINGS), STATUS, true; "a_filter_of_the_user")]
+#[test_case(|project| a_filter(project, REPOSITORY_SETTINGS), STATUS, false; "a_filter")]
+#[test_case(a_filter_of_a_linked_checkout, STATUS_IN_FOLDER, false; "a_filter_of_a_linked_checkout")]
+#[test_case(a_folder_that_looks_like_a_repository, STATUS_IN_FOLDER, false; "a_folder_that_looks_like_a_repository")]
 fn git_runs_no_program_for_a_command_that_only_reads(
     name_a_program: fn(&mut Project),
     command: &str,
@@ -275,6 +344,37 @@ fn git_runs_no_program_for_a_command_that_only_reads(
     assert!(project.trace().exists(), "without the limit it runs");
 }
 
+#[test_case(STATUS; "status")]
+#[test_case(DIFF; "diff")]
+#[test_case(LOG; "log")]
+fn git_runs_with_the_everyday_settings_of_a_repository(command: &str) {
+    let mut project = Project::new();
+    a_submodule(&mut project);
+    project.configure(&[
+        ("branch.main.merge", "refs/heads/main"),
+        ("branch.main.remote", "origin"),
+        ("core.autocrlf", "input"),
+        ("core.ignoreCase", "false"),
+        ("diff.own.binary", "true"),
+        ("remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"),
+        ("remote.origin.url", "https://example.com/project.git"),
+        ("user.name", "Ada"),
+    ]);
+    project.prints(command, true);
+}
+
+/// Only with the setting of the user does git take other ends for the same line.
+#[test]
+fn a_command_that_only_reads_still_learns_how_lines_end() {
+    let project = Project::new();
+    project.commit_a_note(&project.root, "one\ntwo\n");
+    fs::write(project.root.join(NOTE), "one\r\ntwo\r\n").expect("other ends");
+    let shows_a_change = || project.prints(DIFF, true).contains("two");
+    assert!(shows_a_change());
+    project.set(USER_SETTINGS, "core.autocrlf", "true");
+    assert!(!shows_a_change());
+}
+
 #[test]
 fn git_does_not_complain_about_a_signature_it_may_not_verify() {
     let mut project = Project::new();
@@ -287,7 +387,7 @@ fn git_does_not_complain_about_a_signature_it_may_not_verify() {
 }
 
 #[test_case(STATUS; "status")]
-#[test_case("git diff"; "diff")]
+#[test_case(DIFF; "diff")]
 fn a_command_that_only_reads_keeps_the_index(command: &str) {
     let project = Project::new();
     project.age_the_note();
@@ -302,7 +402,7 @@ fn a_command_that_only_reads_keeps_the_index(command: &str) {
 
 /// Whether a submodule is open to the agent was never checked, so git tells only that it moved.
 #[test_case("submodule.recurse", "true", "git grep lighthouse", "folder/note.md"; "what_is_in_it")]
-#[test_case("diff.submodule", "log", "git diff", NEWS; "its_commits_in_a_diff")]
+#[test_case("diff.submodule", "log", DIFF, NEWS; "its_commits_in_a_diff")]
 #[test_case("status.submoduleSummary", "true", "git status", NEWS; "its_commits_in_a_status")]
 #[test_case("diff.ignoreSubmodules", "none", "git status", "modified content"; "what_changed_in_it")]
 fn a_command_that_only_reads_stays_out_of_submodules(
