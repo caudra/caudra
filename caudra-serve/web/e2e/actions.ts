@@ -109,6 +109,15 @@ export async function expectSessionList(scope: Page | Locator): Promise<void> {
   await expect(scope.getByTestId("session-search")).toBeVisible()
 }
 
+/** Pastes `text` into `input` through a clipboard event, as a paste from the system clipboard arrives. */
+export async function pasteText(input: Locator, text: string) {
+  await input.evaluate((element, text) => {
+    const data = new DataTransfer()
+    data.setData("text/plain", text)
+    element.dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }))
+  }, text)
+}
+
 /** The effects of `type` the page's chat ran so far, as its action log summarized them. */
 export function loggedEffects(page: Page, type: string): Promise<Summary[]> {
   return page.evaluate(

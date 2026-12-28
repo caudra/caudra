@@ -1,16 +1,25 @@
-import { expect, type Page } from "@playwright/test"
+import { expect, type Locator, type Page } from "@playwright/test"
 
 import { SESSION_OPTIONS } from "../src/composer/pickers"
 import { PHONE_LAYOUT_PX } from "../src/lib/breakpoints"
 
 const SETTINGS = "Settings"
 export const PLAN_MODE = "Plan"
+export const isPhone = (page: Page) => page.viewportSize()!.width < PHONE_LAYOUT_PX
 const sidebarSheet = (page: Page) => page.getByRole("dialog", { name: "Sidebar", exact: true })
 
-/** Opens the settings menu. A phone keeps it in the sidebar, which this opens first. */
+/** The sidebar, which a phone opens over the page. */
+export async function sidebar(page: Page): Promise<Page | Locator> {
+  if (!isPhone(page)) return page
+  const sheet = sidebarSheet(page)
+  if (!(await sheet.isVisible())) await page.getByRole("button", { name: "Toggle Sidebar", exact: true }).click()
+  await expect(sheet).toBeVisible()
+  return sheet
+}
+
+/** Opens the settings menu, which a phone keeps in the sidebar. */
 export async function openSettings(page: Page) {
-  const phone = page.viewportSize()!.width < PHONE_LAYOUT_PX
-  if (phone && !(await sidebarSheet(page).isVisible())) await page.getByRole("button", { name: "Toggle Sidebar", exact: true }).click()
+  await sidebar(page)
   await page.getByRole("button", { name: SETTINGS, exact: true }).click()
   await expect(page.getByRole("menu", { name: SETTINGS, exact: true })).toBeVisible()
 }
@@ -23,10 +32,10 @@ export async function openManage(page: Page) {
 
 /** Opens a server page from the settings menu, then `next` from the server pages' navigation, and
  * answers the page's main landmark. */
-export async function openServerPage(page: Page, item: "apps" | "devices" | "nodes" | "integrations" | "connect" | "push" | "server-settings" | "spaces", next?: "connect" | "devices") {
-  if (item === "apps" || item === "push") {
+export async function openServerPage(page: Page, item: "devices" | "nodes" | "integrations" | "connect" | "push" | "server-settings", next?: "connect" | "devices") {
+  if (item === "push") {
     await openSettings(page)
-    if (item === "push") await page.getByTestId("open-preferences").click()
+    await page.getByTestId("open-preferences").click()
   } else await openManage(page)
   await page.getByTestId(`open-${item}`).click()
   if (next) await page.getByTestId(`fleet-page-${next}`).click()
