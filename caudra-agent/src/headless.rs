@@ -130,7 +130,8 @@ use crate::session_fork::{
     stored_prompt,
 };
 use crate::stored_session::{
-    Selective, open_stored_session_selective_shown, open_stored_session_selective_with_cursor,
+    Selective, keep_task_spec, open_stored_session_selective_shown,
+    open_stored_session_selective_with_cursor,
 };
 use crate::subagent_history::{
     DeferredTask, SubagentHistoryRecord, TaskHistoryError, TaskHistorySource,
@@ -148,7 +149,8 @@ use crate::{
     DoneReason, Envelope, EventSender, GoalHandle, GoalSnapshot, McpHandle, McpSession, OpenTurn,
     PermissionsConfig, QueueItemId, QueuePosition, SessionMailbox, SettingsChange, SharedHistory,
     StoredSession, SubagentHistorySnapshot, SubagentHistoryStore, SubagentTaskSpec, ThinkingConfig,
-    ToolDoneEvent, ToolOutput, ToolOutputLines, commits, mentions, record_tool_call, template,
+    ToolDoneEvent, ToolOutput, ToolOutputLines, commits, mentions, record_subagent_history,
+    record_tool_call, template,
 };
 #[cfg(debug_assertions)]
 use crate::{AgentError, ExtractedCommand, InterruptSource};
@@ -1238,55 +1240,27 @@ impl SessionStore {
                     .session
                     .subagent_messages()
                     .get(stream)
-                    .map(|items| items.as_ref().clone())
+                    .cloned()
                     .unwrap_or_default();
-                self.keep_task_spec(task_id, record.spec(), &kept);
+                keep_task_spec(&mut self.session, task_id, record.spec(), &kept);
             }
             for (task_id, record) in rewritten {
-                let items =
-                    History::new(Arc::unwrap_or_clone(Arc::clone(record.messages()))).into_items();
-                if let Some(version_id) = record
-                    .version_id()
-                    .filter(|version_id| *version_id != task_id)
-                {
-                    self.keep_task_spec(task_id, record.spec(), &items);
-                    self.session.set_subagent_history(
-                        version_id.to_owned(),
-                        items,
-                        Some(caudra_storage::sessions::StoredSubagentTaskSpec::version()),
-                    );
-                } else {
-                    self.session.set_subagent_history(
-                        task_id.clone(),
-                        items,
-                        record.spec().cloned(),
-                    );
-                }
+                record_subagent_history(
+                    &mut self.session,
+                    task_id,
+                    record.version_id().unwrap_or(task_id),
+                    record.messages(),
+                    record.spec(),
+                );
             }
             for (task_id, spec) in retargeted {
-                self.keep_task_spec(task_id, Some(spec), &[]);
+                keep_task_spec(&mut self.session, task_id, Some(spec), &[]);
             }
         }
         self.sync_permissions(permissions);
         self.session.update_title_if_default();
         self.persisted_subagent_history = snapshot;
         Ok(())
-    }
-
-    /// Stores `spec` as task `task_id`'s on its own stream, which keeps the items it holds, or
-    /// `fallback` when the record stores none.
-    fn keep_task_spec(
-        &mut self,
-        task_id: &str,
-        spec: Option<&SubagentTaskSpec>,
-        fallback: &[HistoryItem],
-    ) {
-        let items = match self.session.subagent_messages().get(task_id) {
-            Some(previous) => previous.as_ref().clone(),
-            None => fallback.to_vec(),
-        };
-        self.session
-            .set_subagent_history(task_id.to_owned(), items, spec.cloned());
     }
 
     /// Reads in the stored history of `task_id`, a task the store opened without it, and
@@ -1683,30 +1657,13 @@ impl SessionStore {
                 messages,
                 spec,
             } => {
-                let items = History::new(messages.clone()).into_items();
-                if parent_tool_use_id == task_id {
-                    self.session
-                        .set_subagent_history(task_id.clone(), items, spec.clone());
-                } else {
-                    if let Some(previous) = self.session.subagent_messages().get(task_id).cloned() {
-                        self.session.set_subagent_history(
-                            task_id.clone(),
-                            previous.as_ref().clone(),
-                            spec.clone(),
-                        );
-                    } else {
-                        self.session.set_subagent_history(
-                            task_id.clone(),
-                            items.clone(),
-                            spec.clone(),
-                        );
-                    }
-                    self.session.set_subagent_history(
-                        parent_tool_use_id.clone(),
-                        items,
-                        Some(caudra_storage::sessions::StoredSubagentTaskSpec::version()),
-                    );
-                }
+                record_subagent_history(
+                    &mut self.session,
+                    task_id,
+                    parent_tool_use_id,
+                    messages,
+                    spec.as_ref(),
+                );
                 let mut subagents = self.session.subagents().to_vec();
                 if let Some(stored) = subagents
                     .iter_mut()
@@ -6002,6 +5959,8 @@ mod tests {
 
     const REVISED_TODO: &str = "backfill the rows";
 
+    const CONTINUATION: &str = "continuation-call";
+
     /// A stop that reaches a run late, though it was sent before the run's input was queued,
     /// leaves the run alone, and one sent after cancels it.
     #[test_case(false ; "sent_before_the_input_was_queued")]
@@ -7132,6 +7091,130 @@ mod tests {
         (running, history)
     }
 
+    fn finish_subagent(store: &mut SessionStore, stream: &str, messages: Vec<Message>) {
+        let lease = if store.session.has_subagent_stream(CHILD_TASK) {
+            store.subagent_history.continue_task(CHILD_TASK)
+        } else {
+            store.subagent_history.reserve(CHILD_TASK)
+        }
+        .unwrap();
+        let spec = lease.spec().cloned();
+        lease.complete_version(messages.clone(), stream.into());
+        store
+            .record_event(&Envelope {
+                event: AgentEvent::SubagentHistory {
+                    task_id: CHILD_TASK.into(),
+                    parent_tool_use_id: stream.into(),
+                    root_tool_use_id: stream.into(),
+                    name: CHILD_TASK.into(),
+                    model: MODEL_SPEC.into(),
+                    messages,
+                    spec,
+                },
+                subagent: None,
+                run_id: FIRST_RUN,
+                task: None,
+            })
+            .unwrap();
+        store.save().unwrap();
+    }
+
+    fn save_subagent_turn(store: &mut SessionStore) {
+        store
+            .record_turn(
+                &History::default(),
+                MODEL_SPEC.into(),
+                &permission_manager(),
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn subagent_history_is_not_rewritten_at_turn_end() {
+        let tmp = TempDir::new().unwrap();
+        let mut store = store_in(&tmp);
+        finish_subagent(
+            &mut store,
+            CHILD_TASK,
+            vec![Message::user(PROMPT.into()), text_answer().message],
+        );
+        let event = load(&tmp);
+        let revision = store.session.content_revision();
+
+        save_subagent_turn(&mut store);
+
+        assert_eq!(
+            load(&tmp).subagent_messages()[CHILD_TASK],
+            event.subagent_messages()[CHILD_TASK]
+        );
+        assert_eq!(store.session.content_revision(), revision);
+    }
+
+    #[test_case(false ; "an_appended_message")]
+    #[test_case(true ; "a_partly_matching_message")]
+    fn subagent_history_keeps_only_whole_messages(partial: bool) {
+        let tmp = TempDir::new().unwrap();
+        let mut store = store_in(&tmp);
+        let prompt = Message::user(PROMPT.into());
+        let mut answer = text_answer().message;
+        let mut first = vec![prompt.clone()];
+        if partial {
+            first.push(answer.clone());
+        }
+        finish_subagent(&mut store, CHILD_TASK, first);
+        let before = load(&tmp);
+        let old = &before.subagent_messages()[CHILD_TASK];
+
+        answer.content.push(ContentBlock::Text {
+            text: COMPACTION_SUMMARY.into(),
+        });
+        finish_subagent(&mut store, CHILD_TASK, vec![prompt, answer]);
+        let after = load(&tmp);
+        let [kept, start, end] = after.subagent_messages()[CHILD_TASK].first_chunk().unwrap();
+        assert_eq!(kept, &old[0]);
+        assert_eq!(start.parent_id, Some(kept.id));
+        assert_eq!(end.parent_id, Some(start.id));
+        assert_eq!(start.group_id, end.group_id);
+        assert!(
+            old.iter()
+                .all(|item| item.id != start.id && item.group_id != start.group_id)
+        );
+    }
+
+    #[test_case(CHILD_TASK, COMPACTION_SUMMARY ; "a_compaction")]
+    #[test_case(CONTINUATION, PROMPT ; "a_new_version")]
+    fn subagent_history_starts_a_fresh_chain_and_keeps_it(stream: &str, first: &str) {
+        let tmp = TempDir::new().unwrap();
+        let mut store = store_in(&tmp);
+        finish_subagent(
+            &mut store,
+            CHILD_TASK,
+            vec![Message::user(PROMPT.into()), text_answer().message],
+        );
+        let before = load(&tmp);
+        let old = &before.subagent_messages()[CHILD_TASK];
+
+        finish_subagent(
+            &mut store,
+            stream,
+            vec![Message::user(first.into()), text_answer().message],
+        );
+        let event = load(&tmp);
+        let fresh = &event.subagent_messages()[stream];
+        assert_eq!(fresh[0].parent_id, None);
+        assert!(fresh.iter().all(|item| {
+            old.iter()
+                .all(|prior| prior.id != item.id && prior.group_id != item.group_id)
+        }));
+
+        save_subagent_turn(&mut store);
+        let saved = load(&tmp);
+        assert_eq!(&saved.subagent_messages()[stream], fresh);
+        if stream != CHILD_TASK {
+            assert_eq!(&saved.subagent_messages()[CHILD_TASK], old);
+        }
+    }
+
     #[test]
     fn record_event_persists_tool_state_and_subagent_descriptor() {
         let tmp = TempDir::new().unwrap();
@@ -7466,10 +7549,7 @@ mod tests {
             .subagent_history
             .reserve("task-1")
             .unwrap()
-            .complete_version(
-                vec![Message::user("continued".into())],
-                "continuation-call".into(),
-            );
+            .complete_version(vec![Message::user("continued".into())], CONTINUATION.into());
 
         store
             .record_turn(
@@ -7481,7 +7561,7 @@ mod tests {
 
         let loaded = load(&tmp);
         assert!(loaded.subagent_messages().contains_key("task-1"));
-        assert!(loaded.subagent_messages().contains_key("continuation-call"));
+        assert!(loaded.subagent_messages().contains_key(CONTINUATION));
     }
 
     #[test_case(false, Some(PermissionMode::Yolo); "acknowledged")]
