@@ -5,10 +5,10 @@ import { LimitsPage } from "#web/spaces/limits-page"
 import { choose, click, mount, pause, press, saveButton, shows, testId, testIds, toastsSaid, type, unmount } from "#web/test/spaces"
 import { SELF_NODE } from "@/lib/node"
 import { imageModelsPath } from "@/models/api"
-import { ALL_SPACES, SPACE_ACCESS_PATH, SPACE_CHOICES_PATH } from "@/spaces/api"
+import { ALL_SPACES, GENERAL, SPACE_ACCESS_PATH, SPACE_CHOICES_PATH } from "@/spaces/api"
 import type { Part } from "@/spaces/model"
 import { blockedBy, LIST_FAILED, READING_LIST, sessionsText } from "@/spaces/text"
-import { activityPath, CLIENT, NOTHING_DONE, ONLY_GENERAL, saves, spacesHub, TEST_SPACES, withSpace, type SpacesHub } from "@/test/spaces"
+import { activityPath, CLIENT, NOTHING_DONE, ONLY_GENERAL, saves, spacesHub, TEST_SPACES, withSpace, written, type SpacesHub } from "@/test/spaces"
 
 const CHOICES = { tools: [{ group: "", names: ["file_read", "file_write", "shell"] }], efforts: [], computers_only: null }
 const IMAGE = { model: "local/draw", label: "Studio Pencil", backend: "Local", login_hint: null, price: null }
@@ -124,15 +124,24 @@ test("without a tool list, the keyboard can still pick and then add a command fr
   expect([testId("blocked-pattern")?.textContent, actual(hub)]).toEqual(["bun test", []])
 })
 
-test.each(["budget", "websites"])("with only General the %s dialog names no space", async (part) => {
+test.each(["budget", "websites"])("with only General the %s dialog names no space, nor does it for a session that loses something", async (part) => {
   const said = toastsSaid()
-  await mount(spacesHub({ view: ONLY_GENERAL, write: saves(ALL_SPACES) }), <LimitsPage />, { at: `/spaces/${ALL_SPACES}/limits?edit=${part}` })
+  const affected = [{ session: "s1", name: "Ship it", space: GENERAL, stops: false, loses: ["the tool shell"] }]
+  await mount(spacesHub({ view: ONLY_GENERAL, write: (sent) => (sent.preview ? written({ affected }) : saves(ALL_SPACES)(sent)) }), <LimitsPage />, { at: `/spaces/${ALL_SPACES}/limits?edit=${part}` })
   if (part === "budget") await type(field("budget-usd"), "20")
   else await click(testId("set-form-only"))
   await pause()
+  expect(testId("space-review-affected")?.textContent).toBe("Ship it loses the tool shell.")
   expect(testId("space-limit")!.textContent).not.toMatch(/space/i)
   await click(saveButton())
   expect(said()).toEqual([["Saved the limits.", true]])
+})
+
+test("General alone is told when the budget of all spaces runs out before its own", async () => {
+  const view = withSpace(ONLY_GENERAL, ALL_SPACES, { limits: { budget: { usd: 10, per: "month" } } })
+  await mount(spacesHub({ view, write: saves(GENERAL) }), <LimitsPage />, { at: `/spaces/${GENERAL}/limits?edit=budget` })
+  await type(field("budget-usd"), "50")
+  expect(testId("budget-said")?.textContent).toBe("All spaces has $10.00 a month for everything in it, so that runs out first.")
 })
 
 test("changing the budget period keeps the saved fraction of a cent", async () => {

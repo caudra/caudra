@@ -5,7 +5,7 @@ description: "Switch spaces, move or share projects, check access, and set limit
 
 With only `General`, open the pages under `Workspace` in the [web UI](/docs/serve/web-ui/) sidebar. There is no space switcher and the pages show no space names.
 
-Choose `Settings` > `Spaces`, then `New space` to move selected projects into a [space](/docs/spaces/) or `Set limits for everything` to set the baseline.
+`Settings` > `Spaces` lists `General` from the start. Choose `New space` there to move selected projects into another [space](/docs/spaces/), or `Limits` to set the baseline for every space.
 
 ## Switch spaces
 
@@ -39,6 +39,8 @@ A copy of a computer stays in the original space unless you choose another. A [n
 ## Read the tree of spaces
 
 Choose `Settings` > `Spaces` or `Open Spaces` in the command palette. Once you have several spaces, `Manage spaces…` in the switcher opens the same overview at `/spaces`. It lists each space below the one it is in. The first row, `All spaces`, sets the baseline limits for every space.
+
+With only `General`, the overview has one row. It opens the baseline, which also holds in every space you create later. `General` can have limits of its own, for example from the time when you had several spaces. The row then shows them after `Only in General` and links to them.
 
 | Part of the row | Meaning |
 | --- | --- |

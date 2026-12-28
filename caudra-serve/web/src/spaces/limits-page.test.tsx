@@ -27,7 +27,7 @@ import {
   UNDO_CHANGE,
   WHO_THIS_AFFECTS,
 } from "@/spaces/text"
-import { CAUDRA, CLIENT, ONLY_GENERAL, refused, RELEASE, SAVED_CHANGE, saves, spacesHub, TEST_SPACES, testMachine, withSpace, written } from "@/test/spaces"
+import { CAUDRA, CLIENT, ONLY_GENERAL, refused, RELEASE, SAVED_CHANGE, saves, spacesHub, TEST_SPACES, testMachine, withSpace, written, type SpacesHub } from "@/test/spaces"
 
 const CONFLICT = 409
 const NOT_NOW = "The spaces are being written by another process."
@@ -62,6 +62,22 @@ test("while there is only General, the limits of everything name no space", asyn
   await openPage(spacesHub({ view: ONLY_GENERAL }), addressOf("limits", ALL_SPACES))
   expect(says("websites").own).toBe("All except ads.example.com")
   expect([shows("space-mode"), shows("space-more"), testId("space-limits")!.textContent!.includes(HOLDS_EVERYWHERE)]).toEqual([false, false, false])
+})
+
+test("while there is only General, its own page resumes and pauses it, and says without its name how sessions start", async () => {
+  const said = toastsSaid()
+  const hub: SpacesHub = spacesHub({ view: withSpace(ONLY_GENERAL, GENERAL, { paused: true }), write: saves(GENERAL) })
+  await openPage(hub, addressOf("limits", GENERAL))
+  await choose(testId("space-mode"), "Auto")
+  expect([said(), shows("space-more")]).toEqual([[["New sessions start in Auto.", true]], false])
+  act(() => testId("space-resume")!.focus())
+  hub.write = (sent) => {
+    hub.view = ONLY_GENERAL
+    return saves(GENERAL)(sent)
+  }
+  await click(testId("space-resume"))
+  expect(hub.sent.at(-1)).toMatchObject({ path: `${SPACES_PATH}/${GENERAL}`, body: { paused: false } })
+  expect([shows("space-resume"), document.activeElement === testId("space-pause-start")]).toEqual([false, true])
 })
 
 test.each([

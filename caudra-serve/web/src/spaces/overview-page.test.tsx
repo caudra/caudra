@@ -8,8 +8,6 @@ import {
   CANCEL,
   CHANGE_ON_HUB,
   DELETE,
-  KEEP_WORK_APART,
-  LIMIT_EVERYTHING,
   managedBy,
   MOVE_SPACE,
   NEW_SPACE_INSIDE,
@@ -22,6 +20,7 @@ import {
   resumeNamed,
   SPACES,
   SPACES_DETAIL,
+  WHAT_SPACES_DO,
 } from "@/spaces/text"
 import { CANARY, CAUDRA, CLIENT, ONLY_GENERAL, RELEASE, saves, spacesHub, TEST_SPACES, testItem, testMachine, testStatus, withSpace } from "@/test/spaces"
 
@@ -36,17 +35,40 @@ afterEach(unmount)
 const row = (space: string) => document.querySelector<HTMLElement>(`[data-testid="space-row"][data-space="${space}"]`)!
 const more = (space: string) => testId("space-more", row(space))
 
-test("without spaces the page says what they are for, and leads to the limits of everything", async () => {
+test("General is listed while it is the only space, and leads to the limits of all spaces, which a new one gets too", async () => {
   const { router } = await openPage(spacesHub({ view: ONLY_GENERAL }), OVERVIEW)
-  expect(testId("spaces-empty")?.textContent).toContain(KEEP_WORK_APART)
-  expect(shows("space-tree")).toBe(false)
-  await click(buttonNamed(LIMIT_EVERYTHING))
-  expect(router.state.location.pathname).toBe(addressOf("limits", ALL_SPACES))
+  expect(testId("spaces")?.textContent).toContain(WHAT_SPACES_DO)
+  expect(testIds("space-row").map(({ dataset }) => dataset.space)).toEqual([GENERAL])
+  expect(testId("space-summary")?.textContent).toBe("Everything is in General until you create another spacelimits websites in every space, including new ones")
+  expect(await menuOf(more(GENERAL))).toEqual([NEW_SPACE_INSIDE, asking(PAUSE)])
+  expect(row(GENERAL).querySelector("a")!.getAttribute("href")).toBe(addressOf("limits", ALL_SPACES))
+  for (const pressed of [() => row(GENERAL), () => testId("baseline-limits")]) {
+    await act(() => router.navigate({ to: OVERVIEW }))
+    await click(pressed())
+    expect(router.state.location.pathname).toBe(addressOf("limits", ALL_SPACES))
+  }
 })
 
-test("a machine that a hub manages offers nothing while it has no spaces", async () => {
-  await openPage(spacesHub({ view: { ...ONLY_GENERAL, managed_by: "Home hub" } }), OVERVIEW)
-  expect(testId("spaces-empty")?.querySelectorAll("button").length).toBe(0)
+test("General alone shows what all spaces spent of their budget, and the way to the limits that a new space does not get", async () => {
+  const everything = withSpace(ONLY_GENERAL, ALL_SPACES, { limits: { budget: { tokens: 1000, per: "month" } }, spent: { usd: 3, tokens: 1000, per: "month" } })
+  const own: Limits = { tools: { except: ["shell"] }, budget: { usd: 5, per: "day" } }
+  await openPage(spacesHub({ view: withSpace(everything, GENERAL, { limits: own, default_mode: "ask", spent: { usd: 1, tokens: 0, per: "day" } }) }), OVERVIEW)
+  expect(row(GENERAL).textContent).toContain("1,000 of 1,000 tokens this month")
+  expect(row(GENERAL).querySelector('[data-slot="progress-indicator"]')!.classList.contains("bg-destructive")).toBe(true)
+  expect([testId("space-own-limits")?.textContent, testId("space-own-limits")?.getAttribute("href")]).toEqual(["Only in General: starts in Ask · limits tools · $1.00 of $5 today", addressOf("limits", GENERAL)])
+})
+
+test("General alone shows that it is paused and which linked machine has yet to hear of that, and is resumed from its row", async () => {
+  const offline = testMachine(["yolo"], { online: false, spaces: { confirmed: null, blocked: null } })
+  await openPage(spacesHub({ view: withSpace(ONLY_GENERAL, GENERAL, { paused: true }) }), OVERVIEW, [offline])
+  expect([testId("space-paused", row(GENERAL))?.textContent, testId("space-machines")?.textContent]).toEqual([PAUSED, "gpu is offline. It pauses this space when it connects."])
+  expect(await menuOf(more(GENERAL))).toEqual([NEW_SPACE_INSIDE, RESUME])
+})
+
+test("a machine that a hub manages lists General alone too, and neither offers nor suggests a change", async () => {
+  await openPage(spacesHub({ view: { ...withSpace(ONLY_GENERAL, ALL_SPACES, { limits: {} }), managed_by: "Home hub" } }), OVERVIEW)
+  expect(["space-row", "space-new-start", "space-more"].map((id) => shows(id))).toEqual([true, false, false])
+  expect(testId("space-summary")?.textContent).toBe("")
 })
 
 test("the page says what it holds, and its docs stay open beside the page of a space", async () => {
@@ -120,7 +142,7 @@ test.each([
 })
 
 test.each<[string, SpacesView, () => Promise<void>]>([
-  ["the first space", ONLY_GENERAL, () => click(testId("space-new-start", testId("spaces-empty")!))],
+  ["the first space", ONLY_GENERAL, () => click(testId("space-new-start"))],
   ["a new space", TEST_SPACES, () => click(testId("space-new-start"))],
   ["a space", TEST_SPACES, () => pickFromMenu(more(RELEASE), asking(ADD_ITEMS))],
 ])("what %s can take is read as the dialog opens, and what was known is offered meanwhile", async (_, view, open) => {

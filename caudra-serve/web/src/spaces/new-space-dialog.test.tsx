@@ -79,7 +79,7 @@ test("the projects known before stay on offer when they cannot be read again", a
 test("the first space names the machines that open no more sessions", async () => {
   const hub = spacesHub({ view: ONLY_GENERAL, write: () => written({ machines: [{ node: "gpu", blocked: GPU_STOPS }] }) })
   await openPage(hub, "/spaces")
-  await click(testId("space-new-start", testId("spaces-empty")!))
+  await click(testId("space-new-start"))
   await type(testId("space-name"), "Shop")
   await pause()
   expect(testId("space-review-machines")?.textContent).toBe(`${MACHINES_STOP}${GPU_STOPS}`)
