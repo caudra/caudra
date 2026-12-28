@@ -103,12 +103,12 @@ export function Option({ label, detail, on, turn, testId }: { label: string; det
   )
 }
 
-/** Items to check, each beside the space it is in now. Two of one name there also show their detail, such as the folder
- * of a project. `checked` holds their ticks, which count for nothing while `disabled`. */
-export function ItemChecks({ view, items, checked, disabled = false, onChange }: { view: SpacesView; items: SpaceItem[]; checked: string[]; disabled?: boolean; onChange: (checked: string[]) => void }) {
-  const nameIn = ({ name, home }: SpaceItem) => `${home}/${name}`
+/** Items to check, each beside the space it is in now. One whose name another of `among` has there also shows its detail,
+ * such as the folder of a project. `checked` holds their ticks, which count for nothing while `disabled`. */
+export function ItemChecks({ view, items, among = items, checked, disabled = false, onChange }: { view: SpacesView; items: SpaceItem[]; among?: SpaceItem[]; checked: string[]; disabled?: boolean; onChange: (checked: string[]) => void }) {
+  const nameIn = ({ kind, name, home }: SpaceItem) => `${kind}/${home}/${name}`
   const twins = new Map<string, number>()
-  for (const item of items) twins.set(nameIn(item), (twins.get(nameIn(item)) ?? 0) + 1)
+  for (const item of among) twins.set(nameIn(item), (twins.get(nameIn(item)) ?? 0) + 1)
   return (
     <ul className="flex flex-col">
       {items.map((item) => {

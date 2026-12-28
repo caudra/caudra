@@ -1,4 +1,4 @@
-import { createContext, useContext, useLayoutEffect, useRef, useState, type ComponentProps, type CSSProperties, type ReactNode, type RefObject } from "react"
+import { createContext, useContext, useLayoutEffect, useReducer, useRef, useState, type ComponentProps, type CSSProperties, type ReactNode, type RefObject } from "react"
 import { cn } from "cn"
 
 const STUCK = "data-stuck"
@@ -10,8 +10,9 @@ const STICKY =
   "sticky z-(--sticky-layer) border-b border-transparent bg-[var(--sticky-surface,var(--background))] transition-[border-color] duration-150 data-stuck:border-border motion-reduce:transition-none"
 /** The layer of a header that is in no stack. */
 const TOP_LAYER = 10
-/** On a phone, how much of a tucking stack's header scrolls away: its first row and the space below it. */
-const TUCKS = "contents max-sm:[--sticky-tuck:var(--sticky-tuck-size)]"
+/** On a phone and in a low window, how much of a tucking stack's header scrolls away: its first row and the space below
+ * it. */
+const TUCKS = "contents max-sm:[--sticky-tuck:var(--sticky-tuck-size)] [@media(height<40rem)]:[--sticky-tuck:var(--sticky-tuck-size)]"
 const TUCKED = "var(--sticky-tuck, 0px)"
 
 /** How far below its scroll area's top edge a sticky header sticks, past every header stuck above it, as a CSS length. */
@@ -72,11 +73,19 @@ function scrollArea(element: HTMLElement): HTMLElement | null {
   return null
 }
 
-/** Marks `element` with `data-stuck` while it is stuck: past the line its `top` sets below its scroll area's content
- * box. An observer whose edge sits a pixel below that line tells it, so nothing runs as the area scrolls. The area
- * keeps the header's height below that line as scroll padding. A change of `placement`, whatever moves that line,
- * sets both up again, and null takes both away. */
+/** The area `header` sticks in, null for the page, and the line its `top` sets below that area's content box. */
+function placeOf(header: HTMLElement) {
+  const root = scrollArea(header)
+  const line = (parseFloat(getComputedStyle(header).top) || 0) + (root === null ? 0 : parseFloat(getComputedStyle(root).paddingTop) || 0)
+  return { root, line }
+}
+
+/** Marks `element` with `data-stuck` while it is stuck: past its line. An observer whose edge sits a pixel below that
+ * line tells it, so nothing runs as the area scrolls. The area keeps the header's height below that line as scroll
+ * padding. A change of `placement`, or a window resized until the header sticks elsewhere, sets both up again, and null
+ * takes both away. */
 function useStuck(element: RefObject<HTMLElement | null>, placement: string | null) {
+  const [moves, moved] = useReducer((count: number) => count + 1, 0)
   useLayoutEffect(() => {
     const header = element.current
     if (header === null) return
@@ -84,9 +93,13 @@ function useStuck(element: RefObject<HTMLElement | null>, placement: string | nu
       header.removeAttribute(STUCK)
       return
     }
-    const root = scrollArea(header)
+    const { root, line } = placeOf(header)
     const area = root ?? document.documentElement
-    const line = (parseFloat(getComputedStyle(header).top) || 0) + (root === null ? 0 : parseFloat(getComputedStyle(root).paddingTop) || 0)
+    const check = () => {
+      const now = placeOf(header)
+      if (now.root !== root || now.line !== line) moved()
+    }
+    addEventListener("resize", check)
     const sticks = () => getComputedStyle(header).position === "sticky"
     const places = placesIn(area)
     const keep = () => {
@@ -107,12 +120,13 @@ function useStuck(element: RefObject<HTMLElement | null>, placement: string | nu
     )
     observer?.observe(header)
     return () => {
+      removeEventListener("resize", check)
       observer?.disconnect()
       resizes?.disconnect()
       places.delete(header)
       pad(area, places, document.activeElement)
     }
-  }, [element, placement])
+  }, [element, placement, moves])
 }
 
 interface StickyProps extends ComponentProps<"div"> {
@@ -132,7 +146,8 @@ export function Sticky({ off = false, className, style, ...props }: StickyProps)
 interface StickyStackProps extends Omit<ComponentProps<"div">, "children"> {
   header: ReactNode
   children: ReactNode
-  /** On a phone, let the header's first row scroll away and stick only the rest, so the stack stays short. */
+  /** On a phone and in a low window, let the header's first row scroll away and stick only the rest, so the stack stays
+   * short. */
   tuck?: boolean
 }
 

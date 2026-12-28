@@ -110,6 +110,8 @@ test("what can be added stands by name, and two projects of one name in one spac
   const project = (item: string, name: string, home = CLIENT) => testItem("project", item, name, { home, detail: `~/${item}` })
   await openAdd(holding([project("prj_1", "website"), project("prj_2", "website", CAUDRA), project("prj_3", "docs"), project("prj_4", "website")]))
   expect(lines()).toEqual(["docsClient", "website~/prj_1Client", "websiteCaudra", "website~/prj_4Client"])
+  await type(testId("space-add-search"), "prj_4")
+  expect(lines()).toEqual(["website~/prj_4Client"])
 })
 
 test("the box of a kind ticks and clears what the search shows of it, and the search itself changes no tick", async () => {

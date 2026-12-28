@@ -254,7 +254,7 @@ function TableCard({ table, form, settings, project, apply }: Omit<SectionProps,
   const path = table.path.length > 0 ? `[${table.path.join(".")}]` : null
   return (
     <Card size="sm" aria-label={title} role="group" className="overflow-clip [--sticky-surface:var(--card)]" data-testid={`settings-table-${table.path.join(".") || "top"}`}>
-      <Sticky className="-mt-2 -mb-3 flex items-start gap-1 px-3 pt-2 pb-0.75">
+      <Sticky className="-mt-2 -mb-3 flex items-start gap-1 px-3 pt-2 pb-0.75 data-stuck:overflow-clip">
         <CardTitle className="flex flex-1 flex-wrap items-baseline gap-x-2">
           {title}
           {path && <code className="text-xs font-normal text-muted-foreground">{path}</code>}

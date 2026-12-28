@@ -167,7 +167,7 @@ export function AddItemsDialog({ view, space, items, close, children }: { view: 
               >
                 {kind === "project" && <p className="text-xs text-muted-foreground">{way === "move" ? THEIR_SESSIONS_COME : SHARES_BROWSER}</p>}
                 {isOff(kind) && <p className="text-xs text-muted-foreground">{notReadOnly(kind)}</p>}
-                <ItemChecks view={view} items={some} checked={checked} disabled={isOff(kind)} onChange={setChecked} />
+                <ItemChecks view={view} items={some} among={offered} checked={checked} disabled={isOff(kind)} onChange={setChecked} />
               </Group>
             )
           })}

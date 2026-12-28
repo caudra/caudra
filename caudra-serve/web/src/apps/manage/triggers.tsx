@@ -1,5 +1,4 @@
 import { useState, type MouseEvent } from "react"
-import { cn } from "cn"
 import { CalendarClockIcon, ChevronDownIcon, ChevronRightIcon, WebhookIcon } from "lucide-react"
 import { toast } from "sonner"
 
@@ -118,7 +117,7 @@ function TriggerCard({ app, trigger, setPaused, openRun }: { app: string; trigge
           </span>
         )}
       </div>
-      <Sticky className={cn("-mb-1.25 flex py-1 [--sticky-surface:var(--card)]", !open && "static data-stuck:border-transparent")}>
+      <Sticky off={!open} className="-mb-1.25 flex py-1 [--sticky-surface:var(--card)]">
         <Button size="xs" variant="ghost" className="pointer-coarse:min-h-11" aria-expanded={open} onClick={toggle} data-testid="trigger-history-toggle">
           <Chevron aria-hidden />
           {HISTORY}
