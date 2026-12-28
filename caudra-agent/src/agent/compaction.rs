@@ -1186,7 +1186,8 @@ fn utf8_suffix_start(text: &str, max_bytes: usize) -> usize {
 /// Drops the oldest messages of a request that did not fit until a quarter of its tokens is
 /// gone, and returns whether any went. An earlier summary stays, since nothing else tells what
 /// it covers, and so does the last message before the instructions. A user message has to
-/// follow that summary or open the request, so the oldest one goes only after its replies.
+/// follow that summary or open the request, so one that does goes only after its replies.
+/// Where a reply opens the request instead, that goes first.
 fn drop_oldest_messages(messages: &mut Vec<Message>) -> bool {
     let first = messages
         .iter()
@@ -1195,7 +1196,8 @@ fn drop_oldest_messages(messages: &mut Vec<Message>) -> bool {
     let sent = messages.len();
     let mut wanted = estimate_message_tokens(messages) / RETRY_CUT_FRACTION;
     while wanted > 0 && messages.len() > first + 2 {
-        let oldest = first + usize::from(!is_user_turn(&messages[first + 1]));
+        let has_replies = messages[first].role == Role::User && !is_user_turn(&messages[first + 1]);
+        let oldest = first + usize::from(has_replies);
         // Results go with the call they answer.
         let end = oldest + 1 + usize::from(messages[oldest].has_tool_calls());
         if end + 2 > messages.len() {
@@ -3091,6 +3093,21 @@ mod tests {
         messages
     }
 
+    /// A controller can prepare a conversation that opens with what the assistant did.
+    fn prepared_before_the_prompt() -> Vec<Message> {
+        let mut messages = vec![
+            tool_use("prepared"),
+            tool_result_carrier("prepared"),
+            assistant_text("ready"),
+        ];
+        messages.extend(one_run(
+            Message::user("work".into()),
+            &words(ROUND_WORDS),
+            "output",
+        ));
+        messages
+    }
+
     /// Where each message of `request` stood in the request before it.
     fn positions(request: &[Message], before: &[Message]) -> Vec<usize> {
         let content = |message: &Message| serde_json::to_value(&message.content).unwrap();
@@ -3107,6 +3124,8 @@ mod tests {
 
     #[test_case(History::new(prompted_rounds()), &[2, 4, 5, 6, 7, 8] ; "of_several_prompts")]
     #[test_case(History::new(one_run(Message::user("work".into()), &words(ROUND_WORDS), "output")), &[0, 6, 7, 8, 9, 10, 11, 12, 13] ; "of_one_prompt_which_stays")]
+    #[test_case(History::new(one_run(Message::observation("[monitor] build failed".into()), &words(ROUND_WORDS), "output")), &[0, 6, 7, 8, 9, 10, 11, 12, 13] ; "of_a_run_an_observation_opened")]
+    #[test_case(History::new(prepared_before_the_prompt()), &[3, 9, 10, 11, 12, 13, 14, 15, 16] ; "of_a_conversation_that_opens_with_a_call")]
     #[test_case(summarized_before(prompted_rounds()), &[0, 1, 4, 6, 7, 8, 9, 10] ; "after_an_earlier_summary")]
     #[test_case(summarized_before(one_run(Message::synthetic(CONTINUE_OPENING.into()), &words(ROUND_WORDS), "output")), &[0, 1, 2, 8, 9, 10, 11, 12, 13, 14, 15] ; "after_an_earlier_summary_without_a_prompt")]
     #[test_case(summarized_before(large_results_before_a_reply()), &[0, 1, 2, 11, 12, 13, 14, 15, 16] ; "counting_the_results_that_go_with_a_call")]
