@@ -168,7 +168,7 @@ private class ServerLink(private val client: ServerClient, private val server: S
 /** Where the draft of a session that does not exist yet is kept, followed by its project if one was chosen. */
 internal const val NEW_DRAFT = "new:"
 
-internal class ChatDrafts(val messages: DraftStore) {
+internal class ChatDrafts(val messages: DraftStore, val chats: RecentChats) {
     val notes = mutableStateMapOf<String, List<PassageNote>>()
     val sides = mutableMapOf<String, SideConversation>()
     val warnings = mutableMapOf<String, String>()
@@ -204,7 +204,7 @@ internal fun ChatScreen(
         ChatController(ServerLink(client, server, push), opening, outbox, target = target, recent = live.find { it.key == last },
             initialFresh = branch?.let { Fresh(it, base) }, handoff = handoff,
             side = opening?.let { drafts.sides["${it.node}/${it.id}"] } ?: SideConversation(),
-            choices = if (repeats) choices.like(last) else choices)
+            choices = if (repeats) choices.like(last) else choices, chats = drafts.chats)
     }
     DisposableEffect(controller) {
         controller.start()

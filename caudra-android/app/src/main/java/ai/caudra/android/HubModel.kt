@@ -8,6 +8,8 @@ import ai.caudra.android.chat.NEW_DRAFT
 import ai.caudra.android.chat.Outbox
 import ai.caudra.android.chat.PrivateChat
 import ai.caudra.android.chat.PrivateStart
+import ai.caudra.android.chat.RecentChats
+import ai.caudra.android.chat.SealedRows
 import ai.caudra.android.chat.StartChoices
 import ai.caudra.android.computers.ComputersApi
 import ai.caudra.android.computers.ComputersModel
@@ -209,7 +211,10 @@ internal class HubModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun drafts(server: Server) = drafts.getOrPut(server.id) { ChatDrafts(DraftStores.of(getApplication<Application>(), server.id)) }
+    fun drafts(server: Server) = drafts.getOrPut(server.id) {
+        val app = getApplication<Application>()
+        ChatDrafts(DraftStores.of(app, server.id), RecentChats(SealedRows(app, "chats-${server.id}.v1"), { cache.enabled(server) }))
+    }
 
     fun openPrivate(start: PrivateStart? = null) {
         val server = state.value.active ?: return
@@ -281,6 +286,7 @@ internal class HubModel(app: Application) : AndroidViewModel(app) {
         if (state.value.active != server || state.value.keepPreviews == enabled) return
         cache.setEnabled(server, enabled)
         mutable.update { it.copy(keepPreviews = enabled, saved = null) }
+        drafts(server).chats.save()
         if (enabled) refresh() else viewModelScope.launch(Dispatchers.IO) { cache.clearDisabled(server) }
     }
 
@@ -318,9 +324,12 @@ internal class HubModel(app: Application) : AndroidViewModel(app) {
             writer?.cancelAndJoin()
             outbox(server).forget()
             outboxes.remove(server.id)
-            drafts.remove(server.id)?.clear()
+            val held = drafts(server)
+            drafts.remove(server.id)
+            held.clear()
             withContext(Dispatchers.IO) {
                 DraftStores.forget(getApplication<Application>(), server.id)
+                held.chats.forget()
                 cache.remove(server)
             }
             getApplication<Application>().vault.access.first { !it.locked }
@@ -401,6 +410,7 @@ internal class HubModel(app: Application) : AndroidViewModel(app) {
                 launch {
                     if (!launches(server).linkSaved(rows)) mutable.update { it.copy(problem = "Couldn’t link a session to its board card.") }
                 }
+                if (feed.live) drafts(server).chats.retain(rows.mapTo(HashSet()) { it.key })
                 if (!state.value.keepPreviews) return@collect
                 val copy = SavedSessions(System.currentTimeMillis(), rows)
                 mutable.update { it.copy(saved = copy) }
