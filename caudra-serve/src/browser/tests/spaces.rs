@@ -109,6 +109,7 @@ impl Rig {
             },
             part: LimitPart::Website,
             item: host.to_owned(),
+            reads: false,
         };
         blocked.to_string()
     }

@@ -16503,6 +16503,7 @@ fn blocked_shell(by: LevelOwner, place: Place) -> String {
         part: LimitPart::Tool,
         item: SHELL_TOOL_NAME.to_owned(),
         by,
+        reads: false,
     });
     let refused = ToolOutput::Plain(TextOutput::refused(refusal.to_string(), &refusal));
     let (tool, output) = match place {

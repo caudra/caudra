@@ -299,6 +299,7 @@ fn a_blocked_model_ends_the_turn_with_its_refusal(
                     id: space,
                     name: SPACE.to_owned(),
                 },
+                reads: false,
             })
         };
         let host = Host::start_with(CONNECTION_BUDGET_BYTES, asking_first);

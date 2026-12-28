@@ -351,7 +351,7 @@ fn file_website(session: &mut StoredSession, url: &str) {
 /// the limits of a task or an agent are none of these.
 pub fn file_refusal(session: &mut StoredSession, refusal: &Refusal) {
     let (kind, item, by) = match refusal {
-        Refusal::Blocked(Blocked { part, item, by }) => (part.path(), item, by),
+        Refusal::Blocked(Blocked { part, item, by, .. }) => (part.path(), item, by),
         Refusal::BlockedCall { call, by } => (BLOCKED, &call.to_string(), by),
         _ => return,
     };
@@ -758,6 +758,7 @@ mod tests {
             part: LimitPart::Website,
             item: PAGE.into(),
             by,
+            reads: false,
         })
     }
 

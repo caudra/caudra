@@ -200,6 +200,9 @@ pub struct Blocked {
     pub part: LimitPart,
     pub item: String,
     pub by: LevelOwner,
+    /// Whether the call would pass if `by` allowed read-only commands.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reads: bool,
 }
 
 /// Why an agent may not do what it asked for.
@@ -210,6 +213,8 @@ pub enum Refusal {
     Blocked(#[from] Blocked),
     #[error("{by} blocks {call}")]
     BlockedCall { call: BlockedCall, by: LevelOwner },
+    #[error("{by} allows only commands that read")]
+    NotReadOnly { by: LevelOwner },
     #[error("{by} does not allow every {}, and this call does not say which one it uses", .part.noun())]
     Unnamed { part: LimitPart, by: LevelOwner },
     #[error("{by} is paused")]
@@ -682,6 +687,7 @@ impl EffectiveLimits {
                     part,
                     item: SHELL.to_owned(),
                     by: level.owner.clone(),
+                    reads: false,
                 })
             }
             _ => Ok(()),
@@ -705,6 +711,7 @@ impl EffectiveLimits {
                     part,
                     item: alias.unwrap_or(item).to_owned(),
                     by: level.owner.clone(),
+                    reads: false,
                 })
             }
         }
@@ -727,6 +734,7 @@ impl EffectiveLimits {
                 part,
                 item: item.to_owned(),
                 by: level.owner.clone(),
+                reads: false,
             })
         });
         refused.map_or(Ok(()), Err)
@@ -1311,7 +1319,9 @@ mod tests {
                 part,
                 item: String::new(),
                 by: by(),
+                reads: false,
             }),
+            Refusal::NotReadOnly { by: by() },
             Refusal::Unnamed { part, by: by() },
             Refusal::Unpriced {
                 by: by(),
@@ -1335,6 +1345,7 @@ mod tests {
             part: LimitPart::Tool,
             item: item.into(),
             by,
+            reads: false,
         };
         assert_eq!(
             blocked.to_string(),

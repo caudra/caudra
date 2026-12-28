@@ -1120,7 +1120,7 @@ pub fn spent_in(
 /// space block it. A budget or a pause is not lifted by allowing an item.
 pub fn allow_command(refusal: &Refusal) -> Option<String> {
     let (part, item, by) = match refusal {
-        Refusal::Blocked(Blocked { part, item, by }) => (part.path(), item.clone(), by),
+        Refusal::Blocked(Blocked { part, item, by, .. }) => (part.path(), item.clone(), by),
         Refusal::BlockedCall { call, by } => (BLOCKED, call.to_string(), by),
         _ => return None,
     };
@@ -1567,6 +1567,7 @@ mod tests {
                 part: LimitPart::Tool,
                 item: item.to_owned(),
                 by: by.clone(),
+                reads: false,
             })
         };
         let space = LevelOwner::Space {

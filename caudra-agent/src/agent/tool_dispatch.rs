@@ -7848,6 +7848,7 @@ pub(crate) mod tests {
             part,
             item: item.to_owned(),
             by: LevelOwner::Task(SCOUT.to_owned()),
+            reads: false,
         })
     }
 

@@ -442,6 +442,7 @@ mod tests {
             part: LimitPart::ProviderAccount,
             item: "anthropic:work".into(),
             by: LevelOwner::Task("scout".into()),
+            reads: false,
         })
     }
 

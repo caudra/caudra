@@ -382,6 +382,7 @@ fn blocked(tool: &str) -> Refusal {
             id: GENERAL,
             name: SPACE.into(),
         },
+        reads: false,
     })
 }
 
