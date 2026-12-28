@@ -14,6 +14,7 @@ use caudra_providers::{
 use caudra_storage::commission_spans::CommissionSpan;
 use caudra_storage::goal_log::GoalEvaluationOutcome;
 use caudra_storage::id::MessageId;
+use caudra_storage::present;
 use caudra_storage::sessions::{StoredSubagentTaskSpec, UnrecordedCall};
 use serde::{Deserialize, Serialize};
 use strum::VariantNames;
@@ -377,12 +378,30 @@ pub enum WireEvent {
     },
     RequestWait {
         wait: Option<Box<RequestWait>>,
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        stall: Option<Option<Box<ProviderStall>>>,
     },
     ProviderStall(Option<Box<ProviderStall>>),
     CommissionSpan(Box<CommissionSpan>),
 }
 
 impl WireEvent {
+    /// Only a whole frame can be skipped. Inside another event, Preview 3 needs a
+    /// known tag even for a stall. A present but null `stall` reports recovery.
+    pub(super) fn nested(event: &AgentEvent) -> Box<Self> {
+        Box::new(match event {
+            AgentEvent::ProviderStall(stall) => Self::RequestWait {
+                wait: None,
+                stall: Some(stall.clone()),
+            },
+            _ => event.project(),
+        })
+    }
+
     /// Whether a reader that does not know this event may skip it. Only
     /// events that feed counters and never change what a front end draws or
     /// decides are optional, and the two that say where an early call ended
@@ -1073,7 +1092,10 @@ impl Project for AgentEvent {
                 total: *total,
                 cache: *cache,
             },
-            Self::RequestWait { wait } => WireEvent::RequestWait { wait: wait.clone() },
+            Self::RequestWait { wait } => WireEvent::RequestWait {
+                wait: wait.clone(),
+                stall: None,
+            },
             Self::ProviderStall(stall) => WireEvent::ProviderStall(stall.clone()),
             Self::CommissionSpan(span) => WireEvent::CommissionSpan(span.clone()),
         }
@@ -1536,8 +1558,11 @@ impl FromWire for AgentEvent {
                 total,
                 cache,
             },
-            WireEvent::RequestWait { wait } => Self::RequestWait { wait },
-            WireEvent::ProviderStall(stall) => Self::ProviderStall(stall),
+            WireEvent::RequestWait { wait, stall: None } => Self::RequestWait { wait },
+            WireEvent::RequestWait {
+                stall: Some(stall), ..
+            }
+            | WireEvent::ProviderStall(stall) => Self::ProviderStall(stall),
             WireEvent::CommissionSpan(span) => Self::CommissionSpan(span),
         })
     }
@@ -2544,6 +2569,35 @@ pub(crate) mod tests {
             "{:?}",
             read.event
         );
+    }
+
+    #[test_case(true ; "stalled")]
+    #[test_case(false ; "recovered")]
+    fn a_nested_stall_uses_a_tag_preview_three_reads(stalled: bool) {
+        let stall = stalled.then(|| {
+            Box::new(ProviderStall {
+                provider: PROVIDER.to_owned(),
+                model: MODEL.to_owned(),
+                cause: StallCause::Spent,
+                message: TEXT.to_owned(),
+                until_ms: None,
+            })
+        });
+        let nested = || Box::new(AgentEvent::ProviderStall(stall.clone()));
+        for event in [
+            aside_step(AsideStepKind::Event(nested())),
+            AgentEvent::LearnerActivity(Box::new(LearnerActivity {
+                run_id: 1,
+                step: LearnerStep::Event(nested()),
+            })),
+        ] {
+            let sent = wire_json(&envelope(event));
+            let nested = &sent["envelope"]["event"]["body"]["step"]["Event"];
+            assert_eq!(nested["type"], "request_wait");
+            let wire = serde_json::from_value(nested.clone()).unwrap();
+            let read = AgentEvent::from_wire(wire).unwrap();
+            assert!(matches!(read, AgentEvent::ProviderStall(value) if value == stall));
+        }
     }
 
     #[test]

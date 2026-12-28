@@ -15,6 +15,8 @@ use caudra_storage::token_calibration::StoredCalibration;
 use caudra_storage::usage_ledger::LedgerPurpose;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
+use strum::VariantNames;
 
 use super::event::WireEvent;
 use super::frame::NativeError;
@@ -54,28 +56,29 @@ wire_unit_enum!(WireDoneReason from DoneReason {
     Refusal,
 });
 
-wire_unit_enum!(WireLedgerPurpose from LedgerPurpose {
-    Chat,
-    Goal,
-    Compaction,
-    Title,
-    Btw,
-    Extract,
-    ChangeRequest,
-    ToolJsonRepair,
-    Decision,
-    Embedding,
-    Image,
-    Memory,
-    Autopilot,
-    CacheWarm,
-    Learning,
-    Browser,
-    Computer,
-    App,
-    Incognito,
-    Structured,
-});
+wire_unit_enum!(
+    #[cfg_attr(test, derive(VariantNames), strum(serialize_all = "snake_case"))]
+    WireLedgerPurpose from LedgerPurpose {
+        Chat,
+        Goal,
+        Compaction,
+        Title,
+        Btw,
+        Extract | Structured,
+        ChangeRequest,
+        ToolJsonRepair,
+        Decision | Embedding,
+        Image,
+        Memory,
+        Autopilot,
+        CacheWarm,
+        Learning,
+        Browser,
+        Computer,
+        App,
+        Incognito,
+    }
+);
 
 wire_unit_enum!(WireGuidanceOrigin from GuidanceOrigin { User, Agent });
 
@@ -522,7 +525,7 @@ impl Project for LearnerStep {
             Self::Started { prompt } => WireLearnerStep::Started {
                 prompt: prompt.clone(),
             },
-            Self::Event(event) => WireLearnerStep::Event(event.project()),
+            Self::Event(event) => WireLearnerStep::Event(WireEvent::nested(event)),
             Self::Finished { outcome } => WireLearnerStep::Finished {
                 outcome: outcome.clone(),
             },
@@ -839,7 +842,7 @@ impl Project for AsideStepKind {
                 model: model.clone(),
                 rebased: *rebased,
             },
-            Self::Event(event) => WireAsideStepKind::Event(event.project()),
+            Self::Event(event) => WireAsideStepKind::Event(WireEvent::nested(event)),
             Self::Spent {
                 usage,
                 cost,
