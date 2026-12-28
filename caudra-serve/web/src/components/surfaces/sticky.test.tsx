@@ -32,6 +32,21 @@ test("a header keeps scroll padding in the area it sticks in, also once a resize
   page.remove()
 })
 
+test("a header that sticks elsewhere once the focus moved keeps scroll padding for its new place", () => {
+  const area = document.body.appendChild(document.createElement("div"))
+  area.style.overflowY = "auto"
+  const root = createRoot(area)
+  act(() => root.render(<Sticky style={{ position: "sticky", top: "82px" }}><input /></Sticky>))
+  expect(area.style.scrollPaddingTop).toBe("82px")
+
+  area.querySelector<HTMLElement>("[data-slot=sticky]")!.style.top = "38px"
+  act(() => area.querySelector("input")!.focus())
+  expect(area.style.scrollPaddingTop).toBe("38px")
+
+  act(() => root.unmount())
+  area.remove()
+})
+
 test("a header that came loose and stuck again before its observer reported stays marked as stuck", () => {
   let report!: (entries: unknown[]) => void
   globalThis.IntersectionObserver = class {

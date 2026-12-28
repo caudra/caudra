@@ -24,10 +24,12 @@ const StickyTop = createContext(EDGE)
  * parent ends. */
 const StickyLevel = createContext(0)
 
-/** Where a sticky header sticks and where it then ends, below the top edge of its scroll area, in pixels. */
+/** Where a sticky header sticks and where it then ends, below the top edge of its scroll area, in pixels. `check` measures
+ * it again, for a header that may stick elsewhere now. */
 interface Place {
   line: number
   end: number
+  check: () => void
 }
 
 /** The sticky headers of each scroll area. */
@@ -38,7 +40,10 @@ function placesIn(area: HTMLElement) {
   if (known !== undefined) return known
   const places = new Map<HTMLElement, Place>()
   headerPlaces.set(area, places)
-  area.addEventListener("focusin", (event) => pad(area, places, event.target))
+  area.addEventListener("focusin", (event) => {
+    for (const place of places.values()) place.check()
+    pad(area, places, event.target)
+  })
   area.addEventListener("focusout", (event) => pad(area, places, event.relatedTarget))
   return places
 }
@@ -87,7 +92,7 @@ const sticks = (header: HTMLElement) => getComputedStyle(header).position === "s
 /** Marks `element` with `data-stuck` while it is stuck: past its line. An observer whose edge sits a pixel below that
  * line tells it, so nothing runs as the area scrolls. The area keeps the header's height below that line as scroll
  * padding. A change of `placement` sets both up again, as does a header found to stick elsewhere once the window is
- * resized or the header comes loose. Null takes both away. */
+ * resized or the focus moves. Null takes both away. */
 function useStuck(element: RefObject<HTMLElement | null>, placement: string | null) {
   const [moves, moved] = useReducer((count: number) => count + 1, 0)
   useLayoutEffect(() => {
@@ -106,7 +111,7 @@ function useStuck(element: RefObject<HTMLElement | null>, placement: string | nu
     }
     addEventListener("resize", check)
     const keep = () => {
-      if (sticks(header)) places.set(header, { line, end: line + header.offsetHeight })
+      if (sticks(header)) places.set(header, { line, end: line + header.offsetHeight, check })
       else places.delete(header)
       pad(area, places, document.activeElement)
     }
@@ -118,7 +123,6 @@ function useStuck(element: RefObject<HTMLElement | null>, placement: string | nu
         const entry = entries.at(-1)
         if (entry === undefined) return
         const past = entry.isIntersecting && entry.intersectionRatio < 1 && entry.boundingClientRect.top < (entry.rootBounds?.top ?? 0)
-        check()
         header.toggleAttribute(STUCK, past && sticks(header))
       },
       { root, rootMargin: `${-(line + 1)}px 0px 0px 0px`, threshold: [0, 1] },
