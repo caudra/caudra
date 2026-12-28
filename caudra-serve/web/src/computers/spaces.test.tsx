@@ -27,6 +27,7 @@ const RUNTIME: RuntimeStatus = { installed: true, install: { state: "idle" }, fa
 const NEW = "fresh"
 const DRAFT = "web-dev"
 const IMAGE = "docker.io/library/debian:stable"
+const SHELL_COMMAND = "make test"
 const NO_SPACE = "This machine does not know this space."
 const NOT_FOUND = 404
 
@@ -203,7 +204,7 @@ const COMMAND: Form = {
   ...DISPOSABLE,
   fill: async () => {
     await click(testId("template-choice-task"))
-    await type(testId("disposable-command"), "make test")
+    await type(testId("disposable-command"), SHELL_COMMAND)
   },
 }
 const FORMS: [string, Form][] = [
@@ -307,6 +308,41 @@ test("the page of a space makes computers only on machines that have it", async 
   const offered = await offeredBy(testId("computer-create-machine"))
 
   expect([offered.length, offered.includes(GPU.label), offered.includes(APART.label)]).toEqual([2, true, false])
+})
+
+test("a command goes where its computer is moved, and is where it was started once that is gone", async () => {
+  const { hub, store, router } = await open(CAUDRA, {}, COMMAND.search)
+  await COMMAND.fill()
+  await click(testId(COMMAND.submit))
+  /** The commands on the pages of Caudra and Client, each page with what its foot says of the rest. */
+  const pages = async (computers: Computer[], home?: SpaceId) => {
+    hub.answers = machine(SELF_NODE, computers)
+    hub.items = { revision: TEST_SPACES.revision, items: [...ITEMS, ...(home ? [testItem("computer", TASK.id, TASK.name, { home })] : [])] }
+    await act(async () => void (await Promise.all([store.getState().refreshSpaceItems(), store.getState().refreshComputers(SELF_NODE)])))
+    const shown: unknown[] = []
+    for (const space of [CAUDRA, CLIENT]) {
+      await act(() => router.navigate({ to: pageAddress(PAGE, space), search: {} }))
+      await flush()
+      shown.push([testIds("task-row").map((row) => row.querySelector("code")?.textContent), testId("page-foot")?.textContent])
+    }
+    return shown
+  }
+
+  expect(await pages([WEB, TASK], CAUDRA)).toEqual([[[SHELL_COMMAND], undefined], [[], moreElsewhere(2)]])
+  expect(await pages([WEB, TASK], CLIENT)).toEqual([[[], moreElsewhere(1)], [[SHELL_COMMAND], moreElsewhere(1)]])
+  expect(await pages([WEB])).toEqual([[[SHELL_COMMAND], undefined], [[], moreElsewhere(2)]])
+})
+
+test("a command on a machine with spaces of its own is in none of these spaces", async () => {
+  const { router } = await openLinked(null, {}, COMMAND.search)
+  await choose(testId("disposable-machine"), APART.label)
+  await COMMAND.fill()
+  await click(testId(COMMAND.submit))
+  expect(testIds("task-row")).toHaveLength(1)
+
+  await act(() => router.navigate({ to: pageAddress(PAGE, GENERAL), search: {} }))
+  await flush()
+  expect([shows("task-row"), testId("page-foot")?.textContent]).toEqual([false, moreElsewhere(4)])
 })
 
 test("a command shows on the page of the space it was started in and on that of every space", async () => {
