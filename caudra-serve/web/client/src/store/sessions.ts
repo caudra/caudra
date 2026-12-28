@@ -138,7 +138,8 @@ export interface SessionsState {
   checkPicked: () => void
   refreshSessions: () => Promise<void>
   /** Lists the sessions again, once the burst of changes `node` told of
-   * settled and no list is on its way, when the sidebar lists them. */
+   * settled and no list is on its way, when the sidebar lists them. Else it
+   * asks again only for those of `node` that {@link learnSessions} missed. */
   hearSessions: (node: NodeId) => void
   /** Appends the next page of `listed`, in the same row. */
   showMore: () => Promise<void>
@@ -359,6 +360,15 @@ export function createSessionsSlice({ fetch, storage, tabStorage = storage, setT
       )
     }
 
+    /** Asks `node` again for its sessions that it did not list when they were asked for, once its burst of changes settled. */
+    function askAgain(node: NodeId) {
+      const { known, statuses } = get()
+      const missed = [...asked].filter((id) => !Object.hasOwn(known, id) && holderOf(statuses[id]) === node)
+      if (missed.length === 0) return
+      for (const id of missed) asked.delete(id)
+      setTimeout(() => void learnSessions(missed), SESSIONS_SETTLE_MS)
+    }
+
     /** Learns the sessions of the open chats that the list of a picked space leaves out, which their tabs name. */
     function learnOpenChats() {
       const { space, center, known } = get()
@@ -412,7 +422,8 @@ export function createSessionsSlice({ fetch, storage, tabStorage = storage, setT
 
     function hearSessions(node: NodeId) {
       const { group, listed } = get()
-      if (settling || (group !== null && nodeOf(group) !== node)) return
+      if (group !== null && nodeOf(group) !== node) return askAgain(node)
+      if (settling) return
       settling = true
       setTimeout(
         () => {

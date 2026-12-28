@@ -1023,6 +1023,31 @@ test("a working session no list held yet is asked for again once the list change
   expect(listSessions).toHaveBeenCalledTimes(2)
 })
 
+test("a working session of another machine is asked for again once that machine tells of a change, whatever row is picked", async () => {
+  const timers: (() => void)[] = []
+  const { answer } = groupedUnderApp(1)
+  let saved: ListedSession[] = []
+  const listSessions = mock(async (_cursor?: string, _archived?: boolean, target?: SocketTarget) => onePage(target?.node === OTHER_NODE ? saved : []))
+  const { store } = sessionsStore(answer, listSessions, (run) => {
+    timers.push(run)
+    return () => undefined
+  })
+  store.getState().pickProject(APP_GROUP)
+  await landed()
+  store.setState({ statuses: { fresh: { ...statusOf("fresh", "working"), node: OTHER_NODE } } })
+  const container = mount(store, LISTS)
+  await landed()
+  expect([sectionsOf(container), listSessions.mock.calls.length]).toEqual([[["recent", ["g0"]]], 1])
+
+  saved = [listedIn("fresh", DOCS)]
+  store.getState().hearSessions(OTHER_NODE)
+  store.getState().hearSessions(OTHER_NODE)
+  await act(async () => timers.splice(0).forEach((run) => run()))
+  await landed()
+
+  expect([sectionsOf(container), listSessions.mock.calls.length]).toEqual([[["working", ["fresh"]], ["recent", ["g0"]]], 2])
+})
+
 test("a session a linked process holds is asked for from its node", async () => {
   const listSessions = mock(async (_cursor?: string, _archived?: boolean, _target?: SocketTarget) =>
     onePage([])
