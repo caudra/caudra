@@ -12,7 +12,7 @@ Choose a host that supports hardware virtualization:
 
 ## Set up
 
-Open the **Computers** page at `/hub/computers` from the list of [server pages](/docs/serve/web-ui/#server-pages). The first time, the page asks to download the Linux kernel that computers boot. The kernel is microsandbox's `libkrunfw` build under GPL-2.0, which Caudra does not ship. Caudra downloads it once, checks it against the digest its publisher released, and keeps it for every later computer. `caudra computer install-kernel` does the same from a shell.
+Open the **Computers** page at `/hub/computers` from the list of [server pages](/docs/serve/web-ui/#server-pages). The first time, the page asks to download the Linux kernel that computers boot. The kernel is microsandbox's `libkrunfw` build under GPL-2.0, which Caudra does not ship. Caudra downloads it once, checks it against the digest its publisher released, and keeps it for every later computer. `caudra computer install-kernel` does the same from a shell. An older x86-64 machine gets [a different kernel](#older-x86-64-processors).
 
 If Caudra reports a missing hypervisor entitlement on a Mac, install the ARM64 release or rebuild with `make build`. A plain `cargo build` does not sign the executable for virtualization. If the VM socket path is too long, set `XDG_DATA_HOME` to a shorter private directory before starting Caudra. Changing this directory also changes where Caudra looks for existing computers.
 
@@ -26,6 +26,10 @@ Caudra opens `/dev/kvm` before it creates or starts a computer, and names the pr
 - **The account may not open it.** Add the account that runs Caudra to the group that owns the device, usually with `sudo usermod -aG kvm USER`. Restart the machine so that a running `caudra serve` gets the new group.
 
 Then choose **Try again** on the failed computer.
+
+### Older x86-64 processors
+
+The current kernel needs the BMI1, BMI2, LZCNT, and MOVBE instructions, which Intel processors have since Haswell (2013) and AMD processors since Excavator (2015). On a Linux machine without them, Caudra asks to download the kernel of microsandbox 0.7.14 instead, even if the machine already has the current one. Computers have the same features there. The older kernel is Linux 6.12.115 and gets no security fixes until [microsandbox supports these processors again](https://github.com/superradcompany/microsandbox/issues/2127).
 
 ## On linked machines
 
