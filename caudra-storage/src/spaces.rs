@@ -1830,6 +1830,9 @@ impl Spaces<'_> {
                 ],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
+        fault::reached(Fault::SpendRead)
+            .map_err(StorageError::from)
+            .map_err(SessionError::from)?;
         Ok(SpaceSpend {
             micros: from_i64(micros, MICROS_FIELD)?,
             tokens: from_i64(tokens, TOKENS_FIELD)?,

@@ -33,7 +33,7 @@ use caudra_storage::spaces::{
 };
 use caudra_storage::{StateClass, StateDir, present};
 use color_eyre::eyre;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 use thiserror::Error;
 
 use super::{InstalledNames, open, tool_warnings, used_tool};
@@ -1059,42 +1059,56 @@ pub fn spent(spaces: &Spaces<'_>, tree: &SpaceTree, space: SpaceId) -> Result<Sp
     let budget = tree
         .get(space)
         .and_then(|space| space.limits.budget.as_ref());
-    let per = budget.map_or(BudgetPeriod::Month, |budget| budget.per);
-    let period = per.around(day_of(now_millis()));
-    let amount = spaces.spend(&tree.within(space), period)?;
-    Ok(Spent { amount, per })
+    Ok(spent_in(spaces, tree, space, day_of(now_millis()))?.against(budget))
 }
 
 /// What a space spent, with everything inside it, in each period of a budget.
 #[derive(Debug, Serialize)]
 pub struct SpentIn {
-    pub day: Amount,
-    pub week: Amount,
-    pub month: Amount,
+    #[serde(serialize_with = "amount")]
+    pub day: SpaceSpend,
+    #[serde(serialize_with = "amount")]
+    pub week: SpaceSpend,
+    #[serde(serialize_with = "amount")]
+    pub month: SpaceSpend,
 }
 
-/// [`SpaceSpend`] as clients read it.
-#[derive(Debug, Serialize)]
-pub struct Amount {
-    pub usd: f64,
-    pub tokens: u64,
+impl SpentIn {
+    /// The one of these that counts for `budget`, the month's without one.
+    pub fn against(&self, budget: Option<&Budget>) -> Spent {
+        let per = budget.map_or(BudgetPeriod::Month, |budget| budget.per);
+        let amount = match per {
+            BudgetPeriod::Day => self.day,
+            BudgetPeriod::Week => self.week,
+            BudgetPeriod::Month => self.month,
+        };
+        Spent { amount, per }
+    }
 }
 
-/// What `space` spent today, this week and this month.
+/// Writes [`SpaceSpend`] as clients read it.
+fn amount<S: Serializer>(spent: &SpaceSpend, serializer: S) -> Result<S::Ok, S::Error> {
+    #[derive(Serialize)]
+    struct Amount {
+        usd: f64,
+        tokens: u64,
+    }
+    Amount {
+        usd: spent.usd(),
+        tokens: spent.tokens,
+    }
+    .serialize(serializer)
+}
+
+/// What `space` spent on the day `today`, in its week and in its month.
 pub fn spent_in(
     spaces: &Spaces<'_>,
     tree: &SpaceTree,
     space: SpaceId,
-) -> Result<SpentIn, OwnerError> {
-    let today = day_of(now_millis());
+    today: u64,
+) -> Result<SpentIn, SpaceError> {
     let within = tree.within(space);
-    let spent = |per: BudgetPeriod| {
-        let spent = spaces.spend(&within, per.around(today));
-        spent.map(|amount| Amount {
-            usd: amount.usd(),
-            tokens: amount.tokens,
-        })
-    };
+    let spent = |per: BudgetPeriod| spaces.spend(&within, per.around(today));
     Ok(SpentIn {
         day: spent(BudgetPeriod::Day)?,
         week: spent(BudgetPeriod::Week)?,
@@ -2560,7 +2574,7 @@ mod tests {
 
         let tree = spaces.tree().unwrap();
         let spent = [fixture.home, fixture.other].map(|space| {
-            let SpentIn { day, week, month } = spent_in(&spaces, &tree, space).unwrap();
+            let SpentIn { day, week, month } = spent_in(&spaces, &tree, space, today).unwrap();
             [day, week, month].map(|amount| amount.tokens)
         });
         let month = BudgetPeriod::Month.around(today);
