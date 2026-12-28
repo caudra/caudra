@@ -44,7 +44,7 @@ use caudra_storage::auth::now_millis;
 use caudra_storage::computers::{
     ComputerKind, ComputerStore, ComputerStoreError, FirewallRevision, ProfileSource, Template,
 };
-use caudra_storage::id::{ComputerId, SessionId};
+use caudra_storage::id::{ComputerId, SessionId, SpaceId};
 use caudra_storage::sessions::SessionName;
 #[cfg(debug_assertions)]
 use caudra_storage::version::CURRENT;
@@ -132,6 +132,9 @@ pub(crate) struct FailedCreate {
     /// The file name of the archive the image was to load from.
     #[serde(skip_serializing_if = "Option::is_none")]
     archive: Option<String>,
+    /// The space asked for, `None` for General.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    space: Option<SpaceId>,
     error: String,
     /// Whether it downloaded any of the image, which trying again keeps.
     downloaded: bool,
@@ -1059,6 +1062,7 @@ impl ComputerService {
                             name: request.name.clone(),
                             image: request.image.clone(),
                             archive: request.archive.as_deref().map(file_name),
+                            space: request.space,
                             error: error.to_string(),
                             downloaded,
                             request: request.clone(),

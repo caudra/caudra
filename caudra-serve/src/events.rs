@@ -1780,6 +1780,7 @@ mod tests {
         "ses_01kd0000000000000000000005",
         "ses_01kd0000000000000000000006",
     ];
+    const FIXTURE_PROJECT: &str = "prj_01kd0000000000000000000003";
     const FIXTURE_FOLDER: &str = "caudra";
     const FIXTURE_ROOT: &str = "/work/caudra";
     /// Keeps the user's own git config out of the repositories tests make,
@@ -2426,6 +2427,7 @@ mod tests {
         let named = [
             (json!(home), json!(FIXTURE_SPACES[0])),
             (json!(sharing), json!(FIXTURE_SPACES[1])),
+            (json!(project), json!(FIXTURE_PROJECT)),
             (json!(path_id(&root)), json!(path_id(fixture_root))),
             (json!(root), json!(fixture_root)),
         ];

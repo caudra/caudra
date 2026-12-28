@@ -62,7 +62,7 @@ After `snapshot` and on each change, list events identify the server as `"self"`
 
 | Event | Example | When it changes |
 | --- | --- | --- |
-| `projects` | `{"node": "self", "tree": […]}` | Project or worktree added or removed, or session opened outside existing projects. The tree matches `GET /api/n/self/projects`. Linked nodes include every process's projects with `instance` naming the source. Once you have a second [space](/docs/spaces/), `spaces` on a project lists the ID of its own space, then those it is shared with. A folder that belongs to no project has none. |
+| `projects` | `{"node": "self", "tree": […]}` | Project or worktree added or removed, or session opened outside existing projects. The tree matches `GET /api/n/self/projects`. Linked nodes include every process's projects with `instance` naming the source. Once you have a second [space](/docs/spaces/), `spaces` on a project lists the ID of its own space, then those it is shared with, and `project_id` is the ID of the [project](/docs/projects/). A folder that belongs to no project has neither. |
 | `terminals` | `{"node": "self", "terminals": […]}` | Terminal starts, exits, or closes. Matches `GET /api/n/self/terminals`. |
 | `sessions` | `{"node": "self", "clock": 3}` | Creation, rename, pin, archive, deletion, or save ahead of another session. Opening, closing, changing holders, or going private also advances the clock. The page then lists the sessions again. |
 | `board` | `{"node": "self", "repository": "…", "clock": 7}` | The repository's [board](/docs/board/) changes. |

@@ -262,11 +262,11 @@ The project and worktree routes answer with these shapes:
 
 | Object | Fields |
 |---|---|
-| Project | `id`, `root`, `name`, `worktrees`, which is `null` outside git, `sessions`, the sessions in none of its checkouts, and once you have a second [space](/docs/spaces/), `spaces`, the ID of its own space and then those it is shared with |
+| Project | `id`, `root`, `name`, `worktrees`, which is `null` outside git, and `sessions`, the sessions in none of its checkouts. Once you have a second [space](/docs/spaces/), also `spaces`, the ID of its own space and then those it is shared with, and `project_id`, the ID of the [project](/docs/projects/) that its folder belongs to |
 | Worktree | `id`, `root`, `branch`, which is `null` on a detached `HEAD`, `main` for the main checkout, `sessions`, and `origin`, the `session` that added a linked worktree with that session's `title` and `cwd`, or `null` |
 | Session | `id`, `title`, `cwd`, `updated_at` in seconds, and [`space`](#space-of-a-listed-session) |
 
-An ID stands for one path in the list and works only while the list holds that path. Creating or removing a worktree may take as long as git needs, so its request stays open until it answers, for up to 12 minutes.
+An `id` stands for one path in the list and works only while the list holds that path. Creating or removing a worktree may take as long as git needs, so its request stays open until it answers, for up to 12 minutes.
 
 | Status | When |
 |---|---|
@@ -602,9 +602,11 @@ The requests in this table can name the space in which they create something, by
 | A copy of a computer | `POST /api/n/<node>/computers/_launches` with the `action` `clone` | `"space": "<space>"` |
 | A [persistent agent](/docs/messaging/web/#agents-and-the-inbox-over-http) | `POST /api/agents` | `"space": "<space>"` |
 | A [topic](/docs/messaging/topics/#managed-topics) | `POST /api/messaging/topics` | Before the topic in `name`, as `<space>/ci.failures` |
+| A [named browser profile](/docs/serve/browser/#browser-profiles) | `POST /api/n/<node>/browser/profiles` | `"space": "<space>"`, beside the `name` of the profile |
 
 - A copy of a computer goes to the space of its original unless the request names another one.
 - An agent whose request names no space goes to the space of the project that its folder belongs to.
+- A topic in `General` takes no prefix, so its `name` is `ci.failures`.
 - When the machine does not know the space, it creates nothing and answers `404 Not Found`. The answer has `unknown_space` as its `kind` for a memory collection or a secret, and as its `reason` for anything else. A linked machine knows the spaces of the hub that [manages](/docs/serve/nodes/#manage-a-node) it.
 - The baseline of all spaces only holds limits, so it gets the same answer.
 

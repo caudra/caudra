@@ -33,7 +33,7 @@ import {
   visibleTo,
   whereShown,
 } from "@/memory/text"
-import type { ItemRef } from "@/spaces/api"
+import { GENERAL, type ItemRef } from "@/spaces/api"
 import { testNodeId } from "@/test/ids"
 
 const GPU = testNodeId("gpu")
@@ -263,8 +263,9 @@ test.each([
   expect(movedActive(active, count, key)).toBe(moved)
 })
 
-test("a search asks the owner's machine, scoped to one collection when named, and reads its reply", async () => {
+test("a search asks the owner's machine, scoped to one collection or space when named, and reads its reply", async () => {
   expect(searchPath(HUB_MEMORY, { q: "deploy steps" })).toBe("/api/memory/search?q=deploy+steps")
+  expect(searchPath(HUB_MEMORY, { q: "x", space: GENERAL })).toBe(`/api/memory/search?q=x&space=${GENERAL}`)
   expect(searchPath(GPU, { q: "x", collection: "local:a", limit: 200 })).toBe(`/api/n/${GPU}/manage/memory/search?q=x&collection=local%3Aa&limit=200`)
   const reply: MemorySearchReply = { collections: [], notes: [{ collection: "work", name: "a.md", heading: "Deploys", tokens: 12, updated_ms: 1, match: { field: "body", text: "…tag 🚀 deploy…", highlights: [[7, 13]] } }], truncated: true }
   const { client, sent } = recording(() => Response.json(reply))
