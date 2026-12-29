@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::mem;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -45,6 +45,9 @@ const EVENT_RETRY_RECOVERED: &str = "provider_retry_recovered";
 const EVENT_REQUEST_FAILED: &str = "provider_request_failed";
 const EVENT_REQUEST_FINISHED: &str = "provider_request_finished";
 const UNREPRESENTABLE_RETRY_DELAY: &str = "unrepresentable_delay";
+/// How often an account may refuse a request before the request waits. A second
+/// refusal is no circle yet: its block can run out while another account is asked.
+const REFUSALS_BEFORE_A_WAIT: usize = 2;
 const OUTCOME_OK: &str = "ok";
 const OUTCOME_ERROR: &str = "error";
 const OUTCOME_CANCELLED: &str = "cancelled";
@@ -1188,9 +1191,9 @@ async fn attempt_until_answered(
     };
     let unheard = Nudge::default();
     let retry_now = retry_now.unwrap_or(&unheard);
-    // The accounts that refused since the last wait. The answer to another request
-    // can reopen one that refuses this request each time.
-    let mut refused_by = HashSet::new();
+    // How often each account refused since the last wait. The answer to another
+    // request can reopen one that refuses this request each time.
+    let mut refused_by = HashMap::new();
     loop {
         if let Some(runs) = speculative {
             runs.begin_attempt();
@@ -1385,7 +1388,9 @@ async fn attempt_until_answered(
                     }
                     Failover::Switched => {
                         let account = refused.as_ref().map(|account| account.name.clone());
-                        (refused_by.insert(account), None)
+                        let refusals = refused_by.entry(account).or_insert(0);
+                        *refusals += 1;
+                        (*refusals <= REFUSALS_BEFORE_A_WAIT, None)
                     }
                     Failover::Stay { exhausted } => {
                         if let (Some(exhaustion), Some(tx)) = (&exhausted, event_tx) {
@@ -2023,8 +2028,9 @@ mod tests {
     }
 
     #[test_case(&[FIRST_ACCOUNT, SECOND_ACCOUNT] => 0 ; "each_account_once")]
-    #[test_case(&[FIRST_ACCOUNT, SECOND_ACCOUNT, FIRST_ACCOUNT] => 1 ; "an_account_twice")]
-    #[test_case(&[FIRST_ACCOUNT; 3] => 1 ; "an_account_again_after_the_wait")]
+    #[test_case(&[FIRST_ACCOUNT, SECOND_ACCOUNT, FIRST_ACCOUNT] => 0 ; "an_account_again_once_it_opened")]
+    #[test_case(&[FIRST_ACCOUNT, SECOND_ACCOUNT, FIRST_ACCOUNT, SECOND_ACCOUNT, FIRST_ACCOUNT] => 1 ; "an_account_three_times")]
+    #[test_case(&[FIRST_ACCOUNT; 5] => 1 ; "an_account_again_after_the_wait")]
     fn a_request_that_goes_in_circles_waits(accounts: &[&str]) -> usize {
         let refusals = accounts.iter().map(|account| refused((*account).into()));
         let script = refusals.chain([(vec![], Ok(()))]).collect();
