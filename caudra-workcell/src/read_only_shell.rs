@@ -666,6 +666,25 @@ const JQ_REACHING_WORDS: [&str; 5] = ["env", "ENV", "import", "include", "module
 /// The files of the home folder that `jq` runs ahead of every filter.
 const JQ_STARTUP_FILES: [&str; 2] = [".jq", "jq/main.jq"];
 const PS: &str = "ps";
+/// Without `-D`, because `ps` reads what is attached to it again as flags.
+const PS_OPTIONS: Options = Options::switches(
+    "AFHLMNPTZacdefjlmwxy",
+    &[
+        "--forest",
+        "--headers",
+        "--help",
+        "--no-headers",
+        "--version",
+    ],
+)
+.valued("CGOUgopqstu", &["--pid", "--ppid", "--sort"]);
+/// The short flags that make sense to `ps` beside its UNIX `-e`: those that
+/// come with columns of their own, and those around a list of columns.
+const PS_BESIDE_EVERY_PROCESS: [&str; 2] = ["eFHLfjlw", "eLopw"];
+/// What a word of `ps` without a dash may hold so that it takes no other word
+/// for a value: BSD flags and the number of a process. `e` is left out, because
+/// it shows environments.
+const PS_BSD_SWITCHES: &str = "0123456789HMSTXZacfghjlmnrsuvwx";
 const ECHO: &str = "echo";
 const PRINTF: &str = "printf";
 const TAIL: &str = "tail";
@@ -738,7 +757,7 @@ pub(crate) const SHELL_STATE_VARIABLES: &[&str] = &[
 /// same is true of `sed`, which is why `sed` is recognized by its script rather
 /// than by its flags and is not in the list below.
 const READ_ONLY_COMMANDS: &[&str] = &[
-    "[", "basename", "cat", "cd", "dirname", ECHO, "head", LS, PS, "pwd", "readlink", "realpath",
+    "[", "basename", "cat", "cd", "dirname", ECHO, "head", LS, "pwd", "readlink", "realpath",
     "stat", TAIL, "test", "true", "uname", "which",
 ];
 /// Commands that open what they name and nothing below it, unless one of
@@ -1291,6 +1310,7 @@ fn only_reads(executable: &str, arguments: &[&str]) -> Result<(), NotReadOnly> {
                 && tests_or_prints(&[&[PRINTF], arguments].concat())
         }
         LOOKUP_COMMAND | LOOKUP_TYPE => name_lookup(executable, arguments),
+        PS => ps_hides_environments(arguments),
         UNSET | SET => inert_variables(executable, arguments),
         executable if READ_ONLY_COMMANDS.contains(&executable) => true,
         _ => return Err(NotReadOnly::UnknownCommand),
@@ -1308,6 +1328,45 @@ fn hides_a_tree_flag(word: &str) -> bool {
     let cluster = word.strip_prefix('-').unwrap_or_default();
     let flag = cluster.trim_start_matches(|letter| !TREE_VALUED.contains(letter));
     flag.len() > 1 && !flag.strip_prefix('L').is_some_and(decimal)
+}
+
+/// Whether `ps` surely leaves out the environment of the processes it shows. An
+/// `e` without a dash asks for it. A line that makes no sense as UNIX flags is
+/// read again as BSD ones, and there `-e` asks for it too.
+fn ps_hides_environments(arguments: &[&str]) -> bool {
+    let mut suspects = arguments
+        .iter()
+        .enumerate()
+        .filter(|(_, word)| word.contains(['e', 'E']))
+        .peekable();
+    if suspects.peek().is_none() {
+        return true;
+    }
+    let Some(parsed) = PS_OPTIONS.parse(arguments) else {
+        return false;
+    };
+    let is_unix = PS_BESIDE_EVERY_PROCESS.iter().any(|letters| {
+        let mut short = parsed.flags.iter().filter(|flag| !flag.starts_with("--"));
+        short.all(|flag| flag[1..].chars().all(|letter| letters.contains(letter)))
+    });
+    let takes_no_value = |word: &str| word.chars().all(|flag| PS_BSD_SWITCHES.contains(flag));
+    // BSD flags such as `axo` take the next word for a list of columns.
+    let lists_columns = parsed.operands.starts_with(&[0, 1])
+        && arguments[0].strip_suffix('o').is_some_and(takes_no_value);
+    let mut others = parsed
+        .operands
+        .iter()
+        .skip(if lists_columns { 2 } else { 0 });
+    // Any other BSD flag with a value takes even a flag for it, and then no word
+    // behind it is what it seems.
+    others.all(|&index| takes_no_value(arguments[index]))
+        && suspects.all(|(index, word)| {
+            if parsed.values.contains(&index) {
+                !word.starts_with('-') || arguments[index - 1].starts_with("--")
+            } else {
+                parsed.operands.contains(&index) || word.starts_with("--") || is_unix
+            }
+        })
 }
 
 /// Whether the filter of `jq` holds one of `JQ_REACHING_WORDS`. A string counts
@@ -2427,6 +2486,44 @@ mod tests {
     #[test_case("/usr/bin/command -v rg", Err(NotReadOnly::SourceMismatch); "a_qualified_lookup")]
     fn name_lookups_are_read_only(command: &str, expected: Result<(), NotReadOnly>) {
         assert_eq!(parsed_verdict(command), expected);
+    }
+
+    #[test_case("ps -ef" => true; "every_process")]
+    #[test_case("ps -efww --forest" => true; "every_process_as_a_tree")]
+    #[test_case("ps -ejH" => true; "every_process_with_its_session")]
+    #[test_case("ps -eo pid,etime,args --sort=-%cpu" => true; "some_columns_of_every_process")]
+    #[test_case("ps -e -o pid,etime" => true; "such_columns_behind_a_flag_of_their_own")]
+    #[test_case("ps -p 12 -o etime=" => true; "a_column_of_one_process")]
+    #[test_case("ps -u dev -o pid,etime" => true; "some_columns_of_a_users_processes")]
+    #[test_case("ps --ppid 12 -o pid,etime" => true; "some_columns_of_child_processes")]
+    #[test_case("ps -C flask -o pid,etime" => true; "some_columns_of_a_command")]
+    #[test_case("ps -o pid,etime 12" => true; "some_columns_ahead_of_a_process")]
+    #[test_case("ps axo pid,etime" => true; "columns_behind_bsd_flags")]
+    #[test_case("ps ax -o pid,etime" => true; "columns_beside_bsd_flags")]
+    #[test_case("ps -axo pid,etime" => true; "columns_behind_bsd_flags_with_a_dash")]
+    #[test_case("ps aux --sort -%mem" => true; "a_column_to_sort_by")]
+    #[test_case("ps e" => false; "environments")]
+    #[test_case("ps auxe" => false; "environments_of_every_process")]
+    #[test_case("ps ax e" => false; "environments_behind_bsd_flags")]
+    #[test_case("ps axE" => false; "environments_on_macos")]
+    #[test_case("ps -E" => false; "environments_on_macos_with_a_dash")]
+    #[test_case("ps -ef e" => false; "environments_beside_unix_flags")]
+    #[test_case("ps axo pid,args e" => false; "environments_behind_a_list_of_columns")]
+    #[test_case("ps -C axo axe" => false; "environments_behind_the_name_of_a_command")]
+    #[test_case("ps O -p e" => false; "environments_behind_a_flag_taken_for_columns")]
+    #[test_case("ps k -cls e" => false; "environments_behind_a_flag_taken_for_a_sort_key")]
+    #[test_case("ps O -o -C -u sess" => false; "environments_far_behind_such_a_flag")]
+    #[test_case("ps axo -o sess" => false; "environments_behind_a_flag_taken_for_a_list")]
+    #[test_case("ps -DC -u sess" => false; "environments_behind_a_flag_in_a_date_format")]
+    #[test_case("ps -axe" => false; "bsd_flags_with_a_dash")]
+    #[test_case("ps -ef -o args" => false; "two_sets_of_columns")]
+    #[test_case("ps -efo args" => false; "two_sets_of_columns_in_one_word")]
+    #[test_case("ps -eu" => false; "a_flag_without_its_user")]
+    #[test_case("ps -uxe" => false; "a_flag_with_an_unknown_user")]
+    #[test_case("ps -u -e" => false; "a_flag_that_takes_another_for_a_user")]
+    #[test_case("ps -e --cols 500" => false; "every_process_beside_an_unknown_flag")]
+    fn ps_is_read_only_without_environments(command: &str) -> bool {
+        parsed_verdict(command).is_ok()
     }
 
     #[test_case(None; "unenumerated_arguments")]

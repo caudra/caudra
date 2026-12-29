@@ -361,7 +361,7 @@ Plan mode uses the same classifier. A command that Plan refuses also fails in a 
 | --- | --- |
 | Read-only | `git diff`, `git log`, `git grep`, `git remote -v`, `git -C <dir> status`, `rg`, `jq`, `wc -l`, `sort`, `uniq`, `cut`, `diff`, `sha256sum` |
 | Git output options in `=` form | `--format='%h %ci'`, `--date=short`, `--since=2.weeks` |
-| Refused | Loops, redirects that write, `$(...)`, `$VAR`, `xargs`, inline code, unknown commands, and formats containing `%G` because signature placeholders run `gpg` |
+| Refused | Loops, redirects that write, `$(...)`, `$VAR`, `xargs`, inline code, unknown commands, `ps auxe` because it shows environment variables, and formats containing `%G` because signature placeholders run `gpg` |
 
 The refusal explains why and suggests a tool such as `file_read`, `webfetch`, or `code` so the agent can retry.
 
