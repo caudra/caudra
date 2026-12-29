@@ -665,9 +665,9 @@ mod tests {
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::process::Command;
 
-    use caudra_config::decisions::DecisionsConfig;
-    use caudra_config::shell_env::ShellEnvConfig;
-    use caudra_config::{AppsConfig, PermissionsConfig};
+    use caudra_config::PermissionsConfig;
+    #[cfg(unix)]
+    use caudra_config::{AppsConfig, decisions::DecisionsConfig, shell_env::ShellEnvConfig};
     use caudra_storage::auth::now_millis;
     use caudra_storage::id::SessionId;
     use caudra_storage::project_registry::{
@@ -686,6 +686,7 @@ mod tests {
     use super::PermissionResourceKind::{Directory, File};
     use super::*;
     use crate::StoredSession;
+    #[cfg(unix)]
     use crate::apps::{self, ModelAccess, ToolLists};
     use crate::permissions::enforce::EvaluationContext;
     use crate::permissions::tests::{mgr_with, project_read_request};

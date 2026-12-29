@@ -2017,12 +2017,16 @@ mod tests {
     use std::process::Command;
     use std::sync::Arc;
 
+    #[cfg(unix)]
+    use super::DEVICE_REFUSAL;
+    #[cfg(target_os = "linux")]
+    use super::UNFOLLOWED_REFUSAL;
     use super::{
-        CODE_TOOL, CONTROL_FLOW_REFUSAL, CommandPaths, DEVICE_REFUSAL, DYNAMIC_REFUSAL, FILE_TOOLS,
-        FIND, GIT, LEAVING_REFUSAL, NotRead, NotReadOnly, PS_REFUSAL, REDIRECT_REFUSAL,
-        REFUSAL_LEAD, REPOSITORY_REFUSAL, RG, ReadRoots, SED, SPELL_OUT, UNFOLLOWED_REFUSAL,
-        UNPARSED_REFUSAL, WEB_TOOL, WRAPPER_REFUSAL, check_commands, command_paths, confined_read,
-        is_read_only, refusal, scope_is_read_only, shell_read_only_verdict, untold,
+        CODE_TOOL, CONTROL_FLOW_REFUSAL, CommandPaths, DYNAMIC_REFUSAL, FILE_TOOLS, FIND, GIT,
+        LEAVING_REFUSAL, NotRead, NotReadOnly, PS_REFUSAL, REDIRECT_REFUSAL, REFUSAL_LEAD,
+        REPOSITORY_REFUSAL, RG, ReadRoots, SED, SPELL_OUT, UNPARSED_REFUSAL, WEB_TOOL,
+        WRAPPER_REFUSAL, check_commands, command_paths, confined_read, is_read_only, refusal,
+        scope_is_read_only, shell_read_only_verdict, untold,
     };
     use crate::pattern_analysis::shell_facts;
     use caudra_agent::permissions::PermissionManager;
