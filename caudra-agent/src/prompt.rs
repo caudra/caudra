@@ -246,6 +246,8 @@ pub const CATALOG_SLOT: &str = "{catalog}";
 /// the limits to.
 pub const SPACE_PROMPT: &str = include_str!("prompts/space.md");
 pub const SPACE_LIMITS_PROMPT: &str = include_str!("prompts/space_limits.md");
+/// Explains the shortest of the limits below the list of them.
+pub const READ_ONLY_COMMANDS_PROMPT: &str = "\n\nWith read-only commands, shell runs only commands that read, such as ls, cat, rg, git log and git diff, in the folders open to this space. Everything else is refused, also builds and tests.";
 /// Withdraws them where there is neither a space to name nor a limit.
 pub const SPACE_UNLIMITED_PROMPT: &str = "\nNo space limits you any more.\n";
 pub const SPACE_MARKER: &str = "# Your space\n";

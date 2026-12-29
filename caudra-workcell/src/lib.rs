@@ -155,6 +155,9 @@ const FILE_READ_TOOL: &str = "file_read";
 /// What the local `file_read` adds to Workcell's description, which a host without document
 /// conversion keeps.
 const FILE_READ_DOCUMENTS: &str = "\n- Office documents (Word, PowerPoint, Excel) and PDFs read as Markdown converted from the file, for reading only.";
+/// What `shell` adds to it, because Workcell knows no spaces. The same whatever the limits are, so
+/// a change of them keeps the prompt cache.
+const SHELL_LIMITS: &str = "\n- Your space may allow only commands that read. The notice \"Your space\" says so, and shell then refuses everything else.";
 const PRESENTED_TOOL_RUNS_NOTHING: &str =
     "this tool only shows the calls a stored session made; open the session to run it";
 /// The year a description states when the clock cannot be read.
@@ -284,9 +287,6 @@ struct HostInner {
 impl HostInner {
     fn specs(&self) -> Vec<ToolSpec> {
         let mut specs = workcell::files::specs(ALLOW_WRITE);
-        if let Some(read) = specs.iter_mut().find(|spec| spec.name == FILE_READ_TOOL) {
-            read.description.push_str(FILE_READ_DOCUMENTS);
-        }
         specs.extend(workcell::web::specs(
             current_year(),
             &self.web.snapshot().configuration,
@@ -294,6 +294,14 @@ impl HostInner {
         specs.extend(workcell::shell::specs());
         specs.extend(workcell::source_code_graph::specs());
         specs.push(workcell::environment::spec());
+        for (tool, addition) in [
+            (FILE_READ_TOOL, FILE_READ_DOCUMENTS),
+            (SHELL_TOOL_NAME, SHELL_LIMITS),
+        ] {
+            if let Some(spec) = specs.iter_mut().find(|spec| spec.name == tool) {
+                spec.description.push_str(addition);
+            }
+        }
         specs
     }
 
@@ -4077,7 +4085,9 @@ mod tests {
                 .remove("background");
             assert_eq!(published, original_schema);
             assert_eq!(background.is_some(), supported);
-            let description = definition["description"].as_str().unwrap().to_lowercase();
+            let description = definition["description"].as_str().unwrap();
+            assert!(description.contains(SHELL_LIMITS));
+            let description = description.to_lowercase();
             assert!(description.contains("timeout"));
             if supported {
                 assert!(description.contains("10m"));

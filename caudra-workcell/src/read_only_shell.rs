@@ -653,8 +653,9 @@ const AWK: &str = "awk";
 const CONTROL_FLOW_REFUSAL: &str = "It runs loops or conditions. Run each command on its own.";
 const REDIRECT_REFUSAL: &str = "It writes through a redirect or feeds a command text from a \
      heredoc or here-string. Drop the redirect, or read the file with file_read.";
-const DYNAMIC_REFUSAL: &str =
-    "Part of it is only known when it runs, such as `$(...)` or `$VAR`. Spell out the values.";
+const DYNAMIC_REFUSAL: &str = "Part of it is only known when it runs, such as `$VAR`, `$(...)` or a \
+     bare `*.md`. Spell out the values. Name files as `./*.md`, and quote a pattern for a flag, as \
+     in `--include='*.md'`.";
 const WRAPPER_REFUSAL: &str =
     "It runs a command through another program, such as `xargs` or `env`. Run the command itself.";
 const INLINE_SCRIPT_REFUSAL: &str = "It runs inline code through an interpreter.";
@@ -2970,6 +2971,8 @@ mod tests {
     #[test_case("cat < notes.md"; "an_input_redirect")]
     #[test_case("cat src/*"; "a_glob")]
     #[test_case("ls s*/ && grep -rn needle s*//"; "a_glob_for_folders")]
+    #[test_case("cd src && ls ./*.rs && cat ./*.rs && wc -l ./*.rs && du -sh ./* && ls -d ./*/ && grep -n needle ./*.rs"; "globs_with_a_folder_in_front")]
+    #[test_case("grep -rn needle --include='*.rs' . && find . -name '*.rs'"; "quoted_globs_for_flags")]
     #[test_case("diff notes.md /dev/null"; "a_comparison_with_nothing")]
     #[test_case("rg needle src && rg needle && grep -rn needle"; "searches")]
     #[test_case("find . -name lib.rs"; "find")]
@@ -3132,6 +3135,8 @@ mod tests {
     #[test_case("ls() { cat notes.md; }; ls", DYNAMIC_REFUSAL; "a_function_named_like_a_reader")]
     #[test_case("PATH=.; ls", DYNAMIC_REFUSAL; "a_variable_of_the_shell")]
     #[test_case("cat < ../closed/n*", DYNAMIC_REFUSAL; "a_redirect_from_a_glob")]
+    #[test_case("ls *.md", DYNAMIC_REFUSAL; "a_bare_glob")]
+    #[test_case("grep -rn needle --include=*.md .", DYNAMIC_REFUSAL; "a_bare_glob_for_a_flag")]
     #[test_case("> found.txt", UNPARSED_REFUSAL; "a_redirect_alone")]
     #[test_case("while true; do ls; done", CONTROL_FLOW_REFUSAL; "a_loop")]
     #[test_case("rg -l needle > found.txt", REDIRECT_REFUSAL; "an_output_redirect")]

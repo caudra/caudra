@@ -37,7 +37,7 @@ Computers you create yourself and computers that exist already keep the firewall
 
 A [session in a computer](/docs/computers/sessions/) follows the limits and the budget of the space its computer belongs to.
 
-- The agent's shell and file tools in the computer count as `computer:exec`. An agent can still run commands in a computer when its space blocks the `shell` tool. Block `computer` to prevent that.
+- The agent's shell and file tools in the computer count as `computer:exec`. An agent can still run every command in a computer when its space blocks the `shell` tool or [allows only commands that read](/docs/spaces/limits/#allow-only-commands-that-read). Block `computer` to prevent that.
 - A turn that runs in a computer stops when you pause the space, block `computer`, or change the limits on MCP servers, MCP tools or single calls (`blocked`).
 - A turn also stops before its next model request when the space blocks the model or has spent its budget. The session says which space stopped it.
 - A stopped turn does not go on by itself when you resume the space or raise the budget. Send a prompt to continue.

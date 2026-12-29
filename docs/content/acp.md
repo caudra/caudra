@@ -283,7 +283,8 @@ When the [limits of a space](/docs/spaces/limits/) stop a turn, `data` of the `-
 
 | `refusal.refusal` | Cause | Other fields |
 | --- | --- | --- |
-| `blocked` | The limits do not allow `item`. | `part`, `item`, `by` |
+| `blocked` | The limits do not allow `item`. | `part`, `item`, `by`. A shell command that only reads adds `"reads": true` |
+| `not_read_only` | The limits allow only [commands that read](/docs/spaces/limits/#allow-only-commands-that-read), and this call does more. | `by` |
 | `blocked_call` | The call matches an entry of `blocked`. | `call` with `tool` and `scope`, `by` |
 | `unnamed` | The limits name some items of `part`, and the call does not say which one it uses. | `part`, `by` |
 | `paused` | The space is paused. | `by` |

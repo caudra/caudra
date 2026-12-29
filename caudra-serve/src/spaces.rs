@@ -814,6 +814,7 @@ mod tests {
     use std::io;
 
     use caudra_agent::projects::sync::changed;
+    use caudra_agent::tools::{FILE_EDIT_TOOL_NAME, FILE_WRITE_TOOL_NAME};
     use caudra_config::config_file::CONFIG_FILE;
     #[cfg(debug_assertions)]
     use caudra_storage::fault::{self, Fault};
@@ -1494,6 +1495,21 @@ mod tests {
 
         browser.done(&undo(&allowed["change"].to_string()));
         assert_eq!(limits(), blocks);
+    }
+
+    /// Each of the two spaces allows another tool that changes files.
+    #[test]
+    fn a_space_changes_files_only_with_what_every_level_allows() {
+        let browser = Browser::open();
+        let mut space = ALL_SPACES;
+        let levels = [(OUTER, FILE_WRITE_TOOL_NAME), (INNER, FILE_EDIT_TOOL_NAME)];
+        let writes = levels.map(|(name, tool)| {
+            let tools = json!({"only": [SHELL_TOOL_NAME, tool]});
+            let limits = json!({READ_ONLY_COMMANDS: true, "tools": tools});
+            space = browser.created(json!({"name": name, "parent": space, "limits": limits}));
+            browser.row(space)["writes"].clone()
+        });
+        assert_eq!(writes, [true, false]);
     }
 
     #[test]

@@ -10,8 +10,8 @@ use caudra_providers::Message;
 
 use super::{last_announced, standing_notice};
 use crate::prompt::{
-    LIMITS_SLOT, SPACE_LIMITS_PROMPT, SPACE_MARKER, SPACE_PROMPT, SPACE_SLOT,
-    SPACE_UNLIMITED_PROMPT,
+    LIMITS_SLOT, READ_ONLY_COMMANDS_PROMPT, SPACE_LIMITS_PROMPT, SPACE_MARKER, SPACE_PROMPT,
+    SPACE_SLOT, SPACE_UNLIMITED_PROMPT,
 };
 
 /// How much of one part is spelled out. The agent is not offered the tools,
@@ -35,7 +35,11 @@ pub(super) fn notice(history: &[Message], view: &SpaceView) -> Option<Message> {
         says += &SPACE_PROMPT.replace(SPACE_SLOT, &tree.path(view.space()));
     }
     if !lines.is_empty() {
-        says += &SPACE_LIMITS_PROMPT.replace(LIMITS_SLOT, &lines.join(LINE_SEPARATOR));
+        let mut limits = lines.join(LINE_SEPARATOR);
+        if view.limits().read_only_commands().is_some() {
+            limits += READ_ONLY_COMMANDS_PROMPT;
+        }
+        says += &SPACE_LIMITS_PROMPT.replace(LIMITS_SLOT, &limits);
     }
     if says.is_empty() {
         says += SPACE_UNLIMITED_PROMPT;
@@ -107,6 +111,19 @@ mod tests {
 
         let line = "- The task \"scout\": websites only docs.rs; budget $20 a day\n";
         assert!(text(&stated).contains(line), "{}", text(&stated));
+        assert!(!text(&stated).contains(READ_ONLY_COMMANDS_PROMPT));
+    }
+
+    #[test]
+    fn read_only_commands_are_explained_below_the_limits() {
+        let limits = parsed(r#"{"read_only_commands":true}"#);
+        let limited = SpaceContext::detached().with_limits("scout", limits);
+
+        let stated = notice(&[], &limited.unwrap().held()).unwrap();
+
+        let line = "- The task \"scout\": commands only read-only";
+        let explained = format!("{line}{READ_ONLY_COMMANDS_PROMPT}\n\nA call they block");
+        assert!(text(&stated).contains(&explained), "{}", text(&stated));
     }
 
     #[test]

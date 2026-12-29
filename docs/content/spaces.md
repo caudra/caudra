@@ -87,7 +87,7 @@ These rules decide which folders an agent can open:
 - A project folder the space may use is open as a whole, including other repositories inside it. A folder inside it that you [bound](/docs/projects/#bound-by-you-bound-by-evidence) to a project of another space stays closed.
 - A folder that belongs to no project is open to every space. A skill or slash command in it is also offered to agents that work in a folder below it, unless that folder is part of a repository.
 - With the file tools, agents cannot make a repository or a project marker inside a folder that belongs to another space, or around one. This also holds for a project that is shared with them.
-- Agents in `General` can open the folders of every project, as they could before you created a space. Caudra's config and logs are open to them only.
+- Agents in `General` can open the folders of every project, as they could before you created a space. Caudra's config and logs are open to them only. If a setting such as `mcp.toml` is a link, so is the file it leads to.
 - Every space can read your global skills, slash commands and document templates. Agents outside `General` can change them only where they lie in a project folder their space may use.
 - Caudra's state, data and cache directories are closed to every space, `General` included. While `General` is your only space, they close as soon as you set a limit.
 - A search is refused when a closed folder lies below the place it starts from. The agent is told to search a narrower one. This also happens in your home directory, because Caudra keeps its state below it.
@@ -95,7 +95,7 @@ These rules decide which folders an agent can open:
 
 ### Spaces and your shell
 
-The separation covers what agents do through Caudra's own tools. A command in the host shell runs as you and can read any file you can read. Block the `shell` tool in a space whose agents must not get around it, and let them run commands in a [computer](/docs/computers/).
+The separation covers what agents do through Caudra's own tools. A command in the host shell runs as you and can read any file you can read. Block the `shell` tool in a space whose agents must not get around it, and let them run commands in a [computer](/docs/computers/). If they only need to look around on this machine, [allow only commands that read](/docs/spaces/limits/#allow-only-commands-that-read). Such commands open only what the file tools may open.
 
 ## Which space a session works in
 
