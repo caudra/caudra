@@ -651,7 +651,9 @@ mod tests {
 
     use super::*;
     use crate::AgentMode;
-    use crate::spaces::tests::{Fixture, only_in_projects};
+    use crate::spaces::tests::Fixture;
+    #[cfg(unix)]
+    use crate::spaces::tests::only_in_projects;
     use crate::tools::image_bytes::test_support::{png, write};
     use crate::tools::test_support::{stub_ctx, stub_ctx_in};
 
