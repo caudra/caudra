@@ -34,7 +34,7 @@ use super::route::{
 use crate::AgentError;
 use crate::model::{Billing, Model, ModelInfo, TokenUsage};
 use crate::model_data::{Current, current};
-use crate::provider::{BoxFuture, CacheWarm, Provider, WireRequest};
+use crate::provider::{BoxFuture, CacheWarm, Provider, RefusedRequest, WireRequest};
 use crate::providers::Timeouts;
 use crate::types::{
     CacheKey, Message, ProviderEvent, ProviderUsage, ReasoningTransport, RequestOptions,
@@ -75,8 +75,6 @@ struct LineageState {
     messages: usize,
     used_at: Instant,
     prompt_tokens: u32,
-    /// Where the conversation may go once this provider runs out.
-    cross: Option<Arc<CrossRoute>>,
     /// The provider account was renamed since the last request, which reports it.
     followed: bool,
 }
@@ -908,7 +906,6 @@ impl Provider for RoutedProvider {
                         messages: messages.len(),
                         used_at: Instant::now(),
                         prompt_tokens: standing.prompt_tokens(),
-                        cross: opts.cross.clone(),
                         followed: false,
                     },
                 );
@@ -936,9 +933,17 @@ impl Provider for RoutedProvider {
                 }
             }
             self.refresh_stale_quota(&snapshot, routed.index, now_ms);
+            let sent_ms = self.state.now_ms();
             let mut response = instance
                 .stream_message(model, messages, system, tools, event_tx, opts, cache_key)
-                .await?;
+                .await
+                .inspect_err(|error| {
+                    if error.status().is_some() {
+                        let refused = RefusedProviderAccount::from(&routed.provider_account);
+                        let _ =
+                            event_tx.send(ProviderEvent::ProviderAccountRefused(Box::new(refused)));
+                    }
+                })?;
             let now_ms = self.state.now_ms();
             let quota = mem::take(&mut response.quota);
             let observed = self
@@ -946,7 +951,7 @@ impl Provider for RoutedProvider {
                 .health
                 .observe(&name, QuotaSource::Response, quota, now_ms);
             self.state.persist_health(observed);
-            let served = self.state.health.served(&name, now_ms);
+            let served = self.state.health.served(&name, sent_ms, now_ms);
             self.state.persist_health(served);
             if let Some(key) = key
                 && let Some(lineage) = self.state.lineages.lock().unwrap().map.get_mut(key)
@@ -1199,81 +1204,78 @@ impl Provider for RoutedProvider {
         })
     }
 
-    fn failover<'a>(
-        &'a self,
-        error: &'a AgentError,
-        space: Option<&'a SpaceContext>,
-        cache_key: Option<&'a CacheKey>,
-    ) -> BoxFuture<'a, Failover> {
+    fn failover<'a>(&'a self, request: RefusedRequest<'a>) -> BoxFuture<'a, Failover> {
         Box::pin(async move {
+            let RefusedRequest {
+                account,
+                error,
+                model_id,
+                opts,
+                cache_key,
+            } = request;
             let key = cache_key.map(CacheKey::as_str);
-            let view = space.map(SpaceContext::held);
+            let view = opts.space.as_ref().map(SpaceContext::held);
             let limits = view.as_deref().map(SpaceView::limits);
             let snapshot = self.state.snapshot();
-            let lineage = key.and_then(|key| {
-                self.state
-                    .lineages
-                    .lock()
-                    .unwrap()
-                    .map
-                    .get(key)
-                    .map(|lineage| {
-                        (
-                            lineage.provider_account.clone(),
-                            lineage.model.clone(),
-                            lineage.cross.clone(),
-                            lineage.prompt_tokens,
-                        )
-                    })
+            let current = snapshot.position(account);
+            let may_be_renamed = current.is_none_or(|index| {
+                matches!(error.status(), Some(STATUS_UNAUTHORIZED | STATUS_FORBIDDEN))
+                    && snapshot.provider_accounts[index]
+                        .provider_account
+                        .as_ref()
+                        .is_some_and(|account| account.source == CredentialSource::Stored)
             });
-            let (current_name, model_id, cross, prompt_tokens) = match lineage {
-                Some(found) => found,
-                None => match self.preferred(&snapshot, "", limits) {
-                    Ok(routed) => (
-                        routed.provider_account.id.name.to_string(),
-                        String::new(),
-                        None,
-                        0,
-                    ),
-                    Err(_) => return Failover::STAY,
-                },
-            };
-            let Some(current) = snapshot.position(&current_name) else {
-                return Failover::STAY;
+            if may_be_renamed && self.followed_rename(key).await {
+                return Failover::Switched;
+            }
+            let Some(current) = current else {
+                // Only a conversation tells the new name. The retry of any other
+                // request picks an account anew.
+                return if key.is_some() {
+                    Failover::STAY
+                } else {
+                    Failover::Switched
+                };
             };
             let now_ms = self.state.now_ms();
             let pinned = self.state.pinned(&snapshot, limits).is_some();
-            let Some(refusal) = self.classify(error, &snapshot, current, &model_id, now_ms) else {
+            let Some(refusal) = self.classify(error, &snapshot, current, model_id, now_ms) else {
                 return Failover::STAY;
             };
-            let stored = snapshot.provider_accounts[current]
-                .provider_account
-                .as_ref()
-                .is_some_and(|provider_account| {
-                    provider_account.source == CredentialSource::Stored
-                });
-            if matches!(refusal, Refusal::Auth) && stored && self.followed_rename(key).await {
-                return Failover::Switched;
-            }
-            let until_ms = match &refusal {
+            let decide = || {
+                self.state.decide(
+                    &snapshot,
+                    model_id,
+                    limits,
+                    Lineage::Warm { current: account },
+                    now_ms,
+                )
+            };
+            let until_ms = match refusal {
                 Refusal::RateLimited { until_ms } | Refusal::Billing { until_ms } => {
-                    let reason = match refusal {
-                        Refusal::Billing { .. } => BLOCKED_BILLING,
-                        _ => BLOCKED_RATE_LIMITED,
-                    };
-                    let row = self
-                        .state
-                        .health
-                        .block(&current_name, *until_ms, reason, now_ms);
-                    self.state.persist_health(row);
-                    Some(*until_ms)
+                    // A parallel refusal may already have moved us off this account.
+                    if let Decision::Use {
+                        switch: Some(SwitchReason::RateLimited { until_ms }),
+                        ..
+                    } = decide()
+                    {
+                        until_ms
+                    } else {
+                        let reason = match refusal {
+                            Refusal::Billing { .. } => BLOCKED_BILLING,
+                            _ => BLOCKED_RATE_LIMITED,
+                        };
+                        let row = self.state.health.block(account, until_ms, reason, now_ms);
+                        self.state.persist_health(row);
+                        Some(until_ms)
+                    }
                 }
                 Refusal::Auth if !pinned => {
-                    self.state.mark_auth_failed(&current_name);
+                    self.state.mark_auth_failed(account);
                     None
                 }
                 Refusal::Model if !pinned => {
-                    self.state.mark_model_unsupported(&current_name, &model_id);
+                    self.state.mark_model_unsupported(account, model_id);
                     None
                 }
                 Refusal::Auth | Refusal::Model => return Failover::STAY,
@@ -1288,29 +1290,32 @@ impl Provider for RoutedProvider {
                     } else {
                         Some(until)
                     };
-                    router.exhaustion(&snapshot, current, &model_id, limits, reset)
+                    router.exhaustion(&snapshot, current, model_id, limits, reset)
                 }),
             };
             if pinned {
                 return exhausted(self);
             }
-            if let Some(cross) = cross
-                && let Some(reroute) = self
-                    .cross_reroute(&model_id, cross, view.clone(), false, prompt_tokens)
+            if let Some(cross) = opts.cross.clone() {
+                let prompt_tokens = key
+                    .and_then(|key| {
+                        self.state
+                            .lineages
+                            .lock()
+                            .unwrap()
+                            .map
+                            .get(key)
+                            .map(|lineage| lineage.prompt_tokens)
+                    })
+                    .unwrap_or_default();
+                if let Some(reroute) = self
+                    .cross_reroute(model_id, cross, view.clone(), false, prompt_tokens)
                     .await
-            {
-                return Failover::Reroute(Box::new(reroute));
+                {
+                    return Failover::Reroute(Box::new(reroute));
+                }
             }
-            let decision = self.state.decide(
-                &snapshot,
-                &model_id,
-                limits,
-                Lineage::Warm {
-                    current: &current_name,
-                },
-                now_ms,
-            );
-            let index = match decision {
+            let index = match decide() {
                 Decision::Use {
                     index,
                     switch: Some(_),
@@ -1318,7 +1323,7 @@ impl Provider for RoutedProvider {
                 } if index != current => index,
                 Decision::Use { .. } | Decision::NoProviderAccount { .. } => {
                     if until_ms.is_none() {
-                        self.state.forgive(&current_name, &model_id);
+                        self.state.forgive(account, model_id);
                     }
                     return exhausted(self);
                 }
@@ -1327,48 +1332,13 @@ impl Provider for RoutedProvider {
             warn!(
                 event = EVENT_PROVIDER_ACCOUNT_FAILOVER,
                 provider = %self.state.slug,
-                from = %current_name,
+                from = %account,
                 to = %next,
                 status = error.status(),
                 "another account can retry the refused request"
             );
             // The retry records the switch only after its account accepts the controls.
             Failover::Switched
-        })
-    }
-
-    fn refused_provider_account(
-        &self,
-        cache_key: Option<&CacheKey>,
-    ) -> Option<RefusedProviderAccount> {
-        let name = self
-            .state
-            .lineages
-            .lock()
-            .unwrap()
-            .map
-            .get(cache_key?.as_str())?
-            .provider_account
-            .clone();
-        let snapshot = self.state.snapshot();
-        let provider_account = snapshot.provider_accounts[snapshot.position(&name)?]
-            .provider_account
-            .as_ref()?;
-        let hub_name = match &provider_account.source {
-            CredentialSource::Hub {
-                provider_account, ..
-            } => Some(provider_account.to_string()),
-            _ => None,
-        };
-        let signed_in = matches!(
-            provider_account.source.kind(),
-            SourceKind::Stored | SourceKind::Hub
-        );
-        Some(RefusedProviderAccount {
-            provider: self.state.slug.clone(),
-            name,
-            hub_name,
-            renewable: signed_in && provider_account.billing() == Billing::Subscription,
         })
     }
 
@@ -1397,6 +1367,24 @@ impl Provider for RoutedProvider {
         self.preferred_instance(&model.id, None)
             .ok()
             .and_then(|instance| instance.prompt_cache_ttl(model))
+    }
+}
+
+impl From<&ResolvedProviderAccount> for RefusedProviderAccount {
+    fn from(account: &ResolvedProviderAccount) -> Self {
+        let hub_name = match &account.source {
+            CredentialSource::Hub {
+                provider_account, ..
+            } => Some(provider_account.to_string()),
+            _ => None,
+        };
+        let signed_in = matches!(account.source.kind(), SourceKind::Stored | SourceKind::Hub);
+        Self {
+            provider: account.id.provider.clone(),
+            name: account.id.name.to_string(),
+            hub_name,
+            renewable: signed_in && account.billing() == Billing::Subscription,
+        }
     }
 }
 
@@ -1444,7 +1432,9 @@ impl RoutedProvider {
         now_ms: u64,
     ) -> Option<Duration> {
         let (health, assessment) = self.assess(snapshot, current, model_id, now_ms);
-        if assessment.tier != ProviderAccountTier::Spent {
+        let threshold = snapshot.thresholds.switch_below;
+        // The tier counts a block as spent too.
+        if assessment.left.is_none_or(|left| left >= threshold) {
             return None;
         }
         let reset = health

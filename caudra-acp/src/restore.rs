@@ -12,7 +12,8 @@ use caudra_agent::headless::{HandedSession, HistoryWalk, OpenedSession, walk_his
 use caudra_agent::notice::NoticeLogs;
 use caudra_agent::tools::native::batch::{child_calls, child_parent};
 use caudra_agent::tools::native::plan::PlanTarget;
-use caudra_agent::tools::{BATCH_TOOL_NAME, TODOWRITE_TOOL_NAME, ToolRegistry};
+use caudra_agent::tools::native::todo_write;
+use caudra_agent::tools::{BATCH_TOOL_NAME, ToolRegistry};
 use caudra_agent::types::TodoItem;
 use caudra_agent::{
     AgentMode, History, StoredSession, ToolOutput, open_stored_session_shown, stored_todos,
@@ -400,11 +401,11 @@ fn calls_in<'a>(items: impl IntoIterator<Item = &'a HistoryItem>, todo_only: boo
 }
 
 fn sets_todos(name: &str, input: &Value) -> bool {
-    name == TODOWRITE_TOOL_NAME
+    todo_write::is_stored_name(name)
         || name == BATCH_TOOL_NAME
             && child_calls(input)
                 .iter()
-                .any(|(tool, _)| tool == TODOWRITE_TOOL_NAME)
+                .any(|(tool, _)| todo_write::is_stored_name(tool))
 }
 
 type StoredDecisions = Result<Vec<StoredEngineDecision>, SessionError>;
@@ -1262,15 +1263,19 @@ mod tests {
     }
 
     fn batched(applied: Option<bool>) -> ToolOutput {
+        batch_with(PATCH_TOOL, patched(applied))
+    }
+
+    fn batch_with(tool: &str, output: ToolOutput) -> ToolOutput {
         ToolOutput::Batch {
             entries: vec![BatchToolEntry {
-                tool: PATCH_TOOL.into(),
+                tool: tool.into(),
                 effect: ToolEffect::default(),
-                summary: PATCHED_FILE.into(),
+                summary: tool.into(),
                 status: BatchToolStatus::Success,
                 input: None,
                 raw_input: None,
-                output: Some(patched(applied)),
+                output: Some(output),
                 annotation: None,
                 model_suffix: None,
                 refused: false,
@@ -1278,7 +1283,7 @@ mod tests {
                 provenance: None,
                 revised: false,
             }],
-            text: PATCHED_HUNK.into(),
+            text: RECORDED_OUTPUT.into(),
         }
     }
 
@@ -1356,14 +1361,14 @@ mod tests {
         session
     }
 
-    fn called(call_id: &str, tool: &str) -> [Message; 2] {
+    fn called(call_id: &str, tool: &str, input: Value) -> [Message; 2] {
         [
             Message {
                 role: Role::Assistant,
                 content: vec![MsgBlock::ToolUse {
                     id: call_id.into(),
                     name: tool.into(),
-                    input: json!({}),
+                    input,
                     thought_signature: None,
                 }],
                 ..Default::default()
@@ -1400,7 +1405,7 @@ mod tests {
             let mut parent = root.last().map(|item| item.id);
             let made = calls
                 .iter()
-                .flat_map(|(call_id, tool)| called(call_id, tool));
+                .flat_map(|(call_id, tool)| called(call_id, tool, json!({})));
             for message in [Message::user(ask.into())].into_iter().chain(made) {
                 let expanded = expand_message(&message, parent);
                 parent = expanded.last().map(|item| item.id);
@@ -1502,6 +1507,34 @@ mod tests {
         let restored = load_history_from(&storage, session.id).unwrap();
 
         assert_eq!(restored.todos, todos);
+    }
+
+    #[test_case(TODOWRITE_TOOL_NAME ; "canonical_name")]
+    #[test_case("mcp_Todo_write" ; "claude_subscription_name")]
+    fn a_loaded_session_recovers_the_todo_list_from_an_archived_batch(child: &str) {
+        let tmp = TempDir::new().unwrap();
+        let storage = StateDir::from_path(tmp.path().to_path_buf());
+        let todos = vec![TodoItem {
+            content: RESTORED_PROMPT.into(),
+            status: TodoStatus::InProgress,
+            priority: TodoPriority::default(),
+        }];
+        let input = json!({"tool_calls": [{"tool": child, "parameters": {"todos": todos}}]});
+        let mut items = history_items(&called(BATCH_CALL, BATCH_TOOL_NAME, input));
+        let mut after = history_items(&[Message::user(FOLLOW_UP.into())]);
+        after[0].supersedes = items.last().map(|item| item.id);
+        items.append(&mut after);
+        let mut session = StoredSession::new(SELECTED_SPEC, PROJECT);
+        session.meta.history_head = items.last().map(|item| item.id);
+        session.replace_messages(items);
+        session.insert_tool_output(
+            BATCH_CALL.into(),
+            batch_with(TODOWRITE_TOOL_NAME, ToolOutput::TodoList(todos.clone())),
+        );
+        session.save(&storage).unwrap();
+
+        let restored = load_history_from(&storage, session.id).unwrap();
+        assert_eq!(restored.todos, Some(todos));
     }
 
     fn replied() -> Message {

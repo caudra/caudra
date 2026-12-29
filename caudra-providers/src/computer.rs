@@ -815,7 +815,8 @@ impl Encoder {
                 self.aliases = aliases;
                 return None;
             }
-            ProviderEvent::ProviderAccountRouted { .. } => return None,
+            ProviderEvent::ProviderAccountRouted { .. }
+            | ProviderEvent::ProviderAccountRefused(_) => return None,
             ProviderEvent::ResponseHead => Event::ResponseHead,
             ProviderEvent::TextDelta { text } => Event::TextDelta { text },
             ProviderEvent::ThinkingDelta { text } => Event::ThinkingDelta { text },

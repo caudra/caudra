@@ -18,7 +18,7 @@ use tracing::{Instrument, debug, error, info, info_span, warn};
 use caudra_providers::calibration;
 use caudra_providers::model_registry::{self, Binding};
 use caudra_providers::provider::{self, Provider};
-use caudra_providers::provider_accounts::{self, Reroute};
+use caudra_providers::provider_accounts::{self, RefusedProviderAccount, Reroute};
 use caudra_providers::provider_rename::renamed_provider;
 use caudra_providers::spending::held_back;
 use caudra_providers::{
@@ -378,9 +378,6 @@ const RESUME_PROMPT: &str =
 /// Reported in place of a spec when nothing is bound to the goal evaluator.
 const UNBOUND_EVALUATOR: &str = "default";
 const REQUEST_CONTEXT_TOO_LARGE: &str = "The decorated request exceeds the model context window after context maintenance. Reduce the retained context or use a model with a larger context window.";
-/// What an Anthropic subscription calls `todo_write`. A batch keeps the name its child was
-/// sent under.
-const TODOWRITE_WIRE_NAME: &str = "mcp_Todo_write";
 /// Reminders quote the todo list one item per row, in the shape `todo_write`
 /// takes, so the model can answer with the list it read.
 const TODOS_OPEN: &str = "{\"todos\": [\n  ";
@@ -3195,8 +3192,12 @@ impl<'h> Agent<'h> {
                 }
                 return Err(AgentError::Cancelled);
             }
-            Err(StreamError::Auth { error, forwarded }) => {
-                return self.wait_for_reauth(error, forwarded).await;
+            Err(StreamError::Auth {
+                error,
+                forwarded,
+                refused,
+            }) => {
+                return self.wait_for_reauth(error, forwarded, refused).await;
             }
             Err(StreamError::Reroute { reroute, forwarded }) => {
                 return self.reroute(*reroute, forwarded).await;
@@ -4775,6 +4776,7 @@ impl<'h> Agent<'h> {
         &mut self,
         err: AgentError,
         reset_stream: bool,
+        refused: Option<Box<RefusedProviderAccount>>,
     ) -> Result<TurnOutcome, AgentError> {
         if reset_stream {
             self.event_tx.send(AgentEvent::StreamReset)?;
@@ -4789,10 +4791,6 @@ impl<'h> Agent<'h> {
         };
         self.reauth_attempts += 1;
         warn!(error = %err, attempt = self.reauth_attempts, "auth error, waiting for re-authentication");
-        let refused = self
-            .provider
-            .refused_provider_account(self.cache_key.as_ref())
-            .map(Box::new);
         let rx = rx
             .request(&self.event_tx, |request_id| AgentEvent::AuthRequired {
                 request_id,
@@ -6810,7 +6808,7 @@ pub(super) fn last_shown_todos(messages: &[Message]) -> Option<Vec<TodoItem>> {
 /// The todo list a call of `tool` with `input` sets, itself or through its batch.
 fn todos_set_by(tool: &str, input: &Value) -> Option<Vec<TodoItem>> {
     match tool {
-        TODOWRITE_TOOL_NAME | TODOWRITE_WIRE_NAME => todo_write::parse_list(input).ok(),
+        name if todo_write::is_stored_name(name) => todo_write::parse_list(input).ok(),
         BATCH_TOOL_NAME => batch::child_calls(input)
             .iter()
             .rev()
@@ -7123,7 +7121,6 @@ mod tests {
     };
     use crate::types::{TodoPriority, TodoStatus};
     use crate::{Envelope, QueueItemId, StoredSession};
-    use caudra_providers::provider_accounts::RefusedProviderAccount;
     use caudra_storage::id::SessionId;
     use caudra_storage::project_registry::DecidedBy;
     use caudra_storage::spaces::{GENERAL, ItemKind};
@@ -10359,6 +10356,11 @@ mod tests {
                             text: PARTIAL_RESPONSE.into(),
                         })
                         .unwrap();
+                    event_tx
+                        .send(ProviderEvent::ProviderAccountRefused(Box::new(
+                            refused_provider_account(),
+                        )))
+                        .unwrap();
                     return Err(auth_error());
                 }
                 Ok(text_response(StopReason::EndTurn))
@@ -10383,10 +10385,6 @@ mod tests {
                 self.state.reloads.fetch_add(1, Ordering::SeqCst);
                 Ok(true)
             })
-        }
-
-        fn refused_provider_account(&self, _: Option<&CacheKey>) -> Option<RefusedProviderAccount> {
-            Some(refused_provider_account())
         }
 
         fn adjust_model(&self, model: &mut Model) {
@@ -11405,7 +11403,10 @@ mod tests {
             let (agent, event_rx) = make_agent(provider, &mut history);
             let mut agent = agent.with_answers(Arc::default());
 
-            let outcome = agent.wait_for_reauth(auth_error(), true).await.unwrap();
+            let outcome = agent
+                .wait_for_reauth(auth_error(), true, None)
+                .await
+                .unwrap();
 
             assert!(matches!(outcome, TurnOutcome::Continue));
             assert_eq!(state.reloads.load(Ordering::SeqCst), 1);
@@ -11437,8 +11438,10 @@ mod tests {
             let (agent, event_rx) = make_agent(provider, &mut history);
             let broker = Arc::new(AnswerBroker::default());
             let mut agent = agent.with_answers(Arc::clone(&broker));
-            let (outcome, ()) =
-                futures_lite::future::zip(agent.wait_for_reauth(auth_error(), false), async {
+            let refused = Some(Box::new(refused_provider_account()));
+            let (outcome, ()) = futures_lite::future::zip(
+                agent.wait_for_reauth(auth_error(), false, refused),
+                async {
                     let AgentEvent::AuthRequired {
                         request_id,
                         refused,
@@ -11449,8 +11452,9 @@ mod tests {
                     assert_eq!(refused.as_deref(), Some(&refused_provider_account()));
                     assert!(broker.answer(&request_id, String::new()));
                     assert!(!broker.answer(&request_id, String::new()));
-                })
-                .await;
+                },
+            )
+            .await;
             let outcome = outcome.unwrap();
 
             assert!(matches!(outcome, TurnOutcome::Continue));
@@ -11499,13 +11503,13 @@ mod tests {
                     AgentEvent::MessageStarted { .. },
                     AgentEvent::TextDelta { text },
                     AgentEvent::StreamReset,
-                    AgentEvent::AuthRequired { .. },
+                    AgentEvent::AuthRequired { refused, .. },
                     AgentEvent::AuthRestored,
                     AgentEvent::QuestionClosed { .. },
                     AgentEvent::MessageStarted { .. },
                     AgentEvent::TurnComplete(_),
                     AgentEvent::Done { .. }
-                ] if text == PARTIAL_RESPONSE
+                ] if text == PARTIAL_RESPONSE && refused.as_deref() == Some(&refused_provider_account())
             ));
             assert_eq!(state.stream_calls.load(Ordering::SeqCst), 2);
         });
@@ -11520,7 +11524,7 @@ mod tests {
             let (mut agent, event_rx) = make_agent(provider, &mut history);
             agent.reauth_attempts = MAX_REAUTH_ATTEMPTS;
 
-            let Err(error) = agent.wait_for_reauth(auth_error(), true).await else {
+            let Err(error) = agent.wait_for_reauth(auth_error(), true, None).await else {
                 panic!("{EXPECTED_AUTH_ERROR}");
             };
             assert!(matches!(
@@ -17760,7 +17764,7 @@ mod tests {
     #[test_case(mixed_todos(), todo_call(json!(json!(mixed_todos()).to_string())) => false ; "a_kept_call_set_it_as_a_string")]
     #[test_case(mixed_todos(), answered_call(SHELL_TOOL_NAME, json!({ "todos": mixed_todos() }), false) => true ; "a_kept_call_gave_it_to_another_tool")]
     #[test_case(mixed_todos(), batched_todos(TODOWRITE_TOOL_NAME) => false ; "a_kept_batch_set_it")]
-    #[test_case(mixed_todos(), batched_todos(TODOWRITE_WIRE_NAME) => false ; "a_kept_batch_set_it_by_its_wire_name")]
+    #[test_case(mixed_todos(), batched_todos("mcp_Todo_write") => false ; "a_kept_batch_set_it_by_its_wire_name")]
     #[test_case(mixed_todos(), batched_todos(SHELL_TOOL_NAME) => true ; "a_kept_batch_gave_it_to_another_tool")]
     #[test_case(mixed_todos(), vec![open_todos_reminder(&mixed_todos()).unwrap()] => false ; "a_kept_reminder_quotes_it")]
     fn a_compaction_restates_a_todo_list_it_took_out_of_view(

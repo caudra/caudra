@@ -24,7 +24,8 @@ use caudra_storage::tool_outputs::ToolOutputRef;
 use serde::{Deserialize, Serialize};
 
 use crate::provider_accounts::{
-    CrossRoute, ProviderAccountSwitch, QuotaWindow, RoutedProviderAccount, WindowKind,
+    CrossRoute, ProviderAccountSwitch, QuotaWindow, RefusedProviderAccount, RoutedProviderAccount,
+    WindowKind,
 };
 use serde_json::{Map, Number, Value, json};
 use strum::{Display, IntoStaticStr};
@@ -1527,6 +1528,8 @@ pub enum ProviderEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         switch: Option<ProviderAccountSwitch>,
     },
+    /// Unlike a routing announcement, this identifies the attempt even without a cache key.
+    ProviderAccountRefused(Box<RefusedProviderAccount>),
     /// The server answered the request with a success status and the body is
     /// about to stream. Sent again when a provider resends internally.
     ResponseHead,
@@ -1537,6 +1540,7 @@ impl ProviderEvent {
         !matches!(
             self,
             Self::ToolAliases { .. }
+                | Self::ProviderAccountRefused(_)
                 | Self::PromptProgress { .. }
                 | Self::ThinkingProgress { .. }
                 | Self::ResponseHead
