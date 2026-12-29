@@ -1,4 +1,5 @@
 use std::collections::{HashMap, VecDeque};
+use std::iter;
 use std::sync::Mutex;
 
 use caudra_storage::auth::{OAuthTokens, now_millis};
@@ -597,20 +598,56 @@ fn xai_free_usage_exhaustion_routes_despite_healthy_weekly_quota(
 }
 
 #[test]
-fn an_answer_lifts_only_the_block_its_request_went_out_under() {
+fn an_answer_leaves_a_block_set_while_its_request_ran() {
     let harness = Harness::new(&[PRIMARY], ProviderAccountSelection::Auto);
-    let (state, now_ms) = (Arc::clone(&harness.state), now_millis());
-    let until = now_ms + HOUR_MS;
-    let blocked_until = || harness.state.health.get(PRIMARY).blocked_until;
+    let state = Arc::clone(&harness.state);
+    let blocked = || harness.state.health.get(PRIMARY).blocked_until.is_some();
     harness.script.lock().unwrap().meanwhile = Some(Box::new(move || {
+        let started = now_millis();
+        let mut later = iter::repeat_with(now_millis);
+        let now_ms = later.find(|now_ms| *now_ms > started).unwrap();
         state
             .health
-            .block(PRIMARY, until, BLOCKED_RATE_LIMITED, now_ms);
+            .block(PRIMARY, now_ms + HOUR_MS, BLOCKED_RATE_LIMITED, now_ms);
     }));
     harness.send(SESSION).unwrap();
-    assert_eq!(blocked_until(), Some(until));
+    assert!(blocked());
     harness.send(SESSION).unwrap();
-    assert_eq!(blocked_until(), None);
+    assert!(!blocked());
+}
+
+/// The account waits for a reset and has quota left.
+#[test]
+fn a_rate_limit_without_a_wait_leaves_a_shorter_block() {
+    let harness = Harness::new(&[PRIMARY], ProviderAccountSelection::Auto);
+    let now_ms = now_millis();
+    let window = QuotaWindow::new(WindowKind::Weekly, HEALTHY_PERCENT, Some(now_ms + HOUR_MS));
+    harness
+        .state
+        .health
+        .observe(PRIMARY, QuotaSource::Response, vec![window], now_ms);
+    harness.send(SESSION).unwrap();
+    let refused = |retry_after| {
+        harness.failover(SESSION, &refusal(STATUS_RATE_LIMITED, retry_after));
+        harness.state.health.get(PRIMARY).blocked_until
+    };
+    let until = refused(Some(LONG_WAIT));
+    assert!(until.is_some());
+    assert_eq!(refused(None), until);
+}
+
+#[test]
+fn a_request_without_a_conversation_goes_on_after_a_rename() {
+    let harness = Harness::new(&[PRIMARY, SECONDARY], ProviderAccountSelection::Auto);
+    harness.request(None).unwrap();
+    harness.state.replace_snapshot(snapshot(
+        vec![slot(subscription(RENAMED), false)],
+        ProviderAccountSelection::Auto,
+    ));
+    let error = refused_with(STATUS_PAYMENT_REQUIRED);
+    let refused = |account| harness.recover(None, account, &error);
+    assert_eq!(refused(PRIMARY), Failover::Switched);
+    assert!(matches!(refused(RENAMED), Failover::Stay { .. }));
 }
 
 /// The first account has a rate limit, which may be over when the second one refuses.
@@ -795,8 +832,7 @@ fn a_subagent_starts_on_its_sessions_provider_account() {
         .health
         .block(PRIMARY, now_ms + HOUR_MS, BLOCKED_RATE_LIMITED, now_ms);
     harness.send(SESSION).unwrap();
-    let until = harness.state.health.get(PRIMARY).blocked_until;
-    harness.state.health.served(PRIMARY, until, now_ms);
+    harness.state.health.served(PRIMARY, now_ms, now_ms);
     harness.send(CHILD).unwrap();
     harness.send(OTHER_SESSION).unwrap();
     assert_eq!(harness.served(), vec![SECONDARY, SECONDARY, PRIMARY]);

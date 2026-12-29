@@ -68,6 +68,9 @@ pub(crate) struct ProviderAccountHealth {
     sources: HashMap<WindowKind, QuotaSource>,
     pub blocked_until: Option<u64>,
     pub blocked_reason: Option<String>,
+    /// Epoch milliseconds of the refusal behind the block. For a block from
+    /// another process, the latest it can be.
+    blocked_at: u64,
     /// Epoch milliseconds of the reading, 0 when there is none.
     pub observed_at: u64,
     /// Epoch milliseconds of the latest reading with windows this process
@@ -207,17 +210,17 @@ impl HealthBook {
         self.persist_if_moved(provider_account, entry)
     }
 
-    /// A request went through, so the block it went out under is over. One set since
-    /// then stays.
+    /// A request that went out at `sent_ms` went through, so a block from before
+    /// is over. One set since then stays.
     pub(crate) fn served(
         &self,
         provider_account: &str,
-        blocked_until: Option<u64>,
+        sent_ms: u64,
         now_ms: u64,
     ) -> Option<StoredProviderAccountHealth> {
         let mut book = self.book.lock().unwrap();
         let entry = book.entries.get_mut(provider_account)?;
-        if entry.health.blocked_until != blocked_until {
+        if entry.health.blocked_at > sent_ms {
             return None;
         }
         entry.health.blocked_until.take()?;
@@ -237,6 +240,7 @@ impl HealthBook {
         let entry = book.entries.entry(provider_account.to_owned()).or_default();
         entry.health.blocked_until = Some(until_ms);
         entry.health.blocked_reason = Some(reason.to_owned());
+        entry.health.blocked_at = now_ms;
         entry.health.observed_at = now_ms;
         self.persist_if_moved(provider_account, entry)
     }
@@ -332,6 +336,7 @@ fn from_stored(row: &StoredProviderAccountHealth) -> ProviderAccountHealth {
     let mut health = ProviderAccountHealth {
         blocked_until: row.blocked_until,
         blocked_reason: row.blocked_reason.clone(),
+        blocked_at: row.blocked_until.map_or(0, |_| row.observed_at),
         observed_at: row.observed_at,
         ..ProviderAccountHealth::default()
     };
@@ -385,6 +390,8 @@ pub fn quota_window(stored: &StoredQuotaWindow) -> Option<QuotaWindow> {
 
 #[cfg(test)]
 mod tests {
+    use caudra_storage::provider_accounts::save_provider_account_health;
+    use tempfile::TempDir;
     use test_case::test_case;
 
     use super::*;
@@ -393,6 +400,7 @@ mod tests {
     const PROVIDER_ACCOUNT: &str = "personal";
     const NOW_MS: u64 = 1_800_000_000_000;
     const BLOCK_REASON: &str = "rate limited";
+    const BLOCKED_UNTIL_MS: u64 = NOW_MS + 60_000;
 
     fn window(kind: WindowKind, used: f32) -> QuotaWindow {
         QuotaWindow::new(kind, used, Some(NOW_MS + 60_000))
@@ -552,16 +560,32 @@ mod tests {
         assert_eq!(kinds(&book), vec![WindowKind::FiveHour]);
     }
 
-    #[test]
-    fn a_served_request_lifts_a_block() {
-        let book = HealthBook::new(SLUG);
-        let until = NOW_MS + 60_000;
-        book.block(PROVIDER_ACCOUNT, until, BLOCKED_RATE_LIMITED, NOW_MS);
-        assert!(
-            book.served(PROVIDER_ACCOUNT, Some(until), NOW_MS + 1)
-                .is_some()
-        );
-        assert_eq!(book.get(PROVIDER_ACCOUNT).blocked_until, None);
+    /// The block replaced a longer one, and this process may have read it from
+    /// the one that set it.
+    #[test_case(NOW_MS + 1, false => None ; "sent_since")]
+    #[test_case(NOW_MS + 1, true => None ; "sent_since_another_process_set_it")]
+    #[test_case(NOW_MS - 1, false => Some(BLOCKED_UNTIL_MS) ; "sent_before")]
+    #[test_case(NOW_MS - 1, true => Some(BLOCKED_UNTIL_MS) ; "sent_before_another_process_set_it")]
+    fn an_answer_lifts_a_block_from_before_its_request(sent_ms: u64, loaded: bool) -> Option<u64> {
+        let mut book = HealthBook::new(SLUG);
+        for (until, set_at) in [
+            (BLOCKED_UNTIL_MS + 1, NOW_MS - 2),
+            (BLOCKED_UNTIL_MS, NOW_MS),
+        ] {
+            book.block(PROVIDER_ACCOUNT, until, BLOCKED_RATE_LIMITED, set_at);
+        }
+        if loaded {
+            let dir = TempDir::new().unwrap();
+            let dir = StateDir::from_path(dir.path().to_path_buf());
+            let row = to_stored(SLUG, PROVIDER_ACCOUNT, &book.get(PROVIDER_ACCOUNT));
+            save_provider_account_health(&dir, &row).unwrap();
+            book = HealthBook::new(SLUG);
+            book.reload_if_due(&dir);
+        }
+        let row = book.served(PROVIDER_ACCOUNT, sent_ms, NOW_MS + 2);
+        let blocked_until = book.get(PROVIDER_ACCOUNT).blocked_until;
+        assert_eq!(row.is_some(), blocked_until.is_none());
+        blocked_until
     }
 
     #[test]

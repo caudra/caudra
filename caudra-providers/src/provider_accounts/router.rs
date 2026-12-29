@@ -933,7 +933,7 @@ impl Provider for RoutedProvider {
                 }
             }
             self.refresh_stale_quota(&snapshot, routed.index, now_ms);
-            let blocked_until = self.state.health.get(&name).blocked_until;
+            let sent_ms = self.state.now_ms();
             let mut response = instance
                 .stream_message(model, messages, system, tools, event_tx, opts, cache_key)
                 .await
@@ -951,7 +951,7 @@ impl Provider for RoutedProvider {
                 .health
                 .observe(&name, QuotaSource::Response, quota, now_ms);
             self.state.persist_health(observed);
-            let served = self.state.health.served(&name, blocked_until, now_ms);
+            let served = self.state.health.served(&name, sent_ms, now_ms);
             self.state.persist_health(served);
             if let Some(key) = key
                 && let Some(lineage) = self.state.lineages.lock().unwrap().map.get_mut(key)
@@ -1229,7 +1229,13 @@ impl Provider for RoutedProvider {
                 return Failover::Switched;
             }
             let Some(current) = current else {
-                return Failover::STAY;
+                // Only a conversation tells the new name. The retry of any other
+                // request picks an account anew.
+                return if key.is_some() {
+                    Failover::STAY
+                } else {
+                    Failover::Switched
+                };
             };
             let now_ms = self.state.now_ms();
             let pinned = self.state.pinned(&snapshot, limits).is_some();
@@ -1426,7 +1432,9 @@ impl RoutedProvider {
         now_ms: u64,
     ) -> Option<Duration> {
         let (health, assessment) = self.assess(snapshot, current, model_id, now_ms);
-        if assessment.tier != ProviderAccountTier::Spent {
+        let threshold = snapshot.thresholds.switch_below;
+        // The tier counts a block as spent too.
+        if assessment.left.is_none_or(|left| left >= threshold) {
             return None;
         }
         let reset = health
