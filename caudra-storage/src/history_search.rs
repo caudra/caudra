@@ -471,8 +471,8 @@ pub struct CatchUp {
     pub indexed_items: usize,
     /// Sessions in scope with items still unindexed when the deadline came.
     pub pending_sessions: usize,
-    /// Whether items stored before this call may still be unindexed. A session saved while it
-    /// ran is pending, but does not put it behind.
+    /// Whether messages of a main conversation stored before this call may be missing from the
+    /// index. A session that only grew while it ran is pending, but does not put it behind.
     pub behind: bool,
 }
 
@@ -538,7 +538,7 @@ mod fixtures {
     pub(super) const MODEL: &str = "test/model";
     pub(super) const BASE_MS: u64 = 1_767_225_600_000;
     pub(super) const SHELL: &str = "shell";
-    const CATCH_UP_BUDGET: Duration = Duration::from_secs(60);
+    pub(super) const CATCH_UP_BUDGET: Duration = Duration::from_secs(60);
     const TIMESTAMP_BYTES: usize = 6;
     const MILLIS_BYTES: usize = 8;
 

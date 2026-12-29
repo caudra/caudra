@@ -7,6 +7,7 @@
 //! such as a full save renumbering the stream, re-indexes it from the start.
 
 use std::collections::HashMap;
+use std::fs::File;
 use std::mem;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -18,7 +19,7 @@ use rusqlite::{
 use serde_json::Value;
 
 use super::extract::{call_id, classify, index_body, item_id};
-use super::{CatchUp, HistoryKind, HistoryScope, INDEX_VERSION, source};
+use super::{CatchUp, HistoryKind, HistoryScope, INDEX_VERSION, MAIN_STREAM, source};
 use crate::id::{ItemId, SessionId};
 use crate::sessions::{
     RuntimeRetry, SessionDatabase, SessionError, WriteTiming, decompress_payload, from_i64_usize,
@@ -95,14 +96,22 @@ impl SessionDatabase {
         scope: &HistoryScope,
         deadline: Instant,
     ) -> Result<CatchUp, SessionError> {
-        if let Some(progress) = self.try_catch_up_history(scope, deadline, deadline)? {
-            return Ok(progress);
-        }
-        let pending_sessions = pending_sessions(self.connection(), scope)?.len();
-        Ok(CatchUp {
-            indexed_items: 0,
-            pending_sessions,
-            behind: pending_sessions > 0,
+        let indexing = self.lock_indexer(deadline)?;
+        self.catch_up_then(indexing, scope, deadline, Ok)
+    }
+
+    /// Catches up like [`Self::catch_up_history`] and reads with `read` in the
+    /// snapshot that shows how far the index came. `None` while the index is
+    /// [behind](CatchUp::behind).
+    pub fn read_caught_up<T>(
+        &self,
+        scope: &HistoryScope,
+        deadline: Instant,
+        read: impl FnOnce(&Self) -> Result<T, SessionError>,
+    ) -> Result<Option<T>, SessionError> {
+        let indexing = self.lock_indexer(deadline)?;
+        self.catch_up_then(indexing, scope, deadline, |progress| {
+            (!progress.behind).then(|| read(self)).transpose()
         })
     }
 
@@ -113,15 +122,14 @@ impl SessionDatabase {
         scope: &HistoryScope,
         deadline: Instant,
     ) -> Result<Option<CatchUp>, SessionError> {
-        self.try_catch_up_history(scope, deadline, Instant::now())
+        let Some(indexing) = self.lock_indexer(Instant::now())? else {
+            return Ok(None);
+        };
+        self.catch_up_then(Some(indexing), scope, deadline, Ok)
+            .map(Some)
     }
 
-    fn try_catch_up_history(
-        &self,
-        scope: &HistoryScope,
-        deadline: Instant,
-        wait_until: Instant,
-    ) -> Result<Option<CatchUp>, SessionError> {
+    fn lock_indexer(&self, wait_until: Instant) -> Result<Option<File>, SessionError> {
         let path = self.state_dir().path().join(INDEXER_LOCK_FILE);
         let attempt = || {
             let lock = try_exclusive_state_lock(&path, OWNER_FILE_MODE)?;
@@ -133,29 +141,56 @@ impl SessionDatabase {
             }
             Ok(lock)
         };
-        let Some(_indexing) = lock_until(wait_until, attempt)? else {
-            return Ok(None);
-        };
+        Ok(lock_until(wait_until, attempt)?)
+    }
+
+    /// Indexes only with `indexing`, and holds it until `then` has its
+    /// snapshot: another indexer could index a part of a rewritten
+    /// conversation, which then looks as if it only grew.
+    fn catch_up_then<T>(
+        &self,
+        indexing: Option<File>,
+        scope: &HistoryScope,
+        deadline: Instant,
+        then: impl FnOnce(CatchUp) -> Result<T, SessionError>,
+    ) -> Result<T, SessionError> {
         let connection = self.connection();
-        let busy: i64 =
-            connection.query_row(&format!("PRAGMA {BUSY_TIMEOUT_PRAGMA}"), [], |row| {
-                row.get(0)
-            })?;
-        connection.busy_timeout(Duration::ZERO)?;
-        let result = catch_up(connection, scope, deadline);
-        connection.pragma_update(None, BUSY_TIMEOUT_PRAGMA, busy)?;
-        result.map(Some)
+        let (indexed_items, finished) = if indexing.is_some() {
+            let busy: i64 =
+                connection.query_row(&format!("PRAGMA {BUSY_TIMEOUT_PRAGMA}"), [], |row| {
+                    row.get(0)
+                })?;
+            connection.busy_timeout(Duration::ZERO)?;
+            let progress = catch_up(connection, scope, deadline);
+            connection.pragma_update(None, BUSY_TIMEOUT_PRAGMA, busy)?;
+            progress?
+        } else {
+            (0, false)
+        };
+        let _snapshot = connection.unchecked_transaction()?;
+        let pending = pending_sessions(connection, scope)?;
+        drop(indexing);
+        let mut behind = !finished && !pending.is_empty();
+        for (session, _) in &pending {
+            behind = behind || rewritten(connection, *session)?;
+        }
+        then(CatchUp {
+            indexed_items,
+            pending_sessions: pending.len(),
+            behind,
+        })
     }
 }
 
 /// The first batch runs even once `deadline` has passed, so a catch-up that
 /// waited on a slow commit or a full rebuild still makes progress; the
-/// batches after it stop at `deadline`.
+/// batches after it stop at `deadline`. Returns how many items it indexed and
+/// whether it got through every session that was pending when it began.
 fn catch_up(
     connection: &Connection,
     scope: &HistoryScope,
     deadline: Instant,
-) -> Result<CatchUp, SessionError> {
+) -> Result<(usize, bool), SessionError> {
     let mut first = true;
     let mut indexed_items = 0;
     let outcome = (|| {
@@ -192,20 +227,23 @@ fn catch_up(
         }
         Ok(pending.peek().is_none())
     })();
-    let finished = match outcome {
-        Ok(finished) => finished,
-        Err(SessionError::RuntimeDeadline { .. } | SessionError::RuntimeContention { .. }) => false,
-        Err(error) => return Err(error),
-    };
-    if first {
-        return Ok(CatchUp::default());
+    match outcome {
+        Ok(finished) => Ok((indexed_items, finished)),
+        Err(SessionError::RuntimeDeadline { .. } | SessionError::RuntimeContention { .. }) => {
+            Ok((indexed_items, false))
+        }
+        Err(error) => Err(error),
     }
-    let pending_sessions = pending_sessions(connection, scope)?.len();
-    Ok(CatchUp {
-        indexed_items,
-        pending_sessions,
-        behind: !finished && pending_sessions > 0,
-    })
+}
+
+/// Whether the main conversation changed in another way than by growing since
+/// it was indexed, so that older messages may be missing.
+fn rewritten(connection: &Connection, session: SessionId) -> Result<bool, SessionError> {
+    let main = StreamKey {
+        session,
+        stream: MAIN_STREAM.to_owned(),
+    };
+    Ok(stream_position(connection, &main)?.1.is_none())
 }
 
 /// A `BEGIN IMMEDIATE` transaction retried while another writer holds the
@@ -689,8 +727,8 @@ mod tests {
     use test_case::test_case;
 
     use super::super::fixtures::{
-        PROJECT, SHELL, TestSession, assistant, catch_up, count, database, session_with, tool_call,
-        tool_result, user,
+        BASE_MS, CATCH_UP_BUDGET, PROJECT, SHELL, TestSession, assistant, catch_up, count,
+        database, session_with, tool_call, tool_result, user, user_at,
     };
     use super::super::{
         CatchUp, HistoryKind, HistoryQuery, HistoryScope, HistoryStream, MERGE_ONCE, ProjectScope,
@@ -708,6 +746,7 @@ mod tests {
     const TERM_ROWS: &str =
         "SELECT count(*) FROM history_search WHERE history_search MATCH 'zebra'";
     const AGENT: &str = "toolu_agent";
+    const STORED: &str = "stored before the call";
     const HOLD_WRITE_LOCK: &str = "BEGIN IMMEDIATE";
     const UNINDEXED_SESSIONS: usize = 3;
     const SMALL_SESSIONS: usize = 101;
@@ -891,6 +930,24 @@ mod tests {
         assert_eq!(count(&database, TERM_ROWS), 0);
     }
 
+    /// Runs `act` once, before the next transaction of `database` begins.
+    fn at_next_begin(database: &mut SessionDatabase, act: impl FnOnce() + Send + 'static) {
+        let mut act = Some(act);
+        database
+            .connection_mut()
+            .authorizer(Some(move |ctx: AuthContext<'_>| {
+                if let AuthAction::Transaction {
+                    operation: TransactionOperation::Begin,
+                } = ctx.action
+                    && let Some(act) = act.take()
+                {
+                    act();
+                }
+                Authorization::Allow
+            }))
+            .unwrap();
+    }
+
     #[test_case(false; "new_index")]
     #[test_case(true; "built_index")]
     fn a_save_after_the_scan_is_pending_for_the_next_pass(built: bool) {
@@ -903,21 +960,10 @@ mod tests {
             database.save(&session, None).unwrap();
         }
         let mut writer = SessionDatabase::open_state(database.state_dir()).unwrap();
-        let mut pending = Some(session);
-        database
-            .connection_mut()
-            .authorizer(Some(move |ctx: AuthContext<'_>| {
-                if let AuthAction::Transaction {
-                    operation: TransactionOperation::Begin,
-                } = ctx.action
-                    && let Some(mut session) = pending.take()
-                {
-                    session.set_subagent_messages(AGENT.into(), vec![assistant("zebra")]);
-                    writer.save(&session, None).unwrap();
-                }
-                Authorization::Allow
-            }))
-            .unwrap();
+        at_next_begin(&mut database, move || {
+            session.set_subagent_messages(AGENT.into(), vec![assistant("zebra")]);
+            writer.save(&session, None).unwrap();
+        });
         assert_eq!(
             catch_up(&database, &HistoryScope::All),
             CatchUp {
@@ -936,6 +982,90 @@ mod tests {
             }
         );
         assert_eq!(count(&database, TERM_ROWS), 1);
+    }
+
+    /// The messages a learner reads, sorted, when `act` runs between the check
+    /// and the reading.
+    fn learned(database: &SessionDatabase, act: impl FnOnce()) -> Option<Vec<String>> {
+        let deadline = Instant::now() + CATCH_UP_BUDGET;
+        let items = database
+            .read_caught_up(&HistoryScope::All, deadline, |database| {
+                act();
+                database.history_timeline(
+                    &HistoryScope::All,
+                    &[HistoryKind::User],
+                    BASE_MS,
+                    BASE_MS + 1,
+                    usize::MAX,
+                )
+            })
+            .unwrap()?;
+        let mut texts: Vec<_> = items.into_iter().map(|item| item.text).collect();
+        texts.sort_unstable();
+        Some(texts)
+    }
+
+    #[test_case(true; "rewritten")]
+    #[test_case(false; "appended")]
+    fn a_save_while_indexing_hides_no_older_message(rewritten: bool) {
+        let (_temp, mut database) = database();
+        let stored = user(STORED);
+        let mut session = session_with(PROJECT, "t", vec![stored.clone()]);
+        database.save(&session, None).unwrap();
+        catch_up(&database, &HistoryScope::All);
+        database
+            .save(&session_with(PROJECT, "other", vec![user("other")]), None)
+            .unwrap();
+        let mut writer = SessionDatabase::open_state(database.state_dir()).unwrap();
+        let mut items = vec![stored, user_at(BASE_MS + 1, "new")];
+        if rewritten {
+            items.reverse();
+        }
+        at_next_begin(&mut database, move || {
+            session.replace_messages(items);
+            writer.save(&session, None).unwrap();
+        });
+
+        let all = Some(vec!["other".to_owned(), STORED.to_owned()]);
+        let expected = if rewritten { None } else { all.clone() };
+        assert_eq!(learned(&database, || ()), expected);
+        assert_eq!(learned(&database, || ()), all);
+    }
+
+    #[test]
+    fn a_save_after_the_check_hides_no_message() {
+        let (_temp, mut database) = database();
+        let mut session = session_with(PROJECT, "t", vec![user(STORED)]);
+        database.save(&session, None).unwrap();
+        let mut writer = SessionDatabase::open_state(database.state_dir()).unwrap();
+
+        let texts = learned(&database, || {
+            session.replace_messages(vec![user("fresh")]);
+            writer.save(&session, None).unwrap();
+        });
+
+        assert_eq!(texts, Some(vec![STORED.to_owned()]));
+    }
+
+    #[test]
+    fn a_rewrite_that_another_indexer_began_is_not_taken_for_growth() {
+        let (_temp, mut database) = database();
+        let stored = user(STORED);
+        let mut session = session_with(PROJECT, "t", vec![stored.clone()]);
+        database.save(&session, None).unwrap();
+        catch_up(&database, &HistoryScope::All);
+        let mut writer = SessionDatabase::open_state(database.state_dir()).unwrap();
+        at_next_begin(&mut database, move || {
+            let mut items = long_stream();
+            items.push(stored);
+            session.replace_messages(items);
+            writer.save(&session, None).unwrap();
+            writer
+                .catch_up_history_alone(&HistoryScope::All, Instant::now())
+                .unwrap();
+        });
+
+        assert_eq!(learned(&database, || ()), None);
     }
 
     #[test]
@@ -1088,8 +1218,9 @@ mod tests {
             .unwrap();
 
         assert_eq!(catch_up(&database, &HistoryScope::All).indexed_items, total);
-        let starts = starts.try_iter().collect::<Vec<_>>();
+        let mut starts = starts.try_iter().collect::<Vec<_>>();
         let ends = ends.try_iter().collect::<Vec<_>>();
+        let _only_reads = starts.pop();
         assert_eq!(starts.len(), ends.len());
         assert!(starts.len() > 1);
         for (start, end) in starts[1..].iter().zip(ends) {

@@ -24,6 +24,7 @@ use caudra_storage::learning::{
 };
 use caudra_storage::paths::canonicalize_clean;
 use caudra_storage::projects::local_project_id;
+use caudra_storage::sessions::SessionDatabase;
 use caudra_storage::spaces::{Access, GENERAL};
 use caudra_storage::usage_ledger::LedgerPurpose;
 use flume::{Receiver, Sender};
@@ -42,7 +43,7 @@ use super::{LearnedNotice, LearnerActivity, LearnerStep};
 use crate::agent::sees_learned_instructions;
 use crate::agent::task_runner::TaskHostContext;
 use crate::decisions::{DecisionContext, DecisionFeature, Decisions};
-use crate::history::{HistoryProject, HistoryStore};
+use crate::history::{HistoryProject, HistoryStore, QUERY_CATCH_UP_BUDGET};
 use crate::memory::collections::{Collections, SharedStore};
 use crate::memory::store::{MemoryError, MemoryStore, local_id_of_scope, now_ms};
 use crate::memory::visibility::{local_access, session_resolver};
@@ -94,6 +95,7 @@ pub const DEFERRED: &str = "deferred";
 pub const FAILED: &str = "failed";
 pub const NOTHING_SALIENT: &str = "the pre-screen judged every item routine";
 pub const INDEX_BEHIND: &str = "the history index is not up to date";
+pub const HISTORY_UNREADABLE: &str = "the history could not be read";
 pub const PAUSED: &str = "paused";
 pub const DAILY_CAP: &str = "daily cap reached";
 pub const TOO_SOON: &str = "too soon after the last run";
@@ -471,20 +473,6 @@ impl Shared {
             return Ok(false);
         }
         let scope = self.history_scope();
-        let history = HistoryStore::new(self.deps.state.clone());
-        let behind = match history.catch_up(scope.clone()).await {
-            Ok(caught_up) => caught_up.behind.then(|| INDEX_BEHIND.to_owned()),
-            Err(error) => {
-                warn!(%project, %error, "history index could not catch up before learning");
-                Some(format!("{INDEX_BEHIND}: {error}"))
-            }
-        };
-        if let Some(reason) = &behind
-            && !forced
-        {
-            debug!(%project, reason, "continual learning waits");
-            return Ok(false);
-        }
         let first_from = now - millis(BOOTSTRAP_WINDOW);
         let from = state
             .as_ref()
@@ -492,22 +480,39 @@ impl Shared {
             .filter(|through| *through > 0)
             .unwrap_or(first_from);
         let until = now - millis(SETTLE);
-        let items = if behind.is_some() {
-            Vec::new()
-        } else {
-            let scope = scope.clone();
-            history
-                .read(move |database| {
-                    database.history_timeline(
-                        &scope,
-                        &digest::KINDS,
-                        unsigned(from),
-                        unsigned(until),
-                        TIMELINE_LIMIT,
-                    )
-                })
-                .await?
+        let timeline = {
+            let (state, scope) = (self.deps.state.clone(), scope.clone());
+            smol::unblock(move || {
+                SessionDatabase::open_state(&state)?.read_caught_up(
+                    &scope,
+                    Instant::now() + QUERY_CATCH_UP_BUDGET,
+                    |database| {
+                        database.history_timeline(
+                            &scope,
+                            &digest::KINDS,
+                            unsigned(from),
+                            unsigned(until),
+                            TIMELINE_LIMIT,
+                        )
+                    },
+                )
+            })
+            .await
         };
+        let (items, unread) = match timeline {
+            Ok(Some(items)) => (items, None),
+            Ok(None) => (Vec::new(), Some(INDEX_BEHIND.to_owned())),
+            Err(error) => {
+                warn!(%project, %error, "history could not be read before learning");
+                (Vec::new(), Some(format!("{HISTORY_UNREADABLE}: {error}")))
+            }
+        };
+        if let Some(reason) = &unread
+            && !forced
+        {
+            debug!(%project, reason, "continual learning waits");
+            return Ok(false);
+        }
         let typed = digest::authored_messages(&items);
         if typed < min_user_messages(empty_memory, runs_today) && !forced {
             debug!(%project, typed, "continual learning waits for more messages");
@@ -543,7 +548,7 @@ impl Shared {
         digest.truncated |= window_end < unsigned(until);
         let skipped = screened.skipped;
         info!(%project, run = begun.id, typed, empty_memory, items = digest.items, skipped, truncated = digest.truncated, "continual learning run started");
-        let finished = match (behind, digest.items, skipped) {
+        let finished = match (unread, digest.items, skipped) {
             (Some(reason), ..) => FinishedRun {
                 through_ms: None,
                 ..idle(SKIPPED, reason, &digest, RunCounts::default())
@@ -1198,7 +1203,6 @@ mod tests {
     use caudra_storage::memory_collections::DEFAULT_COLLECTION;
     use caudra_storage::project_identity::{ProjectId, Target};
     use caudra_storage::project_registry::DecidedBy;
-    use caudra_storage::sessions::SessionDatabase;
     use caudra_storage::spaces::{Access, ItemKind};
     use test_case::test_case;
 
@@ -1452,6 +1456,30 @@ mod tests {
         assert_eq!(runs_after_a_wake(), 0);
         fs::remove_dir(&lock).unwrap();
         assert_eq!(runs_after_a_wake(), 1);
+    }
+
+    #[test]
+    fn a_run_asked_for_is_on_record_when_the_history_cannot_be_read() {
+        let fixture = Fixture::new(DecidedBy::Operator);
+        let learner = learner(&fixture, GENERAL);
+        let at = unsigned(now_ms() - millis(MIN_INTERVAL));
+        let folder = fixture.cwd.to_string_lossy();
+        let session = seed(fixture.state.path(), &folder, &[(at, ACTOR.to_owned())]);
+        let database = SessionDatabase::open_state(&fixture.state).unwrap();
+        database.spoil_history_index(session).unwrap();
+
+        smol::block_on(learner.attempt(true)).unwrap();
+
+        let store = LearningStore::open(&fixture.state).unwrap();
+        let run = store.last_run(&learner.project.label, LEARN).unwrap();
+        let run = run.unwrap();
+        assert_eq!(run.outcome, SKIPPED);
+        assert!(
+            run.summary.starts_with(HISTORY_UNREADABLE),
+            "{}",
+            run.summary
+        );
+        assert_eq!(run.through_ms, run.from_ms);
     }
 
     #[test]
