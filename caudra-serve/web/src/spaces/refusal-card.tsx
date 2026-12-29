@@ -11,7 +11,7 @@ import { ServicesContext } from "@/chat/transcript"
 import { SEND_AGAIN } from "@/hub-provider-accounts/text"
 import type { AllowEdit } from "@/spaces/api"
 import { allowancesOf, limitToOpen, type SpaceRefusal } from "@/spaces/model"
-import { allowIn, allowWords, blockedBy, namedThing, ONLY_READS_HERE, openNamed, spaceLabel } from "@/spaces/text"
+import { allowIn, allowWords, blockedBy, namedThing, ONLY_IN_PROJECTS_HERE, ONLY_READS_HERE, openNamed, spaceLabel } from "@/spaces/text"
 import { spacesOn, useApp } from "@/store"
 
 /** Leaves half of a wide card to its text. In a narrow one a long name takes a row of its own. */
@@ -44,7 +44,10 @@ export default function RefusalCard({ refusal, text, ended = false }: { refusal:
   }) : []
   const said = offers.find((offer) => offer.said)?.said || null
   const opens = limitToOpen(refusal)
-  const told = refusal.refusal === "not_read_only" ? ONLY_READS_HERE : !ended && ("item" in refusal || "call" in refusal) ? namedThing(refusal) : text
+  let told = text
+  if (refusal.refusal === "not_read_only") told = ONLY_READS_HERE
+  else if (refusal.refusal === "outside_projects") told = ONLY_IN_PROJECTS_HERE
+  else if (!ended && ("item" in refusal || "call" in refusal)) told = namedThing(refusal)
   return (
     <div tabIndex={-1} className="@container my-1 rounded-lg" onFocus={keepFocus} data-ended={ended ? "error" : undefined} data-testid="refusal-card">
       <Notice

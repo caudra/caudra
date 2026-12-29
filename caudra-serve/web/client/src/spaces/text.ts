@@ -3,7 +3,7 @@ import type { LinkedNode } from "@/nodes/api"
 import { PLACE_SEPARATOR } from "@/projects/api"
 import { UNTITLED } from "@/sessions/send-to"
 import { GENERAL, type Access, type AffectedSession, type Allowance, type ItemKind, type ItemSet, type LimitEdit, type Mode, type SpaceId, type SpacesView, type SpaceView } from "@/spaces/api"
-import { partOf, PARTS, pausedBy, SHELL, spaceOf, type Commands, type Part, type PartValues } from "@/spaces/model"
+import { inherited, partOf, PARTS, pausedBy, SHELL, spaceOf, type Commands, type Part, type PartValues } from "@/spaces/model"
 import type { BlockedCall, Budget, LimitPart, Period } from "@/spaces/refusal"
 
 const LOCALE = "en"
@@ -75,13 +75,36 @@ export const readOnlyDetail = (several: boolean) => `Commands that only look, su
 export const ONLY_READS_HERE = "Only read-only commands run here."
 export const NO_COMMANDS = "No commands"
 export const NO_COMMANDS_DETAIL = "Agents here cannot use shell on this machine. They can still run commands in computers."
-export const READ_ONLY_GETS_AROUND = "Caudra checks each command before it runs, but does not sandbox it. Agents here can also change files on this machine, so they can still get around this limit."
+const CHECKS_COMMANDS = "Caudra checks each command before it runs, but does not sandbox it."
+export const READ_ONLY_GETS_AROUND = `${CHECKS_COMMANDS} Agents here can also change files on this machine, so they can still get around this limit.`
+export const READ_ONLY_PROJECT_WARNING = `${CHECKS_COMMANDS} Agents here can also change files in the projects of this space, such as a script that you run later.`
+export function readOnlyWarning(view: SpacesView, space: SpaceView): string | undefined {
+  if (!space.writes) return undefined
+  const limited = space.limits.changes_only_in_projects || inherited(view, space.id, "changes_only_in_projects").length > 0
+  return limited ? READ_ONLY_PROJECT_WARNING : READ_ONLY_GETS_AROUND
+}
+
 /** `outer` is a space around that allows no commands, which holds whatever is chosen here. */
 export const stillNoCommands = (outer: string) => `${outer} allows no commands, so none run here either.`
 /** A choice of commands takes the pattern `entry` from the tools, which `allowed` or blocked more of them than the shell. */
 export const removesPattern = (entry: string, allowed: boolean) => `This removes ${entry} from ${partTitle("tools")}. Everything it ${allowed ? "allowed is blocked" : "blocked is allowed again"}.`
 /** `calls` are the ones a space blocks one by one, which hold whatever else its commands may do. */
 export const alsoBlocked = (calls: BlockedCall[]) => `Also blocked: ${listText(calls.map(commandText))}.`
+
+export const ONLY_IN_PROJECTS = "Only in projects"
+export const ONLY_IN_PROJECTS_HERE = "Agents here change files only in the projects of their space."
+export const everywhereDetail = (several: boolean) => several ? "Agents here can change files in every folder this space may open." : "Agents can change files everywhere on this machine."
+export function onlyInProjectsDetail(several: boolean, all: boolean): string {
+  const where = !several ? "your projects" : all ? "the projects of their space" : "the projects of this space"
+  return `Agents${several && !all ? " here" : ""} can change files only in ${where} and in the scratch directory. They can still read elsewhere.`
+}
+export const projectsOf = (space: string | null) => space === null ? "Your projects" : `Projects of ${space}`
+const HOW_A_PROJECT_STARTS = "A repository becomes a project when you start a session in it. You can make any other folder one on the Projects page."
+export const WHAT_IS_A_PROJECT = `Their worktrees count too. ${HOW_A_PROJECT_STARTS}`
+export const noProjects = (space: string | null) => `${space === null ? "You have no project yet" : `${space} has no project`}, so agents can change files only in the scratch directory. ${HOW_A_PROJECT_STARTS}`
+export const COMMANDS_CHANGE_ELSEWHERE = "Commands, MCP servers and plugins are not held to this. An agent with shell can still change files elsewhere, unless you also limit its commands."
+export const SERVERS_CHANGE_ELSEWHERE = "MCP servers and plugins are not held to this."
+
 export const limitsSaved = (space: string) => `Saved the limits of ${space}.`
 
 export const ALLOW = "Allow"
@@ -251,6 +274,7 @@ export const UNDID = "Undid the change."
 const PART_TITLES: Record<Part, string> = {
   tools: "Tools",
   commands: "Commands",
+  changes_only_in_projects: "File changes",
   mcp_servers: "MCP servers",
   skills: "Skills",
   profiles: "Prompt profiles",
@@ -320,6 +344,7 @@ function commandsText({ runs, blocked }: Commands, most?: number): string {
 /** What one part of the limits says, in words. It names at most `most` entries. */
 export function partWords(value: PartValues[Part], most?: number): string {
   if (typeof value === "string") return value
+  if (value === true) return ONLY_IN_PROJECTS
   if ("runs" in value) return commandsText(value, most)
   return "per" in value ? budgetText(value) : setText(value, most)
 }
@@ -399,21 +424,21 @@ const ALLOWING = { action: ALLOW, does: "allows", ofShell: SHELL_GETS_AROUND }
 const BLOCKING = { action: BLOCK, does: "blocks", ofShell: BLOCKS_THE_TOOL }
 
 /** What to know before `thing` is allowed or blocked. */
-function warningOf(thing: Allowance, ofShell: string, writes: boolean): string | undefined {
-  if ("read_only_commands" in thing) return writes ? READ_ONLY_GETS_AROUND : undefined
+function warningOf(thing: Allowance, ofShell: string, view: SpacesView, space: SpaceView): string | undefined {
+  if ("read_only_commands" in thing) return readOnlyWarning(view, space)
   return "part" in thing && thing.part === "tool" && thing.item === SHELL ? ofShell : undefined
 }
 
-function itemWords({ action, does, ofShell }: typeof ALLOWING, view: SpacesView, { id, name, path, writes }: SpaceView, thing: Allowance): ItemWords {
+function itemWords({ action, does, ofShell }: typeof ALLOWING, view: SpacesView, space: SpaceView, thing: Allowance): ItemWords {
   const item = thingText(thing)
   const named = namedThing(thing)
-  const label = spaceLabel(view, id) ?? name
+  const label = spaceLabel(view, space.id) ?? space.name
   return {
     item,
-    title: `${action} ${named} in ${path}?`,
+    title: `${action} ${named} in ${space.path}?`,
     action,
     link: openNamed(label),
-    warning: warningOf(thing, ofShell, writes),
+    warning: warningOf(thing, ofShell, view, space),
     saved: `${label} ${does} ${named} now.`,
     unchanged: `${label} ${does} this already.`,
   }

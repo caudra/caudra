@@ -94,6 +94,7 @@ Nothing is saved until you select `Save`. The preview above it shows which open 
 | --- | --- |
 | `Websites` | Paste a link to `www.example.com`. Caudra fills in `example.com`, which covers that host and all its subdomains. To limit only `www.example.com` and its subdomains, type `www.example.com`. |
 | `Commands` | To block one, choose `git push origin main` from the recent commands under `All commands`. `Only this command` keeps those arguments. `Every git push` fills in `git push *`, which also covers `git push` alone. Caudra never blocks a command just because you ran it. |
+| `File changes` | Choose `Only in projects` to limit changes to the listed projects, their worktrees and the scratch directory. If the space has no projects, the dialog warns that agents can change files only in the scratch directory. Choose `No limit` to remove the limit here, or `Same as above` if an outer space sets it. |
 | `Chat models`, `Image models` | Search by provider or by the name you see in the model picker. The list also shows the name the limit uses. |
 | `Budget` | Compare what you spent today, this week and this month. Pick a suggested amount or enter your own. For `1,000` dollars, choose `Use 1000` or `Use 1.00`. |
 
@@ -113,6 +114,7 @@ You can also change a limit from a chat, by [allowing what a space blocked](/doc
 - If a space around this one limits its commands, the first choice is `Same as above`. The limit of the outer space holds whatever you choose here.
 - Caudra checks each command before it runs, but does not sandbox it. With `Read-only commands`, agents that can also change files on this machine can still get around the limit. `Limits and budget` warns you until `Tools` allows no tool that changes files here.
 - When a space with `Read-only commands` refuses a command that does more than read, the card `Blocked by Release` in the chat says `Only read-only commands run here.` Select `Open Release` on that card to change the choice.
+- `File changes` does not limit commands, MCP servers or plugins. With `All commands`, the dialog warns that an agent can use `shell` to change files outside the projects. With `Read-only commands`, an agent can still edit a project script you run later.
 
 ### Check access in settings
 

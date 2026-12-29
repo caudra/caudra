@@ -8,7 +8,7 @@ import { choicesFor } from "@/spaces/choices"
 import refusals from "@/spaces/fixtures/refusals.json"
 import { allowancesOf, ancestors, askingSpace, commandsIn, countsBySpace, covering, divided, heldBy, inherited, isBySpace, limitToOpen, mayHoldComputer, modeCap, PARTS, partOf, pausedBy, spaceOf, spentShare, startSpace, within, withNames, withoutNames, withPart, type Commands, type Part } from "@/spaces/model"
 import { limitPartSchema, refusalSchema, type LevelOwner, type LimitPart, type Refusal } from "@/spaces/refusal"
-import { actorName, affectedText, allowWords, blockWords, HOLDS_FOR_OPEN, listText, machineNotes, NOTHING_USED, partWords, placeInSpace, quietText, READ_ONLY_GETS_AROUND, SHELL_GETS_AROUND, spaceLabel, spaceSummary, spendText } from "@/spaces/text"
+import { actorName, affectedText, allowWords, blockWords, HOLDS_FOR_OPEN, listText, machineNotes, NOTHING_USED, partWords, placeInSpace, quietText, READ_ONLY_GETS_AROUND, READ_ONLY_PROJECT_WARNING, SHELL_GETS_AROUND, spaceLabel, spaceSummary, spendText } from "@/spaces/text"
 import { STATUS_RETRY_FIRST_MS, WORKING_GRACE_MS, type AppState, type TokenStorage } from "@/store"
 import { activityPath, CANARY, CAUDRA, CLIENT, NEW_SPACE, NOTHING_DONE, RELEASE, spacesHub, storeOn, TEST_SPACES, testItem, testMachine, testSpace, testStatus, TWO_RELEASES, withSpace, written } from "@/test/spaces"
 
@@ -133,6 +133,7 @@ test.each<[Refusal, ReturnType<typeof opened>]>([
   [{ refusal: "unnamed", part: "repository", by: IN_RELEASE }, { edit: "repositories" }],
   [{ refusal: "unnamed", part: { model: "decision" }, by: IN_RELEASE }, { edit: "models.decisions" }],
   [{ refusal: "not_read_only", by: IN_RELEASE }, { edit: "commands" }],
+  [{ refusal: "outside_projects", by: IN_RELEASE }, { edit: "changes_only_in_projects" }],
   [{ refusal: "spent", budget: { usd: 5, per: "day" }, next: "2026-12-26", by: IN_RELEASE }, { edit: "budget" }],
   [{ refusal: "unpriced", model: "local/qwen", by: IN_RELEASE }, { edit: "budget" }],
   [{ refusal: "paused", by: IN_RELEASE }, {}],
@@ -145,7 +146,7 @@ test.each<[Refusal, ReturnType<typeof opened>]>([
 })
 
 test("every part that holds names has a limit of its own to change", () => {
-  const nameless: Part[] = ["commands", "effort", "budget"]
+  const nameless: Part[] = ["commands", "changes_only_in_projects", "effort", "budget"]
   const [plain, models] = limitPartSchema.options
   const parts: LimitPart[] = [...plain.options, ...models.shape.model.options.map((model) => ({ model }))]
   const limits = parts.map((part) => opened({ refusal: "unnamed", part, by: IN_RELEASE })?.edit)
@@ -167,6 +168,11 @@ test.each<[Allowance, string]>([
 ])("allowing %j is asked about %p", (allowance, named) => {
   const item = "part" in allowance ? allowance.item : named
   expect(allowWords(TEST_SPACES, spaceOf(TEST_SPACES, RELEASE)!, allowance)).toMatchObject({ item, title: `Allow ${named} in Caudra/Release?`, warning: WARNINGS[named], saved: `Release allows ${named} now.` })
+})
+
+test("offering read-only commands accounts for the outer space's limit on file changes", () => {
+  const view = withSpace(TEST_SPACES, CAUDRA, { limits: { changes_only_in_projects: true } })
+  expect(allowWords(view, spaceOf(view, RELEASE)!, { read_only_commands: true }).warning).toBe(READ_ONLY_PROJECT_WARNING)
 })
 
 test("what a space allows is said of its path where another space has the same name", () => {
@@ -411,6 +417,7 @@ test.each<[Parameters<typeof partWords>[0], string]>([
   [{ runs: "read_only", blocked: [] }, "Read-only commands"],
   [{ runs: "read_only", blocked: [PUSH, { tool: "file_write", scope: "src/**" }] }, "Read-only commands, except git push * and file_write src/**"],
   [{ runs: "none", blocked: [PUSH] }, "No commands"],
+  [true, "Only in projects"],
   ["medium", "medium"],
   [{ usd: 20, per: "day" }, "$20 a day"],
   [{ usd: 7.5, tokens: 5_000_000, per: "week" }, "$7.50 or 5,000,000 tokens a week"],
@@ -435,6 +442,7 @@ test.each([
 test.each([
   [["caudra", "website", "docs", "infra"], {}, "caudra, website and 2 more · starts in YOLO"],
   [[], { default_mode: "auto", limits: { mcp_servers: { only: [] }, models: { chat: { only: [] } }, budget: { usd: 5, per: "day" } } }, "starts in Auto · limits MCP servers, chat models"],
+  [[], { default_mode: null, limits: { read_only_commands: true, changes_only_in_projects: true } }, "limits commands, file changes"],
   [[], { default_mode: null }, ""],
 ] as const)("a space with the projects %j and %j is summed up as %p", (projects, space, words) => {
   expect(spaceSummary(testSpace(CLIENT, "Client", space as Partial<typeof TEST_SPACES.spaces[number]>), [...projects])).toBe(words)

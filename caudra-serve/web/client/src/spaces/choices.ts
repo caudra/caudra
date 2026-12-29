@@ -144,6 +144,7 @@ export async function choicesFor(part: Part, read: () => AppState, node: NodeId 
       const { choices } = await state.modelsClient.readImages(SELF_NODE)
       return grouped(choices, ({ backend }) => backend, ({ model }) => model, ({ label }) => label).map((choices) => withPattern(choices, "/"))
     }
+    case "changes_only_in_projects":
     case "websites":
     case "budget":
       return []

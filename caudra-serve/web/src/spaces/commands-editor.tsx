@@ -1,8 +1,8 @@
 import { Notice } from "#web/components/surfaces/notice"
 import { BlockedEditor } from "#web/spaces/blocked-editor"
 import { ChoiceCards } from "#web/spaces/parts"
-import type { SpaceView } from "@/spaces/api"
-import { patternsLost, type Commands } from "@/spaces/model"
+import type { SpacesView, SpaceView } from "@/spaces/api"
+import { divided, patternsLost, type Commands } from "@/spaces/model"
 import {
   ALL_COMMANDS,
   ALL_COMMANDS_DETAIL,
@@ -11,18 +11,17 @@ import {
   NO_COMMANDS_DETAIL,
   partTitle,
   READ_ONLY_COMMANDS,
-  READ_ONLY_GETS_AROUND,
   readOnlyDetail,
+  readOnlyWarning,
   removesPattern,
   stillNoCommands,
 } from "@/spaces/text"
 
 /** Which commands agents may run on this machine: all but those blocked one by one, the ones that only read, or none. What
  * is blocked one by one stays blocked with every choice. */
-export function CommandsEditor({ space, several, tools, value: { runs, blocked } = { runs: "all", blocked: [] }, onChange, unset, around, problem }: {
+export function CommandsEditor({ view, space, tools, value: { runs, blocked } = { runs: "all", blocked: [] }, onChange, unset, around, problem }: {
+  view: SpacesView
   space: SpaceView
-  /** Whether there is a space besides General. */
-  several: boolean
   /** The tools whose calls can be blocked one by one. */
   tools: string[]
   /** What the space sets with the changes so far, undefined for nothing. */
@@ -36,6 +35,7 @@ export function CommandsEditor({ space, several, tools, value: { runs, blocked }
   problem: string | null
 }) {
   const blocking = around.find((outer) => outer.value.runs === "none")?.space.name
+  const warning = runs === "read_only" && blocking === undefined ? readOnlyWarning(view, space) : undefined
   const lost = patternsLost(space.limits, runs)
   return (
     <div className="flex flex-col gap-3" data-testid="commands-editor">
@@ -44,7 +44,7 @@ export function CommandsEditor({ space, several, tools, value: { runs, blocked }
         value={runs}
         choices={{
           all: around.length > 0 ? unset : { label: ALL_COMMANDS, detail: ALL_COMMANDS_DETAIL },
-          read_only: { label: READ_ONLY_COMMANDS, detail: readOnlyDetail(several) },
+          read_only: { label: READ_ONLY_COMMANDS, detail: readOnlyDetail(divided(view)) },
           none: { label: NO_COMMANDS, detail: NO_COMMANDS_DETAIL },
         }}
         onChange={(runs) => onChange({ runs }, false)}
@@ -53,7 +53,7 @@ export function CommandsEditor({ space, several, tools, value: { runs, blocked }
       <div role="status" className="-mt-3 flex flex-col gap-3 not-empty:mt-0">
         {lost.length > 0 && <Notice tone="warning" data-testid="commands-lost">{lost.map((entry) => <p key={entry}>{removesPattern(entry, runs === "none")}</p>)}</Notice>}
         {runs === "read_only" && blocking !== undefined && <p className="text-xs text-muted-foreground" data-testid="commands-still-none">{stillNoCommands(blocking)}</p>}
-        {runs === "read_only" && blocking === undefined && space.writes && <Notice tone="warning" data-testid="commands-warning">{READ_ONLY_GETS_AROUND}</Notice>}
+        {warning && <Notice tone="warning" data-testid="commands-warning">{warning}</Notice>}
         {runs === "read_only" && blocked.length > 0 && <p className="text-xs text-muted-foreground" data-testid="commands-also-blocked">{alsoBlocked(blocked)}</p>}
       </div>
       {runs !== "all" && problem !== null && <p role="alert" className="text-xs text-destructive">{problem}</p>}

@@ -31,6 +31,7 @@ export const refusalSchema = z.discriminatedUnion("refusal", [
   z.object({ refusal: z.literal("blocked_call"), call: blockedCallSchema, by: levelOwnerSchema }),
   /** A command that does more than read, where commands may only read. */
   z.object({ refusal: z.literal("not_read_only"), by: levelOwnerSchema }),
+  z.object({ refusal: z.literal("outside_projects"), by: levelOwnerSchema }),
   z.object({ refusal: z.literal("unnamed"), part: limitPartSchema, by: levelOwnerSchema }),
   z.object({ refusal: z.literal("paused"), by: levelOwnerSchema }),
   z.object({ refusal: z.literal("spent"), by: levelOwnerSchema, budget: budgetSchema, next: z.string() }),

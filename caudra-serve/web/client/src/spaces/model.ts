@@ -31,6 +31,7 @@ export interface Commands {
 
 export interface PartValues extends Record<SetPart, ItemSet> {
   commands: Commands
+  changes_only_in_projects: true
   effort: string
   budget: Budget
 }
@@ -41,7 +42,7 @@ export type PartChange<P extends Part> = P extends "commands" ? Partial<Commands
 
 /** Every part, in the groups and the order the page shows them. */
 export const PART_GROUPS: { title: string; parts: Part[] }[] = [
-  { title: "Tools and commands", parts: ["tools", "commands", "mcp_servers", "skills", "profiles"] },
+  { title: "Tools and commands", parts: ["tools", "commands", "changes_only_in_projects", "mcp_servers", "skills", "profiles"] },
   { title: "Websites and services", parts: ["websites", "connections", "repositories"] },
   { title: "Models", parts: ["models.chat", "models.decisions", "models.embeddings", "models.images", "provider_accounts", "effort"] },
   { title: "Budget", parts: ["budget"] },
@@ -231,6 +232,8 @@ export function limitToOpen(refusal: SpaceRefusal): { edit?: Part } | null {
       return { edit: typeof refusal.part === "string" ? REFUSED_PARTS[refusal.part] : REFUSED_MODELS[refusal.part.model] }
     case "not_read_only":
       return { edit: "commands" }
+    case "outside_projects":
+      return { edit: "changes_only_in_projects" }
     case "spent":
     case "unpriced":
       return { edit: "budget" }

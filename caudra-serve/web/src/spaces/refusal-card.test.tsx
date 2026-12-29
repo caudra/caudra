@@ -6,7 +6,7 @@ import { ChatPane } from "#web/chat/chat-pane"
 import { MESSAGE_LIST, selectionMarkdown } from "#web/chat/selection-markdown"
 import { NoticeRow } from "#web/chat/timeline-row"
 import RefusalCard from "#web/spaces/refusal-card"
-import { buttonNamed, changeElsewhere, click, flush, mount, pause, saveButton, shows, testId, testIds, toastsSaid, unmount } from "#web/test/spaces"
+import { buttonNamed, changeElsewhere, click, flush, mount, pause, saveButton, shows, SpacePage, testId, testIds, toastsSaid, unmount } from "#web/test/spaces"
 import type { DeferredOutput, ToolOutput } from "@/acp/structured"
 import { ERROR_HEADING, sectionsMarkdown, USER_HEADING } from "@/chat/copy-markdown"
 import { emptySession, reduce } from "@/chat/reducer"
@@ -17,8 +17,8 @@ import type { LinkedNode } from "@/nodes/api"
 import { SPACES_PATH, type SpacesView } from "@/spaces/api"
 import { spaceOf, type SpaceRefusal } from "@/spaces/model"
 import type { LimitPart, Refusal } from "@/spaces/refusal"
-import { allowWords, andMore, CANCEL, ONLY_READS_HERE, removesEntry } from "@/spaces/text"
-import { CLIENT, OUT_OF_REACH, RELEASE, saves, spacesHub, TEST_SPACES, testMachine, TWO_RELEASES, withSpace, written, type SpacesHub } from "@/test/spaces"
+import { allowWords, andMore, CANCEL, ONLY_IN_PROJECTS_HERE, ONLY_READS_HERE, removesEntry } from "@/spaces/text"
+import { CAUDRA, CLIENT, OUT_OF_REACH, RELEASE, saves, spacesHub, TEST_SPACES, testMachine, TWO_RELEASES, withSpace, written, type SpacesHub } from "@/test/spaces"
 
 const SESSION = "s1"
 const REASON = "The limits refused this."
@@ -76,6 +76,7 @@ test.each<[SpaceRefusal, string, string, string | null]>([
   [PUSH, "shell git push *", "Allow in Release", null],
   [blocks("github", "connection"), "the connection github", "Allow in Release", null],
   [{ refusal: "not_read_only", by: BY }, ONLY_READS_HERE, "Open Release", "?edit=commands"],
+  [{ refusal: "outside_projects", by: BY }, ONLY_IN_PROJECTS_HERE, "Open Release", "?edit=changes_only_in_projects"],
   [{ refusal: "unnamed", part: "repository", by: BY }, REASON, "Open Release", "?edit=repositories"],
   [{ refusal: "spent", budget: { usd: 5, per: "day" }, next: "2026-12-26", by: BY }, REASON, "Open Release", "?edit=budget"],
   [{ refusal: "unpriced", model: "local/qwen", by: BY }, REASON, "Open Release", "?edit=budget"],
@@ -103,6 +104,16 @@ test.each([
   expect([said(), shows("refusal-allow")]).toEqual([[told], false])
 })
 
+test("a file change that an outer space refused opens its limit, not the inner space's", async () => {
+  const view = withSpace(TEST_SPACES, CAUDRA, { limits: { changes_only_in_projects: true } })
+  const refusal: SpaceRefusal = { refusal: "outside_projects", by: { space: { id: CAUDRA, name: "Caudra" } } }
+  await mount(spacesHub({ view }), <ServicesContext value={{ node: SELF_NODE }}><RefusalCard refusal={refusal} /><SpacePage /></ServicesContext>, { at: `/spaces/${RELEASE}/limits` })
+  expect(testId("refusal-open")?.textContent).toBe("Open Caudra")
+  await click(testId("refusal-open"))
+  expect(testId("limits-page")?.dataset.space).toBe(CAUDRA)
+  expect(document.activeElement?.getAttribute("data-testid")).toBe("files-projects")
+})
+
 test("the card and the toast tell two spaces of one name apart by their path", async () => {
   const toasts = toastsSaid()
   const hub = releaseHub()
@@ -118,6 +129,8 @@ test("the card and the toast tell two spaces of one name apart by their path", a
 test.each<[Refusal]>([
   [{ ...SHELL, by: { task: "scout" } }],
   [{ ...SHELL, by: { agent: "reviewer" } }],
+  [{ refusal: "outside_projects", by: { task: "scout" } }],
+  [{ refusal: "outside_projects", by: { agent: "reviewer" } }],
   [{ refusal: "gone" }],
   [{ refusal: "unreadable", error: "database is locked" }],
 ])("no card shows for %j, and the turn that ended with it keeps its notice", async (refusal) => {

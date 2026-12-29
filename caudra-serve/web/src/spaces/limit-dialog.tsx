@@ -5,6 +5,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "#
 import { Field } from "#web/env/env-sections"
 import { BudgetFields } from "#web/spaces/budget-fields"
 import { CommandsEditor } from "#web/spaces/commands-editor"
+import { FilesEditor } from "#web/spaces/files-editor"
 import { Option } from "#web/spaces/parts"
 import { problemAt, ReviewedDialog, useReviewedEdit } from "#web/spaces/reviewed-edit"
 import { useSaidSaved } from "#web/spaces/saved"
@@ -13,6 +14,7 @@ import type { ItemSet, SetPart, SpacesView, SpaceView } from "@/spaces/api"
 import { choicesFor } from "@/spaces/choices"
 import { divided, inherited, mayHoldComputer, partOf, SHELL, withPart, type Commands, type Part, type PartChange } from "@/spaces/model"
 import {
+  everywhereDetail,
   INSIDE_COMPUTERS,
   LIMITS_ONLY_TOOLS,
   limitsSaved,
@@ -115,12 +117,23 @@ export function LimitDialog({ view, space, part, offer, close }: { view: SpacesV
         </>
       )
     }
+    if (part === "changes_only_in_projects") {
+      return (
+        <FilesEditor
+          view={view}
+          space={space}
+          limited={value === true}
+          onChange={change}
+          unset={around.length > 0 ? unset : { label: NO_LIMIT, detail: everywhereDetail(several) }}
+        />
+      )
+    }
     if (part === "commands") {
       const before = partOf(space.limits, part)
       return (
         <CommandsEditor
+          view={view}
           space={space}
-          several={several}
           tools={[...new Set([SHELL, ...(before?.blocked ?? []).map(({ tool }) => tool), ...(tools ?? [])])]}
           value={partOf(limits, part)}
           onChange={(next, unfinished) => change({ ...(value as Partial<Commands>), ...next }, unfinished)}

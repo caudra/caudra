@@ -43,6 +43,7 @@ const LIMITS = {
   tools: itemSetSchema.optional(),
   /** Whether commands on this machine may only read. */
   read_only_commands: z.boolean().optional(),
+  changes_only_in_projects: z.literal(true).optional(),
   blocked: z.array(blockedCallSchema).optional(),
   mcp_servers: itemSetSchema.optional(),
   skills: itemSetSchema.optional(),
