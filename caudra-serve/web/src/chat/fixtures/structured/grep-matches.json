@@ -1,0 +1,27 @@
+{
+  "output": {
+    "GrepResult": {
+      "entries": [
+        {
+          "path": "src/main.rs",
+          "groups": [
+            {
+              "lines": [
+                {
+                  "line_nr": 1,
+                  "text": "fn main() {}",
+                  "is_match": true
+                },
+                {
+                  "line_nr": 2,
+                  "text": "",
+                  "is_match": false
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

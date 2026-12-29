@@ -15,8 +15,8 @@ afterEach(() => {
   document.body.replaceChildren()
 })
 
-function Row({ id, auto = false, folded = false }: { id: string; auto?: boolean; folded?: boolean }) {
-  const [open, setOpen] = useOpen(id, auto, folded)
+function Row({ id, auto = false, folded = false, lasting }: { id: string; auto?: boolean; folded?: boolean; lasting?: boolean }) {
+  const [open, setOpen] = useOpen(id, auto, folded, lasting)
   return (
     <button type="button" data-row={id} onClick={() => setOpen(!open)}>
       {open ? OPENED : SHUT}
@@ -67,6 +67,14 @@ test("a row opened because it ran stays open once it settles, and when drawn aga
 
   expect(draw(<Row id="pins:ran" />)()).toBe(OPENED)
   expect(draw(<Row id="pins:ran" folded />)()).toBe(SHUT)
+})
+
+test("a row opened only for now closes with what opened it, unless the reader opened it", () => {
+  expect(draw(<Row id="pins:passing" auto lasting={false} />)()).toBe(OPENED)
+  expect(draw(<Row id="pins:passing" />)()).toBe(SHUT)
+
+  act(() => openRow("pins:passing"))
+  expect(draw(<Row id="pins:passing" lasting={false} />)()).toBe(OPENED)
 })
 
 test("a row the reader opened stays open when its work folds", () => {

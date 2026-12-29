@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { readdirSync, readFileSync } from "node:fs"
-import { codeCallSchema, deferredOutputSchema, structuredEventNotificationSchema, structuredTool, structuredToolSchema, toolOutputSchema } from "./structured"
+import { codeCallSchema, deferredOutputSchema, structuredEventNotificationSchema, structuredTool, structuredToolSchema, toolOutputSchema, type BatchEntry, type CodeCall } from "./structured"
 
 const fixtures = new URL("../../../src/chat/fixtures/structured/", import.meta.url)
 
@@ -36,10 +36,14 @@ describe("Rust structured ACP contract", () => {
     const { output } = JSON.parse(readFileSync(new URL("deferred-refused.json", fixtures), "utf8"))
     expect(deferredOutputSchema.parse({ ...output, refusals: [{ path: [], refusal }] })).toEqual({ ...output, refusals: undefined })
   })
-  test("rejects an unknown variant or malformed nested output", () => {
+  test("rejects an unknown variant", () => {
     expect(toolOutputSchema.safeParse({ NewVariant: {} }).success).toBe(false)
-    expect(toolOutputSchema.safeParse({ Batch: { text: "", entries: [{
-      tool: "file_read", effect: "read_only", summary: "a.rs", status: "Success", output: { Plain: { text: 12 } },
-    }] } }).success).toBe(false)
+  })
+  test("a nested call whose output this client cannot read keeps its status", () => {
+    const output = { Plain: { text: 12 } }
+    const entry: BatchEntry = { tool: "file_read", effect: "read_only", summary: "a.rs", status: "Success" }
+    expect(toolOutputSchema.parse({ Batch: { text: "", entries: [{ ...entry, output }] } })).toEqual({ Batch: { text: "", entries: [entry] } })
+    const call: CodeCall = { server: "caudra", tool: "file_read", input: {}, status: "success", hosted: { tool: "file_read", effect: "read_only" } }
+    expect(codeCallSchema.parse({ ...call, hosted: { ...call.hosted, output } })).toEqual(call)
   })
 })

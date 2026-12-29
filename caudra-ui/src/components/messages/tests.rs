@@ -5114,6 +5114,8 @@ fn memory_note_body() -> String {
 fn memory_panel(view: ViewMode, effect: ToolEffect, output: ToolOutput) -> MessagesPanel {
     let mut panel = MessagesPanel::new(UiConfig::default(), EventHandle::disconnected_for_test());
     panel.set_view(view);
+    panel.tool_pending(TOOL_ID.into(), MEMORY_TOOL_NAME);
+    render(&mut panel, 80, 60);
     panel.tool_start(ToolStartEvent {
         effect,
         ..start(TOOL_ID, MEMORY_TOOL_NAME)

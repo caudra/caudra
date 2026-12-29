@@ -328,7 +328,8 @@ fn structured_output_contract(_: ()) {
 }
 
 /// The shapes an output takes that its variant's golden leaves out: an image kept in the media
-/// store, and each way a code run ends other than completing.
+/// store, rows of the outputs it leaves empty, fields that are absent when they say nothing, and each
+/// way a code run ends other than completing.
 #[test_case("image-media", json!({"Image": {"source": {"type": "media", "media_type": "image/png", "sha256": STORED_HASH, "bytes": 5, "width": 2, "height": 1}, "text": "Image"}}); "stored_image")]
 #[test_case("code-running", json!({"Code": {"code": SNIPPET, "outcome": {"status": "running"}}}); "code_running")]
 #[test_case("code-cancelled", json!({"Code": {"code": SNIPPET, "outcome": {"status": "cancelled"}}}); "code_cancelled")]
@@ -337,6 +338,30 @@ fn structured_output_contract(_: ()) {
 #[test_case("code-limited", json!({"Code": {"code": SNIPPET, "outcome": {"status": "limited", "message": "The run made more than 200 calls"}}}); "code_limited")]
 #[test_case("code-unavailable", json!({"Code": {"code": SNIPPET, "outcome": {"status": "unavailable", "message": "No runtime can run JavaScript here"}}}); "code_unavailable")]
 #[test_case("memory-hits-shared", json!({"Memory": {"kind": "hits", "query": "ssh", "hits": [{"seq": 3, "name": "ssh.md", "heading": "SSH hosts", "collection": "work"}]}}); "memory_hit_in_a_shared_collection")]
+#[test_case("index-file", json!({"Index": {
+    "kind": "file", "path": "/project/src/lib.rs", "relative_path": "src/lib.rs", "language": "rust",
+    "skeleton": "imports: [1]\n\nfns:\n  fn run() [3-5]\n[truncated]", "source_line_count": 5, "parse_error": false, "truncated": true,
+    "lines": [
+        {"output_line": 1, "text": "imports: [1]", "semantic": "section", "body": null, "source_range": {"start_line": 1, "end_line": 1}},
+        {"output_line": 2, "text": "", "semantic": "plain", "body": null, "source_range": null},
+        {"output_line": 4, "text": "  fn run() [3-5]", "semantic": "item", "body": "fn run()", "source_range": {"start_line": 3, "end_line": 5}},
+        {"output_line": 5, "text": "[truncated]", "semantic": "dimmed", "body": null, "source_range": null}
+    ]
+}}); "outline_of_a_file")]
+#[test_case("index-directory", json!({"Index": {
+    "kind": "directory", "path": "/project", "relative_path": ".", "total_count": 2, "truncated": false, "listing": "src/\nmain.rs",
+    "entries": [{"name": "src", "kind": "directory"}, {"name": "main.rs", "kind": "file"}]
+}}); "listing_of_a_directory")]
+#[test_case("memory-note", json!({"Memory": {"kind": "notes", "notes": [{"name": "ssh.md", "tokens": 3, "origin": {"kind": "file", "path": "/state/memories/ssh.md"}, "body": BODY}]}}); "memory_note_without_tags")]
+#[test_case("environment-missing", json!({"Environment": {"headline": "Local host", "summary": "Linux", "facts": [], "commands": [{"id": "bun", "available": false}]}}); "command_without_a_version")]
+#[test_case("grep-matches", json!({"GrepResult": {"entries": [{"path": "src/main.rs", "groups": [{"lines": [{"line_nr": 1, "text": "fn main() {}", "is_match": true}, {"line_nr": 2, "text": "", "is_match": false}]}]}]}}); "grep_matches")]
+#[test_case("source-graph-rows", json!({"SourceCodeGraph": {
+    "headline": "Callers", "footer": "2 callers",
+    "rows": [
+        {"name": "main", "kind": "function", "path": "src/main.rs", "line_start": 1, "line_end": 3, "inbound": 0, "outbound": 1, "hops": 1, "test_scope": false, "sites": ["2"], "sites_withheld": 1, "name_only": true},
+        {"name": "runs", "kind": "function", "path": "src/lib.rs", "line_start": 5, "line_end": 8, "test_scope": true}
+    ]
+}}); "source_graph_rows")]
 #[test_case("code-timed_out", json!({"Code": {"code": SNIPPET, "outcome": {"status": "timed_out", "after_secs": 120}}}); "code_timed_out")]
 fn structured_output_shape_contract(name: &str, sample: Value) {
     let output: ToolOutput = serde_json::from_value(sample).unwrap();

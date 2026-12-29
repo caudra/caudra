@@ -158,6 +158,12 @@ class ToolBodyTest {
         assertEquals("test result: FAILED", call.output)
     }
 
+    @Test fun aMemoryReadRestsFolded() {
+        transcript.apply(update("completed", JSONObject().put("toolName", "memory").put("output", output("memory-note"))))
+        assertTrue(call().expandable)
+        assertFalse(call().opensByDefault())
+    }
+
     @Test fun commandFragmentsAccumulatePerCallUntilTheOriginalArrives() {
         fun fragment(id: String, text: String?) {
             val preview = JSONObject().put("body", text ?: JSONObject.NULL)

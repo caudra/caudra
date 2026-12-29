@@ -1,0 +1,18 @@
+{
+  "output": {
+    "Memory": {
+      "kind": "notes",
+      "notes": [
+        {
+          "name": "ssh.md",
+          "tokens": 3,
+          "origin": {
+            "kind": "file",
+            "path": "/state/memories/ssh.md"
+          },
+          "body": "hello\n"
+        }
+      ]
+    }
+  }
+}

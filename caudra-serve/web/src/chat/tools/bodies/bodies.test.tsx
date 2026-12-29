@@ -6,7 +6,7 @@ import { createRoot, type Root } from "react-dom/client"
 import { toastsFromNow } from "#web/test/toasts"
 
 import type { ChangeView } from "@/acp/changes"
-import { toolOutputSchema, type BatchEntry, type StructuredTool, type ToolOutput } from "@/acp/structured"
+import { structuredEventNotificationSchema, toolOutputSchema, type BatchEntry, type StructuredTool, type ToolOutput } from "@/acp/structured"
 import { NO_ANSWER } from "@/chat/ask-words"
 import { SUMMARY_CHARS } from "@/chat/budget"
 import { ROW_BUDGET } from "@/chat/json-tree-rows"
@@ -849,6 +849,64 @@ describe("a call's body", () => {
 
     expect(container.querySelector('.tool-output[data-card-kind="Markdown"] .markdown')).toBe(markdown)
     expect(markdown?.hasAttribute("data-streaming")).toBe(false)
+  })
+
+  test.each<[string, boolean, boolean]>([
+    ["read rests closed, though its draft was open", true, false],
+    ["write stays open", false, true],
+  ])("a memory call that turns out to %s", (_name, read, open) => {
+    const MEMORY_ID = `memory-${read}`
+    const reading = JSON.parse(readFileSync(new URL("card-memory.json", fixtures), "utf8")).card
+    const drafting = { ...reading, collapsed: false, row: false, write: true }
+    const known = read ? reading : drafting
+    const output = read ? { Memory: { kind: "hits", query: "ssh", hits: [] } } : { Markdown: { text: "Noted." } }
+    const memoryCall = (sessionUpdate: "tool_call" | "tool_call_update", status: "pending" | "in_progress" | "completed", meta: object): ChatEvent => ({
+      type: "update",
+      update: { sessionUpdate, toolCallId: MEMORY_ID, title: "memory", status, _meta: { caudra: meta } },
+    })
+    const drafted = reduce(emptySession("s", null), [memoryCall("tool_call", "pending", { toolName: "memory", card: drafting, stage: "drafting" })])
+    const live = liveTranscript(drafted)
+    const container = mount(
+      <TranscriptContext value={live.source}>
+        <ToolRow id={`tool:${MEMORY_ID}`} />
+      </TranscriptContext>
+    )
+    const isOpen = () => container.querySelector<HTMLElement>('[data-testid="tool-card"]')?.dataset.open
+    expect(isOpen()).toBe("true")
+
+    const queued = reduce(drafted, [memoryCall("tool_call_update", "pending", { stage: null })])
+    act(() => live.set(queued))
+    const started = reduce(queued, [memoryCall("tool_call_update", "in_progress", { card: known, stage: null })])
+    act(() => live.set(started))
+    expect(isOpen()).toBe(String(open))
+
+    act(() => live.set(reduce(started, [memoryCall("tool_call_update", "completed", { card: known, output })])))
+    expect(isOpen()).toBe(String(open))
+  })
+
+  test.each<[string, object]>([
+    ["with an outline", JSON.parse(readFileSync(new URL("index-file.json", fixtures), "utf8")).output],
+    ["with an output the page cannot read", { FutureOutput: {} }],
+  ])("a batch's file_index that finished %s reads as finished", (_name, output) => {
+    const BATCH_ID = "indexing"
+    const progress = (status: BatchEntry["status"], extra: object = {}): ChatEvent => ({
+      type: "structured",
+      notification: structuredEventNotificationSchema.parse({
+        sessionId: "s", runId: 1,
+        event: { type: "batch_progress", id: BATCH_ID, index: 0, entry: { tool: "file_index", effect: "read_only", summary: "src/lib.rs", status, ...extra } },
+      }),
+    })
+    const batch: ChatEvent = { type: "update", update: { sessionUpdate: "tool_call", toolCallId: BATCH_ID, title: "batch", status: "in_progress", _meta: { caudra: { toolName: "batch" } } } }
+    const session = reduce(emptySession("s", null), [batch, progress("Running"), progress("Success", { output })])
+    const container = mount(
+      <TranscriptContext value={liveTranscript(session).source}>
+        <ToolRow id={`tool:${BATCH_ID}`} />
+      </TranscriptContext>
+    )
+
+    const nested = container.querySelector('[data-testid="nested-call"]')
+    expect(nested?.querySelector(".tool-state")?.getAttribute("data-execution")).toBe("succeeded")
+    expect(nested?.querySelector(".tool-spinner")).toBeNull()
   })
 
   test.each<["completed" | "failed", string]>([

@@ -1,0 +1,34 @@
+{
+  "output": {
+    "SourceCodeGraph": {
+      "headline": "Callers",
+      "rows": [
+        {
+          "name": "main",
+          "kind": "function",
+          "path": "src/main.rs",
+          "line_start": 1,
+          "line_end": 3,
+          "inbound": 0,
+          "outbound": 1,
+          "hops": 1,
+          "test_scope": false,
+          "sites": [
+            "2"
+          ],
+          "sites_withheld": 1,
+          "name_only": true
+        },
+        {
+          "name": "runs",
+          "kind": "function",
+          "path": "src/lib.rs",
+          "line_start": 5,
+          "line_end": 8,
+          "test_scope": true
+        }
+      ],
+      "footer": "2 callers"
+    }
+  }
+}

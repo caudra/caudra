@@ -29,14 +29,15 @@ const toolInput = z.union([
   z.strictObject({ Script: z.strictObject({ language: z.string(), code: z.string() }) }),
 ])
 const provenanceSchema = z.enum(["early", "adopted", "abandoned"])
+/** What a call inside another one answered. One this client cannot read is left out, so the call keeps its status. */
 const nestedOutput = json.superRefine((value, ctx) => {
   const result = toolOutputSchema.safeParse(value)
   if (!result.success) ctx.addIssue({ code: "custom", message: "Invalid nested ToolOutput" })
-})
+}).optional().catch(undefined)
 export const batchEntrySchema = z.strictObject({
   tool: z.string(), effect, summary: z.string(),
   status: z.enum(["Drafting", "Pending", "AwaitingApproval", "Running", "Success", "Error"]),
-  input: toolInput.optional(), raw_input: json.optional(), output: nestedOutput.optional(),
+  input: toolInput.optional(), raw_input: json.optional(), output: nestedOutput,
   annotation: z.string().optional(), model_suffix: z.string().optional(),
   provenance: provenanceSchema.optional().catch(undefined), revised: z.boolean().optional().catch(undefined),
 })
@@ -47,14 +48,14 @@ const indexCommon = {
 }
 const indexOutput = z.discriminatedUnion("kind", [
   z.strictObject({ ...indexCommon, kind: z.literal("file"), language: z.string(), skeleton: z.string(), source_line_count: count, parse_error: z.boolean(),
-    lines: z.array(z.strictObject({ output_line: count, text: z.string(), semantic: z.enum(["Section", "Item", "Dimmed", "Plain"]), body: z.string().nullable(), source_range: range.nullable() })),
+    lines: z.array(z.strictObject({ output_line: count, text: z.string(), semantic: z.enum(["section", "item", "dimmed", "plain"]), body: z.string().nullable(), source_range: range.nullable() })),
   }),
   z.strictObject({ ...indexCommon, kind: z.literal("directory"), total_count: count, listing: z.string(),
     entries: z.array(z.strictObject({ name: z.string(), kind: z.enum(["directory", "file"]) })),
   }),
 ])
 const memoryOrigin = z.strictObject({ kind: z.literal("file"), path: z.string() })
-const memoryNote = z.strictObject({ name: z.string(), tokens: count, tags: strings, origin: memoryOrigin, body: z.string() })
+const memoryNote = z.strictObject({ name: z.string(), tokens: count, tags: strings.optional(), origin: memoryOrigin, body: z.string() })
 const memoryNotice = { notices: strings.optional() }
 const memoryOutput = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("notes"), directory: z.string().optional(), notes: z.array(memoryNote), ...memoryNotice }),
@@ -91,7 +92,7 @@ export const codeCallSchema = z.strictObject({
   server: z.string(), tool: z.string(), called_as: z.string().optional(), title: z.string().optional(), input: json,
   status: z.enum(["running", "success", "error", "refused"]), output: mcpOutput.optional(), error: z.string().optional(),
   failure: z.string().optional(), refusal: refusalSchema.optional().catch(undefined), duration_ms: count.optional(), interactions: z.array(mcpInteraction).optional(), helper: z.string().optional(),
-  hosted: z.strictObject({ tool: z.string(), source: z.string().optional(), effect, input: toolInput.optional(), output: nestedOutput.optional(), annotation: z.string().optional() }).optional(),
+  hosted: z.strictObject({ tool: z.string(), source: z.string().optional(), effect, input: toolInput.optional(), output: nestedOutput, annotation: z.string().optional() }).optional(),
 })
 const codeOutput = z.strictObject({
   code: z.string(), calls: z.array(codeCallSchema).optional(), stdout: z.string().optional(), result: z.string().optional(),
@@ -184,7 +185,7 @@ export const toolOutputSchema = z.union([
     source: z.strictObject({ path: z.string(), kind: z.string(), line_start: count, lines: strings, whole_file_reason: z.string().optional() }).optional(),
   }) }),
   z.strictObject({ Shell: shellOutputSchema }),
-  z.strictObject({ Environment: z.strictObject({ headline: z.string(), summary: z.string(), facts: z.array(z.strictObject({ label: z.string(), value: z.string() })), commands: z.array(z.strictObject({ id: z.string(), available: z.boolean(), version: z.string().nullable() })) }) }),
+  z.strictObject({ Environment: z.strictObject({ headline: z.string(), summary: z.string(), facts: z.array(z.strictObject({ label: z.string(), value: z.string() })), commands: z.array(z.strictObject({ id: z.string(), available: z.boolean(), version: z.string().nullish() })) }) }),
   z.strictObject({ Batch: z.strictObject({ entries: z.array(batchEntrySchema), text: z.string() }) }),
   z.strictObject({ Instructions: z.strictObject({ blocks: instructions }) }),
   z.strictObject({ Image: z.strictObject({ source: imageSource, text: z.string() }) }),

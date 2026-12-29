@@ -1,7 +1,7 @@
 import { lazy, memo, Suspense, useContext, useMemo } from "react"
 
 import { askAbout, attend, attendCall } from "#web/chat/attention"
-import { isOpen } from "@/chat/calls"
+import { isOpen, isUnstarted } from "@/chat/calls"
 import { DelegatedCall } from "#web/chat/children/delegated-call"
 import { BATCH_TOOL, isTool } from "@/chat/child-calls"
 import { DELEGATING_TOOL } from "@/chat/children/standing"
@@ -54,7 +54,9 @@ function rowFrame(call: ToolItem["call"], tier: Tier, depth: number): Tier {
  * window, a todo list, and answered questions fold as the session's density says, once out of
  * view; one open for what it is (a write, a diff, a call that `standsOut`)
  * never does. Its line only opens and closes it; `Open full` takes its
- * file or change to the workbench. While it runs, and after that for as long
+ * file or change to the workbench. Until the call starts, its card says what
+ * the tool may do, not what this call does, so a row open by then closes
+ * again where the call only reads. While it runs, and after that for as long
  * as it is the last row, its body never gets shorter. Under another row, or
  * as a batch that went well, it draws no box (`rowFrame`). While a shell
  * command's output box shows, the box's status line tells its time and how it
@@ -71,7 +73,7 @@ export const ToolView = memo(function ToolView({ item }: { item: ToolItem }) {
   const density = useDensity(sessionId)
   const folds = ((ranAsWindow && live === "row") || foldsWithWork(call)) && !standsOut(call)
   const { ref: awayRef, folded } = useFoldOutOfSight(useTranscript((state) => folds && foldsAway(state.turns, state.turns.owner[item.key], density)))
-  const [open, setOpen] = useOpen(`${sessionId}:${item.key}`, tier !== "row", folded)
+  const [open, setOpen] = useOpen(`${sessionId}:${item.key}`, tier !== "row", folded, !isUnstarted(call.execution))
   const boxed = open && box.held
   const header = useMemo(() => headerOf(call), [call])
   const parts = boxed ? boxedHeader(header) : header

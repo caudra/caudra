@@ -1,0 +1,50 @@
+{
+  "output": {
+    "Index": {
+      "kind": "file",
+      "path": "/project/src/lib.rs",
+      "relative_path": "src/lib.rs",
+      "language": "rust",
+      "skeleton": "imports: [1]\n\nfns:\n  fn run() [3-5]\n[truncated]",
+      "lines": [
+        {
+          "output_line": 1,
+          "text": "imports: [1]",
+          "semantic": "section",
+          "body": null,
+          "source_range": {
+            "start_line": 1,
+            "end_line": 1
+          }
+        },
+        {
+          "output_line": 2,
+          "text": "",
+          "semantic": "plain",
+          "body": null,
+          "source_range": null
+        },
+        {
+          "output_line": 4,
+          "text": "  fn run() [3-5]",
+          "semantic": "item",
+          "body": "fn run()",
+          "source_range": {
+            "start_line": 3,
+            "end_line": 5
+          }
+        },
+        {
+          "output_line": 5,
+          "text": "[truncated]",
+          "semantic": "dimmed",
+          "body": null,
+          "source_range": null
+        }
+      ],
+      "source_line_count": 5,
+      "parse_error": false,
+      "truncated": true
+    }
+  }
+}

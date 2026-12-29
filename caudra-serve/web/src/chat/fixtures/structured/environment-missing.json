@@ -1,0 +1,15 @@
+{
+  "output": {
+    "Environment": {
+      "headline": "Local host",
+      "summary": "Linux",
+      "facts": [],
+      "commands": [
+        {
+          "id": "bun",
+          "available": false
+        }
+      ]
+    }
+  }
+}

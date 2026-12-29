@@ -67,9 +67,10 @@ export function useEver(key: string, now: boolean): boolean {
  * open once `auto` has been true while it was drawn, until `folded` says the
  * work that opened it is behind the reader. The pin outlives the row, which
  * the list draws again when it scrolls back, so a row the reader opened or
- * closed by hand stays so. */
-export function useOpen(key: string, auto: boolean, folded = false): [boolean, (open: boolean) => void] {
-  const pin = usePin(key, auto)
+ * closed by hand stays so. While `lasting` is false, `auto` opens the row
+ * only for as long as it holds. */
+export function useOpen(key: string, auto: boolean, folded = false, lasting = true): [boolean, (open: boolean) => void] {
+  const pin = usePin(key, auto && lasting)
   const chooseOpen = useCallback((open: boolean) => choose(key, open), [key])
   return [pin.chosen ?? ((auto || pin.ever) && !folded), chooseOpen]
 }

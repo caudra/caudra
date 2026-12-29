@@ -1,0 +1,22 @@
+{
+  "output": {
+    "Index": {
+      "kind": "directory",
+      "path": "/project",
+      "relative_path": ".",
+      "entries": [
+        {
+          "name": "src",
+          "kind": "directory"
+        },
+        {
+          "name": "main.rs",
+          "kind": "file"
+        }
+      ],
+      "total_count": 2,
+      "truncated": false,
+      "listing": "src/\nmain.rs"
+    }
+  }
+}
