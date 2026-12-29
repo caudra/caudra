@@ -3,35 +3,43 @@
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::Path;
+use std::os::unix::fs::symlink;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use caudra_config::CODE_TOOL_NAME;
 use caudra_config::limits::{LimitPart, ModelUse};
+use caudra_storage::spaces::limits::READ_ONLY_COMMANDS;
 use caudra_storage::usage_ledger::LedgerPurpose;
 use http::Method;
 use serde_json::{Value, json};
 use test_case::test_case;
 
-use super::eventually;
 use super::space_hub::{
-    DONE, EMBEDDER, Hub, INNER, JUDGE, MODEL, OUTER, OWNER, REQUEST_TOKENS, SIBLING, Step, VECTOR,
-    VERDICT, project_of, run,
+    DONE, EMBEDDER, GENERAL, Hub, INNER, JUDGE, MODEL, OUTER, OWNER, REQUEST_TOKENS, SIBLING, Step,
+    VECTOR, VERDICT, project_of, run,
 };
 use super::spaces::{CODE_FIELD, returned, snippet, write_app};
+use super::{CONFIG_HOME, NAMESPACE, eventually};
 
 const PROMPT: &str = "Look around.";
 const NOTE: &str = "note.md";
 const CONTENT: &str = "kept by the release";
-const LIMITS: &str = "limits.toml";
 const NO_LISTING: &str = "[tools]\nexcept = [\"file_glob\"]\n";
+const NO_SHELL: &str = "[tools]\nexcept = [\"shell\"]\n";
 const BLOCKED: &str = "The space \\\"Caudra\\\" blocks the tool file_glob";
+pub(super) const ONLY_READING: &str = "read_only_commands = true\n";
+const NOT_READING: &str = "allows only commands that read";
+const STATUS: &str = "git status --short";
+const GIT_SETTINGS: &str = "No tool changes git's global settings";
+const SETTINGS: &str = "No tool changes Caudra's settings";
 const WALLED: &str = "is not open to the agents of this space";
 const PAUSED: &str = "is paused";
 const RELEASE_PAUSED: &str = r#"The space "Release" is paused"#;
 const SPENT: &str = "has spent its budget of 5 tokens a day";
 const TASK: &str = "Survey";
 const TASK_BLOCKED: &str = "The task \\\"Survey\\\" blocks the tool file_glob";
+const TASK_NOT_READING: &str = "The task \\\"Survey\\\" allows only commands that read";
 const TASK_SPENT: &str = "The task \\\"Survey\\\" has spent its budget";
 const ASIDE: u64 = 20;
 const TITLED: &str = "the session gets a title";
@@ -46,6 +54,11 @@ const APPS_PATH: &str = "/api/apps";
 
 fn list() -> Step {
     Step::call("file_glob", json!({"pattern": "*"}))
+}
+
+/// Has the shell make the file `name`.
+fn touch(name: &str) -> Step {
+    Step::call("shell", json!({"command": format!("touch {name}")}))
 }
 
 impl Hub {
@@ -64,18 +77,28 @@ impl Hub {
             .tokens
     }
 
-    /// The items of `part` that the page of `space` says its sessions used.
-    fn used(&self, space: &str, part: &str) -> Vec<String> {
+    /// The rows that the page of `space` shows of its sessions under `heading`.
+    fn activity(&self, space: &str, heading: &str) -> Vec<Value> {
         let tree = self.database().spaces().tree().expect("spaces");
         let id = tree.find(space).expect(space);
         let path = format!("/api/spaces/{id}/activity");
         let activity = self.browser.json(Method::GET, &path, None);
-        activity["used"]
-            .as_array()
-            .expect("what they used")
+        activity[heading].as_array().expect(heading).clone()
+    }
+
+    /// The items of `part` that the page of `space` says its sessions used.
+    fn used(&self, space: &str, part: &str) -> Vec<String> {
+        self.activity(space, "used")
             .iter()
             .filter(|used| used["part"] == part)
             .map(|used| used["item"].as_str().expect("an item").to_owned())
+            .collect()
+    }
+
+    /// Which refusals the page of `space` shows, and whether what they refused only reads.
+    fn refused(&self, space: &str) -> Vec<Value> {
+        let rows = self.activity(space, "blocked").into_iter();
+        rows.map(|row| json!([row["refusal"]["refusal"], row["refusal"]["reads"]]))
             .collect()
     }
 
@@ -134,10 +157,7 @@ fn a_change_reaches_the_turn_that_is_running() {
     let hub = Hub::start();
     let project = project_of(OWNER);
     let note = hub.folder(OWNER).join(NOTE);
-    let limits = hub.home.0.path().join(LIMITS);
     fs::write(&note, CONTENT).expect("note");
-    fs::write(&limits, NO_LISTING).expect("limits");
-    let limits = limits.to_str().expect("UTF-8 path");
     let read = || Step::call("file_read", json!({"filePath": note}));
 
     run(&mut hub.space(&["share", "project", &project, INNER]));
@@ -147,7 +167,7 @@ fn a_change_reaches_the_turn_that_is_running() {
         hub.user(&["share", "project", &project, INNER, "--stop"]),
         read(),
         list(),
-        hub.user(&["set", OUTER, "--limits", limits]),
+        Step::User(hub.limit(OUTER, NO_LISTING)),
         list(),
         Step::call("task", json!({"description": PROMPT, "prompt": PROMPT})),
         list(),
@@ -181,14 +201,7 @@ fn limits_hold_in_a_resumed_session_and_in_a_headless_run() {
     let (mut acp, session) = hub.open(INNER, MODEL);
     acp.prompt(&session, PROMPT);
     acp.close(&session);
-    let limits = hub.home.0.path().join(LIMITS);
-    fs::write(&limits, NO_LISTING).expect("limits");
-    run(&mut hub.space(&[
-        "set",
-        OUTER,
-        "--limits",
-        limits.to_str().expect("UTF-8 path"),
-    ]));
+    run(&mut hub.limit(OUTER, NO_LISTING));
     let blocked = || {
         let answers = hub.model.answers();
         assert!(answers[0].contains(BLOCKED), "{answers:#?}");
@@ -205,6 +218,134 @@ fn limits_hold_in_a_resumed_session_and_in_a_headless_run() {
     let mut headless = hub.home.caudra(&["--print", "--prompt", PROMPT]);
     run(headless.current_dir(&folder));
     blocked();
+}
+
+/// However an agent runs a command, a limit its space gets in the middle of a turn holds for it.
+#[test]
+fn a_space_runs_only_commands_that_read() {
+    let hub = Hub::start();
+    let folder = hub.folder(INNER);
+    fs::write(folder.join(NOTE), CONTENT).expect("note");
+    let (mut acp, session) = hub.open(INNER, MODEL);
+    let batched = json!({"tool": "shell", "parameters": {"command": "touch batched"}});
+    let starts_programs = snippet(&[("host.environment", json!([]))]);
+    hub.model.play([
+        touch("before"),
+        Step::User(hub.limit(OUTER, ONLY_READING)),
+        touch("direct"),
+        Step::call(
+            "shell",
+            json!({"command": "touch aside", "background": true}),
+        ),
+        Step::call("batch", json!({"tool_calls": [batched]})),
+        Step::call(CODE_TOOL_NAME, json!({CODE_FIELD: starts_programs})),
+        Step::call(
+            "shell",
+            json!({"command": "wc -c note.md && git status --short"}),
+        ),
+        Step::call("task", json!({"description": TASK, "prompt": PROMPT})),
+        touch("delegated"),
+    ]);
+    acp.prompt(&session, PROMPT);
+
+    let answers = hub.model.answers();
+    let [_, refused @ .., status, _] = answers.as_slice() else {
+        panic!("{answers:#?}");
+    };
+    assert_eq!(refused.len(), 4);
+    for answer in refused {
+        assert!(answer.contains(NOT_READING), "{answer}");
+    }
+    assert!(status.contains("?? before"), "{status}");
+    let requests = hub.model.requests();
+    let [.., subagent, _] = requests.as_slice() else {
+        panic!("{requests:#?}");
+    };
+    assert!(subagent.contains(NOT_READING), "{subagent}");
+    let made = ["before", "direct", "aside", "batched", "delegated"];
+    let made = made.map(|name| folder.join(name).exists());
+    assert_eq!(made, [true, false, false, false, false]);
+}
+
+/// They name programs that git and Caudra start later, by whatever name a tool finds them.
+#[test]
+fn no_tool_changes_global_settings_where_commands_only_read() {
+    let hub = Hub::start();
+    let project = hub.folder(GENERAL);
+    let config = hub.home.0.path().join(CONFIG_HOME);
+    let linked = project.join("gitconfig");
+    fs::create_dir(config.join("git")).expect("git's folder");
+    symlink(&linked, config.join("git/config")).expect("a link");
+    run(&mut hub.limit(GENERAL, ONLY_READING));
+    let files = [
+        linked,
+        config.join("git/attributes"),
+        config.join(NAMESPACE).join("mcp.toml"),
+        project.join(NOTE),
+    ];
+    let write = |file: &PathBuf| {
+        let input = json!({"filePath": file, "content": CONTENT});
+        Step::call("file_write", input)
+    };
+
+    let (mut acp, session) = hub.open(GENERAL, MODEL);
+    hub.model.play(files.iter().map(write));
+    acp.prompt(&session, PROMPT);
+
+    let answers = hub.model.answers();
+    assert_eq!(files.map(|file| file.exists()), [false, false, false, true]);
+    for (answer, refusal) in answers.iter().zip([GIT_SETTINGS, GIT_SETTINGS, SETTINGS]) {
+        assert!(answer.contains(refusal), "{answer}");
+    }
+}
+
+#[test]
+fn a_space_that_blocks_the_shell_allows_the_commands_that_read() {
+    let hub = Hub::start();
+    let folder = hub.folder(OUTER);
+    fs::write(folder.join(NOTE), CONTENT).expect("note");
+    let (mut acp, session) = hub.open(OUTER, MODEL);
+    let status = || Step::call("shell", json!({"command": STATUS}));
+
+    hub.model
+        .play([Step::User(hub.limit(OUTER, NO_SHELL)), status()]);
+    acp.prompt(&session, PROMPT);
+    assert_eq!(hub.refused(OUTER), [json!(["blocked", true])]);
+
+    run(&mut hub.space(&["allow", OUTER, READ_ONLY_COMMANDS]));
+    hub.model.play([status(), touch("made")]);
+    acp.prompt(&session, PROMPT);
+
+    let answers = hub.model.answers();
+    let [.., listed, refused] = answers.as_slice() else {
+        panic!("{answers:#?}");
+    };
+    assert!(listed.contains("?? note.md"), "{listed}");
+    assert!(refused.contains(NOT_READING), "{refused}");
+    assert!(!folder.join("made").exists());
+    assert_eq!(hub.refused(OUTER), [json!(["not_read_only", null])]);
+}
+
+#[test]
+fn a_task_runs_only_commands_that_read_where_its_call_says_so() {
+    let hub = Hub::start();
+    let (mut acp, session) = hub.open(INNER, MODEL);
+    let limits = json!({"read_only_commands": true});
+    hub.model.play([
+        Step::call(
+            "task",
+            json!({"description": TASK, "prompt": PROMPT, "limits": limits}),
+        ),
+        touch(NOTE),
+    ]);
+    acp.prompt(&session, PROMPT);
+
+    let requests = hub.model.requests();
+    let [_, _, subagent, _] = requests.as_slice() else {
+        panic!("{requests:#?}");
+    };
+    assert!(subagent.contains(TASK_NOT_READING), "{subagent}");
+    assert!(!hub.folder(INNER).join(NOTE).exists());
 }
 
 /// Nothing goes on with the turn of a run that has ended, so it only says why it ended.

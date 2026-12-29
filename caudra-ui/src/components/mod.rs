@@ -1577,6 +1577,7 @@ impl DisplayMessage {
 
     pub(crate) fn injected_row(row: InjectedRow) -> Self {
         match row.origin {
+            InjectedOrigin::Refusal => Self::notice(row.notice()),
             InjectedOrigin::Peer(origin) => Self::peer(&row.text, origin),
             InjectedOrigin::Hook(origin) => Self::hook(row.text, origin),
             InjectedOrigin::Autopilot => Self::autopilot(row.text),

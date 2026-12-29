@@ -54,8 +54,10 @@ async function closeTab(page: Page, testId: string) {
   await expect(page.getByTestId(testId)).toHaveCount(0)
 }
 
-/** Opens the board's Filters popover, which holds the labels, session, working and archived criteria. */
+/** Opens the board's Filters popover, which holds the labels, session, working and archived criteria. A toast slides in
+ * over its button, and a click at that moment would end on the toast. */
 async function openFilters(page: Page) {
+  await expect(page.locator("[data-sonner-toast]")).toHaveCount(0)
   await page.getByTestId("board-toolbar").filter({ visible: true }).getByRole("button", { name: /^Filters/ }).click()
 }
 

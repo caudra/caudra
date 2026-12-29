@@ -200,6 +200,9 @@ pub struct Blocked {
     pub part: LimitPart,
     pub item: String,
     pub by: LevelOwner,
+    /// Whether the call would pass if `by` allowed read-only commands.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reads: bool,
 }
 
 /// Why an agent may not do what it asked for.
@@ -210,6 +213,8 @@ pub enum Refusal {
     Blocked(#[from] Blocked),
     #[error("{by} blocks {call}")]
     BlockedCall { call: BlockedCall, by: LevelOwner },
+    #[error("{by} allows only commands that read")]
+    NotReadOnly { by: LevelOwner },
     #[error("{by} does not allow every {}, and this call does not say which one it uses", .part.noun())]
     Unnamed { part: LimitPart, by: LevelOwner },
     #[error("{by} is paused")]
@@ -294,13 +299,19 @@ impl LevelError {
 /// What the limits of a space block and the user wants allowed again.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Allowance {
-    Item { part: LimitPart, item: String },
+    Item {
+        part: LimitPart,
+        item: String,
+    },
     Call(BlockedCall),
+    /// The shell, for commands that read.
+    ReadOnlyCommands,
 }
 
 /// `limits` with `what` allowed, and the entries that had to go for it. An
 /// entry with a pattern goes as a whole. Limits that allow it already stay as
-/// they are.
+/// they are. For commands that read, the entry of the shell itself is not
+/// among those that had to go, because the shell stays limited.
 pub fn allow(limits: &Limits, what: &Allowance) -> Result<(Limits, Vec<String>), LevelError> {
     let mut limits = limits.clone();
     let mut removed = Vec::new();
@@ -308,6 +319,18 @@ pub fn allow(limits: &Limits, what: &Allowance) -> Result<(Limits, Vec<String>),
         Allowance::Call(call) => {
             let gone = limits.blocked.extract_if(.., |blocked| blocked == call);
             removed.extend(gone.map(|call| call.to_string()));
+        }
+        Allowance::ReadOnlyCommands => {
+            let level = Level::new(LevelOwner::Task(String::new()), limits.clone())?;
+            if !level.allows(LimitPart::Tool, SHELL, None) {
+                let shell = Allowance::Item {
+                    part: LimitPart::Tool,
+                    item: SHELL.to_owned(),
+                };
+                (limits, removed) = allow(&limits, &shell)?;
+                removed.retain(|entry| entry != SHELL);
+                limits.read_only_commands = true;
+            }
         }
         Allowance::Item { part, item } => {
             let set = part.set_mut(&mut limits);
@@ -440,6 +463,13 @@ pub fn tool_entries(tools: &BTreeSet<&str>) -> BTreeSet<String> {
         .filter(|tool| !is_below(tool))
         .map(|tool| literal(LimitPart::Tool, tool))
         .collect()
+}
+
+/// Whether `tool` is a module that starts programs on this machine, or a call
+/// of one.
+fn starts_programs(tool: &str) -> bool {
+    let module = tool.split(BELOW_A_TOOL).next().unwrap_or(tool);
+    STARTS_PROGRAMS.contains(&module)
 }
 
 #[derive(Debug)]
@@ -674,15 +704,25 @@ impl EffectiveLimits {
             }
         }
         self.check_either(part, item, None)?;
-        let module = item.split(BELOW_A_TOOL).next().unwrap_or(item);
         let blocks_shell = |level: &&Arc<Level>| level.blocks_by_name(LimitPart::Tool, SHELL);
         match self.levels.iter().find(blocks_shell) {
-            Some(level) if part == LimitPart::Tool && STARTS_PROGRAMS.contains(&module) => {
-                Err(Blocked {
-                    part,
-                    item: SHELL.to_owned(),
-                    by: level.owner.clone(),
-                })
+            Some(level) if part == LimitPart::Tool && starts_programs(item) => Err(Blocked {
+                part,
+                item: SHELL.to_owned(),
+                by: level.owner.clone(),
+                reads: false,
+            }),
+            _ => Ok(()),
+        }
+    }
+
+    /// [`Self::check`], and that no module starts programs under a level that
+    /// allows only commands that read.
+    pub fn check_use(&self, part: LimitPart, item: &str) -> Result<(), Refusal> {
+        self.check(part, item)?;
+        match self.read_only_commands() {
+            Some(by) if part == LimitPart::Tool && starts_programs(item) => {
+                Err(Refusal::NotReadOnly { by: by.clone() })
             }
             _ => Ok(()),
         }
@@ -705,6 +745,7 @@ impl EffectiveLimits {
                     part,
                     item: alias.unwrap_or(item).to_owned(),
                     by: level.owner.clone(),
+                    reads: false,
                 })
             }
         }
@@ -727,9 +768,17 @@ impl EffectiveLimits {
                 part,
                 item: item.to_owned(),
                 by: level.owner.clone(),
+                reads: false,
             })
         });
         refused.map_or(Ok(()), Err)
+    }
+
+    /// Whether a single level blocks `item`, so that allowing it there is
+    /// enough.
+    pub fn blocked_once(&self, part: LimitPart, item: &str) -> bool {
+        let blocks = |level: &&Arc<Level>| !level.allows(part, item, None);
+        self.levels.iter().filter(blocks).count() == 1
     }
 
     /// Refuses a call that may use any item of `part`, once a level limits
@@ -751,7 +800,7 @@ impl EffectiveLimits {
     }
 
     pub fn allows(&self, part: LimitPart, item: &str) -> bool {
-        self.check(part, item).is_ok()
+        self.check_use(part, item).is_ok()
     }
 
     /// The items of `part` that a list of the only ones names in full, so not
@@ -801,6 +850,13 @@ impl EffectiveLimits {
             let calls = level.limits.blocked.iter().zip(&level.denials);
             calls.map(|(call, denial)| (&level.owner, call, denial))
         })
+    }
+
+    /// The first level that allows only commands that read, `None` when every
+    /// command may run.
+    pub fn read_only_commands(&self) -> Option<&LevelOwner> {
+        let level = |level: &&Arc<Level>| level.limits.read_only_commands;
+        self.levels.iter().find(level).map(|level| &level.owner)
     }
 
     /// The highest effort every level allows, `None` without a maximum.
@@ -874,6 +930,37 @@ mod tests {
             refused.map(|blocked| blocked.by),
             refused_by.map(|name| LevelOwner::Task(name.into()))
         );
+    }
+
+    const READ_ONLY: &str = r#"{"read_only_commands":true}"#;
+
+    #[test_case(READ_ONLY, READ_ONLY => Some(LevelOwner::Task(OUTER.into())); "both")]
+    #[test_case(READ_ONLY, "{}" => Some(LevelOwner::Task(OUTER.into())); "the_outer_one")]
+    #[test_case("{}", READ_ONLY => Some(LevelOwner::Task(INNER.into())); "the_inner_one")]
+    #[test_case(READ_ONLY, r#"{"read_only_commands":false}"# => Some(LevelOwner::Task(OUTER.into())); "an_inner_one_never_widens")]
+    #[test_case("{}", "{}" => None; "none")]
+    fn one_level_keeps_commands_to_reading(outer: &str, inner: &str) -> Option<LevelOwner> {
+        chain(outer, inner).read_only_commands().cloned()
+    }
+
+    #[test_case("host:environment", false; "a_module_that_starts_programs")]
+    #[test_case("pstack:orch", false; "one_that_is_listed")]
+    #[test_case(SHELL, true; "the_shell")]
+    #[test_case("docs:convert", true; "any_other_module")]
+    fn no_module_starts_programs_where_commands_only_read(tool: &str, allowed: bool) {
+        let limits = chain(
+            READ_ONLY,
+            r#"{"tools":{"only":["docs","host","pstack","shell"]}}"#,
+        );
+        limits.check(LimitPart::Tool, tool).unwrap();
+        let refused = Refusal::NotReadOnly {
+            by: LevelOwner::Task(OUTER.into()),
+        };
+        assert_eq!(
+            limits.check_use(LimitPart::Tool, tool),
+            if allowed { Ok(()) } else { Err(refused) }
+        );
+        assert_eq!(limits.allows(LimitPart::Tool, tool), allowed);
     }
 
     #[test_case(r#"{"tools":{"except":["shell"]}}"#, SHELL; "with_the_shell")]
@@ -1035,6 +1122,36 @@ mod tests {
         json!({"blocked": [{"tool": "shell", "scope": "rm *"}]}), &["shell git push *"];
         "a_blocked_call"
     )]
+    #[test_case(
+        json!({"tools": {"except": ["browser:*", "shell"]}, "effort": "low"}),
+        Allowance::ReadOnlyCommands,
+        json!({"tools": {"except": ["browser:*"]}, "read_only_commands": true, "effort": "low"}), &[];
+        "commands_that_read"
+    )]
+    #[test_case(
+        json!({"tools": {"except": ["s*"]}}),
+        Allowance::ReadOnlyCommands,
+        json!({"read_only_commands": true}), &["s*"];
+        "commands_that_read_out_of_a_pattern"
+    )]
+    #[test_case(
+        json!({"tools": {"only": ["file_read"]}}),
+        Allowance::ReadOnlyCommands,
+        json!({"tools": {"only": ["file_read", "shell"]}, "read_only_commands": true}), &[];
+        "commands_that_read_beside_the_only_tools"
+    )]
+    #[test_case(
+        json!({"tools": {"except": ["shell"]}, "blocked": [{"tool": "shell", "scope": "git log *"}]}),
+        Allowance::ReadOnlyCommands,
+        json!({"read_only_commands": true, "blocked": [{"tool": "shell", "scope": "git log *"}]}), &[];
+        "commands_that_read_but_no_blocked_call"
+    )]
+    #[test_case(
+        json!({"tools": {"except": []}}),
+        Allowance::ReadOnlyCommands,
+        json!({"tools": {"except": []}}), &[];
+        "commands_that_read_where_every_command_runs"
+    )]
     fn allowing_an_item_changes_only_its_part(
         before: Value,
         what: Allowance,
@@ -1047,6 +1164,14 @@ mod tests {
         if let Allowance::Item { part, item } = what {
             assert!(chain(&after.to_string(), "{}").allows(part, &item));
         }
+    }
+
+    #[test_case("{}", false; "by_the_inner_one")]
+    #[test_case(r#"{"tools": {"except": ["shell"]}}"#, true; "by_the_outer_one")]
+    fn one_allowance_is_enough_where_one_level_blocks(outer: &str, blocked: bool) {
+        let once = |inner: &str| chain(outer, inner).blocked_once(LimitPart::Tool, SHELL);
+        assert_eq!(once("{}"), blocked);
+        assert_eq!(once(r#"{"tools": {"only": ["file_read"]}}"#), !blocked);
     }
 
     #[test_case(
@@ -1311,7 +1436,9 @@ mod tests {
                 part,
                 item: String::new(),
                 by: by(),
+                reads: false,
             }),
+            Refusal::NotReadOnly { by: by() },
             Refusal::Unnamed { part, by: by() },
             Refusal::Unpriced {
                 by: by(),
@@ -1335,6 +1462,7 @@ mod tests {
             part: LimitPart::Tool,
             item: item.into(),
             by,
+            reads: false,
         };
         assert_eq!(
             blocked.to_string(),

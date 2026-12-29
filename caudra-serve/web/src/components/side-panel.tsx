@@ -2,6 +2,7 @@ import { cn } from "cn"
 import { XIcon, type LucideIcon } from "lucide-react"
 import { useId, type ComponentProps, type ReactNode } from "react"
 
+import { StickyScope } from "#web/components/surfaces/sticky"
 import { Button } from "#web/components/ui/button"
 import { usePhoneLayout } from "#web/hooks/use-mobile"
 
@@ -50,8 +51,8 @@ export function SidePanel({ icon: Icon, title, description, actions, closeLabel,
   )
 }
 
-export function SidePanelBody({ className, ...props }: ComponentProps<"div">) {
-  return <div className={cn("min-h-0 flex-1 overflow-y-auto", className)} {...props} />
+export function SidePanelBody({ className, children, ...props }: ComponentProps<"div">) {
+  return <div className={cn("min-h-0 flex-1 overflow-y-auto [--sticky-surface:var(--popover)]", className)} {...props}><StickyScope>{children}</StickyScope></div>
 }
 
 export function SidePanelFooter({ className, ...props }: ComponentProps<"div">) {

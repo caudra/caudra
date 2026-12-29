@@ -21,6 +21,7 @@ use super::{
 };
 #[cfg(debug_assertions)]
 use crate::agent::task_runner::TaskHostContext;
+use crate::agent::told_refusal;
 use crate::cancel::{CancelToken, CancelTrigger};
 #[cfg(debug_assertions)]
 use crate::context::MainPrefix;
@@ -700,6 +701,8 @@ impl Relay {
         let current = self.current();
         let approval = match &event {
             AgentEvent::ModelUsage { .. } => return,
+            // How the run ended says it.
+            AgentEvent::Injected { text, .. } if told_refusal(text).is_some() => return,
             AgentEvent::TurnComplete(turn) => {
                 if let Some(ledgering) = self.source.bill(turn) {
                     ledgering.detach();

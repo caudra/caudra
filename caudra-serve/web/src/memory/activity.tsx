@@ -3,6 +3,7 @@ import { ArrowLeftIcon, ChevronDownIcon } from "lucide-react"
 
 import { EmptyState } from "#web/components/surfaces/empty-state"
 import { Notice } from "#web/components/surfaces/notice"
+import { Sticky } from "#web/components/surfaces/sticky"
 import { Button } from "#web/components/ui/button"
 import { Label } from "#web/components/ui/label"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "#web/components/ui/select"
@@ -138,7 +139,9 @@ export function ActivityList({ owner, collection, collections, refresh }: ListPr
       )}
       {view.state === "ready" && byDay(activity.entries).map((day) => (
         <section key={day.key} className="flex flex-col" data-testid="memory-activity-day">
-          <h3 className="border-b pb-1 text-xs font-medium text-muted-foreground">{DAY.format(day.at)}</h3>
+          <Sticky className="-mx-4 -mt-1 -mb-px px-4 pt-1 data-stuck:border-transparent">
+            <h3 className="border-b pb-1 text-xs font-medium text-muted-foreground">{DAY.format(day.at)}</h3>
+          </Sticky>
           <ol className="flex flex-col divide-y">
             {day.entries.map((entry, index) => <Entry key={`${entry.at_ms}/${index}`} owner={owner} entry={entry} place={place} />)}
           </ol>

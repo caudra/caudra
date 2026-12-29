@@ -2,6 +2,7 @@ import * as React from "react"
 import { cn } from "cn"
 import { Dialog as SheetPrimitive } from "radix-ui"
 
+import { StickyScope } from "#web/components/surfaces/sticky"
 import { Button } from "#web/components/ui/button"
 import { FoldScope, passOverFold, titleText, useFold } from "#web/components/ui/fold"
 import { useEscapeFallback } from "#web/components/ui/escape"
@@ -116,13 +117,15 @@ function SheetHeader({ className, ...props }: React.ComponentProps<"div">) {
   )
 }
 
-function SheetBody({ className, ...props }: React.ComponentProps<"div">) {
+function SheetBody({ className, children, ...props }: React.ComponentProps<"div">) {
   return (
     <div
       data-slot="sheet-body"
-      className={cn("min-h-0 flex-1 overflow-y-auto px-4", className)}
+      className={cn("min-h-0 flex-1 overflow-y-auto px-4 [--sticky-surface:var(--popover)]", className)}
       {...props}
-    />
+    >
+      <StickyScope>{children}</StickyScope>
+    </div>
   )
 }
 

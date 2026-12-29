@@ -177,7 +177,7 @@ pub fn home_host(
     let space = SpaceContext::enter_home(state, ItemKind::App, app)?;
     let secrets = SecretSources {
         session: None,
-        shell_env: SpaceShellEnv::of(&settings().shell_env, &space),
+        shell_env: SpaceShellEnv::of(&shell_env(), &space),
     };
     let host = AgentAppHost::new(space, secrets, Some(connections(state)), cancel);
     Ok(host.serving_in(Some(state.clone())))
@@ -193,6 +193,11 @@ fn settings() -> Settings {
         .read()
         .unwrap_or_else(PoisonError::into_inner)
         .clone()
+}
+
+/// The global `[agent.shell_env]`.
+pub(crate) fn shell_env() -> ShellEnvConfig {
+    settings().shell_env
 }
 
 /// The limits `config` sets on one call, the rest at their defaults.

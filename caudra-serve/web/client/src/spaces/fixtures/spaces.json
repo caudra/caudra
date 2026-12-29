@@ -14,6 +14,7 @@
       "paused": false,
       "revision": 0,
       "shell": true,
+      "writes": true,
       "spent": {
         "usd": 1.5,
         "tokens": 2000,
@@ -45,6 +46,7 @@
       "paused": false,
       "revision": 0,
       "shell": true,
+      "writes": true,
       "spent": {
         "usd": 0.0,
         "tokens": 0,
@@ -81,6 +83,7 @@
       "paused": false,
       "revision": 7,
       "shell": true,
+      "writes": true,
       "spent": {
         "usd": 1.5,
         "tokens": 2000,
@@ -112,6 +115,7 @@
       "paused": true,
       "revision": 5,
       "shell": true,
+      "writes": true,
       "spent": {
         "usd": 1.5,
         "tokens": 2000,

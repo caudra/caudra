@@ -16,6 +16,8 @@ use crate::thinking::effort_rank;
 const MAX_LIMITS_BYTES: usize = 256 * 1024;
 /// The part of the limits that names blocked calls.
 pub const BLOCKED: &str = "blocked";
+/// The part of the limits that leaves the shell only commands that read.
+pub const READ_ONLY_COMMANDS: &str = "read_only_commands";
 const EFFORT: &str = "effort";
 const BUDGET: &str = "budget";
 /// The part of the limits that names provider accounts.
@@ -242,6 +244,9 @@ impl fmt::Display for Budget {
 pub struct Limits {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools: Option<ItemSet>,
+    /// Whether the shell runs only commands that read.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub read_only_commands: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub blocked: Vec<BlockedCall>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -269,7 +274,8 @@ pub struct Limits {
 impl Limits {
     /// Whether nothing is limited.
     pub fn is_empty(&self) -> bool {
-        self.effort.is_none()
+        !self.read_only_commands
+            && self.effort.is_none()
             && self.budget.is_none()
             && self.blocked.is_empty()
             && self.sets().next().is_none()
@@ -366,6 +372,9 @@ impl Limits {
             .sets()
             .map(|(part, set)| (part, set.to_string()))
             .collect();
+        if self.read_only_commands {
+            parts.push(("commands", "only read-only".to_owned()));
+        }
         if !self.blocked.is_empty() {
             let calls: Vec<_> = self.blocked.iter().map(ToString::to_string).collect();
             parts.push((BLOCKED, calls.join(", ")));
@@ -393,6 +402,7 @@ mod tests {
     #[test_case(r#"{"tools":{"only":["read"]},"budget":{"usd":20.0,"per":"day"}}"#; "set_and_budget")]
     #[test_case(r#"{"models":{"chat":{"except":["openai/*"]}},"effort":"high"}"#; "models_and_effort")]
     #[test_case(r#"{"blocked":[{"tool":"shell","scope":"git push *"}]}"#; "blocked_calls")]
+    #[test_case(r#"{"tools":{"except":["browser"]},"read_only_commands":true}"#; "read_only_commands")]
     #[test_case("{}"; "empty")]
     fn limits_keep_their_text(text: &str) {
         let limits: Limits = serde_json::from_str(text).unwrap();
@@ -461,6 +471,8 @@ mod tests {
     #[test_case(r#"{"models":{"chat":{"except":[]}},"repositories":{"except":[]}}"#, true; "all_except_nothing")]
     #[test_case(r#"{"tools":{"except":["shell"]}}"#, false; "all_except_one")]
     #[test_case(r#"{"tools":{"only":[]}}"#, false; "only_nothing")]
+    #[test_case(r#"{"read_only_commands":true}"#, false; "read_only_commands")]
+    #[test_case(r#"{"read_only_commands":false}"#, true; "every_command")]
     #[test_case(r#"{"effort":"low"}"#, false; "an_effort")]
     #[test_case(r#"{"budget":{"tokens":1,"per":"day"}}"#, false; "a_budget")]
     #[test_case(r#"{"blocked":[{"tool":"shell","scope":"rm *"}]}"#, false; "a_blocked_call")]

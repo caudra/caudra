@@ -46,7 +46,6 @@ use std::io::Read;
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::slice;
 use std::sync::MutexGuard;
 use std::sync::{Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, Weak};
 use thiserror::Error;
@@ -1466,16 +1465,29 @@ impl PermissionManager {
     /// Refuses `file` when the walls or the limits around the agent keep the file tools off it,
     /// for a call that reads or writes a file it does not ask for.
     pub(crate) fn check_file(&self, file: PermissionResource) -> Result<(), PermissionPolicyError> {
-        self.check_walls(slice::from_ref(&file))?;
         let tool = match file.access {
             Some(PermissionResourceAccess::Write) => FILE_WRITE_TOOL,
             _ => FILE_READ_TOOL,
         };
-        let intent = PermissionIntent::new(
-            PermissionScopes::single(file.value.clone()),
-            vec![file],
-            PermissionRisk::Low,
-        );
+        self.check_files(tool, vec![file])
+    }
+
+    /// Refuses `files` like [`Self::check_file`], for a command that reads them all.
+    pub fn check_reads(&self, files: Vec<PermissionResource>) -> Result<(), PermissionPolicyError> {
+        self.check_files(FILE_READ_TOOL, files)
+    }
+
+    fn check_files(
+        &self,
+        tool: &'static str,
+        files: Vec<PermissionResource>,
+    ) -> Result<(), PermissionPolicyError> {
+        self.check_walls(&files)?;
+        let scopes = PermissionScopes {
+            scopes: files.iter().map(|file| file.value.clone()).collect(),
+            ..PermissionScopes::default()
+        };
+        let intent = PermissionIntent::new(scopes, files, PermissionRisk::Low);
         self.check_limits(&PermissionRequest::from_intent(
             String::new(),
             ToolKey::native(tool),
@@ -2749,6 +2761,22 @@ mod tests {
             &manager.project_cwd(),
         );
         assert_eq!(manager.check_file(file).is_err(), refused);
+    }
+
+    #[test_case(&[SHELL_WORKDIR], false; "none_of_them")]
+    #[test_case(&[SHELL_WORKDIR, OUTSIDE_DOCUMENT], true; "one_of_them")]
+    fn a_space_blocks_a_file_among_those_a_command_reads(files: &[&str], refused: bool) {
+        let manager = mgr_with(make_config(Vec::new()), PathBuf::from(SHELL_WORKDIR));
+        block_calls(&manager, "file_read", OUTSIDE_DOCUMENT);
+        let reads = files.iter().map(|file| {
+            filesystem_permission_resource(
+                PermissionResourceKind::File,
+                Path::new(file),
+                PermissionResourceAccess::Read,
+                &manager.project_cwd(),
+            )
+        });
+        assert_eq!(manager.check_reads(reads.collect()).is_err(), refused);
     }
 
     #[test_case("https://docs.example.com/guide", false; "a_page_of_the_website")]

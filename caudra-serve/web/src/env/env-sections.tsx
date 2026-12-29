@@ -7,7 +7,7 @@ import { ConfirmAction } from "#web/components/surfaces/confirm-action"
 import { RowMenu, type RowAction } from "#web/components/surfaces/list-card"
 import { Notice } from "#web/components/surfaces/notice"
 import { StatusPill, type PillTone } from "#web/components/surfaces/status-pill"
-import { Sticky } from "#web/components/surfaces/sticky"
+import { Sticky, StickyStack } from "#web/components/surfaces/sticky"
 import { Button } from "#web/components/ui/button"
 import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "#web/components/ui/dialog"
 import { Input } from "#web/components/ui/input"
@@ -100,12 +100,10 @@ const NAME_TEXT = "font-mono text-sm break-all"
 export function Section({ title, detail, actions, testId, children, ...props }: { title: string; detail?: string; actions?: ReactNode; testId: string; children: ReactNode } & ComponentProps<"section">) {
   return (
     <section id={testId} aria-label={title} className="flex scroll-mt-4 flex-col gap-1 outline-none" data-testid={testId} {...props}>
-      <Sticky className="-mx-4 flex flex-wrap items-center gap-2 bg-background px-4 py-1.5">
-        <h2 className="flex-1 font-medium">{title}</h2>
-        {actions}
-      </Sticky>
-      {detail && <p className="text-xs text-muted-foreground">{detail}</p>}
-      {children}
+      <StickyStack header={<><h2 className="flex-1 font-medium">{title}</h2>{actions}</>} className="-mx-4 flex flex-wrap items-center gap-2 px-4 py-1.5">
+        {detail && <p className="text-xs text-muted-foreground">{detail}</p>}
+        {children}
+      </StickyStack>
     </section>
   )
 }
@@ -491,17 +489,25 @@ function ForwardedSection({ env, report }: { env: NodeEnv; report: Pick<EnvReply
         ))}
       </ul>
       {env.canWrite && <AddPattern env={env} />}
-      <div className="relative mt-2">
-        <SearchIcon aria-hidden className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
-        <Input type="search" aria-label={FILTER_HOST} placeholder={FILTER_HOST} value={query} onChange={(event) => setQuery(event.target.value)} className="pl-8 pointer-coarse:min-h-11" data-testid="env-host-filter" />
-      </div>
-      {groups.map(([group, rows]) => rows.length > 0 && (
-        <div key={group} className="flex flex-col" data-testid="env-host-group" data-group={group}>
-          <h3 className="pt-2 text-xs font-medium text-muted-foreground">{HOST_GROUPS[group]}</h3>
-          <ul className="flex flex-col divide-y">{rows.map((row) => <HostVariable key={row.name} env={env} row={row} />)}</ul>
-        </div>
-      ))}
-      {report.host.length > 0 && groups.every(([, rows]) => rows.length === 0) && <p className="text-sm text-muted-foreground">{NO_HOST}</p>}
+      <StickyStack
+        className="-mx-4 mt-1 -mb-1.25 px-4 py-1"
+        header={
+          <div className="relative">
+            <SearchIcon aria-hidden className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" />
+            <Input type="search" aria-label={FILTER_HOST} placeholder={FILTER_HOST} value={query} onChange={(event) => setQuery(event.target.value)} className="pl-8 pointer-coarse:min-h-11" data-testid="env-host-filter" />
+          </div>
+        }
+      >
+        {groups.map(([group, rows]) => rows.length > 0 && (
+          <div key={group} className="flex flex-col" data-testid="env-host-group" data-group={group}>
+            <Sticky className="-mx-4 mt-1 -mb-1.25 px-4 py-1 max-sm:static">
+              <h3 className="text-xs font-medium text-muted-foreground">{HOST_GROUPS[group]}</h3>
+            </Sticky>
+            <ul className="flex flex-col divide-y">{rows.map((row) => <HostVariable key={row.name} env={env} row={row} />)}</ul>
+          </div>
+        ))}
+        {report.host.length > 0 && groups.every(([, rows]) => rows.length === 0) && <p className="text-sm text-muted-foreground">{NO_HOST}</p>}
+      </StickyStack>
     </Section>
   )
 }

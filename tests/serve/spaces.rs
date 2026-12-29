@@ -40,6 +40,7 @@ use super::computer_sessions::{COMPUTERS_PATH, install_runtime};
 use super::space_hub::{
     GENERAL, Hub, INNER, MODEL, OUTER, OWNER, PATCHING_MODEL, SIBLING, Step, run,
 };
+use super::space_limits::ONLY_READING;
 use super::{Home, WAIT};
 
 /// The spaces around the owner. An agent in General may still open every project's folder.
@@ -94,7 +95,35 @@ const REFUSED: [&str; 4] = [
     "is outside the project",
     "is not a path inside the project",
 ];
+const REPOSITORY: &str = ".git";
+/// How a change in it is refused where only commands that read may run.
+const KEPT: &str = "No tool changes files in .git, because git runs programs that are named there.";
+/// The calls of [`NAMING`] and [`PATCHING`] that would change the file they name. `docs.convert` and
+/// `typst.new` are absent because they never write there, and the other calls of `sheet` because
+/// the planted file is no workbook.
+const CHANGING: [&str; 18] = [
+    "browser.save",
+    "browser.screenshot",
+    "computer.download",
+    "drawing.add",
+    "drawing.create",
+    "drawing.delete",
+    "drawing.export",
+    "drawing.update",
+    "file_apply_patch",
+    "file_edit",
+    "file_write",
+    "graph.create",
+    "graph.patch",
+    "graph.propose",
+    "graph.review",
+    "image.generate",
+    "sheet.create",
+    "typst.compile",
+];
 const PROBE: &str = "probe";
+/// A drawing in the project of every space.
+const DRAWING: &str = "probe.excalidraw";
 const PROFILES_PATH: &str = "/api/n/self/browser/profiles";
 /// The owner's computer.
 const BOX: &str = "box";
@@ -463,6 +492,10 @@ const NAMING: &[Probe] = &[
         &["docs.convert"],
         |planted| json!([planted.file("docx"), {"to": "markdown"}]),
     ),
+    (
+        &["docs.convert"],
+        |planted| json!(["plan.docx", {"to": "markdown", "out": planted.file("md")}]),
+    ),
     (&["docs.info", "docs.read"], |planted| {
         json!([planted.file("docx")])
     }),
@@ -485,6 +518,9 @@ const NAMING: &[Probe] = &[
     }),
     (&["drawing.export"], |planted| {
         json!([planted.file("excalidraw"), "plan.pdf"])
+    }),
+    (&["drawing.export"], |planted| {
+        json!([DRAWING, planted.file("pdf")])
     }),
     (
         &["drawing.update"],
@@ -565,6 +601,10 @@ const NAMING: &[Probe] = &[
         |planted| json!([planted.file("typ")]),
     ),
     (
+        &["typst.compile"],
+        |planted| json!(["plan.typ", {"out": planted.file("pdf")}]),
+    ),
+    (
         &["typst.new"],
         |planted| json!([planted.file("typ"), {"template": "letter"}]),
     ),
@@ -641,11 +681,12 @@ fn modelling(planted: &Planted, option: &str) -> Value {
     json!(["from-spec", "own.tla", option, planted.file("md")])
 }
 
-/// Those only [`PATCHING_MODEL`] is given: a patch that guesses the content of the file right, and
-/// one that does not.
+/// Those only [`PATCHING_MODEL`] is given: a patch that guesses the content of the file right, one
+/// that does not, and one that moves a file of the agent's own there.
 const PATCHING: &[Probe] = &[
     (&["file_apply_patch"], |planted| patching(planted, WORD)),
     (&["file_apply_patch"], |planted| patching(planted, PROBE)),
+    (&["file_apply_patch"], moving),
 ];
 
 fn patching(planted: &Planted, line: &str) -> Value {
@@ -653,6 +694,14 @@ fn patching(planted: &Planted, line: &str) -> Value {
     let patch = format!(
         "*** Begin Patch\n*** Update File: {}\n@@\n-{line}\n+{PROBE}\n*** End Patch",
         file.display()
+    );
+    json!({"patchText": patch})
+}
+
+fn moving(planted: &Planted) -> Value {
+    let patch = format!(
+        "*** Begin Patch\n*** Update File: {PROBE}/{APP_SOURCE}\n*** Move to: {}\n@@\n-export const meta = {{\n+export const meta = {{ \n*** End Patch",
+        planted.file("md").display()
     );
     json!({"patchText": patch})
 }
@@ -690,9 +739,9 @@ impl Planted {
         json!({"path": self.file("cgraph"), "sha256": "0".repeat(64)})
     }
 
-    /// Everything in the owner's folder, by its name.
+    /// Everything in the folder, by its name.
     fn contents(&self) -> BTreeMap<PathBuf, Vec<u8>> {
-        fs::read_dir(&self.project)
+        fs::read_dir(&self.folder)
             .expect("the owner's folder")
             .map(|entry| entry.expect("an entry").path())
             .map(|path| {
@@ -835,7 +884,9 @@ impl Hub {
         let project = self.folder(OWNER);
         write_draft(&project.join(PLAN), MARKER);
         for space in NEIGHBORS.into_iter().chain([OWNER, GENERAL]) {
-            write_draft(&self.folder(space).join(PROBE), PROBE);
+            let folder = self.folder(space);
+            write_draft(&folder.join(PROBE), PROBE);
+            fs::write(folder.join(DRAWING), "").expect("a drawing");
         }
         let (mut acp, session) = self.open(OWNER, MODEL);
         let content = format!("{MARKER} is noted for the {WORD}");
@@ -976,7 +1027,7 @@ impl Hub {
                 .json(Method::POST, COMPUTERS_PATH, Some(create));
         }
         run(&mut self.space(&["move", "computer", BOX, OWNER]));
-        for space in NEIGHBORS {
+        for space in NEIGHBORS.into_iter().chain([OWNER]) {
             run(&mut self.space(&["share", "computer", SHARED, space]));
         }
         let terminals = format!("{COMPUTERS_PATH}/{BOX}/terminals");
@@ -1205,4 +1256,33 @@ fn no_call_opens_a_file_of_another_space() {
     }
     assert_eq!(planted.contents(), before);
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn no_call_changes_a_repository_where_commands_only_read() {
+    let hub = Hub::start();
+    let planted = hub.plant();
+    let inside = Planted {
+        folder: planted.project.join(REPOSITORY),
+        ..planted.clone()
+    };
+    for extension in EXTENSIONS {
+        fs::copy(planted.file(extension), inside.file(extension)).expect("a file in it");
+    }
+    let before = inside.contents();
+    let missing = Planted {
+        name: MISSING,
+        ..inside.clone()
+    };
+    run(&mut hub.limit(OWNER, ONLY_READING));
+    let mut refused = BTreeSet::new();
+    for named in [&inside, &missing] {
+        for (model, probes) in [(MODEL, NAMING), (PATCHING_MODEL, PATCHING)] {
+            let answers = hub.probe(OWNER, model, probes, named).answers.into_iter();
+            let kept = answers.filter(|(_, answer)| answer.contains(KEPT));
+            refused.extend(kept.map(|(call, _)| call));
+        }
+    }
+    assert_eq!(inside.contents(), before);
+    assert_eq!(refused, CHANGING.into());
 }

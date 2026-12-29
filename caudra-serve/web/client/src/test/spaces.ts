@@ -29,7 +29,7 @@ const NOTHING_SPENT = { usd: 0, tokens: 0 }
 
 /** A space right in All spaces that limits nothing, but for `extra`. */
 export const testSpace = (id: string, name: string, extra: Partial<SpaceView> = {}): SpaceView => ({
-  id, parent: ALL_SPACES, name, path: name, depth: 1, limits: {}, default_mode: "yolo", paused: false, revision: REVISION, shell: true, spent: { ...NOTHING_SPENT, per: "month" }, spent_in: { day: NOTHING_SPENT, week: NOTHING_SPENT, month: NOTHING_SPENT }, ...extra,
+  id, parent: ALL_SPACES, name, path: name, depth: 1, limits: {}, default_mode: "yolo", paused: false, revision: REVISION, shell: true, writes: true, spent: { ...NOTHING_SPENT, per: "month" }, spent_in: { day: NOTHING_SPENT, week: NOTHING_SPENT, month: NOTHING_SPENT }, ...extra,
 })
 
 /** All spaces, General, Caudra with Release and Release with Canary in it, and Client. */
@@ -41,8 +41,8 @@ export const TEST_SPACES: SpacesView = {
     testSpace(ALL_SPACES, "All spaces", { parent: null, depth: 0, default_mode: null, limits: { websites: { except: ["ads.example.com"] } } }),
     testSpace(GENERAL, "General", { default_mode: null }),
     testSpace(CAUDRA, "Caudra", { limits: { tools: { except: ["browser"] } } }),
-    testSpace(RELEASE, "Release", { parent: CAUDRA, path: "Caudra/Release", depth: 2, limits: { tools: { except: ["shell"] } } }),
-    testSpace(CANARY, "Canary", { parent: RELEASE, path: "Caudra/Release/Canary", depth: 3 }),
+    testSpace(RELEASE, "Release", { parent: CAUDRA, path: "Caudra/Release", depth: 2, limits: { tools: { except: ["shell"] } }, shell: false }),
+    testSpace(CANARY, "Canary", { parent: RELEASE, path: "Caudra/Release/Canary", depth: 3, shell: false }),
     testSpace(CLIENT, "Client"),
   ],
 }

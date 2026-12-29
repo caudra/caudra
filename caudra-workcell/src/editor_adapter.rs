@@ -14,6 +14,7 @@ use caudra_agent::permissions::{
     PermissionResourceAccess, PermissionResourceKind, PermissionRisk, PermissionSubject, ReadRoots,
     pattern_recognition::ObservationProvenance,
 };
+use caudra_agent::shell_environment::LocalShell;
 use caudra_agent::tools::native::plan::{self, PlanAuthority, PlanTarget};
 use caudra_agent::tools::registry::{RegistryAuthoritySnapshot, ToolEffect, TrustedToolSource};
 use caudra_agent::tools::{
@@ -603,8 +604,8 @@ async fn prepare_example(
                 .map_err(|error| error.to_string())?;
             shell_prepared(
                 groups.shell,
-                shell,
-                Arc::default(),
+                Box::new(shell),
+                LocalShell::default(),
                 &project,
                 &ReadRoots::project(&project),
                 Some(&raw),

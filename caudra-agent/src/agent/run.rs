@@ -41,9 +41,9 @@ use super::goal::{
 };
 use super::goal_progress::{GoalPace, GoalTurn, Judgement, MAX_GOAL_WAITS, turn_fingerprint};
 use super::history::{
-    CANCEL_MARKER, GUIDED_MARKER, History, SHUTDOWN_MARKER, sanitize_cancelled_history,
-    sanitize_failed_history, sanitize_guided_history, sanitize_shutdown_history,
-    settle_failed_attempt, user_request,
+    CANCEL_MARKER, GUIDED_MARKER, History, SHUTDOWN_MARKER, refusal_marker,
+    sanitize_cancelled_history, sanitize_failed_history, sanitize_guided_history,
+    sanitize_shutdown_history, settle_failed_attempt, user_request,
 };
 use super::instructions::LoadedInstructions;
 use super::live_switch::LiveSwitch;
@@ -2993,7 +2993,7 @@ impl<'h> Agent<'h> {
         // Whatever the previous turn started and nobody took is reported
         // before this request, not after the one that abandoned it: the model
         // must learn what already ran before it decides what to run next.
-        self.report_speculative();
+        self.report_speculative().await?;
         self.load_history_media().await;
         let main_session = self.is_main_session();
         let preflight_compacted = if main_session || self.child_jobs().is_some() {
@@ -3237,6 +3237,15 @@ impl<'h> Agent<'h> {
             self.calibrate(measured)?;
             self.measured = Some(measured);
         }
+        let empty = !has_tools && steering::visible_text(&response.message).is_none();
+        // A refusal that says nothing is no turn of the conversation: while one stands there,
+        // the model keeps refusing. What it streamed and started early goes with it.
+        let refused = empty && stop_reason == Some(StopReason::Refusal);
+        if refused {
+            response.message.content.clear();
+            self.report_speculative().await?;
+            self.event_tx.send(AgentEvent::StreamReset)?;
+        }
         let usage = response.usage;
         self.total_usage += usage;
         self.emit_turn_complete(&response, interrupted.is_some())?;
@@ -3259,7 +3268,6 @@ impl<'h> Agent<'h> {
             .recent_tool_window;
         let after_tools = self.history.has_recent_tool_results(recent_tool_window);
         response.message.reasoning_source = Some(self.reasoning_source());
-        let empty = !has_tools && steering::visible_text(&response.message).is_none();
         // Nothing came back at all, not even reasoning. The request that
         // produced it is unchanged, so repeating it asks the same question
         // twice rather than retrying anything.
@@ -3296,14 +3304,19 @@ impl<'h> Agent<'h> {
                 .await?
         } else {
             self.record_response_text(steering::visible_text(&response.message));
-            if empty {
-                response
-                    .message
-                    .content
-                    .retain(|block| !matches!(block, ContentBlock::Text { .. }));
-                response.message.padding = true;
+            if refused {
+                self.push_injected(refusal_marker(response.refusal.as_deref()));
+                self.publish_prepared_context();
+            } else {
+                if empty {
+                    response
+                        .message
+                        .content
+                        .retain(|block| !matches!(block, ContentBlock::Text { .. }));
+                    response.message.padding = true;
+                }
+                self.push_assistant_message(response.message, message_id);
             }
-            self.push_assistant_message(response.message, message_id);
             (Observed::default(), false)
         };
         self.continuing_response = false;
@@ -3330,6 +3343,9 @@ impl<'h> Agent<'h> {
         // still spend turn after turn on a run that produces nothing. Counting
         // the turns is what ends that, whichever rule was speaking.
         if steering::lock(&self.steering).no_progress() {
+            if refused {
+                return Ok(TurnOutcome::Done(DoneReason::Refusal));
+            }
             warn!(
                 rule = NO_PROGRESS_RULE,
                 turns = self.num_turns,
@@ -3351,7 +3367,7 @@ impl<'h> Agent<'h> {
             steering::lock(&self.steering).turn_limit_reached(self.config.max_turns);
         if turn_limit_reached {
             if !has_tools
-                && !empty
+                && (!empty || refused)
                 && !protocol
                 && !queued
                 && stop_reason != Some(StopReason::MaxTokens)
@@ -3377,7 +3393,8 @@ impl<'h> Agent<'h> {
         } else {
             false
         };
-        let compacted = !preflight_compacted && self.try_auto_compact().await?;
+        // The model that just refused this conversation would be asked to summarize it.
+        let compacted = !preflight_compacted && !refused && self.try_auto_compact().await?;
         if self.cancel.is_cancelled() {
             return Err(AgentError::Cancelled);
         }
@@ -5223,14 +5240,24 @@ impl<'h> Agent<'h> {
 
     /// Hands the model whatever the last response started early and never
     /// asked for, so it does not do that work a second time.
-    fn report_speculative(&mut self) {
+    async fn report_speculative(&mut self) -> Result<(), AgentError> {
         let Some(runs) = self.speculative.take() else {
-            return;
+            return Ok(());
         };
+        let calls = runs.unclaimed_calls();
         if let Some(message) = runs.drain_report() {
             self.history.push(message);
         }
         self.drain_repair_usage(&runs.repair_state());
+        if !calls.is_empty()
+            && let Some(jobs) = &self.jobs
+        {
+            // No tool result answers these calls, so nothing else lets their jobs report.
+            jobs.accept_launches(&calls.iter().map(String::as_str).collect())
+                .await
+                .map_err(Self::job_error)?;
+        }
+        Ok(())
     }
 
     fn tool_context(&self) -> ToolContext {
@@ -7182,6 +7209,7 @@ mod tests {
     const RETRY_REASON: &str = "Rate limited: rate_limit_error: input tokens per minute exceeded";
     const EXPECTED_RETRY_BUDGET: u32 = 8;
     const PARTIAL_CALL_PREFIX: &str = "partial-call-";
+    const REFUSAL_REASON: &str = "This request was declined because it could enable cyber harm.";
     const STALLED_ATTEMPT: usize = 1;
     /// The argument a partial stream's call names its request by.
     const ATTEMPT_KEY: &str = "attempt";
@@ -11051,7 +11079,7 @@ mod tests {
             agent.goal.set(GO).unwrap();
 
             assert!(matches!(agent.turn().await.unwrap(), TurnOutcome::Continue));
-            agent.report_speculative();
+            agent.report_speculative().await.unwrap();
             assert_eq!(executions.load(Ordering::SeqCst), usize::from(accepted));
             let mut expected_usage = MAIN_REQUEST_USAGE;
             expected_usage += REPAIR_USAGE;
@@ -16019,6 +16047,120 @@ mod tests {
                     .iter()
                     .any(|event| matches!(event.event, AgentEvent::Injected { .. }))
             );
+        });
+    }
+
+    #[test_case(true, Vec::new(); "after_a_tool_call_it_dropped")]
+    #[test_case(false, vec![ContentBlock::thinking("stalled".into(), None)]; "after_thinking_alone")]
+    fn a_refused_reply_leaves_its_reason_behind_and_nothing_to_the_next_request(
+        streams_a_call: bool,
+        content: Vec<ContentBlock>,
+    ) {
+        smol::block_on(async {
+            let refused = StreamResponse {
+                stop_reason: Some(StopReason::Refusal),
+                refusal: Some(REFUSAL_REASON.into()),
+                ..assistant_response(content)
+            };
+            let provider = PartialStreamProvider::new(
+                vec![
+                    (streams_a_call, Ok(refused)),
+                    (false, Ok(text_response(StopReason::EndTurn))),
+                ],
+                false,
+            );
+            let requests = Arc::clone(&provider.requests);
+            let marker = refusal_marker(Some(REFUSAL_REASON));
+            let marker = marker.first_text_content().unwrap();
+            let mut history = History::default();
+            let (mut agent, events) = make_agent(provider, &mut history);
+            install_partial_stream_tool(&mut agent);
+
+            let refused = agent.run(default_input()).await.unwrap();
+            let events = drain_events(&events);
+            let told = agent.history.refusal().map(str::to_owned);
+            let answered = agent.run(default_input()).await.unwrap();
+            drop(agent);
+
+            assert_eq!(
+                (refused, answered),
+                (DoneReason::Refusal, DoneReason::EndTurn)
+            );
+            assert!(told.is_some_and(|told| told.ends_with(REFUSAL_REASON)));
+            let position = |wanted: fn(&AgentEvent) -> bool| {
+                events.iter().position(|event| wanted(&event.event))
+            };
+            let reset = position(|event| matches!(event, AgentEvent::StreamReset));
+            let shown = events.iter().position(
+                |event| matches!(&event.event, AgentEvent::Injected { text, .. } if text == marker),
+            );
+            assert!(reset.is_some() && reset < shown, "{reset:?} {shown:?}");
+            assert!(
+                position(|event| matches!(event, AgentEvent::ToolResultsSubmitted { .. }))
+                    .is_none()
+            );
+            let requests = requests.lock().unwrap();
+            assert_eq!(requests.len(), 2);
+            assert!(requests[1].iter().all(|message| {
+                message.role == Role::User && message.first_text_content() != Some(marker)
+            }));
+        });
+    }
+
+    #[test_case(Some(1), None, 0; "at_the_turn_limit")]
+    #[test_case(None, Some(1), 0; "at_the_stall_limit")]
+    #[test_case(None, None, 170_000; "with_a_full_context")]
+    fn a_refusal_ends_the_run_there(
+        max_turns: Option<u32>,
+        max_stalled_turns: Option<u32>,
+        input: u64,
+    ) {
+        smol::block_on(async {
+            let provider = MockProvider::new(vec![StreamResponse {
+                usage: TokenUsage {
+                    input,
+                    ..Default::default()
+                },
+                stop_reason: Some(StopReason::Refusal),
+                ..Default::default()
+            }]);
+            let mut history = History::default();
+            let (mut agent, _events) = make_agent(provider, &mut history);
+            agent.model = Arc::new(small_context_model(200_000, 8_192));
+            agent.auto_compact = true;
+            agent.config.max_turns = max_turns;
+            Arc::make_mut(&mut agent.config.steering).max_stalled_turns = max_stalled_turns;
+
+            let ended = agent.run(default_input()).await.unwrap();
+
+            assert_eq!(ended, DoneReason::Refusal);
+        });
+    }
+
+    #[test]
+    fn a_goal_goes_on_until_refusals_reach_the_stall_limit() {
+        const STALL_LIMIT: u32 = 2;
+        smol::block_on(async {
+            let refused = || StreamResponse {
+                stop_reason: Some(StopReason::Refusal),
+                ..Default::default()
+            };
+            let provider = MockProvider::new(vec![
+                refused(),
+                goal_response(false, false, "nothing was done"),
+                refused(),
+            ]);
+            let goal = GoalHandle::default();
+            goal.set("tests pass").unwrap();
+            let mut history = History::default();
+            let (mut agent, _events) = make_agent(provider, &mut history);
+            Arc::make_mut(&mut agent.config.steering).max_stalled_turns = Some(STALL_LIMIT);
+            let mut agent = agent.with_goal(goal.clone());
+
+            let ended = agent.run(default_input()).await.unwrap();
+
+            assert_eq!(ended, DoneReason::Refusal);
+            assert!(goal.snapshot().is_some());
         });
     }
 

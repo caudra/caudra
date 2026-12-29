@@ -151,10 +151,10 @@ class ChatControllerTest {
     private val server = FakeServer()
     private var ids = 0
 
-    private fun TestScope.controller(opening: Opening? = Opening(SESSION, SELF_NODE, "Title"), launch: Launch? = null, choices: StartChoices = memoryChoices()): ChatController {
+    private fun TestScope.controller(opening: Opening? = Opening(SESSION, SELF_NODE, "Title"), launch: Launch? = null, choices: StartChoices = memoryChoices(), chats: RecentChats? = null): ChatController {
         val dispatcher = StandardTestDispatcher(testScheduler)
         return ChatController(server, opening, Outbox(folder.root, "server", dispatcher), dispatcher, worker = dispatcher,
-            target = launch?.shown?.item?.place?.key, initialFresh = if (launch?.fresh == true) Fresh() else null, handoff = launch, choices = choices) { "id${ids++}" }
+            target = launch?.shown?.item?.place?.key, initialFresh = if (launch?.fresh == true) Fresh() else null, handoff = launch, choices = choices, chats = chats) { "id${ids++}" }
     }
 
     private fun ChatController.texts() = state.value.entries.map { (it as Message).text }
@@ -315,6 +315,36 @@ class ChatControllerTest {
         runCurrent()
         assertTrue(notices().isEmpty())
         chat.close()
+    }
+
+    @Test fun aChatOpensWithHowItEndedAndKeepsThatUntilTheHubAnswers() = runTest {
+        val chats = RecentChats(MemoryRows(), { true }, StandardTestDispatcher(testScheduler))
+        fun reply(id: String, text: String) = JSONObject("""{"sessionUpdate":"$AGENT_CHUNK","messageId":"$id","content":{"type":"text","text":"$text"}}""")
+        server.replay = listOf(reply("a", "First"))
+        controller(chats = chats).run {
+            assertTrue(state.value.entries.isEmpty())
+            start()
+            runCurrent()
+            close()
+        }
+        server.replay = listOf(reply("a", "First"), reply("b", "Second"))
+        server.holdLoad = true
+        val again = controller(chats = chats)
+        assertEquals(listOf("First"), again.texts())
+        again.start()
+        runCurrent()
+        assertEquals(Phase.Connecting, again.state.value.phase)
+        assertEquals(listOf("First"), again.texts())
+        server.fail()
+        runCurrent()
+        assertTrue(again.state.value.phase is Phase.Offline)
+        assertEquals(listOf("First"), again.texts())
+        server.holdLoad = false
+        again.reconnect()
+        runCurrent()
+        assertEquals(listOf("First", "Second"), again.texts())
+        again.close()
+        assertEquals(2, chats["$SELF_NODE/$SESSION"]?.size)
     }
 
     @Test fun aRevertReloadsOnceItIsAnsweredAndCanBeUndone() = runTest {

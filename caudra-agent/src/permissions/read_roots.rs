@@ -10,8 +10,8 @@ use caudra_storage::paths::{canonicalize_clean, incremental_canonicalize};
 use caudra_storage::projects::project_document_dirs;
 
 use super::{
-    PermissionResourceAccess, PermissionResourceKind, filesystem_permission_resource,
-    physical_boundary_check,
+    PermissionResourceAccess, PermissionResourceKind, entered_process,
+    filesystem_permission_resource, physical_boundary_check,
 };
 
 /// Every root is held canonical, so a path is judged by where it resolves
@@ -98,17 +98,28 @@ impl ReadRoots {
     /// Whether reading `path` needs no approval: it resolves, links followed,
     /// inside a root, and no part of it is protected there.
     pub fn admits(&self, path: &Path) -> bool {
-        self.all().any(|root| inside(root, path))
+        holds(self.all(), path)
     }
 
     /// Whether git may run in `directory` without approval. Only the
     /// repository's own checkouts qualify: a repository anywhere else brings
     /// a config of its own, which can name programs for git to run.
     pub fn admits_git(&self, directory: &Path) -> bool {
-        std::iter::once(self.project.as_path())
-            .chain(self.checkouts.iter().map(PathBuf::as_path))
-            .any(|root| inside(root, directory))
+        let checkouts = self.checkouts.iter().map(PathBuf::as_path);
+        holds(
+            std::iter::once(self.project.as_path()).chain(checkouts),
+            directory,
+        )
     }
+}
+
+/// Whether `path` resolves inside one of `roots`, for a command as for Caudra.
+/// Behind a process each of them finds something else.
+fn holds<'a>(mut roots: impl Iterator<Item = &'a Path>, path: &Path) -> bool {
+    // `inside` judges a name that is not UTF-8 as another, also behind a link.
+    entered_process(path).is_none()
+        && incremental_canonicalize(path)
+            .is_some_and(|path| path.to_str().is_some() && roots.any(|root| inside(root, &path)))
 }
 
 fn inside(root: &Path, path: &Path) -> bool {
@@ -124,7 +135,13 @@ fn inside(root: &Path, path: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    use std::ffi::OsStr;
     use std::fs;
+    #[cfg(target_os = "linux")]
+    use std::os::unix::ffi::OsStrExt;
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
     use std::process::Command;
 
     use caudra_config::{PermissionsConfig, ToolKey};
@@ -160,7 +177,7 @@ mod tests {
                 canonicalize_clean(&dir)
             });
         #[cfg(unix)]
-        std::os::unix::fs::symlink(&outside, worktree.join("escape")).unwrap();
+        symlink(&outside, worktree.join("escape")).unwrap();
         Tree {
             roots: ReadRoots::project(&project)
                 .with_checkouts(vec![worktree.clone()])
@@ -182,6 +199,43 @@ mod tests {
     fn a_read_is_admitted_inside_a_root(path: fn(&Tree) -> PathBuf) -> bool {
         let tree = tree();
         tree.roots.admits(&path(&tree))
+    }
+
+    /// A command finds the folder it runs in there, not Caudra's.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn nothing_behind_a_process_is_admitted() {
+        let own = Path::new("/proc/self/cwd");
+        let roots = ReadRoots::project(own.canonicalize().unwrap());
+        assert!(!roots.admits(own));
+        assert!(!roots.admits_git(own));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_link_in_a_folder_whose_name_is_not_utf8_is_followed() {
+        let tree = tree();
+        let link = tree.project.join(OsStr::from_bytes(b"odd\xff/link"));
+        fs::create_dir(link.parent().unwrap()).unwrap();
+        symlink(tree.project.join(".env"), &link).unwrap();
+        assert!(!tree.roots.admits(&link));
+    }
+
+    /// Its text is the name of the folder beside it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_link_into_a_folder_whose_name_is_not_utf8_is_not_admitted() {
+        let tree = tree();
+        let odd = tree.project.join(OsStr::from_bytes(b"odd\xff"));
+        let beside = PathBuf::from(odd.to_string_lossy().into_owned());
+        for folder in [&odd, &beside] {
+            fs::create_dir(folder).unwrap();
+        }
+        fs::write(odd.join(".env"), "").unwrap();
+        symlink(tree.project.join(NOTE), beside.join(".env")).unwrap();
+        let link = tree.project.join("link");
+        symlink(odd.join(".env"), &link).unwrap();
+        assert!(!tree.roots.admits(&link));
     }
 
     struct Repository {

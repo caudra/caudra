@@ -6,8 +6,9 @@ import { closeWaits, unsaved, useCloseTabs } from "#web/center/close-tabs"
 import { activeTab, groupOrder, isPinned, worktreeKey, type CenterTab, type GroupId, type TabId } from "@/center/model"
 import { useTabFace } from "#web/center/tab-group"
 import { TabActionItems, usePreview } from "#web/center/tab-menu"
+import { Sticky } from "#web/components/surfaces/sticky"
 import { ContextMenu, ContextMenuContent, ContextMenuTrigger } from "#web/components/ui/context-menu"
-import { Dialog, DialogContent, DialogTitle } from "#web/components/ui/dialog"
+import { Dialog, DialogBody, DialogContent, DialogTitle } from "#web/components/ui/dialog"
 import { DropdownMenuItem } from "#web/components/ui/dropdown-menu"
 import { useFocusReturn } from "#web/hooks/use-focus-return"
 import { usePhoneLayout } from "#web/hooks/use-mobile"
@@ -88,10 +89,10 @@ export function OpenEditors({ dismiss }: { dismiss: () => void }) {
         <Action label="Save all" disabled={!canSave} onClick={saveAll}><SaveAllIcon /></Action>
         <Action label="Close saved" disabled={!canClose} onClick={closeSaved}><ListXIcon /></Action>
       </div>
-      <div ref={list} role="listbox" aria-label="Open editors" className="min-h-0 overflow-auto overscroll-contain" data-testid="open-editors">
+      <DialogBody ref={list} role="listbox" aria-label="Open editors" className="overscroll-contain" data-testid="open-editors">
         {ids.length === 0 && <p className="wb-empty">{NO_OPEN_EDITORS}</p>}
         {listings.map((listing, number) => listing.ids.length > 0 && <div key={listing.group} role="group" aria-label={listings.length > 1 ? `Group ${number + 1}` : undefined}>
-          {listings.length > 1 && <div aria-hidden className="px-2 pt-1 text-[11px] text-muted-foreground">Group {number + 1}</div>}
+          {listings.length > 1 && <Sticky aria-hidden className="-mx-4 px-6 pt-1 text-[11px] text-muted-foreground">Group {number + 1}</Sticky>}
           {listing.ids.map(id => {
             const index = ids.indexOf(id)
             return <EditorRow key={id} id={id} group={listing.group} dismiss={dismiss} shown={id === shown} tabbable={index === activeIndex}
@@ -101,7 +102,7 @@ export function OpenEditors({ dismiss }: { dismiss: () => void }) {
               }} />
           })}
         </div>)}
-      </div>
+      </DialogBody>
     </DialogContent>
   </Dialog>
 }

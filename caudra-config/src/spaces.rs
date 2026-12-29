@@ -576,15 +576,15 @@ impl SpaceContext {
     pub fn check(&self, part: LimitPart, item: &str) -> Result<(), Refusal> {
         self.running()?
             .limits
-            .check(part, item)
-            .map_err(|blocked| self.refuse(blocked.into()))
+            .check_use(part, item)
+            .map_err(|refusal| self.refuse(refusal))
     }
 
     /// Whether every level allows `item`, paused or not. A run asks this as it
     /// starts and leaves a pause to its first request, when it is on record.
     pub fn check_listed(&self, part: LimitPart, item: &str) -> Result<(), Refusal> {
         self.current()
-            .and_then(|view| Ok(view.limits.check(part, item)?))
+            .and_then(|view| view.limits.check_use(part, item))
             .map_err(|refusal| self.refuse(refusal))
     }
 

@@ -35,7 +35,7 @@ use caudra_storage::messages::{
 use caudra_storage::provider_accounts::{ProviderAccountName, ProviderAccountSelection};
 use caudra_storage::retention::{Duration as RetentionDuration, GroupBy, KeepPolicy};
 use caudra_storage::sessions::PermissionMode;
-use caudra_storage::spaces::limits::{BLOCKED, Budget, BudgetPeriod};
+use caudra_storage::spaces::limits::{BLOCKED, Budget, BudgetPeriod, READ_ONLY_COMMANDS};
 use caudra_storage::spaces::{ItemKind, PATH_SEPARATOR};
 use caudra_storage::usage_merge::{UsageCutoff, UsageSubject};
 use caudra_storage::version::UpdateChannel;
@@ -1614,6 +1614,22 @@ pub enum ComputerAdminArg {
 
 #[derive(Subcommand, Debug, PartialEq, Eq)]
 pub enum BrowserAction {
+    /// List the running browsers, with their projects, open tabs, and memory
+    List {
+        /// Print each browser as a line of JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Stop running browsers and close their tabs. Cookies and logins stay, and the next use
+    /// starts a browser again
+    Stop {
+        /// Profiles whose browsers to stop, as caudra browser list names them
+        #[arg(value_name = "PROFILE", required_unless_present = "all")]
+        profiles: Vec<String>,
+        /// Stop every browser that caudra browser list shows
+        #[arg(long, conflicts_with = "profiles")]
+        all: bool,
+    },
     /// List, create, delete, or pick the browser profiles that keep cookies and logins
     Profile {
         #[command(subcommand)]
@@ -2748,11 +2764,11 @@ pub enum SpaceAction {
     Allow {
         /// The space that blocks it
         space: String,
-        /// The part of its limits that blocks it
+        /// The part of its limits that blocks it, or read_only_commands to let a blocked shell run only commands that read
         #[arg(value_parser = limit_part_parser())]
         part: String,
-        /// What to allow. Under blocked it is the whole entry in one argument, such as "shell git push *"
-        item: String,
+        /// What to allow. Under blocked it is the whole entry in one argument, such as "shell git push *". Leave it out with read_only_commands
+        item: Option<String>,
     },
     /// Block something in a space, such as a tool or a website
     Block {
@@ -2840,7 +2856,7 @@ impl<T> OrNone<T> {
 /// The names of the parts `caudra space allow` can change.
 fn limit_part_parser() -> PossibleValuesParser {
     let parts = LimitPart::ALL.map(LimitPart::path).into_iter();
-    PossibleValuesParser::new(parts.chain([BLOCKED]))
+    PossibleValuesParser::new(parts.chain([BLOCKED, READ_ONLY_COMMANDS]))
 }
 
 fn blocked_part_parser() -> impl TypedValueParser<Value = LimitPart> {
@@ -3673,6 +3689,7 @@ mod tests {
     const LEGACY_NODE_AS_NODE_ID: &str = "node_7r041061050r3gg28a1c60t3gf";
     const ATTACHED_SESSION: &str = "ses_01m232df0he19brhpvqh0g0vnj";
     const PROFILE: &str = "work";
+    const OTHER_PROFILE: &str = "qa";
     const COMPUTER: &str = "web-test";
     const NODE_ARCHIVE: &str = "node.tar.gz";
     const NODE_SHA: &str = "abababababababababababababababababababababababababababababababab";
@@ -3959,6 +3976,27 @@ mod tests {
                 action: MemoryAction::Collections
             })
         ));
+    }
+
+    #[test_case(&["list", "--json"], BrowserAction::List { json: true } ; "list")]
+    #[test_case(&["stop", PROFILE, OTHER_PROFILE], BrowserAction::Stop { profiles: vec![PROFILE.to_owned(), OTHER_PROFILE.to_owned()], all: false } ; "stop_two")]
+    #[test_case(&["stop", "--all"], BrowserAction::Stop { profiles: Vec::new(), all: true } ; "stop_all")]
+    fn browser_actions_parse(args: &[&str], expected: BrowserAction) {
+        let args = ["caudra", "browser"].iter().chain(args);
+
+        assert!(matches!(
+            Cli::try_parse_from(args).unwrap().command,
+            Some(Command::Browser { action }) if action == expected
+        ));
+    }
+
+    #[test_case(&["caudra", "browser", "stop"], ErrorKind::MissingRequiredArgument ; "nothing_named")]
+    #[test_case(&["caudra", "browser", "stop", PROFILE, "--all"], ErrorKind::ArgumentConflict ; "a_name_and_all")]
+    fn a_browser_stop_names_browsers_or_all(args: &[&str], refusal: ErrorKind) {
+        assert_eq!(
+            Cli::try_parse_from(args).err().map(|error| error.kind()),
+            Some(refusal)
+        );
     }
 
     #[test_case(&["caudra", "browser", "profile", "list", "--json"], BrowserProfileAction::List { json: true } ; "list")]

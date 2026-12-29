@@ -34,7 +34,7 @@ use caudra_agent::spaces::activity;
 use caudra_agent::spaces::owner::{
     self, Edit, OwnerError, SpaceChange, Spent, SpentIn, Written, sentence,
 };
-use caudra_agent::spaces::{COMPUTERS_ONLY_BLOCKS, open, tool_names};
+use caudra_agent::spaces::{COMPUTERS_ONLY_BLOCKS, changes_files, open, tool_names};
 use caudra_agent::tools::SHELL_TOOL_NAME;
 use caudra_config::limits::{Allowance, LevelOwner, LimitPart, ModelUse};
 use caudra_config::mcp::MCP_FILE;
@@ -82,6 +82,7 @@ pub(crate) const ACTIVITY_PATH: &str = "/api/spaces/{id}/activity";
 const DEVICES_ONLY: &str = "Only you can change spaces, from a signed-in browser or phone, or with `caudra space` in your own terminal.";
 const REVISION_REQUIRED: &str = "Send the revision you read the spaces at in If-Match.";
 const UNKNOWN_SPACE: &str = "This machine does not know this space. A linked machine gets its spaces from the hub that manages it.";
+const ONLY_AS_TRUE: &str = "Send read_only_commands only as true.";
 const DEVICES_ONLY_KIND: &str = "devices_only";
 pub(crate) const UNKNOWN_SPACE_KIND: &str = "unknown_space";
 const FIXED_KIND: &str = "fixed";
@@ -387,6 +388,8 @@ struct SpaceRow {
     /// Whether its limits and those of the spaces around it allow commands on
     /// this machine.
     shell: bool,
+    /// Whether they allow another tool that changes files on this machine.
+    writes: bool,
     spent: Spent,
     spent_in: SpentIn,
 }
@@ -403,6 +406,7 @@ fn view(state: &StateDir) -> Result<SpacesView, OwnerError> {
         let mut rows = Vec::new();
         for (depth, space) in tree.outline() {
             let view = SpaceView::of(space.id, Arc::clone(&tree));
+            let limits = view.as_ref().map(SpaceView::limits);
             let spent_in = owner::spent_in(spaces, &tree, space.id, today)?;
             rows.push(SpaceRow {
                 id: space.id,
@@ -414,8 +418,8 @@ fn view(state: &StateDir) -> Result<SpacesView, OwnerError> {
                 default_mode: space.default_mode.clone(),
                 paused: space.paused,
                 revision: space.revision,
-                shell: view
-                    .is_ok_and(|view| view.limits().allows(LimitPart::Tool, SHELL_TOOL_NAME)),
+                shell: limits.is_ok_and(|limits| limits.allows(LimitPart::Tool, SHELL_TOOL_NAME)),
+                writes: limits.is_ok_and(changes_files),
                 spent: spent_in.against(space.limits.budget.as_ref()),
                 spent_in,
             });
@@ -745,6 +749,7 @@ async fn hold(
 enum Allowed {
     Item { part: LimitPart, item: String },
     Call { call: BlockedCall },
+    ReadOnlyCommands { read_only_commands: bool },
 }
 
 async fn allow(
@@ -758,6 +763,13 @@ async fn allow(
     let what = match serde_json::from_slice::<Allowed>(&body)? {
         Allowed::Item { part, item } => Allowance::Item { part, item },
         Allowed::Call { call } => Allowance::Call(call),
+        Allowed::ReadOnlyCommands {
+            read_only_commands: true,
+        } => Allowance::ReadOnlyCommands,
+        Allowed::ReadOnlyCommands { .. } => {
+            let status = StatusCode::BAD_REQUEST;
+            return Err(Refusal::new(status, INVALID_BODY_KIND, &ONLY_AS_TRUE));
+        }
     };
     write.make(Edit::Allow { space, what }, preview).await
 }
@@ -802,6 +814,7 @@ mod tests {
     use std::io;
 
     use caudra_agent::projects::sync::changed;
+    use caudra_agent::tools::{FILE_EDIT_TOOL_NAME, FILE_WRITE_TOOL_NAME};
     use caudra_config::config_file::CONFIG_FILE;
     #[cfg(debug_assertions)]
     use caudra_storage::fault::{self, Fault};
@@ -814,6 +827,7 @@ mod tests {
         ItemUse, RuntimeRetry, Session, SessionDatabase, SessionLease, StoredTokenUsage,
     };
     use caudra_storage::shell_history::{ShellExecutionOwner, ShellExecutionState};
+    use caudra_storage::spaces::limits::READ_ONLY_COMMANDS;
     use caudra_storage::spaces::{ALL_SPACES, DaySpend, GENERAL, SpaceSpend, scoped};
     use caudra_storage::tool_ledger::ToolOutcome;
     use caudra_storage::usage_ledger::LedgerPurpose;
@@ -1219,6 +1233,11 @@ mod tests {
             ),
             (without_heir, StatusCode::BAD_REQUEST, INVALID_BODY_KIND),
             (
+                allow(space, json!({READ_ONLY_COMMANDS: false})),
+                StatusCode::BAD_REQUEST,
+                INVALID_BODY_KIND,
+            ),
+            (
                 change(GENERAL, json!({"name": OTHER})),
                 StatusCode::CONFLICT,
                 FIXED_KIND,
@@ -1448,10 +1467,49 @@ mod tests {
         assert_eq!(browser.read(CHOICES_PATH)["computers_only"], *offered);
 
         let space = browser.space(OUTER, ALL_SPACES);
-        assert_eq!(browser.row(space)["shell"], true);
+        let works_here = || ["shell", "writes"].map(|does| browser.row(space)[does] == true);
+        assert_eq!(works_here(), [true, true]);
         let limited = browser.done(&change(space, json!({ "limits": limits })));
         assert_eq!(limited["warnings"], json!([]));
-        assert_eq!(browser.row(space)["shell"], false);
+        assert_eq!(works_here(), [false, false]);
+    }
+
+    #[test]
+    fn commands_that_read_are_allowed_where_the_shell_is_blocked() {
+        let browser = Browser::open();
+        let blocks = json!({"tools": {"except": [SHELL_TOOL_NAME]}});
+        let space = json!({"name": OUTER, "parent": ALL_SPACES, "limits": blocks});
+        let space = browser.created(space);
+        let limits = || browser.row(space)["limits"].clone();
+        let works_here = || ["shell", "writes"].map(|does| browser.row(space)[does] == true);
+        assert_eq!((limits(), works_here()), (blocks.clone(), [false, true]));
+
+        let only_reading = json!({READ_ONLY_COMMANDS: true});
+        let allowed = browser.done(&allow(space, only_reading.clone()));
+        assert_eq!(
+            (limits(), works_here()),
+            (only_reading.clone(), [true, true])
+        );
+        let again = browser.done(&allow(space, only_reading));
+        assert_eq!(again["revision"], allowed["revision"]);
+
+        browser.done(&undo(&allowed["change"].to_string()));
+        assert_eq!(limits(), blocks);
+    }
+
+    /// Each of the two spaces allows another tool that changes files.
+    #[test]
+    fn a_space_changes_files_only_with_what_every_level_allows() {
+        let browser = Browser::open();
+        let mut space = ALL_SPACES;
+        let levels = [(OUTER, FILE_WRITE_TOOL_NAME), (INNER, FILE_EDIT_TOOL_NAME)];
+        let writes = levels.map(|(name, tool)| {
+            let tools = json!({"only": [SHELL_TOOL_NAME, tool]});
+            let limits = json!({READ_ONLY_COMMANDS: true, "tools": tools});
+            space = browser.created(json!({"name": name, "parent": space, "limits": limits}));
+            browser.row(space)["writes"].clone()
+        });
+        assert_eq!(writes, [true, false]);
     }
 
     #[test]

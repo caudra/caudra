@@ -15,6 +15,8 @@ const LINK = "https://docs.example.com/guide/start?from=mail#top"
 const SITE = "docs.example.com"
 /** The program of the command that [`NODE_PROMPT`] runs, with whatever follows it. */
 const PROGRAM = "printf *"
+/** A module of the `code` tool with more in it than a list shows at once. */
+const MODULE = "browser"
 const STEP_MS = 15_000
 const REPLY_MS = 40_000
 const JOURNEY_MS = 240_000
@@ -154,7 +156,7 @@ test("what is made on a page of a space is in that space, and all spaces list it
   }
 })
 
-test("a limit takes the website of a pasted link and a command that ran, and the next chat is held to it", async ({ page }, info) => {
+test("a limit takes the website of a pasted link, a command that ran and a whole module, and the next chat is held to it", async ({ page }, info) => {
   test.setTimeout(JOURNEY_MS)
   const hub = await runtime()
   const [root] = (await repositories(hub, info, "picked")) as [string]
@@ -178,13 +180,29 @@ test("a limit takes the website of a pasted link and a command that ran, and the
   })
 
   await test.step("a command from the list only fills the field, and is blocked once it is added", async () => {
-    await limitRow(page, "blocked").getByTestId("space-limit-change").click()
+    await limitRow(page, "commands").getByTestId("space-limit-change").click()
     await dialog.getByTestId("blocked-command-option").filter({ hasText: NODE_NOTE }).first().click()
     await expect(dialog.getByTestId("blocked-row")).toHaveCount(0)
     await dialog.getByTestId("blocked-reach-choice").last().check()
     await dialog.getByTestId("blocked-command-add").click()
     await expect(dialog.getByTestId("blocked-pattern")).toHaveText(PROGRAM)
     await save(page, "space-limit", words.limitsSaved(RELEASE))
+  })
+
+  await test.step("one box blocks a whole module, and its heading stays in sight over the tools below it", async () => {
+    await limitRow(page, "tools").getByTestId("space-limit-change").click()
+    await dialog.getByTestId("set-form-except").click()
+    await dialog.getByTestId("set-filter").fill(MODULE)
+    const heading = dialog.getByTestId("set-filter-group").filter({ hasText: new RegExp(`^${MODULE}`) })
+    await heading.click()
+    await expect(heading).toHaveAttribute("aria-selected", "true")
+    const list = dialog.getByTestId("set-filter-list")
+    await list.evaluate((element) => { element.scrollTop = element.scrollHeight })
+    await expect(heading).toBeInViewport()
+    await expect(dialog.getByTestId("set-filter-option").last()).toBeInViewport()
+    if (isPhone(page)) await expect(dialog.locator("[data-slot=dialog-body]")).toHaveCSS("overflow-y", "visible")
+    await save(page, "space-limit", words.limitsSaved(RELEASE))
+    await expect(limitRow(page, "tools").getByTestId("space-limit-value")).toHaveText(words.partWords({ except: [MODULE] }))
   })
 
   await test.step("the chat is refused that command", async () => {

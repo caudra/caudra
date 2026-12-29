@@ -198,8 +198,8 @@ pub use browser::serve_holder_browser;
 pub use browser::{
     BrowserProfileError, CookieProfile, PROFILES_NEED_SERVE, browser_profiles, browser_reach,
     create_browser_profile, delete_browser_profile, import_browser_cookies,
-    preview_browser_cookies, set_browser_profile_extensions, set_browser_profile_filter_lists,
-    use_browser_profile,
+    preview_browser_cookies, running_browsers, set_browser_profile_extensions,
+    set_browser_profile_filter_lists, stop_browser, use_browser_profile,
 };
 pub use caudra_link::{CloseCode, LinkError};
 #[cfg(caudra_computers)]

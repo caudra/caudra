@@ -3,7 +3,7 @@ import { SearchIcon } from "lucide-react"
 
 import { Notice } from "#web/components/surfaces/notice"
 import { StatusPill } from "#web/components/surfaces/status-pill"
-import { StickyStack } from "#web/components/surfaces/sticky"
+import { Sticky, StickyStack } from "#web/components/surfaces/sticky"
 import { Button } from "#web/components/ui/button"
 import { Checkbox } from "#web/components/ui/checkbox"
 import { Dialog, DialogBody, DialogClose, DialogContent, DialogDescription, DialogFooter, DialogHeader } from "#web/components/ui/dialog"
@@ -124,27 +124,33 @@ function Entries({ flow }: { flow: LibraryImport }) {
         const ofNode = shown.filter((item) => item.node === row.id)
         return (
           <section key={row.id} aria-label={row.label} className="flex flex-col gap-1" data-testid="library-import-group" data-node={row.id}>
-            <div className="flex items-center gap-2">
-              {ofNode.length > 0 && <SelectAll flow={flow} keys={ofNode.map((item) => item.key)} label={selectAllOf(row.label)} testId="library-import-all-node" />}
-              <h4 className="font-medium">{row.label}</h4>
-            </div>
-            {typeof read === "string" && <Notice tone="danger">{read}</Notice>}
-            {typeof read !== "string" && flow.items.every((item) => item.node !== row.id) && <p className="text-sm text-muted-foreground">{NO_OWN_ENTRIES}</p>}
-            {LIBRARY_KINDS.map((kind) => {
-              const ofKind = ofNode.filter((item) => item.kind === kind)
-              if (ofKind.length === 0) return null
-              return (
-                <div key={kind} className="flex flex-col pl-6" data-testid="library-import-kind" data-kind={kind}>
-                  <div className="flex items-center gap-2 pt-1">
-                    <SelectAll flow={flow} keys={ofKind.map((item) => item.key)} label={selectAllOf(`${row.label} ${KIND_TITLES[kind]}`)} testId="library-import-all-kind" />
-                    <span className="text-sm text-muted-foreground">{KIND_TITLES[kind]}</span>
+            <StickyStack
+              className="-mx-4 -mt-1 -mb-1.25 flex items-center gap-2 px-4 py-1"
+              header={
+                <>
+                  {ofNode.length > 0 && <SelectAll flow={flow} keys={ofNode.map((item) => item.key)} label={selectAllOf(row.label)} testId="library-import-all-node" />}
+                  <h4 className="font-medium">{row.label}</h4>
+                </>
+              }
+            >
+              {typeof read === "string" && <Notice tone="danger">{read}</Notice>}
+              {typeof read !== "string" && flow.items.every((item) => item.node !== row.id) && <p className="text-sm text-muted-foreground">{NO_OWN_ENTRIES}</p>}
+              {LIBRARY_KINDS.map((kind) => {
+                const ofKind = ofNode.filter((item) => item.kind === kind)
+                if (ofKind.length === 0) return null
+                return (
+                  <div key={kind} className="flex flex-col pl-6" data-testid="library-import-kind" data-kind={kind}>
+                    <Sticky className="-mr-4 -mb-1.25 -ml-10 flex items-center gap-2 pt-1 pr-4 pb-1 pl-10">
+                      <SelectAll flow={flow} keys={ofKind.map((item) => item.key)} label={selectAllOf(`${row.label} ${KIND_TITLES[kind]}`)} testId="library-import-all-kind" />
+                      <span className="text-sm text-muted-foreground">{KIND_TITLES[kind]}</span>
+                    </Sticky>
+                    <ul className="flex flex-col divide-y">
+                      {ofKind.map((item) => <EntryRow key={item.key} flow={flow} item={item} />)}
+                    </ul>
                   </div>
-                  <ul className="flex flex-col divide-y">
-                    {ofKind.map((item) => <EntryRow key={item.key} flow={flow} item={item} />)}
-                  </ul>
-                </div>
-              )
-            })}
+                )
+              })}
+            </StickyStack>
           </section>
         )
       })}

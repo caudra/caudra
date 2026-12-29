@@ -82,6 +82,8 @@ internal data class CardHints(
 }
 
 internal sealed interface ToolBody {
+    /** What the card of a call says, where the phone kept no more of it. */
+    data class Folded(val summary: ToolSummary) : ToolBody
     data class Text(val text: Clip, val prose: Boolean) : ToolBody
     data class Read(val path: String, val start: Int, val text: Clip, val total: Int) : ToolBody
     data class Changes(val files: List<FileChange>, val applied: Boolean, val proposed: Boolean) : ToolBody
@@ -238,9 +240,11 @@ private fun fallback(value: Any?): ToolBody? = when (value) {
 private fun outputRefusal(output: JSONObject?): SpaceBlock? =
     spaceBlock(output?.optJSONObject("Plain")?.takeIf { it.isNull("lua_provenance") }?.optJSONObject("state")?.optJSONObject("refusal"))
 
-/** Everything spaces blocked in a call, each thing once. A deferred output lists it, also for the calls inside it. */
+/** Everything spaces blocked in a call, each thing once. A deferred output lists it, also for the calls inside it.
+ * Of several refused commands, one that only reads stays, because it offers more to allow. */
 internal fun outputRefusals(output: JSONObject): List<SpaceBlock> =
-    if (output.opt("deferred") == true) output.firstObjects("refusals").mapNotNull { spaceBlock(it.optJSONObject("refusal")) }.distinct()
+    if (output.opt("deferred") == true) output.firstObjects("refusals").mapNotNull { spaceBlock(it.optJSONObject("refusal")) }
+        .sortedByDescending { it.reads }.distinctBy { it.copy(reads = false) }
     else listOfNotNull(outputRefusal(output))
 
 internal fun previewBody(preview: JSONObject): ToolBody? {

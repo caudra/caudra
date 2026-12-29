@@ -514,6 +514,7 @@ mod tests {
     }
 
     #[test_case(DoneReason::EndTurn, None ; "end_turn")]
+    #[test_case(DoneReason::Refusal, None ; "refusal")]
     #[test_case(DoneReason::MaxTurns, Some(WAKES_SUPPRESSED_RUN_MAX_TURNS) ; "max_turns")]
     #[test_case(DoneReason::MaxTokens, Some(WAKES_SUPPRESSED_RUN_MAX_TOKENS) ; "max_tokens")]
     #[test_case(DoneReason::Cancelled, Some(WAKES_SUPPRESSED_RUN_CANCELLED) ; "cancelled")]

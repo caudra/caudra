@@ -282,8 +282,9 @@ class TranscriptTest {
             assertEquals(setOf("part", "item"), body.keys().asSequence().toSet())
             assertEquals(form.getString("item"), body.getString("item"))
             assertEquals(form.get("part").toString(), body.get("part").toString())
+            if (!form.optBoolean("reads")) assertEquals(listOf(block), block.offers)
         }
-        assertEquals(listOf("shell"), blocked.mapNotNull(::offered).filter { it.shell }.map { it.item })
+        assertEquals(listOf("read-only commands", "shell"), blocked.mapNotNull(::offered).single { it.shell }.offers.map { it.item })
         val blockedCall = others.mapNotNull(::offered).single()
         assertEquals("shell git push *" to "spc_00000000000000000000000001", blockedCall.item to blockedCall.space)
         val body = JSONObject(blockedCall.body).getJSONObject("call")

@@ -1101,6 +1101,7 @@ mod tests {
             part,
             item: item.to_owned(),
             by: LevelOwner::Task(ALICE.to_owned()),
+            reads: false,
         });
         let rows = fixture.gateway.finish();
         assert_eq!(rows[0].refusal.as_deref(), Some(&refusal));

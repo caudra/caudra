@@ -24,6 +24,7 @@ use crate::tools::ToolContext;
 /// One local command's environment and what hides the values it receives, both from a single
 /// read of the hub's layer and the session's secrets, so a change between starting the command
 /// and reading its output never leaves a value it received unhidden.
+#[derive(Default)]
 pub struct LocalShell {
     /// The layers in the order they apply, so a later one wins: the temp directory of the space,
     /// the terminal host's pane names, what the hub lends, `pass`, `set` with the hub's own

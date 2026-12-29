@@ -1,11 +1,13 @@
 //! What a local shell command receives beyond Workcell's fixed allowlist, and how the
 //! environment tool describes it to the model by name only.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::env;
 use std::ffi::OsString;
 
 use caudra_agent::lent_env::{HubLayer, LentRow, LentStatus};
-use caudra_agent::origin_capture::{OriginCapture, SESSION_VARIABLE};
+use caudra_agent::origin_capture::{SESSION_VARIABLE, push_git_config};
+use caudra_agent::permissions::needed_settings;
 use caudra_agent::secrets::SessionSecrets;
 use caudra_agent::shell_environment::lent_rows;
 use caudra_agent::tools::ToolContext;
@@ -13,6 +15,9 @@ use caudra_config::shell_env::ShellEnvConfig;
 use caudra_config::shell_visible_environment;
 use caudra_storage::id::SessionId;
 use workcell::shell::ShellEnvironment;
+use workcell_tool_contract::shell_env::command_environment;
+
+use crate::pattern_analysis::NULL_DEVICE;
 
 const UNSET_SUFFIX: &str = " (unset)";
 const SET_SUFFIX: &str = " (set)";
@@ -23,19 +28,74 @@ const LENT_UNAVAILABLE_SUFFIX: &str = " (lent by hub, unavailable)";
 const LIST_SEPARATOR: &str = ", ";
 pub(crate) const BUILT_IN_ONLY: &str =
     "built-in only; the user can forward more with /env or [agent.shell_env]";
+const GIT_VARIABLES: &str = "GIT_";
+/// Names a file of flags for `rg`, and one of them runs a program.
+const RIPGREP_FLAGS: &str = "RIPGREP_CONFIG_PATH";
+/// Names the folders where Bash looks for a program.
+const PATH_VARIABLE: &str = "PATH";
+/// Keep git from writing its index, from asking another host for objects, and
+/// from the settings of the user and the machine, which can name programs.
+/// Older versions know only some of them.
+const GIT_READS: [(&str, &str); 5] = [
+    ("GIT_OPTIONAL_LOCKS", "0"),
+    ("GIT_NO_LAZY_FETCH", "1"),
+    ("GIT_ALLOW_PROTOCOL", "none"),
+    ("GIT_CONFIG_NOSYSTEM", "1"),
+    ("GIT_CONFIG_GLOBAL", NULL_DEVICE),
+];
+/// Win over what a repository sets: git runs no monitor, no hook, and nothing to verify a signature
+/// or to make a merge again, keeps its index, takes no other folder for a repository, and stays out
+/// of submodules. It would complain about every signature that `log.showSignature` has it verify.
+const GIT_SETTINGS: [(&str, &str); 13] = [
+    ("core.fsmonitor", "false"),
+    ("core.hooksPath", NULL_DEVICE),
+    ("diff.autoRefreshIndex", "false"),
+    ("diff.ignoreSubmodules", "dirty"),
+    ("diff.submodule", "short"),
+    ("gpg.program", NULL_DEVICE),
+    ("gpg.ssh.program", NULL_DEVICE),
+    ("gpg.x509.program", NULL_DEVICE),
+    ("log.diffMerges", "separate"),
+    ("log.showSignature", "false"),
+    ("safe.bareRepository", "explicit"),
+    ("status.submoduleSummary", "false"),
+    ("submodule.recurse", "false"),
+];
 
 pub(crate) fn local_shell_environment(
     mut overlay: Vec<(String, OsString)>,
     session: Option<SessionId>,
-    capture: Option<&OriginCapture>,
 ) -> ShellEnvironment {
     if let Some(session) = session {
         overlay.push((SESSION_VARIABLE.to_owned(), session.to_string().into()));
     }
-    if let Some(capture) = capture {
-        capture.extend_overlay(&mut overlay);
-    }
     overlay.into()
+}
+
+/// Has the programs of a line that only reads take no settings from `overlay`,
+/// and git the ones that keep it to reading, beside those it can't work without.
+/// Bash finds them only in absolute folders: it follows any other from the
+/// folder it is in or from the home folder, where an agent may have put one.
+pub(crate) fn keep_to_reading(overlay: &mut Vec<(String, OsString)>) {
+    let environment: HashMap<_, _> = command_environment(overlay, |name| env::var_os(name))
+        .into_iter()
+        .collect();
+    let folders = environment
+        .get(PATH_VARIABLE)
+        .into_iter()
+        .flat_map(env::split_paths)
+        .filter(|folder| folder.is_absolute());
+    // Bash takes an empty `PATH` for the folder it is in.
+    let path = env::join_paths(folders)
+        .ok()
+        .filter(|path| !path.is_empty())
+        .unwrap_or_else(|| NULL_DEVICE.into());
+    let needed = needed_settings(|name| environment.get(name).cloned());
+    overlay.retain(|(name, _)| !name.starts_with(GIT_VARIABLES) && name != RIPGREP_FLAGS);
+    overlay.push((PATH_VARIABLE.to_owned(), path));
+    overlay.extend(GIT_READS.map(|(name, value)| (name.to_owned(), value.into())));
+    let fixed = GIT_SETTINGS.map(|(name, value)| (name, value.into()));
+    push_git_config(overlay, 0, needed.into_iter().chain(fixed));
 }
 
 /// Names and counts, never values: `DOCKER_HOST, AWS_* (3 names), SSH_AUTH_SOCK (unset),
@@ -105,6 +165,10 @@ fn summary(
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    #[cfg(unix)]
+    use std::fs;
+    #[cfg(unix)]
+    use std::process::Command;
 
     use caudra_agent::lent_env::{HubChoice, LentEntry, LentKind, LentVariables, OwnSource};
     use caudra_agent::secrets::{SecretValue, SecretVaults};
@@ -141,7 +205,7 @@ mod tests {
     fn a_local_command_names_its_session(in_session: bool) {
         let session = in_session.then(SessionId::generate);
 
-        let environment = local_shell_environment(Vec::new(), session, None);
+        let environment = local_shell_environment(Vec::new(), session);
 
         assert_eq!(
             environment
@@ -150,6 +214,43 @@ mod tests {
                 .map(|(_, value)| value.clone()),
             session.map(|session| session.to_string().into())
         );
+    }
+
+    #[test_case("GIT_EXTERNAL_DIFF", false; "a_program_for_git")]
+    #[test_case("GIT_CONFIG_KEY_0", false; "a_setting_of_git")]
+    #[test_case(RIPGREP_FLAGS, false; "flags_for_rg")]
+    #[test_case(LENT_NAME, true; "anything_else")]
+    fn a_line_that_only_reads_takes_no_settings_of_its_programs(name: &str, kept: bool) {
+        let given = (name.to_owned(), OsString::from(SECRET_VALUE));
+        let mut overlay = vec![given.clone()];
+
+        keep_to_reading(&mut overlay);
+
+        assert_eq!(overlay.contains(&given), kept);
+    }
+
+    /// Git reads a repository of another owner only where the user trusts it.
+    #[cfg(unix)]
+    #[test_case("[safe]\n\tdirectory = *" => true; "trusted")]
+    #[test_case("" => false; "not_trusted")]
+    fn git_still_learns_which_folders_the_user_trusts(settings: &str) -> bool {
+        let home = TempDir::new().unwrap();
+        fs::write(home.path().join(".gitconfig"), settings).unwrap();
+        let mut overlay = vec![("HOME".to_owned(), home.path().into())];
+        keep_to_reading(&mut overlay);
+        let git = |command: &str, owner_differs: &str| {
+            Command::new("git")
+                .arg(command)
+                .current_dir(home.path())
+                .env_clear()
+                .envs(command_environment(&overlay, |name| env::var_os(name)))
+                .env("GIT_TEST_ASSUME_DIFFERENT_OWNER", owner_differs)
+                .output()
+                .is_ok_and(|output| output.status.success())
+        };
+
+        assert!(git("init", "0"));
+        git("status", "1")
     }
 
     #[test]

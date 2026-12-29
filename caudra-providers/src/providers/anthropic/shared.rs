@@ -207,6 +207,17 @@ struct ContentBlockDeltaEvent {
 struct MessageDeltaPayload {
     #[serde(default)]
     stop_reason: Option<String>,
+    #[serde(default)]
+    stop_details: Option<StopDetails>,
+}
+
+/// Why a safety check declined the request. Both are null when it names no policy.
+#[derive(Deserialize)]
+struct StopDetails {
+    #[serde(default)]
+    category: Option<String>,
+    #[serde(default)]
+    explanation: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -719,6 +730,7 @@ pub(super) struct EventParser {
     thinking_tokens: Option<u64>,
     usage: TokenUsage,
     stop_reason: Option<StopReason>,
+    refusal: Option<String>,
     oauth_tool_names: Option<HashMap<String, String>>,
 }
 
@@ -742,6 +754,7 @@ impl EventParser {
             thinking_tokens: None,
             usage: TokenUsage::default(),
             stop_reason: None,
+            refusal: None,
             oauth_tool_names,
         }
     }
@@ -912,6 +925,15 @@ impl EventParser {
                             .stop_reason
                             .map(|s| StopReason::from_anthropic(&s))
                             .or(self.stop_reason.take());
+                        if self.stop_reason == Some(StopReason::Refusal)
+                            && let Some(why) = d.stop_details
+                        {
+                            warn!(
+                                category = why.category,
+                                "a safety check declined the request"
+                            );
+                            self.refusal = why.explanation.or(why.category);
+                        }
                     }
                 }
             }
@@ -934,6 +956,20 @@ impl EventParser {
     }
 
     pub fn finish(mut self) -> StreamResponse {
+        // A declined request can still have written text or whole tool calls. They are
+        // incomplete, so nothing downstream may show, run or replay them.
+        if self.stop_reason == Some(StopReason::Refusal) {
+            return StreamResponse {
+                message: Message {
+                    role: Role::Assistant,
+                    ..Default::default()
+                },
+                usage: self.usage,
+                stop_reason: self.stop_reason,
+                refusal: self.refusal,
+                ..StreamResponse::default()
+            };
+        }
         let complete = self.message_stopped
             && self
                 .stop_reason
@@ -980,7 +1016,8 @@ mod tests {
     };
     use crate::{
         ContentBlock, DocumentSource, Message, Model, PDF_MEDIA_TYPE, ProviderEvent,
-        StandingReminderKind, SteeringKind, ThinkingConfig, TokenUsage, invalid_tool_input,
+        StandingReminderKind, SteeringKind, StopReason, ThinkingConfig, TokenUsage,
+        invalid_tool_input,
     };
 
     const STEERING_TEXT: &str = "Continue with a useful response.";
@@ -988,6 +1025,9 @@ mod tests {
     const TOOL_ID: &str = "call_1";
     const TOOL_NAME: &str = "shell";
     const MALFORMED_COMMAND: &str = r#"{"command":"echo safe""#;
+    const REFUSAL_CATEGORY: &str = "cyber";
+    const REFUSAL_EXPLANATION: &str =
+        "This request was declined because it could enable cyber harm.";
     const START_USAGE: TokenUsage = TokenUsage {
         input: 12,
         output: 1,
@@ -1081,6 +1121,42 @@ mod tests {
         assert_eq!(usage.context_tokens(), REVISED_TOTAL_TOKENS);
         assert_eq!(usage.cache_hit_rate(), Some(REVISED_HIT_RATE));
         assert!((usage.cost(&pricing, false) - REVISED_COST).abs() < f64::EPSILON);
+    }
+
+    #[test_case(json!({"type": "refusal", "category": REFUSAL_CATEGORY, "explanation": REFUSAL_EXPLANATION}), Some(REFUSAL_EXPLANATION) ; "explained")]
+    #[test_case(json!({"type": "refusal", "category": REFUSAL_CATEGORY, "explanation": null}), Some(REFUSAL_CATEGORY) ; "only_a_category")]
+    #[test_case(json!({"type": "refusal", "category": null, "explanation": null}), None ; "no_named_policy")]
+    #[test_case(Value::Null, None ; "no_details")]
+    fn a_declined_reply_keeps_only_its_reason_and_usage(details: Value, reason: Option<&str>) {
+        let response = smol::block_on(async {
+            let (tx, _rx) = flume::unbounded();
+            let mut parser = EventParser::new();
+            for (event, data) in [
+                (
+                    "content_block_start",
+                    json!({"index": 0, "content_block": {"type": "tool_use", "id": TOOL_ID, "name": TOOL_NAME, "input": {}}}),
+                ),
+                (
+                    "content_block_delta",
+                    json!({"index": 0, "delta": {"type": "input_json_delta", "partial_json": MALFORMED_COMMAND}}),
+                ),
+                ("content_block_stop", json!({"index": 0})),
+                (
+                    "message_delta",
+                    json!({"delta": {"stop_reason": "refusal", "stop_details": details}, "usage": CACHED_USAGE}),
+                ),
+                ("message_delta", json!({"delta": {}})),
+                ("message_stop", json!({})),
+            ] {
+                let _ = parser.process(event, &data.to_string(), &tx).await.unwrap();
+            }
+            parser.finish()
+        });
+        assert_eq!(response.stop_reason, Some(StopReason::Refusal));
+        assert_eq!(response.refusal.as_deref(), reason);
+        assert_eq!(response.usage, CACHED_USAGE);
+        assert!(response.message.content.is_empty());
+        assert!(response.invalid_tool_inputs.is_empty());
     }
 
     #[test_case("tool_use", true, true ; "completed_response")]

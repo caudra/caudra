@@ -52,7 +52,8 @@ const INDENT = 1.25
 const LIMITS_PAGE = pageNamed("limits")
 
 /** What can be done with a space. On a machine that a hub manages only the things that stay on it can be added to one.
- * General has everything while it is the only space, so nothing can be added to it. */
+ * General has everything while it is the only space, so nothing can be added to it. It offers no space inside it, as a
+ * new one belongs next to it. */
 function SpaceRowMenu({ view, space, create }: { view: SpacesView; space: SpaceView; create: (parent: SpaceId) => void }) {
   const { saveNow } = useSaveNow()
   const [open, setOpen] = useState<"pause" | "rename" | "move" | "add" | "delete" | null>(null)
@@ -68,7 +69,7 @@ function SpaceRowMenu({ view, space, create }: { view: SpacesView; space: SpaceV
         label={moreFor(space.name)}
         testId="space-more"
         actions={view.managed_by !== null ? add : [
-          { label: NEW_SPACE_INSIDE, icon: PlusIcon, movesFocus: true, onSelect: () => create(space.id) },
+          ...(space.id === GENERAL ? [] : [{ label: NEW_SPACE_INSIDE, icon: PlusIcon, movesFocus: true, onSelect: () => create(space.id) }]),
           ...add,
           paused === null ? { label: `${PAUSE}…`, icon: PauseIcon, ...asks("pause") } : { label: paused.id === space.id ? RESUME : resumeNamed(paused.name), icon: PlayIcon, onSelect: () => resume(paused) },
           ...(isFixed(space.id) ? [] : [

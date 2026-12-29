@@ -1,3 +1,4 @@
+import { Sticky } from "#web/components/surfaces/sticky"
 import { Dialog, DialogBody, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "#web/components/ui/dialog"
 import { EDITOR_KEYS, KEY_GROUPS, MAC, keyLabel, keysOf } from "./keys"
 
@@ -25,7 +26,7 @@ function HelpKeys() {
     <DialogBody className="space-y-4">
       {KEY_GROUPS.map((group) => (
         <section key={group} aria-label={group}>
-          <h3 className="mb-2 text-sm font-medium text-muted-foreground">{group}</h3>
+          <Sticky className="-mx-4 -mt-1 mb-1 px-4 py-1"><h3 className="text-sm font-medium text-muted-foreground">{group}</h3></Sticky>
           <dl className="space-y-2 text-sm">
             {EDITOR_KEYS.filter((entry) => entry.group === group).map((entry) => (
               <div key={entry.id} className="flex items-center justify-between gap-4">

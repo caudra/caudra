@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use async_io::Timer;
 use async_lock::Mutex as AsyncMutex;
-use caudra_config::limits::LimitPart;
+use caudra_config::limits::{LimitPart, Refusal};
 use caudra_config::{CODE_TOOL_NAME, ToolKey};
 use caudra_storage::StateDir;
 use caudra_storage::tool_ledger::ToolOutcome as LedgerOutcome;
@@ -96,6 +96,8 @@ const HELP_TOPIC: &str = "topic";
 const HELP_INDEX: &str = "Modules (`help(\"<module>\")` for one, `help(\"<module>.<name>\")` for a call, `help(\"<server>\")` for an MCP server):";
 const AVAILABLE: &str = "available";
 const BLOCKED_IN_SPACE: &str = "blocked in this space: ";
+/// Says why a module is refused where only commands that read may run.
+const STARTS_PROGRAMS: &str = "This module starts programs on this machine.";
 /// Follows the call on the row of a durable call a resume waits on again.
 pub(super) const RESUMED_SUFFIX: &str = ", resumed";
 const NO_HANDLE: &str = "started work but its answer names nothing to wait on";
@@ -1941,7 +1943,15 @@ pub(crate) fn member_call(doc: &ModuleDoc, member: &str) -> String {
 /// Refuses the module call a guard knows as `guarded` while the session's space is paused or its
 /// limits block the call.
 fn within_space(ctx: &ToolContext, guarded: &str) -> Result<(), ScriptError> {
-    Ok(ctx.space.check(LimitPart::Tool, guarded)?)
+    ctx.space
+        .check(LimitPart::Tool, guarded)
+        .map_err(|refusal| match refusal {
+            Refusal::NotReadOnly { .. } => ScriptError::new(
+                ScriptErrorKind::Permission,
+                format!("{refusal}. {STARTS_PROGRAMS}"),
+            ),
+            refusal => refusal.into(),
+        })
 }
 
 /// Why the session's mode refuses `name`, a call that changes something: plan mode and a
@@ -2078,7 +2088,7 @@ mod tests {
 
     use async_trait::async_trait;
     use caudra_config::decisions::{DecisionFeatures, DecisionsConfig};
-    use caudra_config::limits::{ModelUse, Refusal};
+    use caudra_config::limits::ModelUse;
     use caudra_config::spaces::SpaceContext;
     use caudra_config::{DefaultEffect, Effect, PermissionRule, PermissionsConfig};
     use caudra_decision::{

@@ -1,11 +1,7 @@
 package ai.caudra.android.chat
 
 import ai.caudra.android.ActionLabel
-import ai.caudra.android.detectSideSwipe
-import ai.caudra.android.hintTop
-import ai.caudra.android.rememberSlide
-import ai.caudra.android.revealOffset
-import ai.caudra.android.revealed
+import ai.caudra.android.sideScroll
 import android.content.ClipData
 import android.content.Context
 import android.os.Build
@@ -13,22 +9,15 @@ import android.text.format.DateUtils
 import android.widget.Toast
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.focusable
-import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.absoluteOffset
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -40,13 +29,11 @@ import androidx.compose.material.icons.rounded.FormatQuote
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
-import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material.icons.rounded.Psychology
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LocalContentColor
@@ -56,48 +43,33 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.AbsoluteAlignment
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.clipToBounds
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.luminance
-import androidx.compose.ui.input.key.Key
-import androidx.compose.ui.input.key.KeyEventType
-import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.key
-import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.type
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role as SemanticsRole
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
-import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
@@ -107,9 +79,7 @@ private const val STOPPING = "Stopping…"
 private const val MAX_CODE_COLUMNS = 2048
 private const val MAX_ACTION_CHARS = 128 * 1024
 private const val ACTION_TOO_LARGE = "This message is too long. Select a shorter passage instead."
-private const val MORE = "More"
-private const val EXECUTION_DETAILS = "Execution details"
-private val REVEAL_WIDTH = 88.dp
+internal const val EXECUTION_DETAILS = "Execution details"
 
 @Composable
 internal fun EntryRow(
@@ -138,12 +108,18 @@ internal fun EntryRow(
     val label = if (entry is ToolCall) "Tool" else sources.firstOrNull()?.label
     var inspecting by remember(entry.key) { mutableStateOf(false) }
     val details: (() -> Unit)? = if (entry is ToolCall) ({ inspecting = true }) else null
+    val context = LocalContext.current
+    val copyOnly = inPager || LocalPrivateChat.current
+    val quote: (() -> Unit)? = if (entry !is Message || copyOnly || !enabled) null else ({
+        if (entry.text.length > MAX_ACTION_CHARS) Toast.makeText(context, ACTION_TOO_LARGE, Toast.LENGTH_LONG).show()
+        else cite(quoteMessage(entry.text))
+    })
     if (inspecting && entry is ToolCall) ExecutionDetails(entry) { inspecting = false }
     val user = entry is Message && entry.role == Role.User
     val copy = copyText()
     val streamed = remember(entry.key) { booleanArrayOf(false) }
     if (streaming && entry is Message) streamed[0] = true
-    RevealRow(label, details, inPager, { close -> RowActions(entry, sources, enabled, cite, review, copy, details, close, inPager, changes) }) {
+    ActionRow(label, details, quote, inPager, { close -> RowActions(entry, sources, enabled, quote, review, copy, details, close, copyOnly, changes) }) {
         Box((if (streamed[0]) Modifier.growsInPlace() else Modifier).fillMaxWidth().heightIn(min = 48.dp).findRow(find), contentAlignment = if (user) Alignment.CenterEnd else Alignment.CenterStart) {
             CompositionLocalProvider(LocalFindHighlight provides find) {
                 when (entry) {
@@ -161,93 +137,41 @@ internal fun EntryRow(
 }
 
 @Composable
-private fun RevealRow(label: String?, details: (() -> Unit)?, inPager: Boolean, menu: @Composable (() -> Unit) -> Unit, content: @Composable () -> Unit) {
-    val slide = rememberSlide()
-    val reveal = with(LocalDensity.current) { REVEAL_WIDTH.toPx() }
-    var open by remember { mutableStateOf(false) }
-    var menuOpen by remember { mutableStateOf(false) }
-    var top by remember { mutableIntStateOf(0) }
-    val moved by remember { derivedStateOf { slide.offset < 0f } }
-    fun rest(next: Boolean) {
-        open = next
-        slide.settle(if (next) -reveal else 0f)
-    }
-    fun more(): Boolean {
-        if (moved) rest(false)
-        menuOpen = true
-        return true
-    }
-    val actions = if (label == null) Modifier else Modifier.semantics {
-        customActions = buildList {
-            add(CustomAccessibilityAction("$label actions", ::more))
-            if (details != null) add(CustomAccessibilityAction(EXECUTION_DETAILS) { details(); true })
-        }
-    }.onKeyEvent {
-        it.type == KeyEventType.KeyDown && (it.key == Key.Menu || (it.isShiftPressed && it.key == Key.F10)) && more()
-    }.focusable()
-    Box(Modifier.clipToBounds().then(actions)) {
-        if (moved || menuOpen) Box(Modifier.align(AbsoluteAlignment.TopRight).absoluteOffset { IntOffset(0, top) }.width(REVEAL_WIDTH)) {
-            if (moved) FilledTonalButton({ more() },
-                Modifier.fillMaxWidth().then(if (open) Modifier else Modifier.clearAndSetSemantics {}),
-                contentPadding = PaddingValues(horizontal = 4.dp)) {
-                Icon(Icons.Rounded.MoreHoriz, null, Modifier.size(18.dp))
-                Text(MORE, Modifier.padding(start = 4.dp), maxLines = 1)
-            }
-            if (menuOpen) menu { menuOpen = false }
-        }
-        Box(Modifier.graphicsLayer { translationX = slide.offset }.background(MaterialTheme.colorScheme.background)
-            .then(if (label != null) Modifier.pointerInput(reveal, inPager) {
-                if (inPager) return@pointerInput detectTapGestures(onLongPress = { more() })
-                detectSideSwipe({ slide.move(revealOffset(slide.offset, it, reveal)) }, { y ->
-                    top = hintTop(y, size.height.toFloat(), 48.dp.toPx()).roundToInt()
-                }) { lifted -> rest(if (lifted) revealed(slide.offset, reveal) else open) }
-            } else Modifier)) { content() }
-    }
-}
-
-@Composable
 private fun RowActions(
-    entry: Entry, sources: List<PassageSource>, enabled: Boolean, cite: (String) -> Unit,
-    review: (List<PassageSource>) -> Unit, copy: (String, String) -> Unit, details: (() -> Unit)?, close: () -> Unit, inPager: Boolean, changes: RowChanges?,
+    entry: Entry, sources: List<PassageSource>, enabled: Boolean, quote: (() -> Unit)?,
+    review: (List<PassageSource>) -> Unit, copy: (String, String) -> Unit, details: (() -> Unit)?, close: () -> Unit, copyOnly: Boolean, changes: RowChanges?,
 ) {
     val context = LocalContext.current
-    val copyOnly = inPager || LocalPrivateChat.current
-    DropdownMenu(true, close) {
-        if (entry is Message) entryId(entry.key)?.let(MessageIds::createdAt)?.let { at ->
-            Text("${if (entry.role == Role.User) "Sent" else "Created"} ${moment(context, at)}", Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    if (entry is Message) entryId(entry.key)?.let(MessageIds::createdAt)?.let { at ->
+        Text("${if (entry.role == Role.User) "Sent" else "Created"} ${moment(context, at)}", Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+    if (details != null) DropdownMenuItem({ Text(EXECUTION_DETAILS) }, { close(); details() }, leadingIcon = { Icon(Icons.Rounded.Info, null) })
+    sources.forEach { source ->
+        val action = when (source.label) {
+            "Tool call" -> "Copy input"
+            "Tool result" -> "Copy output"
+            else -> "Copy"
         }
-        if (details != null) DropdownMenuItem({ Text(EXECUTION_DETAILS) }, { close(); details() }, leadingIcon = { Icon(Icons.Rounded.Info, null) })
-        sources.forEach { source ->
-            val action = when (source.label) {
-                "Tool call" -> "Copy input"
-                "Tool result" -> "Copy output"
-                else -> "Copy"
-            }
-            DropdownMenuItem({ Text(action) }, { close(); copy(action, source.text) }, leadingIcon = { Icon(Icons.Rounded.ContentCopy, null) })
-        }
-        if (entry is Message && entry.role == Role.Agent) {
-            DropdownMenuItem({ Text("Copy as Markdown") }, {
-                close()
-                copy("Markdown", if (entry.text.length <= MAX_ACTION_CHARS) closeOpenBlocks(entry.text) else entry.text)
-            }, leadingIcon = { Icon(Icons.Rounded.Code, null) })
-        }
-        if (copyOnly) return@DropdownMenu
-        if (entry is Message) DropdownMenuItem({ Text("Cite in composer") }, {
+        DropdownMenuItem({ Text(action) }, { close(); copy(action, source.text) }, leadingIcon = { Icon(Icons.Rounded.ContentCopy, null) })
+    }
+    if (entry is Message && entry.role == Role.Agent) {
+        DropdownMenuItem({ Text("Copy as Markdown") }, {
             close()
-            if (entry.text.length > MAX_ACTION_CHARS) Toast.makeText(context, ACTION_TOO_LARGE, Toast.LENGTH_LONG).show()
-            else cite(quoteMessage(entry.text))
-        }, leadingIcon = { Icon(Icons.Rounded.FormatQuote, null) }, enabled = enabled)
-        if (sources.isNotEmpty()) DropdownMenuItem({ Text("Review passages") }, {
-            close()
-            if (sources.any { it.text.length > MAX_ACTION_CHARS }) Toast.makeText(context, ACTION_TOO_LARGE, Toast.LENGTH_LONG).show()
-            else review(sources)
-        }, leadingIcon = { Icon(Icons.AutoMirrored.Rounded.FactCheck, null) }, enabled = enabled)
-        val offered = changes?.offered(entry).orEmpty()
-        if (offered.isNotEmpty()) HorizontalDivider(Modifier.padding(vertical = 4.dp))
-        offered.forEach { change ->
-            DropdownMenuItem({ Text(change.label) }, { close(); changes?.choose(entry, change) }, leadingIcon = { Icon(change.icon, null) })
-        }
+            copy("Markdown", if (entry.text.length <= MAX_ACTION_CHARS) closeOpenBlocks(entry.text) else entry.text)
+        }, leadingIcon = { Icon(Icons.Rounded.Code, null) })
+    }
+    if (copyOnly) return
+    if (entry is Message) DropdownMenuItem({ Text(CITE) }, { close(); quote?.invoke() }, leadingIcon = { Icon(Icons.Rounded.FormatQuote, null) }, enabled = quote != null)
+    if (sources.isNotEmpty()) DropdownMenuItem({ Text("Review passages") }, {
+        close()
+        if (sources.any { it.text.length > MAX_ACTION_CHARS }) Toast.makeText(context, ACTION_TOO_LARGE, Toast.LENGTH_LONG).show()
+        else review(sources)
+    }, leadingIcon = { Icon(Icons.AutoMirrored.Rounded.FactCheck, null) }, enabled = enabled)
+    val offered = changes?.offered(entry).orEmpty()
+    if (offered.isNotEmpty()) HorizontalDivider(Modifier.padding(vertical = 4.dp))
+    offered.forEach { change ->
+        DropdownMenuItem({ Text(change.label) }, { close(); changes?.choose(entry, change) }, leadingIcon = { Icon(change.icon, null) })
     }
 }
 
@@ -352,7 +276,7 @@ internal fun CodeBlock(block: Block.Code, copyLabel: String? = null) {
                 Text(block.language, Modifier.weight(1f), style = MaterialTheme.typography.labelSmall, color = colors.onSurfaceVariant)
                 DisableSelection { CopyCode(copyLabel, block.text) }
             }
-            val scroll = if (wrap) Modifier else Modifier.horizontalScroll(rememberScrollState())
+            val scroll = if (wrap) Modifier else Modifier.sideScroll()
             val text = if (shellLanguage(block.language)) shellText(block.text) else AnnotatedString(block.text)
             val found = highlighted(text)
             Text(

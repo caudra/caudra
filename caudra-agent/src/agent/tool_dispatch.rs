@@ -50,7 +50,7 @@ use crate::{
     AgentError, AgentEvent, CancelToken, LuaToolProvenance, TextOutput, ToolAccounting,
     ToolDoneEvent, ToolOutput, ToolStartEvent,
 };
-use caudra_config::limits::{LimitPart, Refusal};
+use caudra_config::limits::{Blocked, LevelOwner, LimitPart, Refusal};
 use caudra_config::{ToolKey, resolve_shell_background};
 use caudra_providers::TokenScale;
 use caudra_storage::decision_log::DecisionEffect;
@@ -584,7 +584,15 @@ pub(crate) async fn run_screened(
             done.into()
         }
         _ if let Some(refusal) = space_refusal => {
-            refused_by_space(id, Arc::from(canonical), &refusal)
+            refused_by_space(
+                id,
+                Arc::from(canonical),
+                refusal,
+                entry.as_ref(),
+                input,
+                ctx,
+            )
+            .await
         }
         _ if !available => {
             let message = if ctx.policy().is_read_only()
@@ -1023,14 +1031,9 @@ async fn run_inner(
 
         // Delivery is Caudra's to decide, so the executor never sees it.
         let background_request = input.get(SHELL_BACKGROUND_FIELD).cloned();
-        let without_background = (name == SHELL_TOOL && background_request.is_some()).then(|| {
-            let mut stripped = input.clone();
-            if let Some(fields) = stripped.as_object_mut() {
-                fields.remove(SHELL_BACKGROUND_FIELD);
-            }
-            stripped
-        });
-        let input = without_background.as_ref().unwrap_or(input);
+        let stripped =
+            (name == SHELL_TOOL && background_request.is_some()).then(|| without_background(input));
+        let input = stripped.as_ref().unwrap_or(input);
 
         let invocation = match entry.tool.parse(input) {
             Ok(inv) => inv,
@@ -1207,7 +1210,7 @@ async fn run_inner(
             && let Err(refusal) = ctx.space.check(LimitPart::Tool, ctx.limited_as(name))
         {
             invocation.abandon(ctx).await;
-            return refused_by_space(id, tool_id, &refusal);
+            return refused_by_space(id, tool_id, refusal, Some(entry), input, ctx).await;
         }
 
         let header_result = invocation
@@ -2045,10 +2048,61 @@ fn ends_a_wait(ctx: &ToolContext, tool: &str, effect: ToolEffect) -> bool {
 
 /// How a call ends that the session's space refuses. The words are the space's, so no plugin is
 /// named as their author.
-fn refused_by_space(id: String, tool: Arc<str>, refusal: &Refusal) -> DispatchResult {
-    let mut done = ToolDoneEvent::error(id, refusal.to_string()).with_failure(ToolFailure::Denied);
+async fn refused_by_space(
+    id: String,
+    tool: Arc<str>,
+    mut refusal: Refusal,
+    entry: Option<&RegisteredTool>,
+    input: &Value,
+    ctx: &ToolContext,
+) -> DispatchResult {
+    if let (Refusal::Blocked(blocked), Some(entry)) = (&mut refusal, entry) {
+        blocked.reads = would_read(blocked, entry, input, ctx).await;
+    }
+    let text = refusal.to_string();
+    let mut done = ToolDoneEvent::error(id, text.clone()).with_failure(ToolFailure::Denied);
+    done.output = ToolOutput::Plain(TextOutput::refused(text, &refusal));
     done.tool = tool;
     done.into()
+}
+
+/// Whether the call that `blocked` refuses would run once the space behind it allowed the shell
+/// only commands that read.
+async fn would_read(
+    blocked: &Blocked,
+    entry: &RegisteredTool,
+    input: &Value,
+    ctx: &ToolContext,
+) -> bool {
+    let is_shell = entry.tool.name() == SHELL_TOOL
+        && matches!(entry.source, ToolSource::Native { trusted: true, .. });
+    if !is_shell
+        || !matches!(blocked.by, LevelOwner::Space { .. })
+        || !ctx
+            .space
+            .shown()
+            .limits()
+            .blocked_once(LimitPart::Tool, SHELL_TOOL)
+    {
+        return false;
+    }
+    let Ok(invocation) = entry.tool.parse(&without_background(input)) else {
+        return false;
+    };
+    if invocation.preflight(ctx).await.is_err() {
+        return false;
+    }
+    let ctx = ctx.clone();
+    smol::unblock(move || invocation.check_read_only(&ctx).is_ok()).await
+}
+
+/// `input` as the shell itself takes it.
+fn without_background(input: &Value) -> Value {
+    let mut stripped = input.clone();
+    if let Some(fields) = stripped.as_object_mut() {
+        fields.remove(SHELL_BACKGROUND_FIELD);
+    }
+    stripped
 }
 
 /// A name neither registered nor local is left for the dispatcher to report as unknown.
@@ -2652,7 +2706,6 @@ pub(crate) mod tests {
     use std::sync::{Arc, LazyLock, Weak};
 
     use caudra_config::decisions::{DecisionFeatures, DecisionsConfig, FeatureMode};
-    use caudra_config::limits::{Blocked, LevelOwner};
     use caudra_config::spaces::SpaceContext;
     use caudra_config::{
         DefaultEffect, Effect, PermissionRule, PermissionsConfig, SHELL_SYNC_REQUIRED, ToolKey,
@@ -7848,6 +7901,7 @@ pub(crate) mod tests {
             part,
             item: item.to_owned(),
             by: LevelOwner::Task(SCOUT.to_owned()),
+            reads: false,
         })
     }
 

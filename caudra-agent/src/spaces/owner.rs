@@ -26,7 +26,7 @@ use caudra_storage::project_identity::ProjectId;
 use caudra_storage::project_registry::{Binding, DecidedBy, ProjectRegistryError};
 use caudra_storage::secrets::list_remembered_secrets;
 use caudra_storage::sessions::{PermissionMode, SessionDatabase, SessionError, open_instances};
-use caudra_storage::spaces::limits::{BLOCKED, Budget, BudgetPeriod, Limits};
+use caudra_storage::spaces::limits::{BLOCKED, Budget, BudgetPeriod, Limits, READ_ONLY_COMMANDS};
 use caudra_storage::spaces::{
     ALL_SPACES, Access, Change, ItemKind, NewSpace, PATH_SEPARATOR, Revision, Space, SpaceError,
     SpaceSpend, SpaceTree, Spaces, can_undo, scoped, split_scoped,
@@ -44,6 +44,7 @@ use crate::projects::operator::{SessionsByFolder, by_folder, move_to_space, work
 use crate::secrets::scope::{
     DroppedSecret, hand_over_leftovers, hand_over_remembered, stays_behind,
 };
+use crate::tools::SHELL_TOOL_NAME;
 
 /// How many changes [`history`] answers at once.
 const HISTORY_PAGE: usize = 50;
@@ -54,6 +55,8 @@ const NO_CENTS: &str = ".00";
 const SPACE_COMMAND: [&str; 2] = ["caudra", "space"];
 const ALLOW_ACTION: &str = "allow";
 const BLOCK_ACTION: &str = "block";
+/// What a session loses that used the shell, once only commands that read run.
+const MORE_THAN_READ: &str = "commands that do more than read";
 
 #[derive(Debug, Error)]
 pub enum OwnerError {
@@ -721,6 +724,16 @@ impl<'a> Editor<'a> {
             let names = names.iter().filter(|name| refused(LimitPart::Tool, name));
             lost.extend(names.map(|name| format!("the tool {name}")));
         }
+        let only_reads = |view: &SpaceView| {
+            let limits = view.limits();
+            let shell = limits.allows(LimitPart::Tool, SHELL_TOOL_NAME);
+            shell.then(|| limits.read_only_commands().is_some())
+        };
+        if (only_reads(before), only_reads(after)) == (Some(false), Some(true))
+            && uses.tools.iter().any(|(tool, _)| tool == SHELL_TOOL_NAME)
+        {
+            lost.insert(MORE_THAN_READ.to_owned());
+        }
         for key in &uses.models {
             let (kind, model) = model_of(key);
             if refused(LimitPart::Model(kind), model) {
@@ -1117,41 +1130,39 @@ pub fn spent_in(
 }
 
 /// The command that lifts what `refusal` names, `None` unless the limits of a
-/// space block it. A budget or a pause is not lifted by allowing an item.
+/// space block it. A budget or a pause is not lifted by allowing an item. For a
+/// command that reads it allows only those.
 pub fn allow_command(refusal: &Refusal) -> Option<String> {
-    let (part, item, by) = match refusal {
-        Refusal::Blocked(Blocked { part, item, by }) => (part.path(), item.clone(), by),
-        Refusal::BlockedCall { call, by } => (BLOCKED, call.to_string(), by),
+    let (by, words): (_, &[&str]) = match refusal {
+        Refusal::Blocked(Blocked {
+            reads: true, by, ..
+        }) => (by, &[READ_ONLY_COMMANDS]),
+        Refusal::Blocked(Blocked { part, item, by, .. }) => (by, &[part.path(), item]),
+        Refusal::BlockedCall { call, by } => (by, &[BLOCKED, &call.to_string()]),
         _ => return None,
     };
     let LevelOwner::Space { id, .. } = by else {
         return None;
     };
-    space_command(ALLOW_ACTION, *id, part, &item)
+    space_command(ALLOW_ACTION, *id, words)
 }
 
 /// The command that blocks what a prompt offers to block.
 pub fn block_command(block: &SpaceBlock) -> Option<String> {
-    space_command(
-        BLOCK_ACTION,
-        block.space,
-        LimitPart::Tool.path(),
-        &block.tool,
-    )
+    let words = [LimitPart::Tool.path(), &block.tool];
+    space_command(BLOCK_ACTION, block.space, &words)
 }
 
-/// The command that does `action` with `item` in the limits of `space`, whose
-/// id it uses, because another space may have the same name. `None` when
-/// control characters in `item` could run something else once pasted.
-fn space_command(action: &str, space: SpaceId, part: &str, item: &str) -> Option<String> {
-    if item.contains(char::is_control) {
+/// The command that does `action` with what `words` name in the limits of
+/// `space`, whose id it uses, because another space may have the same name.
+/// `None` when control characters in them could run something else once pasted.
+fn space_command(action: &str, space: SpaceId, words: &[&str]) -> Option<String> {
+    if words.iter().any(|word| word.contains(char::is_control)) {
         return None;
     }
     let space = space.to_string();
-    let command = SPACE_COMMAND
-        .into_iter()
-        .chain([action, &space, part, item]);
-    Some(shell_words::join(command))
+    let command = SPACE_COMMAND.into_iter().chain([action, &space]);
+    Some(shell_words::join(command.chain(words.iter().copied())))
 }
 
 /// A page of what changed, the newest first.
@@ -1383,7 +1394,6 @@ mod tests {
     use crate::projects;
     use crate::secrets::scope::delete_remembered;
     use crate::spaces::tests::{self, Fixture, OTHER, OUTER, PROJECT, settle};
-    use crate::tools::SHELL_TOOL_NAME;
 
     const ACTOR: &str = "test";
     const HUB: &str = "hub";
@@ -1567,6 +1577,7 @@ mod tests {
                 part: LimitPart::Tool,
                 item: item.to_owned(),
                 by: by.clone(),
+                reads: false,
             })
         };
         let space = LevelOwner::Space {
@@ -1577,10 +1588,21 @@ mod tests {
             allow_command(&blocks(SHELL_TOOL_NAME, &space)),
             Some(format!("caudra space allow {GENERAL} tools shell"))
         );
+        let reads = Refusal::from(Blocked {
+            part: LimitPart::Tool,
+            item: SHELL_TOOL_NAME.to_owned(),
+            by: space.clone(),
+            reads: true,
+        });
+        assert_eq!(
+            allow_command(&reads),
+            Some(format!("caudra space allow {GENERAL} read_only_commands"))
+        );
         for refusal in [
             blocks("shell\u{15}reboot\r", &space),
             blocks(SHELL_TOOL_NAME, &LevelOwner::Task(TITLE.to_owned())),
             blocks(SHELL_TOOL_NAME, &LevelOwner::Agent(ALIAS.to_owned())),
+            Refusal::NotReadOnly { by: space.clone() },
             Refusal::Paused { by: space },
         ] {
             assert_eq!(allow_command(&refusal), None, "{refusal}");
@@ -2186,6 +2208,8 @@ mod tests {
     #[test_case(|space| change(space, json!({"limits": {"models": {"images": {"only": []}}}})), &["the model openai/gpt-image-2"]; "an_image_model")]
     #[test_case(|_| take(GENERAL, ItemKind::App, APP), &["the app builds"]; "an_item_out_of_reach")]
     #[test_case(|space| change(space, json!({"limits": {"tools": {"except": ["file_write"]}}})), &[]; "a_tool_that_never_answered")]
+    #[test_case(|space| change(space, json!({"limits": {"read_only_commands": true}})), &[MORE_THAN_READ]; "what_the_shell_does_besides_reading")]
+    #[test_case(|space| change(space, json!({"limits": {"tools": {"except": ["shell"]}, "read_only_commands": true}})), &["the tool shell"]; "the_whole_shell_once")]
     fn affected_names_who_used_what_is_blocked(edit: fn(SpaceId) -> Edit, loses: &[&str]) {
         let fixture = Fixture::new(DecidedBy::Operator);
         open(&fixture.state).unwrap().install_app(APP).unwrap();
@@ -2246,6 +2270,35 @@ mod tests {
         let again = made(&fixture.state, allow, true).unwrap();
         assert!(again.removed.is_empty());
         assert_eq!((again.change, again.revision), (None, allowed.revision));
+    }
+
+    #[test]
+    fn a_session_that_never_ran_a_command_loses_none() {
+        let fixture = Fixture::new(DecidedBy::Operator);
+        let mut session = StoredSession::new(CHAT_MODEL, fixture.cwd.to_str().unwrap());
+        session.set_space(Some(fixture.home));
+        let mut database = open(&fixture.state).unwrap();
+        database.save(&session, None).unwrap();
+        let _lease = SessionLease::acquire(&fixture.state, session.id).unwrap();
+        let limits = json!({"limits": {"read_only_commands": true}});
+        let limited = made(&fixture.state, change(fixture.home, limits), true).unwrap();
+        assert_eq!(limited.affected, []);
+    }
+
+    #[test]
+    fn allowing_commands_that_read_takes_nothing_from_an_open_session() {
+        let fixture = Fixture::new(DecidedBy::Operator);
+        let (_session, _lease) = open_session(&fixture, fixture.home);
+        let blocks = json!({"limits": {"tools": {"except": ["shell"]}}});
+        made(&fixture.state, change(fixture.home, blocks), true).unwrap();
+        let allow = Edit::Allow {
+            space: fixture.home,
+            what: Allowance::ReadOnlyCommands,
+        };
+        let allowed = made(&fixture.state, allow, true).unwrap();
+        assert_eq!(allowed.change, Some(allowed.revision));
+        assert_eq!(allowed.affected, []);
+        assert_eq!(allowed.removed, Vec::<String>::new());
     }
 
     #[test]

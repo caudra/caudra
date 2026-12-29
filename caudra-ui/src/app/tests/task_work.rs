@@ -929,6 +929,7 @@ fn a_finished_turn_files_its_account_and_blocks(message: fn(AgentEvent) -> Msg) 
                 id: GENERAL,
                 name: String::new(),
             },
+            reads: false,
         }))
     };
     let mut turn = turn_complete(TokenUsage::default(), MODEL, None);

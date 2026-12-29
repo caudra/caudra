@@ -2248,6 +2248,8 @@ pub struct StreamResponse {
     pub message: Message,
     pub usage: TokenUsage,
     pub stop_reason: Option<StopReason>,
+    /// Why the provider refused to answer, in its own words, when it says.
+    pub refusal: Option<String>,
     pub tool_name_aliases: Option<ToolNameAliases>,
     pub invalid_tool_inputs: HashMap<String, InvalidToolInput>,
     /// The provider account that served the request, set by the routing provider.

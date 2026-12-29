@@ -1,3 +1,4 @@
+import { Sticky } from "#web/components/surfaces/sticky"
 import type { Outline } from "@/graph/schema"
 import type { RowsQuery } from "@/graph/schema"
 import { ALL_LINKS, ALL_OBJECTS, LINK_TYPES, OUTLINE_LABEL, TYPES } from "./graph-words"
@@ -37,12 +38,12 @@ export function OutlineTree({ outline, query, show }: { outline: Outline; query:
   }
   return <nav aria-label={OUTLINE_LABEL} className="space-y-3 p-2 text-sm">
     <section>
-      <h3 className="px-2 pb-1 text-xs font-medium text-muted-foreground uppercase">{TYPES}</h3>
+      <Sticky className="-mx-2 px-4 pb-1"><h3 className="text-xs font-medium text-muted-foreground uppercase">{TYPES}</h3></Sticky>
       {row(ALL_OBJECTS, outline.objects, kind === "objects" && !query.types?.length, () => show({ kind: "objects" }))}
       {tree(null, 1, new Set())}
     </section>
     <section>
-      <h3 className="px-2 pb-1 text-xs font-medium text-muted-foreground uppercase">{LINK_TYPES}</h3>
+      <Sticky className="-mx-2 px-4 pb-1"><h3 className="text-xs font-medium text-muted-foreground uppercase">{LINK_TYPES}</h3></Sticky>
       {row(ALL_LINKS, outline.links, kind === "links" && !query.types?.length, () => show({ kind: "links" }))}
       <ul className="space-y-px">
         {outline.link_types.map(entry => <li key={entry.id}>{row(entry.label ?? entry.id, entry.count, kind === "links" && picked(entry.id), () => show({ kind: "links", types: [entry.id] }), 1)}</li>)}

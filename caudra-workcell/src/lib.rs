@@ -29,7 +29,7 @@ pub use pattern_analysis::{
     PatternOmissionReason, PatternSourceObligation, PatternSourceObligations,
     analyze_pattern_calls,
 };
-use shell_environment::{forwarded_summary, local_shell_environment};
+use shell_environment::{forwarded_summary, keep_to_reading, local_shell_environment};
 pub use websearch::{BackendStatus, SettingSource, WebsearchControl, WebsearchReport};
 
 use std::borrow::Cow;
@@ -63,7 +63,7 @@ use caudra_agent::tools::native::browser;
 use caudra_agent::tools::shell_result::shell_result;
 use caudra_agent::tools::{
     BoxFuture, DEADLINE_EXCEEDED, DescriptionContext, ExecFuture, HeaderFuture, HeaderResult,
-    PYTHON_EXECUTION_TOOL_NAME, ParseError, PartialOutputFilter, PermissionIntent,
+    NotRead, PYTHON_EXECUTION_TOOL_NAME, ParseError, PartialOutputFilter, PermissionIntent,
     PermissionScopes, PlanModeAccess, RegistryError, SHELL_TOOL_NAME, Tool, ToolAudience,
     ToolContext, ToolEffect, ToolError, ToolExecResult, ToolFailure, ToolInvocation, ToolLive,
     ToolRegistry, ToolSource, expand_tilde, output_so_far,
@@ -77,6 +77,7 @@ use caudra_agent::{
     SnapshotLine, SourceCodeGraphRow, TextOutput, TokenScale, ToolInput, ToolOutput, counted,
     tally,
 };
+use caudra_config::limits::Refusal;
 use caudra_config::{
     CODE_INTEL_TOOL_NAME, ShellNativeRedirect, WebConfig, WebNetwork, WebUserAgent,
 };
@@ -154,6 +155,9 @@ const FILE_READ_TOOL: &str = "file_read";
 /// What the local `file_read` adds to Workcell's description, which a host without document
 /// conversion keeps.
 const FILE_READ_DOCUMENTS: &str = "\n- Office documents (Word, PowerPoint, Excel) and PDFs read as Markdown converted from the file, for reading only.";
+/// What `shell` adds to it, because Workcell knows no spaces. The same whatever the limits are, so
+/// a change of them keeps the prompt cache.
+const SHELL_LIMITS: &str = "\n- Your space may allow only commands that read. The notice \"Your space\" says so, and shell then refuses everything else.";
 const PRESENTED_TOOL_RUNS_NOTHING: &str =
     "this tool only shows the calls a stored session made; open the session to run it";
 /// The year a description states when the clock cannot be read.
@@ -283,9 +287,6 @@ struct HostInner {
 impl HostInner {
     fn specs(&self) -> Vec<ToolSpec> {
         let mut specs = workcell::files::specs(ALLOW_WRITE);
-        if let Some(read) = specs.iter_mut().find(|spec| spec.name == FILE_READ_TOOL) {
-            read.description.push_str(FILE_READ_DOCUMENTS);
-        }
         specs.extend(workcell::web::specs(
             current_year(),
             &self.web.snapshot().configuration,
@@ -293,6 +294,14 @@ impl HostInner {
         specs.extend(workcell::shell::specs());
         specs.extend(workcell::source_code_graph::specs());
         specs.push(workcell::environment::spec());
+        for (tool, addition) in [
+            (FILE_READ_TOOL, FILE_READ_DOCUMENTS),
+            (SHELL_TOOL_NAME, SHELL_LIMITS),
+        ] {
+            if let Some(spec) = specs.iter_mut().find(|spec| spec.name == tool) {
+                spec.description.push_str(addition);
+            }
+        }
         specs
     }
 
@@ -941,7 +950,7 @@ enum PreparedExecution {
     FilePatch(FileToolGroup, PreparedFilePatch),
     Websearch(PreparedWebsearch),
     Webfetch(Box<PreparedWebfetch>),
-    Shell(ShellToolGroup, Box<PreparedShell>, Arc<Redactor>),
+    Shell(ShellToolGroup, Box<PreparedShell>, LocalShell),
     SourceCodeGraph(Arc<SourceCodeGraphToolGroup>),
     Environment(Arc<ExecutionEnvironment>),
     None,
@@ -1231,12 +1240,8 @@ impl WorkcellInvocation {
                 let cwd = project.clone();
                 let input = input.clone();
                 let output_filter = ctx.config.shell_output_filter;
-                let LocalShell { overlay, redactor } = LocalShell::capture(ctx);
-                let environment = local_shell_environment(
-                    overlay,
-                    ctx.session_id.as_ref().map(SessionRef::id),
-                    origin_capture(ctx).as_ref(),
-                );
+                let local = LocalShell::capture(ctx);
+                let environment = local.overlay.clone().into();
                 let (group, shell) = self
                     .host
                     .run(ctx, move |_| async move {
@@ -1252,10 +1257,11 @@ impl WorkcellInvocation {
                         Ok::<_, ToolError>((group, prepared))
                     })
                     .await??;
+                let (shell, _) = held_to_reading(ctx, Box::new(shell)).await?;
                 shell_prepared(
                     group,
                     shell,
-                    Arc::new(redactor),
+                    local,
                     &project,
                     &ctx.permissions.read_roots(),
                     self.raw_input.as_ref(),
@@ -1338,6 +1344,18 @@ impl WorkcellInvocation {
                     "Workcell invocation preparation was already consumed",
                 )
             })
+    }
+
+    /// What `read` finds in the prepared shell line, or `None` for another tool.
+    fn prepared_shell<T>(&self, read: impl FnOnce(&PreparedShell) -> T) -> Option<T> {
+        let prepared = self
+            .prepared
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        match &prepared.as_ref()?.execution {
+            PreparedExecution::Shell(_, shell, _) => Some(read(shell)),
+            _ => None,
+        }
     }
 
     fn prepared_targets(&self, select: impl Fn(&PreparedInvocation) -> &[PathBuf]) -> Vec<PathBuf> {
@@ -1536,19 +1554,8 @@ impl ToolInvocation for WorkcellInvocation {
     }
 
     fn partial_output_filter(&self) -> Option<PartialOutputFilter> {
-        match self
-            .prepared
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .as_ref()
-            .map(|prepared| &prepared.execution)
-        {
-            Some(PreparedExecution::Shell(_, shell, _)) => {
-                let filter = shell.output_filter();
-                Some(Arc::new(move |text: &str| filter.apply(text)))
-            }
-            _ => None,
-        }
+        let filter = self.prepared_shell(PreparedShell::output_filter)?;
+        Some(Arc::new(move |text: &str| filter.apply(text)))
     }
 
     fn start_header(&self, _root: &Path) -> HeaderFuture {
@@ -1572,18 +1579,8 @@ impl ToolInvocation for WorkcellInvocation {
         if !matches!(self.input, Input::Shell(_)) {
             return RecordScope::of_files(&self.mutation_targets(ctx), root);
         }
-        match self
-            .prepared
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .as_ref()
-            .map(|prepared| &prepared.execution)
-        {
-            Some(PreparedExecution::Shell(_, shell, _)) => {
-                shell_record_scope::prepared_shell_record_scope(shell, root)
-            }
-            _ => Some(RecordScope::Workspace),
-        }
+        self.prepared_shell(|shell| shell_record_scope::prepared_shell_record_scope(shell, root))
+            .unwrap_or(Some(RecordScope::Workspace))
     }
 
     fn read_targets(&self, _ctx: &ToolContext) -> Vec<PathBuf> {
@@ -1604,9 +1601,11 @@ impl ToolInvocation for WorkcellInvocation {
     /// A shell line counts as read-only when every one of its commands only
     /// reads, wherever it reaches: how far it may reach without asking is the
     /// permission rules' answer, not the effect's. An unparsed line keeps the
-    /// registered effect.
+    /// registered effect, and so does one that is refused to an agent that may
+    /// only read.
     fn call_effect(&self, registered: ToolEffect) -> ToolEffect {
-        if self.plan_mode_access() == PlanModeAccess::ReadOnly {
+        if self.plan_mode_access() == PlanModeAccess::ReadOnly && self.read_only_refusal().is_none()
+        {
             ToolEffect::ReadOnly
         } else {
             registered
@@ -1614,18 +1613,19 @@ impl ToolInvocation for WorkcellInvocation {
     }
 
     fn read_only_refusal(&self) -> Option<String> {
-        let prepared = self
-            .prepared
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let Some(PreparedExecution::Shell(_, shell, _)) =
-            prepared.as_ref().map(|prepared| &prepared.execution)
-        else {
-            return None;
-        };
-        let program = shell.bash_program().ok()?;
-        let contexts = shell.bash_command_contexts().ok()?;
-        read_only_shell::refusal(&pattern_analysis::shell_facts(program, &contexts))
+        self.prepared_shell(|shell| {
+            let program = shell.bash_program().ok()?;
+            let contexts = shell.bash_command_contexts().ok()?;
+            read_only_shell::refusal(&pattern_analysis::shell_facts(program, &contexts))
+        })?
+    }
+
+    fn check_read_only(&self, ctx: &ToolContext) -> Result<(), NotRead> {
+        if !matches!(self.input, Input::Shell(_)) {
+            return Ok(());
+        }
+        self.prepared_shell(|shell| read_only_shell::check_read_only(shell, &ctx.permissions))
+            .unwrap_or_else(|| Err(NotRead::Unproven(read_only_shell::UNPARSED_REFUSAL.into())))
     }
 
     fn preflight<'a>(
@@ -1909,12 +1909,27 @@ impl WorkcellInvocation {
                     Err(error) => failed(error),
                 }
             }
-            (Input::Shell(_), PreparedExecution::Shell(group, prepared, redactor)) => {
+            (Input::Shell(_), PreparedExecution::Shell(group, prepared, local)) => {
+                let (prepared, only_reads) = match held_to_reading(ctx, prepared).await {
+                    Ok(held) => held,
+                    Err(error) => return failed(error),
+                };
+                let mut overlay = local.overlay;
+                let capture = if only_reads {
+                    keep_to_reading(&mut overlay);
+                    None
+                } else {
+                    origin_capture(ctx).inspect(|capture| capture.extend_overlay(&mut overlay))
+                };
+                let group = group.with_environment(local_shell_environment(
+                    overlay,
+                    ctx.session_id.as_ref().map(SessionRef::id),
+                ));
+                let redactor = Arc::new(local.redactor);
                 let progress = Arc::new(NativeProgressSink::new(ctx, Arc::clone(&redactor)));
                 progress.publish_live_buf(ctx);
                 let printed = Arc::clone(&progress.body);
                 let reduce = prepared.output_filter();
-                let capture = origin_capture(ctx);
                 match self
                     .host
                     .run(ctx, move |token| async move {
@@ -2444,11 +2459,41 @@ fn origin_capture(ctx: &ToolContext) -> Option<OriginCapture> {
     )
 }
 
+/// Refuses a line that does more than read where the agent's space allows no more. Also tells
+/// whether it is such a space, for the environment of the line.
+async fn held_to_reading(
+    ctx: &ToolContext,
+    shell: Box<PreparedShell>,
+) -> Result<(Box<PreparedShell>, bool), ToolError> {
+    let view = ctx
+        .space
+        .current()
+        .map_err(|refusal| ctx.space.refuse(refusal))?;
+    let Some(by) = view.limits().read_only_commands() else {
+        return Ok((shell, false));
+    };
+    let permissions = Arc::clone(&ctx.permissions);
+    let (shell, checked) = smol::unblock(move || {
+        let checked = read_only_shell::check_read_only(&shell, &permissions);
+        (shell, checked)
+    })
+    .await;
+    let refusal = match checked {
+        Ok(()) => return Ok((shell, true)),
+        Err(NotRead::Closed(refusal)) => refusal,
+        Err(NotRead::Unproven(reason)) => {
+            let refusal = ctx.space.refuse(Refusal::NotReadOnly { by: by.clone() });
+            format!("{refusal}. {reason}")
+        }
+    };
+    Err(ToolError::new(ToolFailure::Denied, refusal))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn shell_prepared(
     group: ShellToolGroup,
-    shell: PreparedShell,
-    redactor: Arc<Redactor>,
+    shell: Box<PreparedShell>,
+    local: LocalShell,
     project: &Path,
     read_roots: &ReadRoots,
     raw_input: Option<&Value>,
@@ -2617,7 +2662,7 @@ fn shell_prepared(
             },
         )
         .with_authority(PermissionAuthorityProfile::Shell),
-        execution: PreparedExecution::Shell(group, Box::new(shell), redactor),
+        execution: PreparedExecution::Shell(group, shell, local),
         // A command's writes are not knowable from its text, so shell neither
         // takes guards nor invalidates the tracker.
         mutation_targets: Vec::new(),
@@ -3691,7 +3736,7 @@ mod tests {
         permission_state::PermissionState,
         secrets::save_remembered_secret,
         sessions::SessionDatabase,
-        spaces::GENERAL,
+        spaces::{GENERAL, limits::Limits},
         tool_ledger::ToolOutcome,
         tool_outputs::ToolOutputStore,
     };
@@ -4040,7 +4085,9 @@ mod tests {
                 .remove("background");
             assert_eq!(published, original_schema);
             assert_eq!(background.is_some(), supported);
-            let description = definition["description"].as_str().unwrap().to_lowercase();
+            let description = definition["description"].as_str().unwrap();
+            assert!(description.contains(SHELL_LIMITS));
+            let description = description.to_lowercase();
             assert!(description.contains("timeout"));
             if supported {
                 assert!(description.contains("10m"));
@@ -4875,6 +4922,7 @@ mod tests {
     #[test_case("ls caudra-highlight/* | head -30" => vec![true, true] ; "a_listing_piped_to_a_slice")]
     #[test_case("cat caudra-highlight/Cargo.toml && ls caudra-highlight/* | head -30 && wc -l caudra-highlight/src/*" => vec![true, true, true, true] ; "the_reported_line")]
     #[test_case("cat caudra-highlight/.e*" => vec![false] ; "a_dotfile_named_explicitly")]
+    #[test_case("grep -A 3 --label caudra-highlight/* /etc/passwd" => vec![false] ; "a_file_behind_two_names_for_one_value")]
     #[cfg_attr(unix, test_case("cat escape/*" => vec![false] ; "a_match_linking_out"))]
     #[cfg_attr(unix, test_case("cat linked/*" => vec![false] ; "a_glob_through_a_linked_directory"))]
     #[test_case("ls missing/*" => vec![true] ; "no_match_passes_the_pattern_inside")]
@@ -5118,6 +5166,17 @@ mod tests {
     /// has parsed the line: before that the invocation cannot tell a confined
     /// read from a build, so it keeps the registered worst case.
     fn shell_call_effect(root: &Path, command: &str, preflight: bool) -> ToolEffect {
+        judged_shell_call(root, command, preflight, |invocation, _| {
+            invocation.call_effect(ToolEffect::Mutating)
+        })
+    }
+
+    fn judged_shell_call<T>(
+        root: &Path,
+        command: &str,
+        preflight: bool,
+        judge: impl FnOnce(&dyn ToolInvocation, &ToolContext) -> T,
+    ) -> T {
         let (_host, registry) = host_and_registry(root);
         let ctx = context(root, Arc::clone(&registry), CancelToken::none());
         let invocation = registry
@@ -5129,7 +5188,7 @@ mod tests {
         if preflight {
             smol::block_on(invocation.preflight(&ctx)).expect("shell preflight");
         }
-        invocation.call_effect(ToolEffect::Mutating)
+        judge(invocation.as_ref(), &ctx)
     }
 
     #[test_case("rg needle src", true => ToolEffect::ReadOnly ; "a confined read")]
@@ -5143,6 +5202,9 @@ mod tests {
     #[test_case("rg needle src && cargo build", true => ToolEffect::Mutating ; "one command short")]
     #[test_case("$UNREADABLE", true => ToolEffect::Mutating ; "a line nobody could parse")]
     #[test_case("rg needle src", false => ToolEffect::Mutating ; "a line nobody has parsed")]
+    #[test_case("unset NAME; rg needle src", true => ToolEffect::Mutating ; "a line that clears a variable")]
+    #[test_case("tail -f notes.md", true => ToolEffect::Mutating ; "a read that never ends")]
+    #[test_case("tail -n 5 notes.md", true => ToolEffect::ReadOnly ; "a read that ends")]
     fn a_shell_line_is_read_only_when_every_command_only_reads(
         command: &str,
         preflight: bool,
@@ -5151,7 +5213,124 @@ mod tests {
         shell_call_effect(root.path(), command, preflight)
     }
 
+    #[test_case("cat notes.md", true => true; "a_read")]
+    #[test_case("touch notes.md", true => false; "a_write")]
+    #[test_case("cat notes.md", false => false; "a_line_nobody_has_parsed")]
+    fn a_shell_line_passes_the_read_only_check(command: &str, preflight: bool) -> bool {
+        let root = TempDir::new().expect("tempdir");
+        judged_shell_call(root.path(), command, preflight, |invocation, ctx| {
+            invocation.check_read_only(ctx).is_ok()
+        })
+    }
+
     const RECORDED_FILE: &str = "notes.md";
+    const LIMITED_TASK: &str = "survey";
+    const NO_LIMITS: &str = "{}";
+    const NO_TOOLS: &str = r#"{"tools": {"only": []}}"#;
+    const ONLY_READING: &str = r#"{"read_only_commands": true}"#;
+
+    /// `ctx` for an agent that runs only commands that read.
+    fn only_reading(ctx: &ToolContext) -> ToolContext {
+        let limits = Limits {
+            read_only_commands: true,
+            ..Limits::default()
+        };
+        let mut limited = ctx.clone();
+        limited.space = ctx.space.with_limits(LIMITED_TASK, limits).expect("limits");
+        limited
+    }
+
+    #[test]
+    fn nobody_is_asked_about_a_command_that_its_space_refuses() {
+        let root = TempDir::new().expect("tempdir");
+        let command = format!("touch {RECORDED_FILE}");
+        let refused = judged_shell_call(root.path(), &command, false, |invocation, ctx| {
+            let asked = smol::block_on(invocation.preflight(&only_reading(ctx)));
+            asked.err().map(|error| error.failure)
+        });
+        assert_eq!(refused, Some(ToolFailure::Denied));
+    }
+
+    /// The limits may change while a command waits for its permission.
+    #[test]
+    fn a_command_answers_to_the_limits_it_starts_under() {
+        let root = TempDir::new().expect("tempdir");
+        let (_host, registry) = host_and_registry(root.path());
+        let ctx = context(root.path(), Arc::clone(&registry), CancelToken::none());
+        let invocation = registry
+            .get(SHELL_TOOL_NAME)
+            .expect("registered shell")
+            .tool
+            .parse(&json!({"command": format!("touch {RECORDED_FILE}")}))
+            .expect("valid shell input");
+        smol::block_on(invocation.preflight(&ctx)).expect("nothing limits the command yet");
+        let limited = only_reading(&ctx);
+
+        let result = smol::block_on(invocation.execute(&limited));
+
+        assert_eq!(result.failure, Some(ToolFailure::Denied));
+        let refusal = result.output.expect_err("a refusal");
+        assert!(
+            matches!(
+                limited.space.refusal_in(&refusal),
+                Some(Refusal::NotReadOnly { .. })
+            ),
+            "{refusal}"
+        );
+        assert!(!root.path().join(RECORDED_FILE).exists());
+    }
+
+    fn command(line: &str) -> Value {
+        json!({"command": line})
+    }
+
+    /// The `limits` are those of a space, of one inside it, and of a task there.
+    #[test_case(SHELL_TOOL_NAME, command("ls"), [NO_LIMITS, NO_TOOLS, NO_LIMITS] => true; "a_command_that_reads")]
+    #[test_case(SHELL_TOOL_NAME, command("ls"), [NO_TOOLS, NO_LIMITS, NO_LIMITS] => true; "one_that_an_outer_space_blocks")]
+    #[test_case(SHELL_TOOL_NAME, command("ls"), [ONLY_READING, NO_TOOLS, NO_LIMITS] => true; "one_where_an_outer_space_allows_only_those")]
+    #[test_case(SHELL_TOOL_NAME, json!({"command": "ls", "background": true}), [NO_LIMITS, NO_TOOLS, NO_LIMITS] => true; "one_in_the_background")]
+    #[test_case(SHELL_TOOL_NAME, command("touch notes.md"), [NO_LIMITS, NO_TOOLS, NO_LIMITS] => false; "a_command_that_does_more")]
+    #[test_case(SHELL_TOOL_NAME, command("ls"), [NO_TOOLS, NO_TOOLS, NO_LIMITS] => false; "one_that_two_spaces_block")]
+    #[test_case(SHELL_TOOL_NAME, command("ls"), [NO_LIMITS, NO_LIMITS, NO_TOOLS] => false; "one_that_a_task_blocks")]
+    #[test_case(SHELL_TOOL_NAME, command("ls"), [NO_LIMITS, NO_TOOLS, NO_TOOLS] => false; "one_that_a_space_and_a_task_block")]
+    #[test_case(FILE_GLOB_TOOL_NAME, json!({"pattern": "*"}), [NO_LIMITS, NO_TOOLS, NO_LIMITS] => false; "another_tool")]
+    fn a_refusal_says_whether_the_shell_would_only_read(
+        tool: &str,
+        input: Value,
+        limits: [&str; 3],
+    ) -> bool {
+        let [outer, inner, task] =
+            limits.map(|limits| serde_json::from_str::<Limits>(limits).expect("limits"));
+        let (root, state) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let state = StateDir::from_path(state.path().to_path_buf());
+        let database = SessionDatabase::open_state(&state).unwrap();
+        let spaces = database.spaces();
+        let [around, space] = ["Caudra", "Release"].map(|name| spaces.made(name));
+        spaces.changed(around, |space| space.limits = outer);
+        spaces.changed(space, |space| {
+            space.parent = Some(around);
+            space.limits = inner;
+        });
+        let (_host, registry) = host_and_registry(root.path());
+        let mut ctx = context(root.path(), Arc::clone(&registry), CancelToken::none());
+        let entered = SpaceContext::enter(&state, None, space).expect("space");
+        ctx.space = entered.with_limits(LIMITED_TASK, task).expect("limits");
+
+        let done = smol::block_on(tool_dispatch::run(
+            &registry,
+            None,
+            tool.into(),
+            tool,
+            &input,
+            &ctx,
+            Emit::Silent,
+        ));
+
+        match done.output.refusal() {
+            Some(Refusal::Blocked(blocked)) => blocked.reads,
+            refusal => panic!("{refusal:?}"),
+        }
+    }
 
     fn recorded(paths: &[&str]) -> Option<RecordScope> {
         Some(RecordScope::Paths(

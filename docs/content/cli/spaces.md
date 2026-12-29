@@ -21,7 +21,7 @@ caudra space show Release
 | `show <SPACE>` | Print the limits of a space and where each comes from, what the space spent, whether it is paused, and what belongs to it |
 | `new <NAME>` | Create a space |
 | `set <SPACE>` | Change a space. `--name` renames it |
-| `allow <SPACE> <PART> <ITEM>` | [Allow something the space blocks](#allow-what-a-space-blocks) |
+| `allow <SPACE> <PART> [<ITEM>]` | [Allow something the space blocks](#allow-what-a-space-blocks) |
 | `block <SPACE> <PART> <ITEM>` | [Block something in the space](#block-something-in-a-space) |
 | `move <KIND> <ITEM> <SPACE>` | Give something to another space. A project takes along its sessions and the [memory collections](/docs/memory/global/#collections-and-spaces) that show only in it. An agent that has had a conversation moves only with its project. Spaces that an item is shared with keep their access, except to a secret |
 | `share <KIND> <ITEM> <SPACE>` | [Let another space use something](/docs/spaces/#share-something-with-another-space), or only read it |
@@ -55,9 +55,11 @@ caudra space show Release
 caudra space allow Release websites docs.rs
 caudra space allow Release models.chat anthropic/claude-opus-5
 caudra space allow Release blocked "shell git push *"
+caudra space allow Release read_only_commands
 ```
 
 - Under `blocked`, name the whole entry in one argument.
+- `read_only_commands` takes no `<ITEM>`. Where the space blocks `shell`, agents can then run [commands that only read](/docs/spaces/limits/#allow-only-commands-that-read), except those under `blocked`. Where it allows `shell`, nothing changes.
 - If a pattern such as `anthropic/*` blocks the item, the whole pattern goes. Caudra then says that everything it blocked is allowed now.
 - Only the limits of the space you name change. When a space around it blocks the item too, allow it there as well.
 
@@ -70,7 +72,7 @@ caudra space block Release tools shell
 caudra space block Release websites example.com
 ```
 
-- `<PART>` is one of the parts `allow` takes, except `blocked`.
+- `<PART>` is one of the parts `allow` takes, except `blocked` and `read_only_commands`.
 - If the space lists the only items it allows, the command takes the item off that list. When a broader entry still allows it, as `computer` does for `computer:exec`, Caudra names the entry and changes nothing.
 - The limit holds at once for every session in the space and in the spaces inside it.
 

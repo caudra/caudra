@@ -3306,6 +3306,7 @@ pub(crate) mod testing {
 #[cfg(all(test, unix))]
 mod tests {
     use std::collections::BTreeMap;
+    use std::env;
     use std::fs;
     use std::ops::Deref;
     use std::os::unix::fs::PermissionsExt;
@@ -3320,6 +3321,7 @@ mod tests {
     use base64::engine::general_purpose::STANDARD;
     use caudra_browser::marks::{JPEG, PNG};
     use caudra_config::computers::{MAX_SCREENSHOT_PNG_BYTES, observation_id, screenshot_id};
+    use caudra_config::spaces::SpaceContext;
     use caudra_config::{Effect, PERMISSIONS_VERSION, PermissionRule, PermissionsConfig, ToolKey};
     use caudra_storage::StateDir;
     use caudra_storage::id::{ComputerId, SessionId, SessionRef};
@@ -3330,6 +3332,7 @@ mod tests {
     use caudra_storage::permission_state::PermissionState;
     use caudra_storage::sessions::PermissionMode;
     use caudra_storage::spaces::GENERAL;
+    use caudra_storage::spaces::limits::Limits;
     use futures_lite::future;
     use serde_json::{Value, json};
     use tempfile::TempDir;
@@ -6148,6 +6151,33 @@ mod tests {
         let (prompt, saved) = enforced(&ctx.permissions, &asked, PermissionAnswer::Deny);
 
         assert!(prompt.is_none() && saved);
+    }
+
+    /// Whether a download into a folder of `PATH` may run where only commands
+    /// that read may, and without that limit.
+    #[test]
+    fn a_download_replaces_no_program_where_commands_only_read() {
+        let state = TempDir::new().unwrap();
+        let state = StateDir::from_path(state.path().to_path_buf());
+        let space = SpaceContext::enter(&state, None, GENERAL).unwrap();
+        let limits = Limits {
+            read_only_commands: true,
+            ..Limits::default()
+        };
+        let folder = env::split_paths(&env::var_os("PATH").unwrap())
+            .find(|folder| folder.is_absolute())
+            .unwrap();
+        let ctx = stub_ctx(&AgentMode::Build);
+        ctx.permissions.set_session_mode(Some(PermissionMode::Yolo));
+        let download = transfer_of(DOWNLOAD_ACTION, &folder.join(NOTES));
+        let asked = intent_of(&ctx, download, vec![computer(COMPUTER_ID)]).unwrap();
+
+        let runs = [space.with_limits(NAME, limits).unwrap(), space].map(|space| {
+            ctx.permissions.enter(&space);
+            enforced(&ctx.permissions, &asked, PermissionAnswer::Deny).1
+        });
+
+        assert_eq!(runs, [false, true]);
     }
 
     #[test]

@@ -28,7 +28,7 @@ pub use file_tracker::{FileReadTracker, STALE_READ_MSG, stale_read_message};
 pub use output_so_far::{OUTPUT_SO_FAR_HEADING, output_so_far};
 pub use path_locks::{PathGuards, PathLocks};
 pub use registry::{
-    BoxFuture, ExecFuture, HeaderFuture, HeaderResult, ParseError, PartialOutputFilter,
+    BoxFuture, ExecFuture, HeaderFuture, HeaderResult, NotRead, ParseError, PartialOutputFilter,
     PermissionIntent, PermissionScopes, PlanModeAccess, RegisteredTool, RegistryError, Tool,
     ToolAudience, ToolDefinitions, ToolEffect, ToolError, ToolExecResult, ToolFailure,
     ToolInvocation, ToolRegistry, ToolSource,

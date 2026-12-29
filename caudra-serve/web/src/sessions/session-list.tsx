@@ -1,6 +1,6 @@
 import { CheckCheckIcon, SearchIcon, XIcon } from "lucide-react"
 import { cn } from "cn"
-import { createContext, Fragment, lazy, Suspense, useCallback, useContext, useLayoutEffect, useRef, useState, type DragEvent, type FormEvent, type KeyboardEvent, type ReactNode } from "react"
+import { createContext, lazy, Suspense, useCallback, useContext, useLayoutEffect, useRef, useState, type DragEvent, type FormEvent, type KeyboardEvent, type ReactNode } from "react"
 
 import { Button } from "#web/components/ui/button"
 import { Input } from "#web/components/ui/input"
@@ -203,12 +203,12 @@ function RecentRows({ items }: { items: ListedSession[] }) {
   const groups = recentGroups(items, useClock(midnight))
   if (groups.length < 2) return <Rows items={items} />
   return groups.map((group) => (
-    <Fragment key={group.rows[0]!.id}>
-      <h4 className="px-2 pt-2 pb-0.5 text-xs text-muted-foreground/80" data-testid="recent-divider">
+    <div key={group.rows[0]!.id} className="isolate [--day-height:1.625rem]">
+      <h4 className="sticky top-[calc(var(--list-top,0px)+var(--shelf-height))] z-1 -mx-2 h-(--day-height) bg-sidebar px-4 pt-2 text-xs text-muted-foreground/80" data-testid="recent-divider">
         {group.group}
       </h4>
       <Rows items={group.rows} />
-    </Fragment>
+    </div>
   ))
 }
 
@@ -274,7 +274,7 @@ function Shelf({
         else localStorage.setItem(key, next ? SHELF_OPEN : SHELF_CLOSED)
       }}
     >
-      <summary className={cn(HEADING, "min-h-8 cursor-default pointer-coarse:min-h-11")}>
+      <summary className={cn(HEADING, "min-h-(--shelf-height) cursor-default")}>
         <SectionHeading label={label} count={count} />
       </summary>
       {(open || !deferred) && children}
@@ -408,7 +408,7 @@ export function SidebarScroller({ className, view = "sessions", above, bar, chil
         <HoldInPlaceContext.Provider value={holdInPlace}>
           <div
             ref={scroller}
-            className={className}
+            className={cn("[--shelf-height:2rem] max-md:[--shelf-height:2.75rem] pointer-coarse:[--shelf-height:2.75rem]", className)}
             onScroll={(event) => {
               top.current = event.currentTarget.scrollTop
             }}

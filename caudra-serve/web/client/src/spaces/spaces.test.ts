@@ -3,12 +3,12 @@ import { expect, test } from "bun:test"
 import { PERMISSIONS_OPTION } from "@/acp/wire"
 import { EVENTS_PATH, SNAPSHOT_EVENT, SPACES_EVENT, STATUS_EVENT } from "@/events/stream"
 import type { LinkedNode } from "@/nodes/api"
-import { ALL_SPACES, GENERAL, SPACES_PATH, spacesClient, type Allowance, type Limits, type Mode, type SpaceEdit, type SpaceItem, type SpaceItems, type SpacesView } from "@/spaces/api"
+import { ALL_SPACES, GENERAL, SPACES_PATH, spacesClient, type Allowance, type Limits, type Mode, type SpaceEdit, type SpaceItem, type SetPart, type SpaceItems, type SpacesView } from "@/spaces/api"
 import { choicesFor } from "@/spaces/choices"
 import refusals from "@/spaces/fixtures/refusals.json"
-import { allowanceOf, ancestors, askingSpace, countsBySpace, divided, inherited, isBySpace, limitToOpen, mayHoldComputer, modeCap, PARTS, partOf, pausedBy, spaceOf, spentShare, startSpace, within, withPart, type Part } from "@/spaces/model"
+import { allowancesOf, ancestors, askingSpace, commandsIn, countsBySpace, covering, divided, heldBy, inherited, isBySpace, limitToOpen, mayHoldComputer, modeCap, PARTS, partOf, pausedBy, spaceOf, spentShare, startSpace, within, withNames, withoutNames, withPart, type Commands, type Part } from "@/spaces/model"
 import { limitPartSchema, refusalSchema, type LevelOwner, type LimitPart, type Refusal } from "@/spaces/refusal"
-import { actorName, affectedText, allowWords, blockWords, HOLDS_FOR_OPEN, listText, machineNotes, NOTHING_USED, partWords, placeInSpace, quietText, SHELL_GETS_AROUND, spaceLabel, spaceSummary, spendText } from "@/spaces/text"
+import { actorName, affectedText, allowWords, blockWords, HOLDS_FOR_OPEN, listText, machineNotes, NOTHING_USED, partWords, placeInSpace, quietText, READ_ONLY_GETS_AROUND, SHELL_GETS_AROUND, spaceLabel, spaceSummary, spendText } from "@/spaces/text"
 import { STATUS_RETRY_FIRST_MS, WORKING_GRACE_MS, type AppState, type TokenStorage } from "@/store"
 import { activityPath, CANARY, CAUDRA, CLIENT, NEW_SPACE, NOTHING_DONE, RELEASE, spacesHub, storeOn, TEST_SPACES, testItem, testMachine, testSpace, testStatus, TWO_RELEASES, withSpace, written } from "@/test/spaces"
 
@@ -106,29 +106,33 @@ test("only a chat that asks before a tool can hear of an offer, for a space that
 const PUSH = { tool: "shell", scope: "git push *" }
 const blockedBy = (by: LevelOwner): Refusal => ({ refusal: "blocked", part: "tool", item: "shell", by })
 
-test("what a space blocks can be allowed there, whatever the space was called then", () => {
+test("what a space blocks can be allowed there, whatever the space was called then, and commands that only read before the whole shell", () => {
   const by = { space: { id: RELEASE, name: "Launch" } }
+  const shell: Allowance = { part: "tool", item: "shell" }
   const allowed = (refusal: Refusal) => {
-    const { space, allowance } = allowanceOf(TEST_SPACES, refusal)!
-    return [space.path, allowance]
+    const { space, allowances } = allowancesOf(TEST_SPACES, refusal)!
+    return [space.path, ...allowances]
   }
-  expect(allowed(blockedBy(by))).toEqual(["Caudra/Release", { part: "tool", item: "shell" }])
+  expect(allowed(blockedBy(by))).toEqual(["Caudra/Release", shell])
+  expect(allowed({ refusal: "blocked", ...shell, by, reads: true })).toEqual(["Caudra/Release", { read_only_commands: true }, shell])
   expect(allowed({ refusal: "blocked_call", call: PUSH, by })).toEqual(["Caudra/Release", { call: PUSH }])
 })
 
 test("nothing else that the limits refused can be allowed in a space", () => {
-  const allowed = refusals.map((refusal) => refusalSchema.parse(refusal)).filter((refusal) => allowanceOf(TEST_SPACES, refusal) !== null)
+  const allowed = refusals.map((refusal) => refusalSchema.parse(refusal)).filter((refusal) => allowancesOf(TEST_SPACES, refusal) !== null)
   expect(new Set(allowed.map(({ refusal }) => refusal))).toEqual(new Set(["blocked", "blocked_call"]))
-  for (const by of [{ task: "scout" }, { agent: "reviewer" }, { space: { id: "spc_gone", name: "Release" } }]) expect(allowanceOf(TEST_SPACES, blockedBy(by))).toBeNull()
-  expect(allowanceOf({ ...TEST_SPACES, managed_by: "Home hub" }, blockedBy({ space: { id: RELEASE, name: "Release" } }))).toBeNull()
+  for (const by of [{ task: "scout" }, { agent: "reviewer" }, { space: { id: "spc_gone", name: "Release" } }]) expect(allowancesOf(TEST_SPACES, blockedBy(by))).toBeNull()
+  expect(allowancesOf({ ...TEST_SPACES, managed_by: "Home hub" }, blockedBy({ space: { id: RELEASE, name: "Release" } }))).toBeNull()
 })
 
 const IN_RELEASE = { space: { id: RELEASE, name: "Release" } }
+const WARNINGS: Record<string, string> = { shell: SHELL_GETS_AROUND, "read-only commands": READ_ONLY_GETS_AROUND }
 const opened = (refusal: Refusal) => (isBySpace(refusal) ? limitToOpen(refusal) : undefined)
 
 test.each<[Refusal, ReturnType<typeof opened>]>([
   [{ refusal: "unnamed", part: "repository", by: IN_RELEASE }, { edit: "repositories" }],
   [{ refusal: "unnamed", part: { model: "decision" }, by: IN_RELEASE }, { edit: "models.decisions" }],
+  [{ refusal: "not_read_only", by: IN_RELEASE }, { edit: "commands" }],
   [{ refusal: "spent", budget: { usd: 5, per: "day" }, next: "2026-12-26", by: IN_RELEASE }, { edit: "budget" }],
   [{ refusal: "unpriced", model: "local/qwen", by: IN_RELEASE }, { edit: "budget" }],
   [{ refusal: "paused", by: IN_RELEASE }, {}],
@@ -141,7 +145,7 @@ test.each<[Refusal, ReturnType<typeof opened>]>([
 })
 
 test("every part that holds names has a limit of its own to change", () => {
-  const nameless: Part[] = ["blocked", "effort", "budget"]
+  const nameless: Part[] = ["commands", "effort", "budget"]
   const [plain, models] = limitPartSchema.options
   const parts: LimitPart[] = [...plain.options, ...models.shape.model.options.map((model) => ({ model }))]
   const limits = parts.map((part) => opened({ refusal: "unnamed", part, by: IN_RELEASE })?.edit)
@@ -151,6 +155,7 @@ test("every part that holds names has a limit of its own to change", () => {
 test.each<[Allowance, string]>([
   [{ part: "tool", item: "shell" }, "shell"],
   [{ call: PUSH }, "shell git push *"],
+  [{ read_only_commands: true }, "read-only commands"],
   [{ part: "skill", item: "shell" }, "the skill shell"],
   [{ part: "website", item: "docs.rs" }, "the website docs.rs"],
   [{ part: "provider_account", item: "work" }, "the provider account work"],
@@ -160,9 +165,8 @@ test.each<[Allowance, string]>([
   [{ part: "repository", item: "caudra/caudra" }, "the repository caudra/caudra"],
   [{ part: { model: "embedding" }, item: "openai/*" }, "the model openai/*"],
 ])("allowing %j is asked about %p", (allowance, named) => {
-  const item = "call" in allowance ? named : allowance.item
-  const warning = named === "shell" ? SHELL_GETS_AROUND : undefined
-  expect(allowWords(TEST_SPACES, spaceOf(TEST_SPACES, RELEASE)!, allowance)).toMatchObject({ item, title: `Allow ${named} in Caudra/Release?`, warning, saved: `Release allows ${named} now.` })
+  const item = "part" in allowance ? allowance.item : named
+  expect(allowWords(TEST_SPACES, spaceOf(TEST_SPACES, RELEASE)!, allowance)).toMatchObject({ item, title: `Allow ${named} in Caudra/Release?`, warning: WARNINGS[named], saved: `Release allows ${named} now.` })
 })
 
 test("what a space allows is said of its path where another space has the same name", () => {
@@ -184,6 +188,49 @@ test("a part goes into the document and out of it without touching the others", 
   expect(withPart(limits, "effort", "low")).toEqual({ ...limits, effort: "low" })
 })
 
+test.each<[Limits, Commands | undefined]>([
+  [{}, undefined],
+  [{ tools: { except: ["browser"] }, read_only_commands: false }, undefined],
+  [{ tools: { only: ["file_read", "shell"] } }, undefined],
+  [{ blocked: [PUSH] }, { runs: "all", blocked: [PUSH] }],
+  [{ read_only_commands: true }, { runs: "read_only", blocked: [] }],
+  [{ tools: { except: ["s*"] } }, { runs: "none", blocked: [] }],
+  [{ tools: { only: ["file_read"] }, read_only_commands: true, blocked: [PUSH] }, { runs: "none", blocked: [PUSH] }],
+])("the limits %j say of commands %j", (limits, commands) => {
+  expect(partOf(limits, "commands")).toEqual(commands)
+})
+
+test.each<[Limits["tools"], Limits["tools"], Limits["tools"]]>([
+  [undefined, undefined, { except: ["shell"] }],
+  [{ except: ["browser"] }, { except: ["browser"] }, { except: ["browser", "shell"] }],
+  [{ only: ["file_read", "shell"] }, { only: ["file_read", "shell"] }, { only: ["file_read"] }],
+  [{ only: ["shell"] }, { only: ["shell"] }, { only: [] }],
+  [{ only: ["file_read", "s*"] }, { only: ["file_read", "s*"] }, { only: ["file_read"] }],
+  [{ except: ["browser", "s*"] }, { except: ["browser"] }, { except: ["browser", "s*"] }],
+  [{ only: ["*"] }, { only: ["*"] }, { except: ["shell"] }],
+  [{ except: ["*"] }, { only: ["shell"] }, { except: ["*"] }],
+])("the tools %j become %j once commands run, and %j once none does", (tools, running, stopped) => {
+  const others: Limits = { effort: "low", tools }
+  const changed = (runs: Commands["runs"]) => withPart(others, "commands", { runs, blocked: [PUSH] })
+  expect(changed("all")).toEqual({ effort: "low", blocked: [PUSH], tools: running })
+  expect(changed("read_only")).toEqual({ effort: "low", blocked: [PUSH], tools: running, read_only_commands: true })
+  expect(changed("none")).toEqual({ effort: "low", blocked: [PUSH], tools: stopped })
+})
+
+test("a choice of commands that is taken back leaves the limits as they were", () => {
+  const starts: Limits[] = [{}, { tools: { except: ["browser"] } }, { tools: { only: ["file_read", "shell"] }, blocked: [PUSH] }, { tools: { only: ["file_read"] } }, { read_only_commands: true }]
+  for (const limits of starts) {
+    const own = partOf(limits, "commands")
+    for (const runs of ["all", "read_only", "none"] as const) expect(withPart(withPart(limits, "commands", { runs, blocked: [PUSH] }), "commands", own)).toEqual(limits)
+  }
+})
+
+test("a space gets no more commands than the ones around it, and none where the server says that its limits block the shell", () => {
+  const view = withSpace(withSpace(TEST_SPACES, CAUDRA, { limits: { read_only_commands: true } }), RELEASE, { limits: { blocked: [PUSH] }, shell: true })
+  expect([CAUDRA, RELEASE, CANARY, CLIENT].map((id) => commandsIn(view, id))).toEqual(["read_only", "read_only", "none", "all"])
+  expect(inherited(view, CANARY, "commands").map(({ space, value }) => [space.name, value])).toEqual([["Caudra", { runs: "read_only", blocked: [] }], ["Release", { runs: "all", blocked: [PUSH] }]])
+})
+
 test("a limit this page does not know stays in the document a change sends back", async () => {
   const later = { telescopes: { only: ["hubble"] }, models: { speech: { only: [] } } }
   const hub = spacesHub({ view: withSpace(TEST_SPACES, RELEASE, { limits: later }) })
@@ -200,6 +247,7 @@ test.each<[SpaceEdit, string, string, unknown]>([
   [{ kind: "delete", id: CLIENT, into: GENERAL }, "DELETE", `${SPACES_PATH}/${CLIENT}?into=${GENERAL}`, undefined],
   [{ kind: "hold", id: CLIENT, items: [{ kind: "topic", item: "t" }], access: null }, "PUT", `${SPACES_PATH}/${CLIENT}/items`, { items: [{ kind: "topic", item: "t" }], access: null }],
   [{ kind: "allow", id: CLIENT, allowance: { part: { model: "chat" }, item: "a/b" } }, "POST", `${SPACES_PATH}/${CLIENT}/allow`, { part: { model: "chat" }, item: "a/b" }],
+  [{ kind: "allow", id: CLIENT, allowance: { read_only_commands: true } }, "POST", `${SPACES_PATH}/${CLIENT}/allow`, { read_only_commands: true }],
   [{ kind: "block", id: CLIENT, part: "tool", item: "shell" }, "POST", `${SPACES_PATH}/${CLIENT}/block`, { part: "tool", item: "shell" }],
   [{ kind: "undo", change: 7 }, "POST", `${SPACES_PATH}/history/7/undo`, undefined],
 ])("%j names the revision it was made from, as a preview too", async (edit, method, path, body) => {
@@ -359,7 +407,10 @@ test.each<[Parameters<typeof partWords>[0], string]>([
   [{ only: ["a", "b", "c"] }, "Only a, b and c"],
   [{ only: [] }, "Nothing"],
   [{ except: [] }, "Everything"],
-  [[{ tool: "shell", scope: "git push *" }], "shell git push *"],
+  [{ runs: "all", blocked: [PUSH] }, "All except git push *"],
+  [{ runs: "read_only", blocked: [] }, "Read-only commands"],
+  [{ runs: "read_only", blocked: [PUSH, { tool: "file_write", scope: "src/**" }] }, "Read-only commands, except git push * and file_write src/**"],
+  [{ runs: "none", blocked: [PUSH] }, "No commands"],
   ["medium", "medium"],
   [{ usd: 20, per: "day" }, "$20 a day"],
   [{ usd: 7.5, tokens: 5_000_000, per: "week" }, "$7.50 or 5,000,000 tokens a week"],
@@ -402,8 +453,12 @@ test("each limit offers the names it is written with", async () => {
   const model = (id: string, provider: string, providerName?: string) => ({ id, provider, providerName })
   const endpoints = [{ name: "openai", model: "gpt-6-mini" }, { name: "custom", model: "{env:MODEL}" }]
   const github = { id: "c1", integration: "github", host: "github.com", account: { login: "octo" } }
+  const tools = [{ group: "", names: ["shell"] }, { group: "apps", names: ["apps", "apps:list"] }, { group: "browser", names: ["browser", "browser:open"] }, { group: "mcp", names: ["mcp", "mcp:search"] }]
   const state = {
-    mcpClient: { read: async () => ({ servers: [{ name: "github" }], projects: [{ servers: [{ name: "github" }, { name: "linear" }] }] }) },
+    spacesClient: { choices: async () => ({ tools }) },
+    mcpClient: { read: async () => ({ servers: [{ name: "github" }], projects: [{ servers: [{ name: "github" }, { name: "linear" }] }], projects_omitted: 0, lent: { servers: [{ name: "manuals" }] } }) },
+    appsListing: null,
+    refreshApps: async () => undefined,
     libraryClient: { read: async () => ({ skills: { own: [{ name: "mine" }], hub: [], builtin: ["emil"] }, profiles: { own: [], hub: [{ name: "review" }], builtin: [] } }) },
     modelCatalog: { models: [model("openai/gpt-6", "openai", "OpenAI"), model("local/qwen", "local"), model("openai/gpt-6-mini", "openai", "OpenAI")] },
     modelsClient: { read: async () => ({ decisions: { endpoints }, embeddings: { endpoints: [{ name: "custom", model: "{file:models/embed}" }] } }) },
@@ -416,16 +471,64 @@ test("each limit offers the names it is written with", async () => {
     integrationsClient: { repositories: async (connection: string) => (connection === "c1" ? { items: [{ path: "caudra/caudra" }] } : Promise.reject(new Error("down"))) },
   } as unknown as AppState
   const choices = (part: Part) => choicesFor(part, () => state)
-  expect(await choices("mcp_servers")).toEqual([{ group: "", names: ["github", "linear"] }])
+  const [shell, apps, browser, mcp] = await choices("tools")
+  expect([shell, browser, mcp]).toEqual([{ group: "", names: ["shell"] }, { group: "browser", names: ["browser:open"], whole: "browser" }, { group: "mcp", names: ["mcp:search", "mcp:github", "mcp:manuals", "mcp:linear"], whole: "mcp" }])
+  expect(apps).toEqual({ group: "apps", names: ["apps", "apps:list"] })
+  expect((await choicesFor("tools", () => ({ ...state, appsListing: [{ name: "builds" }] }) as unknown as AppState))[1]).toEqual({ group: "apps", names: ["apps:list", "apps:builds"], whole: "apps" })
+  expect(await choices("commands")).toEqual(tools)
+  expect(await choices("mcp_servers")).toEqual([{ group: "", names: ["github", "manuals", "linear"] }])
   expect(await choices("skills")).toEqual([{ group: "", names: ["mine", "emil"] }])
   expect(await choices("profiles")).toEqual([{ group: "", names: ["builtin", "review"] }])
-  expect(await choices("models.chat")).toEqual([{ group: "OpenAI", names: ["openai/gpt-6", "openai/gpt-6-mini"] }, { group: "local", names: ["local/qwen"] }])
+  expect(await choices("models.chat")).toEqual([{ group: "OpenAI", names: ["openai/gpt-6", "openai/gpt-6-mini"], whole: "openai/*" }, { group: "local", names: ["local/qwen"], whole: "local/*" }])
   expect(await choices("models.decisions")).toEqual([{ group: "", names: ["openai/gpt-6-mini"] }])
   expect(await choices("models.embeddings")).toEqual([{ group: "", names: [] }])
-  expect(await choices("provider_accounts")).toEqual([{ group: "Anthropic", names: ["anthropic:work"] }])
+  expect(await choices("provider_accounts")).toEqual([{ group: "Anthropic", names: ["anthropic:work"], whole: "anthropic:*" }])
   expect(await choices("connections")).toEqual([{ group: "", names: ["github:octo on github.com", "github:octo on ghe.example.com", "jira:acme.atlassian.net"] }])
   expect(await choices("repositories")).toEqual([{ group: "octo on github.com", names: ["caudra/caudra"] }])
   expect(await choices("websites")).toEqual([])
+})
+
+test.each([
+  { projects: [{ servers: [], problem: "unreadable" }], projects_omitted: 0 },
+  { projects: [], projects_omitted: 1 },
+])("while the servers of a project are not known, as in %j, the module is one choice among those that are", async (rest) => {
+  const state = { spacesClient: { choices: async () => ({ tools: [{ group: "mcp", names: ["mcp"] }] }) }, mcpClient: { read: async () => ({ servers: [{ name: "github" }], ...rest }) } } as unknown as AppState
+  expect(await choicesFor("tools", () => state)).toEqual([{ group: "mcp", names: ["mcp", "mcp:github"] }])
+})
+
+test.each<[SetPart, string, string[], string[]]>([
+  ["tools", "browser", ["browser", "browser:open", "browser.open"], ["browsers", "a browser"]],
+  ["tools", "browser:*", ["browser:open"], ["browser", "browser.open"]],
+  ["models.chat", "openai/*", ["openai/gpt-6", "OpenAI/GPT-6"], ["openai", "local/openai/gpt-6"]],
+  ["provider_accounts", "anthropic:*", ["anthropic:work"], ["Anthropic:work", "anthropic"]],
+  ["websites", "github.com", ["github.com", "docs.github.com"], ["my-github.com", "github.com.test"]],
+  ["websites", "Bücher.de.", ["bücher.de", "www.xn--bcher-kva.de"], ["buecher.de"]],
+  ["skills", "a.b", ["a.b", "hub:a.b"], ["a-b", "a.b.c", "hub:a-b"]],
+  ["profiles", "review", ["review", "hub:review"], ["reviews"]],
+  ["profiles", "hub:review", ["hub:review"], ["review"]],
+])("an entry of %s called %s holds for %j and not for %j", (part, name, held, others) => {
+  expect([...held, ...others].filter(covering(part, name))).toEqual(held)
+})
+
+test("one name stands for a whole group until something in it is taken out", () => {
+  const known = ["browser:click", "browser:open", "browser:type", "shell"]
+  const whole = withNames("tools", ["browser:open", "shell"], ["browser"])
+  expect(whole).toEqual(["browser", "shell"])
+  expect(withNames("tools", whole, ["browser:open"])).toEqual(whole)
+  expect(withoutNames("tools", whole, ["browser:open"], known)).toEqual(["browser:click", "browser:type", "shell"])
+  expect(withoutNames("tools", whole, ["browser"], known)).toEqual(["shell"])
+  expect(withoutNames("tools", ["mcp"], ["mcp:search"], ["mcp:github", "mcp:github.list_issues", "mcp:search"])).toEqual(["mcp:github"])
+})
+
+test.each<[SetPart, string[], string[], [string, string | undefined][]]>([
+  ["tools", ["mcp"], ["mcp"], [["mcp:github", undefined], ["mcp:github.list_issues", "mcp:github"], ["mcp:search", undefined], ["mcp", undefined]]],
+  ["tools", ["mcp:github.list_issues"], ["mcp"], [["mcp:github.list_issues", undefined]]],
+  ["tools", ["mcp:*"], ["mcp"], [["mcp:github", "mcp:*"], ["mcp:github.list_issues", "mcp:*"], ["mcp:search", "mcp:*"]]],
+  ["models.chat", ["openai/*"], ["openai/*"], [["openai/gpt-6", undefined], ["openai/gpt-6.1", undefined], ["openai/*", undefined]]],
+  ["websites", ["bücher.de", "xn--bcher-kva.de"], [], [["bücher.de", undefined], ["xn--bcher-kva.de", undefined], ["www.bücher.de", "bücher.de"]]],
+])("%s limited by %j in the groups %j can be given up by %j", (part, names, wholes, held) => {
+  const items = ["mcp:github", "mcp:github.list_issues", "mcp:search", "openai/gpt-6", "openai/gpt-6.1", "bücher.de", "xn--bcher-kva.de", "www.bücher.de"]
+  expect([...heldBy(part, names, items, wholes)]).toEqual(held)
 })
 
 test.each([

@@ -449,6 +449,7 @@ mod tests {
             part,
             item: item.to_owned(),
             by: general(),
+            reads: part == LimitPart::Tool,
         })
     }
 
@@ -494,7 +495,8 @@ mod tests {
                     by: space(ALL_SPACES, "All spaces"),
                 },
             },
-            Refusal::BlockedCall { .. } => Refusal::Unnamed {
+            Refusal::BlockedCall { .. } => Refusal::NotReadOnly { by: general() },
+            Refusal::NotReadOnly { .. } => Refusal::Unnamed {
                 part: LimitPart::Repository,
                 by: LevelOwner::Agent("reviewer".to_owned()),
             },
@@ -517,7 +519,7 @@ mod tests {
     }
 
     /// What the web client parses: each kind of refusal, every part of the limits, every owner of
-    /// a limit, and a budget with both amounts or either one.
+    /// a limit, a command that only reads, and a budget with both amounts or either one.
     #[test]
     fn a_refused_turn_speaks_what_the_web_client_reads() {
         let told = iter::successors(Some(blocked(LimitPart::Tool, "shell")), after)

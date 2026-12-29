@@ -373,6 +373,8 @@ The built-in read allow covers the following locations for both shell and file t
 
 Caudra resolves symlinks first. The check does not limit which files an allowed command reads inside these locations. Git needs a repository checkout for automatic approval because repository configuration can run programs. Elsewhere, a read asks by default.
 
+Caudra also asks when a link can lead a command out of these locations, as in `cd link/..`, `find src -follow`, or a `diff` of folders.
+
 ### Globs in read-only commands
 
 For a [shell glob](/docs/permissions/shell/) such as `src/*`, Caudra checks every matching path before it allows a read without prompting.

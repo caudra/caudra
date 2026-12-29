@@ -5,6 +5,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "#web/
 import { Sheet, SheetBody, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from "#web/components/ui/sheet"
 import { EmptyState } from "#web/components/surfaces/empty-state"
 import { Notice } from "#web/components/surfaces/notice"
+import { Sticky } from "#web/components/surfaces/sticky"
 import { useOpenSession } from "#web/router"
 import { StackBody, StackHead, StackRow, StackTable, Td, Th } from "#web/usage/parts"
 import { WarmingCard } from "#web/usage/warming"
@@ -99,7 +100,7 @@ function SliceTable({ title, slices }: { title: string; slices: readonly Session
   if (slices.length === 0) return null
   return (
     <section aria-label={title} className="flex flex-col gap-1">
-      <h3 className="text-sm font-medium">{title}</h3>
+      <Sticky className="-mx-4 -mt-1 -mb-1.25 px-4 py-1"><h3 className="text-sm font-medium">{title}</h3></Sticky>
       <StackTable>
         <StackHead>
           <Th numeric={false}>{NAME}</Th>

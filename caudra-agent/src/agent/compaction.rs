@@ -13,7 +13,7 @@ use caudra_config::{
 use caudra_providers::provider::Provider;
 use caudra_providers::{
     CacheKey, ContentBlock, Message, MessageId, Model, ModelPurpose, ReasoningTransport,
-    RequestOptions, Role, StreamResponse, Timeouts, TokenUsage,
+    RequestOptions, Role, StopReason, StreamResponse, Timeouts, TokenUsage,
 };
 use caudra_storage::usage_ledger::LedgerPurpose;
 use serde_json::Value;
@@ -24,6 +24,7 @@ use self::retention::{RetentionPlan, rank_tool_results};
 use super::budget::RequestSpend;
 use super::call_ids::CallIds;
 use super::history::{History, is_user_turn, repair_tool_pairs};
+use super::provider_projection::collapse_stalls;
 use super::requirements::{
     self, REQUIREMENTS_MARKER, REQUIREMENTS_OUTPUT_TOKENS, RequirementsInput,
 };
@@ -412,8 +413,10 @@ pub async fn prepare_compaction(
             },
             None => None,
         };
-        let mut compaction_history =
-            repair_tool_pairs(Cow::Borrowed(&history.as_slice()[..head_end])).into_owned();
+        let mut compaction_history = collapse_stalls(repair_tool_pairs(Cow::Borrowed(
+            &history.as_slice()[..head_end],
+        )))
+        .into_owned();
         strip_images(&mut compaction_history);
         compaction_history
             .iter_mut()
@@ -757,7 +760,8 @@ async fn summarize_from_cache(
         }
         Err(error) => return Err(error.into()),
     };
-    let streamed = !response.message.content.is_empty();
+    let streamed =
+        !response.message.content.is_empty() || response.stop_reason == Some(StopReason::Refusal);
     if !response.message.has_tool_calls() && response.message.first_text_content().is_some() {
         return Ok(CachedSummary::Written(Box::new(response)));
     }
@@ -1233,7 +1237,7 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
-    use crate::agent::history::remove_orphaned_tool_results;
+    use crate::agent::history::{is_refusal_marker, refusal_marker, remove_orphaned_tool_results};
     use crate::mcp::code::catalog::Helpers;
     use crate::session_fork::{ForkTarget, fork_stored_session};
     use crate::tools::TODOWRITE_TOOL_NAME;
@@ -3023,6 +3027,67 @@ mod tests {
                     .flat_map(|message| &message.content)
                     .any(|block| matches!(block, ContentBlock::ToolResult { .. }))
             );
+        });
+    }
+
+    #[test]
+    fn a_refused_summary_is_taken_back_and_no_refusal_is_summarized() {
+        /// More than the tail keeps, so the turn is summarized.
+        const LONG_REPLY_WORDS: usize = 20_000;
+        smol::block_on(async {
+            let reply = words(LONG_REPLY_WORDS);
+            let refused = StreamResponse {
+                stop_reason: Some(StopReason::Refusal),
+                ..Default::default()
+            };
+            let provider =
+                MockProvider::new(vec![Ok(refused), Ok(text_response(StopReason::EndTurn))]);
+            let history = History::new(vec![
+                Message::user("work".into()),
+                refusal_marker(None),
+                Message::user("work on".into()),
+                assistant_text(&reply),
+                Message::user(KEPT_PROMPT.into()),
+            ]);
+            let model = caching_model();
+            let no_tools = serde_json::json!([]);
+            let cache = CachePrefix {
+                system: "",
+                tools: &no_tools,
+                options: RequestOptions::for_purpose(
+                    LedgerPurpose::Compaction.storage_name(),
+                    &SpaceContext::detached(),
+                ),
+                cache_key: None,
+                messages: history.as_slice(),
+            };
+            let (raw_tx, events) = flume::unbounded();
+
+            prepare(
+                &provider,
+                &model,
+                &model,
+                &history,
+                Some(cache),
+                &EventSender::new(raw_tx, 0),
+            )
+            .await;
+
+            assert!(
+                events
+                    .drain()
+                    .any(|envelope| matches!(envelope.event, AgentEvent::StreamReset))
+            );
+            let requests = provider.requests.lock().unwrap();
+            let [_, trimmed] = requests.as_slice() else {
+                panic!("{} requests", requests.len());
+            };
+            assert!(
+                trimmed
+                    .iter()
+                    .any(|message| message.first_text_content() == Some(&reply))
+            );
+            assert!(!trimmed.iter().any(is_refusal_marker));
         });
     }
 

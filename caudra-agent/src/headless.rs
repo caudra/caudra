@@ -7811,6 +7811,7 @@ mod tests {
                     id: GENERAL,
                     name: String::new(),
                 },
+                reads: false,
             }))
         };
         let mut turn = answered(TURN_COST);

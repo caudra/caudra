@@ -28,6 +28,7 @@ mod owned_jobs_tests {
         make_agent_with_output_store, mixed_todos, retry_error, text_response, todo_reminders,
         tool_use_response,
     };
+    use crate::agent::speculative::SpeculativeRuns;
     use crate::agent::subagent::TaskIdentity;
     use crate::agent::task_runner::{
         ModelResolver, SubagentTaskRunner, TaskHostContext, TaskRequest, TaskRunner, run_task,
@@ -39,7 +40,8 @@ mod owned_jobs_tests {
         ExecFuture, HeaderFuture, HeaderResult, ParseError, Tool, ToolInvocation, ToolSource,
     };
     use crate::tools::{
-        DescriptionContext, SHELL_TOOL_NAME, ToolAudience, ToolContext, ToolEffect, local_tool,
+        BATCH_TOOL_NAME, DescriptionContext, SHELL_TOOL_NAME, ToolAudience, ToolContext,
+        ToolEffect, local_tool,
     };
     use crate::{
         AgentError, AgentEvent, AgentMode, CancelToken, DoneReason, Envelope, StoredSession,
@@ -448,6 +450,63 @@ mod owned_jobs_tests {
                     .unwrap();
                 assert!(completion.first_text_content().unwrap().contains(OUTPUT));
             }
+            fixture.tasks.shutdown().await.unwrap();
+        }));
+    }
+
+    #[test_case(false; "top_level")]
+    #[test_case(true; "unfinished_batch")]
+    fn a_shell_started_early_by_a_discarded_reply_still_reports(batch: bool) {
+        smol::block_on(bounded(async {
+            let fixture = Fixture::new().await;
+            let scope = fixture.tasks.main_scope();
+            let (execution, control) = execution();
+            let execution = Mutex::new(Some(execution));
+            let mut history = History::default();
+            let (mut agent, _events) = make_agent(MockProvider::new(Vec::new()), &mut history);
+            agent.jobs = Some(scope.clone());
+            install_partial_stream_tool(&mut agent);
+            let tool_scope = scope.clone();
+            agent.local_tools = Arc::new(HashMap::from([(
+                LOCAL_TOOL.into(),
+                local_tool(move |_, ctx| {
+                    let scope = tool_scope.clone();
+                    let history = ctx.subagent_history.clone();
+                    let launched = ShellJobMetadata {
+                        root_call_id: ctx.local_root_tool_use_id.clone().unwrap(),
+                        ..metadata()
+                    };
+                    let execution = execution.lock().unwrap().take().expect(JOB_REEXECUTED);
+                    Box::pin(async move {
+                        scope
+                            .admit_shell(launched, &history, move |cancel, _| execution.run(cancel))
+                            .await?;
+                        Ok(ADMITTED.into())
+                    })
+                }),
+            )]));
+            let runs = SpeculativeRuns::new(&agent.tool_context(), None);
+            if batch {
+                let child = json!({"tool": LOCAL_TOOL, "parameters": {}}).to_string();
+                runs.register(CALL, BATCH_TOOL_NAME);
+                runs.start(CALL, 0, &child);
+            } else {
+                runs.ready(CALL, LOCAL_TOOL, json!({}));
+            }
+            runs.settled().await;
+            agent.speculative = Some(Arc::new(runs));
+
+            agent.report_speculative().await.unwrap();
+            control.finish.send(()).unwrap();
+            terminal(&scope).await;
+            let reports = scope.claim_messages().unwrap();
+
+            assert!(
+                reports
+                    .iter()
+                    .filter_map(Message::first_text_content)
+                    .any(|text| text.contains(OUTPUT))
+            );
             fixture.tasks.shutdown().await.unwrap();
         }));
     }

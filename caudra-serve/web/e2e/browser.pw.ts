@@ -688,6 +688,44 @@ test("an incognito tab and another profile keep their own cookies", async ({ pag
   }
 })
 
+test("the user lists and stops running browsers from the browser menu and the command line", async ({ page }, info) => {
+  const runtime: Runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
+  const phone = info.project.name !== "desktop"
+  const caudra = async (...args: string[]) =>
+    (await promisify(execFile)(runtime.binary, ["browser", ...args], { env: runtime.env, cwd: runtime.project })).stdout
+  const running = async (): Promise<{ profile: string; projects: { tabs: number }[] }[]> =>
+    (await caudra("list", "--json")).split("\n").filter(Boolean).map((line) => JSON.parse(line))
+  const app = await fixture()
+  try {
+    await signIn(page, runtime)
+    await caudra("stop", "--all")
+    await newBrowserTab(page, phone)
+    await agent(runtime, { action: "open", url: `${app.url}/` })
+    await expect.poll(async () => (await running()).map((browser) => browser.projects.map((project) => project.tabs))).toEqual([[2]])
+
+    await (await openBrowserMenu(page)).getByRole("menuitem", { name: "Running browsers…", exact: true }).click()
+    const dialog = page.getByTestId("running-browsers")
+    await expect(dialog.getByRole("listitem")).toContainText("Project profile · 2 tabs")
+    await page.screenshot({ path: info.outputPath("running-browsers.png") })
+    await dialog.getByRole("button", { name: /^Stop / }).click()
+    await expect(page.getByRole("alertdialog")).toContainText("This closes 2 tabs")
+    await page.screenshot({ path: info.outputPath("stop-browser.png") })
+    await page.getByRole("button", { name: "Stop browser", exact: true }).click()
+
+    await expect(page.getByRole("region", { name: "Built-in browser" })).toHaveCount(0)
+    await expectTabCount(page, (scope) => scope.getByTestId("browser-tab"), 0)
+    expect(await caudra("list")).toBe("No running browsers\n")
+
+    await agent(runtime, { action: "open", url: `${app.url}/` })
+    const [again] = await running()
+    expect(await caudra("list")).toContain(again!.profile)
+    expect(await caudra("stop", again!.profile)).toContain(again!.profile)
+    expect(await running()).toEqual([])
+  } finally {
+    await app.close()
+  }
+})
+
 test("a finished download shows a notice and a toolbar count, saves into the project, and opens in its viewer", async ({ page }, info) => {
   test.skip(info.project.name !== "desktop", "the downloads list draws alike on every viewport")
   const runtime: Runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))

@@ -85,12 +85,12 @@ class ComposerTest {
         val file = File(app.noBackupFilesDir, "drafts-$server.v1")
         val draft = Draft("Check this before release", listOf(readAttachment("notes.txt", "example".byteInputStream())))
         val route = "self/session"
-        val first = DraftStore(SealedDraftFile(app, server))
+        val first = DraftStore(SealedRows(app, "drafts-$server.v1"))
         try {
             first[route] = draft
             first.flush().join()
             assertFalse(file.readBytes().decodeToString().contains(draft.text))
-            val second = DraftStore(SealedDraftFile(app, server))
+            val second = DraftStore(SealedRows(app, "drafts-$server.v1"))
             try {
                 assertEquals(setOf(route), second.saved.filterNotNull().first())
                 assertEquals(draft, second[route])

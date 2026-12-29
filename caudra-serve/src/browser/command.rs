@@ -1,5 +1,5 @@
-//! `caudra browser profile`: the named browser profiles of the server of this machine, which keeps
-//! them while it runs.
+//! `caudra browser`: the running browsers and the named browser profiles of the server of this
+//! machine, which keeps them while it runs.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -8,7 +8,7 @@ use caudra_browser::BrowserError;
 use caudra_browser::profile;
 use caudra_browser::wire::{
     AssignProfile, BrowserStatus, CookieImport, CookieReport, CreateProfile, ProfileView,
-    SetExtensions, SetFilterLists,
+    RunningBrowser, SetExtensions, SetFilterLists,
 };
 use caudra_config::browser::FilterList;
 use caudra_storage::StateDir;
@@ -16,13 +16,14 @@ use http::Method;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
+use url::form_urlencoded;
 
-use super::PROJECT_PARAMETER;
 use super::profiles::{
     PROFILE_COOKIES_PATH, PROFILE_COOKIES_PREVIEW_PATH, PROFILE_EXTENSIONS_PATH,
     PROFILE_FILTERS_PATH, PROFILE_PATH, PROFILES_PATH, PROJECT_COOKIES_PATH,
     PROJECT_COOKIES_PREVIEW_PATH, PROJECT_PROFILE_PATH,
 };
+use super::{PROJECT_PARAMETER, RUNNING_ONE_PATH, RUNNING_PATH};
 use crate::ServeError;
 use crate::client::Client;
 use crate::link::local_hub;
@@ -64,6 +65,17 @@ impl From<ServeError> for BrowserProfileError {
     }
 }
 
+/// The browsers the server of `state_dir` runs, by profile name.
+pub fn running_browsers(state_dir: &StateDir) -> Result<Vec<RunningBrowser>, BrowserProfileError> {
+    ask(state_dir, Method::GET, RUNNING_PATH, None::<&()>)
+}
+
+/// Stops the browser that runs with profile `profile`, with every tab in it.
+pub fn stop_browser(state_dir: &StateDir, profile: &str) -> Result<(), BrowserProfileError> {
+    let encoded: String = form_urlencoded::byte_serialize(profile.as_bytes()).collect();
+    remove(state_dir, RUNNING_ONE_PATH, &encoded)
+}
+
 /// The named profiles of the server of `state_dir`.
 pub fn browser_profiles(state_dir: &StateDir) -> Result<Vec<ProfileView>, BrowserProfileError> {
     ask(state_dir, Method::GET, PROFILES_PATH, None::<&()>)
@@ -82,12 +94,7 @@ pub fn create_browser_profile(
 
 pub fn delete_browser_profile(state_dir: &StateDir, name: &str) -> Result<(), BrowserProfileError> {
     profile::check_name(name)?;
-    let record = local_hub(state_dir)?.ok_or(BrowserProfileError::NotServing)?;
-    let path = format!(
-        "{SELF_PREFIX}{}",
-        PROFILE_PATH.replace(NAME_PARAMETER, name)
-    );
-    Ok(Client::new()?.send_empty(&record, Method::DELETE, &path, PROFILE_COMMAND_TIMEOUT)?)
+    remove(state_dir, PROFILE_PATH, name)
 }
 
 /// Makes named profile `name` filter with `filter_lists`, in that order.
@@ -200,6 +207,13 @@ pub fn use_browser_profile(
         &PROJECT_PROFILE_PATH.replace(PROJECT_PARAMETER, &project),
         Some(&request),
     )
+}
+
+/// Deletes what `route` names `name`.
+fn remove(state_dir: &StateDir, route: &str, name: &str) -> Result<(), BrowserProfileError> {
+    let record = local_hub(state_dir)?.ok_or(BrowserProfileError::NotServing)?;
+    let path = format!("{SELF_PREFIX}{}", route.replace(NAME_PARAMETER, name));
+    Ok(Client::new()?.send_empty(&record, Method::DELETE, &path, PROFILE_COMMAND_TIMEOUT)?)
 }
 
 fn ask<T: DeserializeOwned, B: Serialize>(

@@ -27,7 +27,7 @@ export function slotNeighbours(page: Page): Promise<Neighbours | null> {
       const slot = document.querySelector('[data-testid="queue-drop-slot"]')
       if (!slot?.parentElement) return null
       const box = slot.getBoundingClientRect()
-      const marks = [...slot.parentElement.querySelectorAll("[data-queue-row]:not([data-dragging]), [data-queue-section] > h3")].map(
+      const marks = [...slot.parentElement.querySelectorAll("[data-queue-row]:not([data-dragging]), [data-queue-section] > .queue-section-name")].map(
         (element) => ({ element, rect: element.getBoundingClientRect() })
       )
       if (marks.some(({ rect }) => rect.bottom > box.top + slack && rect.top < box.bottom - slack)) return null
@@ -36,8 +36,8 @@ export function slotNeighbours(page: Page): Promise<Neighbours | null> {
       if (!above || box.top - above.rect.bottom > snug || (below && below.rect.top - box.bottom > snug)) return null
       const text = (row: Element) => row.querySelector('[data-testid="queue-row-text"]')?.textContent ?? null
       return {
-        above: above.element.matches("h3") ? above.element.closest("[data-queue-section]")!.getAttribute("aria-label") : text(above.element),
-        below: below && !below.element.matches("h3") ? text(below.element) : null,
+        above: above.element.matches(".queue-section-name") ? above.element.closest("[data-queue-section]")!.getAttribute("aria-label") : text(above.element),
+        below: below && !below.element.matches(".queue-section-name") ? text(below.element) : null,
       }
     },
     [SNUG_PX, SLACK_PX] as const

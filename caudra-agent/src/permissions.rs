@@ -105,12 +105,15 @@ pub use tool_guard::{
 mod read_roots;
 pub use read_roots::ReadRoots;
 pub mod rebind;
+mod repository;
+pub use repository::{RefusedSetting, needed_settings, opened_by_git};
 mod walls;
 pub use paths::{
     BOUNDARY_UNVERIFIABLE_PREFIX, normalize_scope_path, physical_boundary_check, scope_matches,
     shell_permission_scope,
 };
 use paths::{SUBTREE_SCOPE_SUFFIX, bash_scope_parts, normalize_configured_selector};
+pub use walls::entered_process;
 pub(crate) use walls::{changeable, check_new_folder, readable};
 
 #[cfg(test)]

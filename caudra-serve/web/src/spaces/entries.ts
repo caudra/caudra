@@ -4,12 +4,13 @@ import type { Entry, EntryList } from "#web/spaces/entry-field"
 import { SELF_NODE, type NodeId } from "@/lib/node"
 import type { Blockers, SetPart, SpaceActivity, SpaceId } from "@/spaces/api"
 import { choicesFor, type ChoiceGroup } from "@/spaces/choices"
-import { ACCESS_PARTS } from "@/spaces/model"
-import { sessionsText, spaceLabel } from "@/spaces/text"
+import { ACCESS_PARTS, covering } from "@/spaces/model"
+import { IN_THIS_LIMIT, partTitle, sessionsText, spaceLabel } from "@/spaces/text"
 import { StoreContext, useApp } from "@/store"
 
 const USED_HERE = "Used here"
 const NO_CHOICES: ChoiceGroup[] = []
+const NO_NAMES: string[] = []
 
 type Activity = SpaceActivity | null | undefined
 
@@ -25,43 +26,46 @@ export function useActivity(space: SpaceId): Activity {
   return read?.space === space ? read.activity : undefined
 }
 
-/** A limit can name anything used here. An agent's list only offers choices its machine has. */
-function listsOf(part: SetPart | "blocked", groups: ChoiceGroup[], activity: Activity, forAgent: boolean): EntryList[] {
-  const labels = new Map(groups.flatMap(({ labels }) => Object.entries(labels ?? {})))
-  const entry = (id: string, note?: string): Entry => {
-    const label = labels.get(id)
-    if (part === "profiles" || part === "skills") return { id, detail: label, note }
-    return { id, name: part === "provider_accounts" ? id.slice(id.indexOf(":") + 1) : label, note }
+/** A limit can name anything used here, and has the names `first`. An agent's list only offers choices its machine has. */
+function listsOf(part: SetPart | "commands", groups: ChoiceGroup[], activity: Activity, forAgent: boolean, first: string[]): EntryList[] {
+  const catalog = new Map(groups.flatMap(({ group, names, labels }) => names.map((id) => [id, { group, label: labels?.[id] }] as const)))
+  const used = new Map(part === "commands" ? (activity?.commands ?? []).map((id) => [id, undefined] as const)
+    : (activity?.used ?? []).filter((thing) => thing.part === part && (!forAgent || catalog.has(thing.item))).map(({ item, sessions }) => [item, sessionsText(sessions)] as const))
+  /** The groups that one name stands for, which hold for names the catalog lacks too. */
+  const wide = groups.flatMap(({ group, whole }) => (whole === undefined || part === "commands" ? [] : [{ group, holds: covering(part, whole) }]))
+  const titleOf = (group: string) => group || (forAgent && used.size === 0 ? "" : partTitle(part))
+  const entry = (id: string): Entry => {
+    const { group = wide.find(({ holds }) => holds(id))?.group, label } = catalog.get(id) ?? {}
+    const known = { id, note: used.get(id), group: group === undefined ? undefined : titleOf(group) }
+    if (part === "profiles" || part === "skills") return { ...known, detail: label }
+    const isAccount = part === "provider_accounts" && (catalog.has(id) || used.has(id))
+    return { ...known, name: isAccount ? id.slice(id.indexOf(":") + 1) : label }
   }
-  const available = forAgent ? new Set(groups.flatMap(({ names }) => names)) : null
-  const used = part === "blocked" ? (activity?.commands ?? []).map((id) => entry(id))
-    : (activity?.used ?? []).filter((thing) => thing.part === part && (!available || available.has(thing.item))).map(({ item, sessions }) => entry(item, sessionsText(sessions)))
-  const seen = new Set(used.map(({ id }) => id))
-  const lists = [{ title: USED_HERE, entries: used }]
-  for (const { group, names } of groups) {
-    const entries = []
-    for (const id of names) {
-      if (seen.has(id)) continue
-      seen.add(id)
-      entries.push(entry(id))
-    }
-    lists.push({ title: group || (used.length ? "Others" : ""), entries })
+  const all = new Map([...first, ...used.keys(), ...catalog.keys()].map((id) => [id, entry(id)]))
+  const left = new Map(all)
+  /** The entries of `ids` that no list above has. */
+  const next = (ids: Iterable<string>) => [...ids].flatMap((id) => { const entry = left.get(id); left.delete(id); return entry ?? [] })
+  const lists: EntryList[] = [{ title: IN_THIS_LIMIT, entries: next(first) }, { title: USED_HERE, entries: next(used.keys()) }]
+  for (const { group, names, whole } of groups) {
+    const title = titleOf(group)
+    const members = whole === undefined ? [...new Set(names)].map((id) => all.get(id)!) : [...all.values()].filter((entry) => entry.group === title && entry.id !== whole)
+    lists.push({ title, entries: next(names), members, whole })
   }
-  return lists.filter(({ entries }) => entries.length)
+  return lists.filter(({ entries, whole }) => entries.length > 0 || whole !== undefined)
 }
 
 /** Neither a slow catalog nor a slow activity read holds up the other list. */
-export function useLists(part: SetPart | "blocked", activity: Activity, node?: NodeId | null) {
+export function useLists(part: SetPart | "commands", activity: Activity, { node, first = NO_NAMES }: { node?: NodeId | null; first?: string[] } = {}) {
   const store = useContext(StoreContext)!
   const [read, setRead] = useState<{ part: SetPart; node?: NodeId; groups: ChoiceGroup[] | null }>()
   useEffect(() => {
-    if (part === "blocked" || node === null) return
+    if (part === "commands" || node === null) return
     let current = true
     void choicesFor(part, store.getState, node ?? SELF_NODE).catch(() => null).then((groups) => { if (current) setRead({ part, node, groups }) })
     return () => { current = false }
   }, [store, part, node])
-  const groups = part === "blocked" ? NO_CHOICES : node === null ? null : read?.part === part && read.node === node ? read.groups : undefined
-  const lists = useMemo(() => listsOf(part, groups ?? [], activity, node !== undefined), [part, groups, activity, node])
+  const groups = part === "commands" ? NO_CHOICES : node === null ? null : read?.part === part && read.node === node ? read.groups : undefined
+  const lists = useMemo(() => listsOf(part, groups ?? [], activity, node !== undefined, first), [part, groups, activity, node, first])
   const status = groups === null || activity === null ? "failed" : groups === undefined || activity === undefined ? "reading" : undefined
   return { lists, status } as const
 }
