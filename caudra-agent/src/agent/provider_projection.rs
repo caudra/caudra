@@ -312,7 +312,7 @@ fn needs_filler(message: &Message) -> bool {
 /// demonstration that assistant turns here are empty, which is what keeps a
 /// stalled model stalled. A refusal is left out whole, because a model that
 /// reads one refuses again.
-fn collapse_stalls(projected: Cow<'_, [Message]>) -> Cow<'_, [Message]> {
+pub(super) fn collapse_stalls(projected: Cow<'_, [Message]>) -> Cow<'_, [Message]> {
     let collapsed = {
         let messages = projected.as_ref();
         let mut dropped: Vec<_> = messages.iter().map(is_refusal_marker).collect();
@@ -320,7 +320,8 @@ fn collapse_stalls(projected: Cow<'_, [Message]>) -> Cow<'_, [Message]> {
         while index + 1 < messages.len() {
             if !starts_stall_pair(messages, index) {
                 // An empty turn nothing asked to go on from: a refusal an older build kept.
-                dropped[index] |= messages[index].is_empty_padding();
+                dropped[index] |=
+                    messages[index].is_empty_padding() && recovery_after(messages, index).is_none();
                 index += 1;
                 continue;
             }
@@ -345,11 +346,13 @@ fn collapse_stalls(projected: Cow<'_, [Message]>) -> Cow<'_, [Message]> {
 
 fn starts_stall_pair(messages: &[Message], index: usize) -> bool {
     messages.get(index).is_some_and(Message::is_empty_padding)
-        && messages.get(index + 1).is_some_and(|message| {
-            message.steering.as_ref().is_some_and(|origin| {
-                origin.kind == SteeringKind::Recovery && origin.rule == EMPTY_RULE
-            })
-        })
+        && recovery_after(messages, index) == Some(EMPTY_RULE)
+}
+
+/// The rule whose recovery prompt answers the turn at `index`.
+fn recovery_after(messages: &[Message], index: usize) -> Option<&str> {
+    let origin = messages.get(index + 1)?.steering.as_ref()?;
+    (origin.kind == SteeringKind::Recovery).then_some(origin.rule.as_str())
 }
 
 fn has_tool(tools: &Value, name: &str) -> bool {
@@ -382,6 +385,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::UNAVAILABLE_RESULT;
     use crate::agent::history::refusal_marker;
+    use crate::agent::steering::TRUNCATION_RULE;
 
     const FOREIGN_MODEL: &str = "openai/gpt-5.5";
     const FOREIGN_REASONING: &str = "reasoning another model produced";
@@ -503,6 +507,21 @@ pub(crate) mod tests {
                 .collect()
         };
         assert_eq!(texts(&projected), texts(&prompts));
+    }
+
+    /// Only the turn it answers makes sense of a prompt to go on.
+    #[test]
+    fn a_turn_cut_off_while_thinking_stays_before_its_recovery_prompt() {
+        let messages = [
+            Message::user("go".into()),
+            Message::empty_marker(),
+            Message::steering("go on".into(), TRUNCATION_RULE, SteeringKind::Recovery),
+        ];
+
+        let projected = projected_stalls(&messages);
+
+        assert_eq!(projected.len(), messages.len());
+        assert!(projected[1].is_empty_padding());
     }
 
     /// Padding holds no text of its own, so the filler a provider needs is

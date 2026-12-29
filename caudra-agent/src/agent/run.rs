@@ -2993,7 +2993,7 @@ impl<'h> Agent<'h> {
         // Whatever the previous turn started and nobody took is reported
         // before this request, not after the one that abandoned it: the model
         // must learn what already ran before it decides what to run next.
-        self.report_speculative();
+        self.report_speculative().await?;
         self.load_history_media().await;
         let main_session = self.is_main_session();
         let preflight_compacted = if main_session || self.child_jobs().is_some() {
@@ -3243,7 +3243,7 @@ impl<'h> Agent<'h> {
         let refused = empty && stop_reason == Some(StopReason::Refusal);
         if refused {
             response.message.content.clear();
-            self.report_speculative();
+            self.report_speculative().await?;
             self.event_tx.send(AgentEvent::StreamReset)?;
         }
         let usage = response.usage;
@@ -3343,6 +3343,9 @@ impl<'h> Agent<'h> {
         // still spend turn after turn on a run that produces nothing. Counting
         // the turns is what ends that, whichever rule was speaking.
         if steering::lock(&self.steering).no_progress() {
+            if refused {
+                return Ok(TurnOutcome::Done(DoneReason::Refusal));
+            }
             warn!(
                 rule = NO_PROGRESS_RULE,
                 turns = self.num_turns,
@@ -3364,7 +3367,7 @@ impl<'h> Agent<'h> {
             steering::lock(&self.steering).turn_limit_reached(self.config.max_turns);
         if turn_limit_reached {
             if !has_tools
-                && !empty
+                && (!empty || refused)
                 && !protocol
                 && !queued
                 && stop_reason != Some(StopReason::MaxTokens)
@@ -3390,7 +3393,8 @@ impl<'h> Agent<'h> {
         } else {
             false
         };
-        let compacted = !preflight_compacted && self.try_auto_compact().await?;
+        // The model that just refused this conversation would be asked to summarize it.
+        let compacted = !preflight_compacted && !refused && self.try_auto_compact().await?;
         if self.cancel.is_cancelled() {
             return Err(AgentError::Cancelled);
         }
@@ -5236,14 +5240,24 @@ impl<'h> Agent<'h> {
 
     /// Hands the model whatever the last response started early and never
     /// asked for, so it does not do that work a second time.
-    fn report_speculative(&mut self) {
+    async fn report_speculative(&mut self) -> Result<(), AgentError> {
         let Some(runs) = self.speculative.take() else {
-            return;
+            return Ok(());
         };
+        let calls = runs.unclaimed_calls();
         if let Some(message) = runs.drain_report() {
             self.history.push(message);
         }
         self.drain_repair_usage(&runs.repair_state());
+        if !calls.is_empty()
+            && let Some(jobs) = &self.jobs
+        {
+            // No tool result answers these calls, so nothing else lets their jobs report.
+            jobs.accept_launches(&calls.iter().map(String::as_str).collect())
+                .await
+                .map_err(Self::job_error)?;
+        }
+        Ok(())
     }
 
     fn tool_context(&self) -> ToolContext {
@@ -11065,7 +11079,7 @@ mod tests {
             agent.goal.set(GO).unwrap();
 
             assert!(matches!(agent.turn().await.unwrap(), TurnOutcome::Continue));
-            agent.report_speculative();
+            agent.report_speculative().await.unwrap();
             assert_eq!(executions.load(Ordering::SeqCst), usize::from(accepted));
             let mut expected_usage = MAIN_REQUEST_USAGE;
             expected_usage += REPAIR_USAGE;
@@ -16090,6 +16104,63 @@ mod tests {
             assert!(requests[1].iter().all(|message| {
                 message.role == Role::User && message.first_text_content() != Some(marker)
             }));
+        });
+    }
+
+    #[test_case(Some(1), None, 0; "at_the_turn_limit")]
+    #[test_case(None, Some(1), 0; "at_the_stall_limit")]
+    #[test_case(None, None, 170_000; "with_a_full_context")]
+    fn a_refusal_ends_the_run_there(
+        max_turns: Option<u32>,
+        max_stalled_turns: Option<u32>,
+        input: u64,
+    ) {
+        smol::block_on(async {
+            let provider = MockProvider::new(vec![StreamResponse {
+                usage: TokenUsage {
+                    input,
+                    ..Default::default()
+                },
+                stop_reason: Some(StopReason::Refusal),
+                ..Default::default()
+            }]);
+            let mut history = History::default();
+            let (mut agent, _events) = make_agent(provider, &mut history);
+            agent.model = Arc::new(small_context_model(200_000, 8_192));
+            agent.auto_compact = true;
+            agent.config.max_turns = max_turns;
+            Arc::make_mut(&mut agent.config.steering).max_stalled_turns = max_stalled_turns;
+
+            let ended = agent.run(default_input()).await.unwrap();
+
+            assert_eq!(ended, DoneReason::Refusal);
+        });
+    }
+
+    #[test]
+    fn a_goal_goes_on_until_refusals_reach_the_stall_limit() {
+        const STALL_LIMIT: u32 = 2;
+        smol::block_on(async {
+            let refused = || StreamResponse {
+                stop_reason: Some(StopReason::Refusal),
+                ..Default::default()
+            };
+            let provider = MockProvider::new(vec![
+                refused(),
+                goal_response(false, false, "nothing was done"),
+                refused(),
+            ]);
+            let goal = GoalHandle::default();
+            goal.set("tests pass").unwrap();
+            let mut history = History::default();
+            let (mut agent, _events) = make_agent(provider, &mut history);
+            Arc::make_mut(&mut agent.config.steering).max_stalled_turns = Some(STALL_LIMIT);
+            let mut agent = agent.with_goal(goal.clone());
+
+            let ended = agent.run(default_input()).await.unwrap();
+
+            assert_eq!(ended, DoneReason::Refusal);
+            assert!(goal.snapshot().is_some());
         });
     }
 

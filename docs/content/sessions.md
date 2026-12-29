@@ -150,11 +150,12 @@ Headless `caudra -p -c` shows the reminder to the model with the prompt and resu
 
 ## When a model refuses to answer
 
-A provider can decline a request that its safety checks flag, even in the middle of a reply. The turn then ends, and the chat shows `The model refused to answer` with the provider's reason if it gave one. The row is still there after you reopen the session.
+A provider can decline a request that its safety checks flag, even in the middle of a reply. The turn then ends, and the chat shows `The model refused to answer` with the provider's reason if it gave one. The row is still there after you reopen the session, unless you went on with `/continue`.
 
-- Caudra discards the unfinished reply and leaves the refusal out of later requests.
+- Caudra leaves the refusal and the unfinished reply out of later requests. The web UI and the Android app show the unfinished text until you open the session again.
 - Subagents and background commands keep running, and their results still reach the chat.
 - A subagent that is refused fails, and the agent that started it reads the reason.
+- With a [completion goal](/docs/commands/#completion-goals) set, Caudra keeps working on the goal and stops after five refusals in a row.
 
 The model often refuses the same conversation again. You can continue in one of two ways:
 

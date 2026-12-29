@@ -212,7 +212,7 @@ struct MessageDeltaPayload {
 }
 
 /// Why a safety check declined the request. Both are null when it names no policy.
-#[derive(Default, Deserialize)]
+#[derive(Deserialize)]
 struct StopDetails {
     #[serde(default)]
     category: Option<String>,
@@ -925,8 +925,9 @@ impl EventParser {
                             .stop_reason
                             .map(|s| StopReason::from_anthropic(&s))
                             .or(self.stop_reason.take());
-                        if self.stop_reason == Some(StopReason::Refusal) {
-                            let why = d.stop_details.unwrap_or_default();
+                        if self.stop_reason == Some(StopReason::Refusal)
+                            && let Some(why) = d.stop_details
+                        {
                             warn!(
                                 category = why.category,
                                 "a safety check declined the request"
@@ -1144,6 +1145,7 @@ mod tests {
                     "message_delta",
                     json!({"delta": {"stop_reason": "refusal", "stop_details": details}, "usage": CACHED_USAGE}),
                 ),
+                ("message_delta", json!({"delta": {}})),
                 ("message_stop", json!({})),
             ] {
                 let _ = parser.process(event, &data.to_string(), &tx).await.unwrap();

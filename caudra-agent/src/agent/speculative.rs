@@ -883,6 +883,14 @@ impl SpeculativeRuns {
         }
     }
 
+    /// The calls of the response that started early and that nothing claimed.
+    pub fn unclaimed_calls(&self) -> Vec<String> {
+        self.lock()
+            .iter()
+            .map(|run| run.parent.as_ref().unwrap_or(&run.id).clone())
+            .collect()
+    }
+
     /// What ran without ever being claimed, as something the model can read.
     /// Empties the store: a result kept past the response that produced it
     /// would be adopted by a later turn that deliberately asked again.

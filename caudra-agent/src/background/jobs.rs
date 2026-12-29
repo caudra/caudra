@@ -1,5 +1,6 @@
 #[cfg(test)]
 use std::cell::Cell;
+use std::collections::HashSet;
 use std::fmt;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
@@ -25,7 +26,7 @@ use tracing::warn;
 use super::{
     Admission, BackgroundTasks, CLOSED, DriverGuard, MAX_ACTIVE, MAX_ID_BYTES, MAX_REQUEST_BYTES,
     MAX_RESULT_BYTES, RUNNING_STATE, STALE_INVOCATION, State, TASK_DURATION_FIELD, TRANSITION,
-    TaskHistoryPage, Terminal, TerminalOutput, bounded, deliverable,
+    TaskHistoryPage, Terminal, TerminalOutput, answered_calls, bounded, deliverable,
     shells::{ShellExecutions, ShellLive},
     wait_nudge::{self, WaitNudge},
 };
@@ -456,8 +457,12 @@ impl JobScope {
     }
 
     pub async fn settle_launches(&self, messages: &[Message]) -> Result<(), String> {
+        self.accept_launches(&answered_calls(messages)).await
+    }
+
+    pub(crate) async fn accept_launches(&self, calls: &HashSet<&str>) -> Result<(), String> {
         self.tasks
-            .settle_launches_for(messages, &self.owner, Some(self.generation))
+            .accept_launches(calls, &self.owner, Some(self.generation))
             .await
     }
 

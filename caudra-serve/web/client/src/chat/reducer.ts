@@ -538,7 +538,7 @@ function apply(draft: Draft, event: Exclude<ChatEvent, { type: "reset" }>) {
       unsettle(draft, (subagentId) => subagentId === null || !working.has(subagentId))
       if (event.error !== null) notice(draft, event.error, "error", { signInRefused: event.signInRefused, limitRefused: event.limitRefused })
       else if (event.stopReason === "cancelled") notice(draft, STOPPED_TEXT, "stopped")
-      draft.turns.end(event.error !== null || event.stopReason === "refusal" ? "failed" : event.stopReason === "cancelled" ? "cancelled" : "finished", draft.now)
+      draft.turns.end(event.error !== null ? "failed" : event.stopReason === "cancelled" ? "cancelled" : "finished", draft.now)
       return
     }
     case "ask": {
