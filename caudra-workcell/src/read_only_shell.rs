@@ -103,7 +103,7 @@ const GIT_GLUED_FLAGS: &[&str] = &["-U", "-M", "-C", "-B", "-S", "-G", "-n"];
 /// Subcommands with a short flag whose value is a file they read, and the
 /// letters of their other flags with a value. Git prints lines of either file,
 /// in its matches or its errors.
-const GIT_FILE_FLAGS: &[(&str, char, &str)] = &[("blame", 'S', ""), ("grep", 'f', "ABCem")];
+const GIT_FILE_FLAGS: &[(&str, char, &str)] = &[("blame", 'S', "L"), ("grep", 'f', "ABCem")];
 const GIT_READ_FLAGS: &[&str] = &[
     "--oneline",
     "--short",
@@ -1587,10 +1587,10 @@ fn runs_flagged_command(executable: &str, arguments: &[&str]) -> bool {
 }
 
 fn git_is_read_only(arguments: &[&str]) -> bool {
-    let Some((_, arguments)) = read_git_globals(arguments) else {
+    let Some((_, words)) = read_git_globals(arguments) else {
         return false;
     };
-    let Some((&subcommand, arguments)) = arguments.split_first() else {
+    let Some((&subcommand, arguments)) = words.split_first() else {
         return false;
     };
     match subcommand {
@@ -1608,11 +1608,11 @@ fn git_is_read_only(arguments: &[&str]) -> bool {
         }
         "reflog" => match arguments {
             [] => true,
-            ["show", rest @ ..] => git_read_arguments(rest),
+            ["show", ..] => git_read_arguments(words),
             _ => false,
         },
         "stash" => match arguments {
-            ["list" | "show", rest @ ..] => git_read_arguments(rest),
+            ["list" | "show", ..] => git_read_arguments(words),
             _ => false,
         },
         "worktree" => match arguments {
@@ -1629,25 +1629,50 @@ fn git_is_read_only(arguments: &[&str]) -> bool {
             }
             _ => false,
         },
-        subcommand => GIT_READ_SUBCOMMANDS.contains(&subcommand) && git_read_arguments(arguments),
+        subcommand => GIT_READ_SUBCOMMANDS.contains(&subcommand) && git_read_arguments(words),
     }
 }
 
-/// Judges the words behind `--` too, because git reads flags there: `git stash
-/// list` hands them to a `git log` without the `--`, and `git blame -- FILE
-/// REVISION` moves the revision ahead of it.
-fn git_read_arguments(arguments: &[&str]) -> bool {
-    let mut arguments = arguments.iter().copied();
-    while let Some(argument) = arguments.next() {
+/// The flags whose value is text and may be the next word: what `-S` and `-G`
+/// look for, and the lines of `-L`. To other subcommands the same letters mean
+/// something else, as in `git blame -S FILE`.
+fn git_text_flags(words: &[&str]) -> &'static [&'static str] {
+    match words {
+        ["log", ..] => &["-S", "-G", "-L"],
+        ["diff" | "show", ..] | ["reflog", "show", ..] | ["stash", "list" | "show", ..] => {
+            &["-S", "-G"]
+        }
+        ["blame", ..] => &["-L"],
+        _ => &[],
+    }
+}
+
+/// Where such a value is a word of its own. One that starts with a dash is
+/// none, so that no version of git can read it another way.
+fn git_text_values(words: &[&str]) -> impl Iterator<Item = usize> {
+    let flags = git_text_flags(words);
+    let ends = words.iter().position(|word| *word == END_OF_FLAGS);
+    (1..ends.unwrap_or(words.len()))
+        .filter(|&index| flags.contains(&words[index - 1]) && !words[index].starts_with('-'))
+}
+
+/// Judges the words from the subcommand on, also those behind `--`, because git
+/// reads flags there: `git stash list` hands them to a `git log` without the
+/// `--`, and `git blame -- FILE REVISION` moves the revision ahead of it.
+fn git_read_arguments(words: &[&str]) -> bool {
+    let text_flags = git_text_flags(words);
+    let mut arguments = words.iter().copied().enumerate();
+    while let Some((index, argument)) = arguments.next() {
         if matches!(argument, "-n" | "--max-count") {
-            if !arguments.next().is_some_and(decimal) {
+            if !arguments.next().is_some_and(|(_, count)| decimal(count)) {
                 return false;
             }
         } else if argument.starts_with('-')
             && argument != END_OF_FLAGS
+            && !git_text_values(words).any(|value| value == index + 1)
             && !GIT_READ_FLAGS.contains(&argument)
             && !git_read_value_flag(argument)
-            && !GIT_GLUED_FLAGS.iter().any(|flag| {
+            && !GIT_GLUED_FLAGS.iter().chain(text_flags).any(|flag| {
                 argument
                     .strip_prefix(flag)
                     .is_some_and(|value| !value.is_empty())
@@ -1795,7 +1820,19 @@ fn command_paths(
                 .try_fold(workdir.to_path_buf(), |folder, moved| {
                     named_path(moved, &folder)
                 })?;
-            text.extend(0..arguments.len() - rest.len());
+            let globals = arguments.len() - rest.len();
+            text.extend(0..globals);
+            for index in git_text_values(rest) {
+                let file = match (rest[0], rest[index - 1]) {
+                    // Git 2.20 can take the value for a file to compare.
+                    ("diff", _) => Some(rest[index]),
+                    // `LINES:FILE`, but the lines can hold a colon too.
+                    ("log", "-L") => rest[index].split_once(':').map(|(_, file)| file),
+                    _ => None,
+                };
+                paths.extend(argument_paths(file.as_slice(), &[], &folder)?);
+                text.push(globals + index);
+            }
             git_folder = Some(folder);
         }
         _ => {}
@@ -3251,7 +3288,6 @@ mod tests {
     }
 
     /// Which commands of a line that starts in `workdir` need no approval.
-    #[cfg(target_os = "linux")]
     fn unasked(command: &str, workdir: &Path, roots: &ReadRoots) -> Vec<bool> {
         let program = parse_bash(command).expect("program");
         let contexts = assumed_contexts(&program, workdir);
@@ -3270,6 +3306,49 @@ mod tests {
                 })
             })
             .collect()
+    }
+
+    /// Whether `/btw`, the limit, and the approval every agent needs take a line
+    /// for a read, in this order.
+    #[test_case("git log -S needle --oneline" => [true; 3]; "git_log_with_a_text_to_search_for")]
+    #[test_case("git log -G 'fn .*' -- src" => [true; 3]; "git_log_with_a_pattern_to_search_for")]
+    #[test_case("git log -S /etc/passwd" => [true; 3]; "a_text_that_looks_like_a_path")]
+    #[test_case("git -C src log -S ../../closed/notes.md" => [true; 3]; "a_text_that_looks_like_a_closed_file")]
+    #[test_case("git show -S /etc/passwd HEAD && git show -G needle" => [true; 3]; "git_show")]
+    #[test_case("git diff -S needle && git diff -G needle HEAD -- src" => [true; 3]; "git_diff")]
+    #[test_case("git stash list -S /etc/passwd && git stash show -G /etc/passwd" => [true; 3]; "git_stash")]
+    #[test_case("git reflog show -G /etc/passwd" => [true; 3]; "git_reflog")]
+    #[test_case("git log -L 1,2:src/lib.rs && git log -L1,2:src/lib.rs" => [true; 3]; "git_log_of_some_lines")]
+    #[test_case("git log -L '/needle/,+5:src/lib.rs' && git log -L :needle:src/lib.rs" => [true; 3]; "git_log_of_lines_by_what_they_hold")]
+    #[test_case("git blame -L 1,3 notes.md && git blame -L1,3 notes.md" => [true; 3]; "git_blame_of_some_lines")]
+    #[test_case("git blame -L '/fn main/,+20' src/lib.rs" => [true; 3]; "git_blame_of_lines_by_what_they_hold")]
+    #[test_case("git blame -L '/^default:/,+5' notes.md" => [true; 3]; "git_blame_of_lines_that_hold_a_colon")]
+    #[test_case("git blame -L/MAX_SIZE/,+5 notes.md" => [true; 3]; "git_blame_of_lines_that_hold_the_letter_of_another_flag")]
+    #[test_case("git log -L 1,2:../closed/notes.md" => [true, false, false]; "git_log_of_lines_in_a_closed_file")]
+    #[test_case("git log -L1,2:../closed/notes.md" => [true, false, false]; "git_log_of_such_lines_in_one_word")]
+    #[test_case("git log -L '/a:b/,+5:../closed/notes.md'" => [true, false, false]; "git_log_of_lines_that_hold_a_colon_in_a_closed_file")]
+    #[test_case("git log -L :needle:../closed/notes.md" => [true, false, false]; "git_log_of_a_function_in_a_closed_file")]
+    #[test_case("git blame -L 1,3 ../closed/notes.md" => [true, false, false]; "git_blame_of_a_closed_file")]
+    #[test_case("git log -S needle -- ../closed/notes.md" => [true, false, false]; "git_log_of_a_closed_file")]
+    #[test_case("git diff -S ../closed/notes.md notes.md" => [true, false, false]; "git_diff_that_old_versions_read_as_two_files")]
+    #[test_case("git log -S" => [false; 3]; "a_flag_without_its_text")]
+    #[test_case("git log -S --stat" => [false; 3]; "a_flag_that_would_take_another")]
+    #[test_case("git log -S -- needle" => [false; 3]; "a_flag_that_would_take_two_dashes")]
+    #[test_case("git log -- -S needle" => [false; 3]; "a_flag_behind_two_dashes")]
+    #[test_case("git stash list -- -S needle" => [false; 3]; "a_flag_that_git_stash_moves_ahead_of_them")]
+    #[test_case("git blame notes.md -- -L 1,3" => [false; 3]; "a_flag_that_git_blame_moves_ahead_of_them")]
+    #[test_case("git blame -S notes.md src/lib.rs" => [false; 3]; "git_blame_with_a_file_of_revisions")]
+    #[test_case("git rev-parse -S needle" => [false; 3]; "a_subcommand_that_prints_its_flags")]
+    #[test_case("git shortlog -L 1,2:notes.md HEAD" => [false; 3]; "a_subcommand_without_the_flag")]
+    fn every_gate_judges_a_line(command: &str) -> [bool; 3] {
+        let neighbors = Neighbors::new();
+        let open = neighbors.base.join(OPEN);
+        let unasked = unasked(command, &open, &ReadRoots::project(&open));
+        [
+            refusal_of(command).is_none(),
+            neighbors.check(command).is_ok(),
+            unasked.iter().all(|read| *read),
+        ]
     }
 
     /// Asserts that Bash prints what is closed for `command`, and that neither
