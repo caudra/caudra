@@ -38,6 +38,7 @@ const GONE: &str = "this space no longer exists";
 const SHELL_GETS_AROUND: &str =
     "An agent with shell on this machine runs as you and can get around a space.";
 const READ_ONLY_GETS_AROUND: &str = "Caudra checks each command before it runs, but does not sandbox it. Agents here can also change files on this machine, so they can still get around this limit.";
+const READ_ONLY_IN_PROJECTS: &str = "Caudra checks each command before it runs, but does not sandbox it. Agents here can also change files in the projects of this space, such as a script that you run later.";
 const FEWER_MACHINES: &str = "Once you have a second space, a limit or a pause, this hub opens sessions only on linked machines that it manages and that run a Caudra with spaces. The sessions it has open on other linked machines end, and its agents can no longer use the computers there.";
 const CONTINUE: &str = "Continue?";
 /// Starts the alias of an agent where people write it.
@@ -432,7 +433,9 @@ fn show(
         let limits = view.limits();
         let warning = match limits.read_only_commands() {
             None => Some(SHELL_GETS_AROUND),
-            Some(_) => changes_files(limits).then_some(READ_ONLY_GETS_AROUND),
+            Some(_) if !changes_files(limits) => None,
+            Some(_) if limits.changes_only_in_projects().is_some() => Some(READ_ONLY_IN_PROJECTS),
+            Some(_) => Some(READ_ONLY_GETS_AROUND),
         };
         if let Some(warning) = warning {
             writeln!(out, "{warning}")?;
@@ -902,6 +905,7 @@ mod tests {
 
     #[test_case(json!({}), Some(SHELL_GETS_AROUND) ; "with_every_command")]
     #[test_case(json!({"read_only_commands": true}), Some(READ_ONLY_GETS_AROUND) ; "with_commands_that_read_beside_other_tools")]
+    #[test_case(json!({"read_only_commands": true, "changes_only_in_projects": true}), Some(READ_ONLY_IN_PROJECTS) ; "with_commands_that_read_beside_changes_in_projects")]
     #[test_case(json!({"read_only_commands": true, "tools": {"only": ["shell"]}}), None ; "with_commands_that_read_alone")]
     fn show_warns_of_what_gets_around_the_limits(limits: Value, warning: Option<&str>) {
         let (_directory, state) = nested();
@@ -910,7 +914,11 @@ mod tests {
         let spaces = database.spaces();
         spaces.changed(GENERAL, |space| space.limits = limits);
         let shown = ran(&state, &["show", GENERAL_NAME]).unwrap();
-        let warnings = [SHELL_GETS_AROUND, READ_ONLY_GETS_AROUND];
+        let warnings = [
+            SHELL_GETS_AROUND,
+            READ_ONLY_GETS_AROUND,
+            READ_ONLY_IN_PROJECTS,
+        ];
         let printed = shown.lines().filter(|line| warnings.contains(line));
         assert_eq!(printed.collect::<Vec<_>>(), Vec::from_iter(warning));
     }

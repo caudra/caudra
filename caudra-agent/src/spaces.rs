@@ -768,7 +768,7 @@ pub(crate) mod tests {
         }
 
         /// A plain folder beside the working folder.
-        fn beside(&self) -> PathBuf {
+        pub(crate) fn beside(&self) -> PathBuf {
             let folder = self.cwd.with_file_name(NEW_FOLDER);
             fs::create_dir(&folder).unwrap();
             folder

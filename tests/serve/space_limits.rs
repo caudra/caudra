@@ -383,6 +383,7 @@ fn a_space_changes_files_only_in_its_projects() {
     ];
     let made = outside.map(|name| home.join(name).exists());
     assert_eq!(made, [true, false, false, false, false]);
+    assert_eq!(hub.refused(OUTER), [json!(["outside_projects", null])]);
 }
 
 /// It is a project from its first session on.

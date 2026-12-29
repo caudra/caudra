@@ -12,7 +12,7 @@ use caudra_storage::StateDir;
 use caudra_storage::id::{SessionId, SpaceId};
 use caudra_storage::sessions::{ItemUse, PermissionMode, SessionDatabase, SessionError};
 use caudra_storage::shell_history::{MAX_SHELL_EXECUTIONS, ShellExecutionState};
-use caudra_storage::spaces::limits::{BLOCKED, READ_ONLY_COMMANDS};
+use caudra_storage::spaces::limits::{BLOCKED, CHANGES_ONLY_IN_PROJECTS, READ_ONLY_COMMANDS};
 use caudra_storage::spaces::{ALL_SPACES, ItemKind, RecordedSession, Space, SpaceTree};
 use serde::Serialize;
 
@@ -27,6 +27,8 @@ use crate::tools::SHELL_TOOL_NAME;
 pub(crate) const REFUSED_COMMAND: &str = "refused";
 /// The same for a command that reads, refused because the shell is blocked.
 pub(crate) const READING_COMMAND: &str = "reads";
+/// What it files under [`CHANGES_ONLY_IN_PROJECTS`] for a change outside them.
+pub(crate) const REFUSED_CHANGE: &str = "refused";
 /// How many sessions in a row have to do without a new tool before the tools
 /// used so far are offered as a limit.
 const LAST_SESSIONS: usize = 5;
@@ -269,6 +271,10 @@ fn refusal(limits: &EffectiveLimits, row: &ItemUse, uses: &BTreeSet<ItemUse>) ->
     if row.kind == READ_ONLY_COMMANDS {
         let by = limits.read_only_commands()?.clone();
         return (row.item == REFUSED_COMMAND).then_some(Refusal::NotReadOnly { by });
+    }
+    if row.kind == CHANGES_ONLY_IN_PROJECTS {
+        let by = limits.changes_only_in_projects()?.clone();
+        return Some(Refusal::OutsideProjects { by });
     }
     let part = LimitPart::from_path(&row.kind)?;
     let mut blocked = limits.check_either(part, &row.item, None).err()?;
@@ -620,6 +626,8 @@ pub(crate) mod tests {
     #[test_case(inner, TOOLS, SHELL_TOOL_NAME, |fixture, spaces| { limit(spaces, fixture.other, json!({"tools": {"only": []}}))?; spaces.delete(fixture.home, fixture.other, ACTOR) }, None; "a_space_that_is_gone")]
     #[test_case(inner, BLOCKED, BLOCKED_CALL, |_, _| Ok(()), Some("The space \"Caudra\" blocks shell git push *"); "a_call_still_blocked")]
     #[test_case(inner, BLOCKED, BLOCKED_CALL, |fixture, spaces| limit(spaces, fixture.home, json!({"tools": {"only": []}})), None; "a_call_allowed_since")]
+    #[test_case(inner, CHANGES_ONLY_IN_PROJECTS, REFUSED_CHANGE, |_, _| Ok(()), Some("The space \"Caudra\" lets agents change files only in the projects of their space"); "changes_still_kept_in_projects")]
+    #[test_case(inner, CHANGES_ONLY_IN_PROJECTS, REFUSED_CHANGE, |fixture, spaces| limit(spaces, fixture.home, json!({"tools": {"only": []}})), None; "changes_allowed_everywhere_since")]
     fn a_blocked_row_goes_once_its_space_allows_it(
         works_in: fn(&Fixture) -> SpaceId,
         kind: &str,
@@ -632,6 +640,7 @@ pub(crate) mod tests {
         let limits = json!({
             "tools": {"except": [SHELL_TOOL_NAME]},
             "blocked": [{"tool": SHELL_TOOL_NAME, "scope": "git push *"}],
+            CHANGES_ONLY_IN_PROJECTS: true,
         });
         limit(&database.spaces(), fixture.home, limits).unwrap();
         let space = works_in(&fixture);

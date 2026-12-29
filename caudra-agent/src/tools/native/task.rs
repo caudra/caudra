@@ -109,7 +109,7 @@ static THINKING_PARAM: ParamSchema = ParamSchema::Enum {
     description: "Reasoning level for a new task, snapped to the nearest level its model supports. Omit it to inherit. Omitted continuations keep the stored level.",
 };
 static LIMITS_PARAM: ParamSchema = ParamSchema::Any {
-    description: "Limits for a new task and its subagents, added to the ones you work under, such as `{\"read_only_commands\":true,\"tools\":{\"except\":[\"browser\"]},\"websites\":{\"only\":[\"docs.rs\"]},\"budget\":{\"usd\":2,\"per\":\"day\"}}`. Omitted continuations keep the stored limits.",
+    description: "Limits for a new task and its subagents, added to yours, such as `{\"read_only_commands\":true,\"changes_only_in_projects\":true,\"tools\":{\"except\":[\"browser\"]},\"websites\":{\"only\":[\"docs.rs\"]},\"budget\":{\"usd\":2,\"per\":\"day\"}}`. Omitted continuations keep theirs.",
 };
 static OUTPUT_SCHEMA_PARAM: ParamSchema = ParamSchema::Any {
     description: "JSON Schema (object) for the successful final payload. The successful result is returned as validated JSON.",

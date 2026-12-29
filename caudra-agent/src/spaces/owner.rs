@@ -22,6 +22,7 @@ use caudra_storage::endpoint_usage::UsageClass;
 use caudra_storage::id::{ComputerId, SessionId, SpaceId};
 use caudra_storage::memory_collections::Collection;
 use caudra_storage::messages::MessageLog;
+use caudra_storage::paths::canonicalize_clean;
 use caudra_storage::project_identity::ProjectId;
 use caudra_storage::project_registry::{Binding, DecidedBy, ProjectRegistryError};
 use caudra_storage::secrets::list_remembered_secrets;
@@ -39,8 +40,8 @@ use thiserror::Error;
 use super::{InstalledNames, open, tool_warnings, used_tool};
 use crate::memory::visibility::shared_rows;
 use crate::permissions::SpaceBlock;
-use crate::projects::BoundFolders;
 use crate::projects::operator::{SessionsByFolder, by_folder, move_to_space, working_on};
+use crate::projects::{BoundFolders, held_access, holding};
 use crate::secrets::scope::{
     DroppedSecret, hand_over_leftovers, hand_over_remembered, stays_behind,
 };
@@ -57,6 +58,8 @@ const ALLOW_ACTION: &str = "allow";
 const BLOCK_ACTION: &str = "block";
 /// What a session loses that used the shell, once only commands that read run.
 const MORE_THAN_READ: &str = "commands that do more than read";
+/// What one outside the projects loses, once agents change files only in them.
+const WRITES_IN_FOLDER: &str = "write access to its folder";
 
 #[derive(Debug, Error)]
 pub enum OwnerError {
@@ -331,8 +334,7 @@ struct Editor<'a> {
     /// Left empty for an edit that changes nobody's access to an item.
     items: Vec<Item>,
     installed: InstalledNames,
-    /// The model of each open session, and what that costs.
-    open: BTreeMap<SessionId, (String, Price)>,
+    open: BTreeMap<SessionId, Open>,
     /// The space that goes and the one that has its things afterwards.
     deleted: Option<(SpaceId, SpaceId)>,
     /// The change that is taken back.
@@ -342,10 +344,20 @@ struct Editor<'a> {
     sessions: SessionsByFolder,
 }
 
+/// What tells how an edit affects an open session.
+struct Open {
+    model: String,
+    price: Price,
+    /// Those that hold its folder.
+    projects: Vec<ProjectId>,
+}
+
 /// What an open session may do as of one tree.
 struct Standing {
     view: SpaceView,
     stopped: bool,
+    /// Whether no limit keeps changes out of its folder.
+    writes: bool,
 }
 
 impl<'a> Editor<'a> {
@@ -370,11 +382,23 @@ impl<'a> Editor<'a> {
             } => items.iter().any(|(kind, _)| *kind == ItemKind::Project),
             _ => undone.iter().any(|made| project_in(made).is_some()),
         };
+        let folders = BoundFolders::read(&database.project_registry())?;
         let mut open = BTreeMap::new();
         for session in open_instances(state) {
-            if let Some(model) = database.session_model(session)? {
+            if let Some(model) = database.session_model(session)?
+                && let Some(cwd) = database.local_session_cwd(session)?
+            {
                 let price = Model::from_spec(&model).map_or(Price::Known, |model| price(&model));
-                open.insert(session, (model, price));
+                let cwd = canonicalize_clean(Path::new(&cwd));
+                let projects = holding(folders.around(&cwd)).map(|folder| folder.project);
+                open.insert(
+                    session,
+                    Open {
+                        model,
+                        price,
+                        projects: projects.collect(),
+                    },
+                );
             }
         }
         Ok(Self {
@@ -664,18 +688,31 @@ impl<'a> Editor<'a> {
         tree: &Arc<SpaceTree>,
     ) -> Result<BTreeMap<SessionId, Standing>, SpaceError> {
         let mut standing = BTreeMap::new();
-        for (session, (model, price)) in &self.open {
+        for (session, open) in &self.open {
             let Some(space) = spaces.session_space(*session)? else {
                 continue;
             };
             let Ok(view) = SpaceView::of(space, Arc::clone(tree)) else {
                 continue;
             };
-            let provider = model.split_once('/').map_or("", |(provider, _)| provider);
+            let provider = open
+                .model
+                .split_once('/')
+                .map_or("", |(provider, _)| provider);
             let stopped = view.check_running().is_err()
-                || view.check_budgets(spaces, model, *price).is_err()
+                || view.check_budgets(spaces, &open.model, open.price).is_err()
                 || check_provider(provider, view.limits()).is_err();
-            standing.insert(*session, Standing { view, stopped });
+            let access = held_access(&view, open.projects.iter().copied());
+            let writes = view.limits().changes_only_in_projects().is_none()
+                || matches!(access, Some(Access::Home | Access::Use));
+            standing.insert(
+                *session,
+                Standing {
+                    view,
+                    stopped,
+                    writes,
+                },
+            );
         }
         Ok(standing)
     }
@@ -691,7 +728,10 @@ impl<'a> Editor<'a> {
                 continue;
             };
             let stops = now.stopped && !was.stopped;
-            let loses = self.lost(*session, &was.view, &now.view)?;
+            let mut loses = self.lost(*session, &was.view, &now.view)?;
+            if was.writes && !now.writes {
+                loses.push(WRITES_IN_FOLDER.to_owned());
+            }
             if stops || !loses.is_empty() {
                 let title = self.database.session_title(*session)?;
                 affected.push(Affected {
@@ -1381,6 +1421,7 @@ mod tests {
         load_remembered_secret, remembered_path, save_remembered_secret,
     };
     use caudra_storage::sessions::{SessionLease, StoredTokenUsage};
+    use caudra_storage::spaces::limits::CHANGES_ONLY_IN_PROJECTS;
     use caudra_storage::spaces::{DaySpend, GENERAL};
     use caudra_storage::tool_ledger::ToolOutcome;
     use caudra_storage::usage_ledger::LedgerPurpose;
@@ -1603,6 +1644,7 @@ mod tests {
             blocks(SHELL_TOOL_NAME, &LevelOwner::Task(TITLE.to_owned())),
             blocks(SHELL_TOOL_NAME, &LevelOwner::Agent(ALIAS.to_owned())),
             Refusal::NotReadOnly { by: space.clone() },
+            Refusal::OutsideProjects { by: space.clone() },
             Refusal::Paused { by: space },
         ] {
             assert_eq!(allow_command(&refusal), None, "{refusal}");
@@ -2226,6 +2268,23 @@ mod tests {
         let rename = change(fixture.home, json!({"name": NEW}));
         let renamed = made(&fixture.state, rename, true).unwrap();
         assert_eq!(renamed.affected, []);
+    }
+
+    #[test_case(|fixture| fixture.cwd.clone(), &[]; "a_session_in_a_project_keeps_it")]
+    #[test_case(Fixture::beside, &[WRITES_IN_FOLDER]; "one_beside_the_projects_loses_it")]
+    fn changes_only_in_projects_take_a_folder_that_is_none(
+        folder: fn(&Fixture) -> PathBuf,
+        loses: &[&str],
+    ) {
+        let fixture = Fixture::new(DecidedBy::Operator);
+        let (session, _lease) = open_session(&fixture, fixture.home);
+        let folder = folder(&fixture);
+        change_session(&fixture.state, session, |session| {
+            session.cwd = folder.to_str().unwrap().to_owned();
+        });
+        let limits = json!({"limits": {CHANGES_ONLY_IN_PROJECTS: true}});
+        let limited = made(&fixture.state, change(fixture.home, limits), true).unwrap();
+        assert_eq!(limited.affected, losing(session, fixture.home, loses));
     }
 
     #[test_case(json!({"paused": true}), FREE_MODEL, true; "a_pause")]
