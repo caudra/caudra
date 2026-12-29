@@ -1458,6 +1458,31 @@ mod tests {
         assert_eq!(runs_after_a_wake(), 1);
     }
 
+    #[test_case(false; "due")]
+    #[test_case(true; "asked_for")]
+    fn a_damaged_session_holds_no_run_back(forced: bool) {
+        let fixture = Fixture::new(DecidedBy::Operator);
+        let learner = learner(&fixture, GENERAL);
+        let routine = routine_decisions(&fixture.state);
+        learner.host.permissions.set_decisions(Some(routine));
+        let base = unsigned(now_ms() - millis(MIN_INTERVAL));
+        let typed: Vec<_> = (0..MIN_USER_MESSAGES)
+            .map(|index| (stamped(base, index), seeded_text(ACTOR, index)))
+            .collect();
+        let folder = fixture.cwd.to_string_lossy();
+        let [damaged, _] = [(); 2].map(|()| seed(fixture.state.path(), &folder, &typed));
+        let database = SessionDatabase::open_state(&fixture.state).unwrap();
+        database.spoil_history(damaged).unwrap();
+
+        smol::block_on(learner.attempt(forced)).unwrap();
+
+        let store = LearningStore::open(&fixture.state).unwrap();
+        let run = store.last_run(&learner.project.label, LEARN).unwrap();
+        let run = run.unwrap();
+        assert_eq!(run.summary, NOTHING_SALIENT);
+        assert!(run.through_ms > run.from_ms);
+    }
+
     #[test]
     fn a_run_asked_for_is_on_record_when_the_history_cannot_be_read() {
         let fixture = Fixture::new(DecidedBy::Operator);

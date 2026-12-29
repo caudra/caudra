@@ -21,14 +21,18 @@ use std::ops::Range;
 use std::path::{MAIN_SEPARATOR, Path, PathBuf};
 use std::str::FromStr;
 
-use rusqlite::InterruptHandle;
 use rusqlite::types::Value as SqlValue;
+use rusqlite::{ErrorCode, InterruptHandle};
+use serde_json::Value;
 use thiserror::Error;
+use tracing::warn;
 
 use crate::checkout;
 use crate::id::{ItemId, SessionId, SpaceId};
 use crate::paths::canonicalize_clean;
-use crate::sessions::{AFTER_SEPARATOR, SessionDatabase, SessionError};
+use crate::sessions::{
+    AFTER_SEPARATOR, SessionDatabase, SessionError, decompress_payload, deserialize_json,
+};
 
 /// Bumped whenever extraction or tokenization changes, which rebuilds the
 /// whole index on the next catch-up.
@@ -38,6 +42,7 @@ pub const DEFAULT_LIMIT: usize = 20;
 const TOKENIZER: &str = "porter unicode61 remove_diacritics 2";
 const MAIN_STREAM: &str = "";
 const REF_SEPARATOR: char = '/';
+const PAYLOAD_FIELD: &str = "history payload";
 
 /// FTS5 merges 64 pages for each level of the index whenever 64 items are
 /// deleted. For a long session that doubles how long the deletion holds the
@@ -509,6 +514,37 @@ fn source(stream: &str) -> &'static str {
     }
 }
 
+fn stored_payload(stored: &[u8]) -> Result<Value, SessionError> {
+    deserialize_json(&decompress_payload(stored, PAYLOAD_FIELD)?, PAYLOAD_FIELD)
+}
+
+/// Leaves out history of `session` that is stored but damaged, so that it
+/// keeps nothing else from being indexed or read.
+fn readable<T>(
+    session: SessionId,
+    read: Result<T, SessionError>,
+) -> Result<Option<T>, SessionError> {
+    match read {
+        Err(error @ SessionError::CorruptDatabaseValue { .. }) => {
+            warn!(session_id = %session, %error, "history that cannot be read is left out");
+            Ok(None)
+        }
+        read => read.map(Some),
+    }
+}
+
+/// Reports a damaged page like a damaged value. Only for reads of stored
+/// history: a batch that cannot write the index must fail.
+fn damaged(error: rusqlite::Error) -> SessionError {
+    match error.sqlite_error_code() {
+        Some(ErrorCode::DatabaseCorrupt) => SessionError::CorruptDatabaseValue {
+            field: PAYLOAD_FIELD,
+            reason: error.to_string(),
+        },
+        _ => error.into(),
+    }
+}
+
 fn id_value(id: SessionId) -> SqlValue {
     SqlValue::Blob(id.as_bytes().to_vec())
 }
@@ -538,6 +574,8 @@ mod fixtures {
     pub(super) const MODEL: &str = "test/model";
     pub(super) const BASE_MS: u64 = 1_767_225_600_000;
     pub(super) const SHELL: &str = "shell";
+    pub(super) const SPOIL_FIRST_ITEM: &str =
+        "UPDATE main_history_items SET payload = zeroblob(length(payload)) WHERE ordinal = 0";
     pub(super) const CATCH_UP_BUDGET: Duration = Duration::from_secs(60);
     const TIMESTAMP_BYTES: usize = 6;
     const MILLIS_BYTES: usize = 8;

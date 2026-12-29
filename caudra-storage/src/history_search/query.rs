@@ -18,12 +18,12 @@ use super::extract::{classify, full_text, index_body, item_id};
 use super::snippet::{Highlighter, window};
 use super::{
     HistoryEntry, HistoryHit, HistoryKind, HistoryPage, HistoryQuery, HistoryRef, HistoryScope,
-    HistorySort, HistoryStream, NeighbourPreview, SessionHit, Snippet, id_value, source,
+    HistorySort, HistoryStream, NeighbourPreview, SessionHit, Snippet, damaged, id_value, readable,
+    source, stored_payload,
 };
 use crate::id::{ItemId, SessionId};
 use crate::sessions::{
-    SessionDatabase, SessionError, decompress_payload, from_i64, from_i64_usize, id_from_row,
-    to_i64,
+    SessionDatabase, SessionError, from_i64, from_i64_usize, id_from_row, to_i64,
 };
 
 /// BM25 is scaled by these, so what people said and what compaction kept
@@ -54,7 +54,6 @@ const UNARCHIVED: &str = "s.archived_at IS NULL";
 const INDEXED_STREAM: &str = "(NOT EXISTS (SELECT 1 FROM history_search_cursors WHERE last_bytes IS NULL) \
      OR EXISTS (SELECT 1 FROM history_search_cursors c WHERE c.session_id = d.session_id \
          AND c.stream = d.stream AND c.last_bytes IS NOT NULL))";
-const PAYLOAD_FIELD: &str = "history payload";
 const KIND_FIELD: &str = "history_search_docs.kind";
 const AT_FIELD: &str = "history_search_docs.at_ms";
 const ORDINAL_FIELD: &str = "history_search_docs.ordinal";
@@ -496,12 +495,9 @@ pub(super) fn payload_at(
             ],
             |row| row.get(0),
         )
-        .optional()?;
-    let Some(stored) = stored else {
-        return Ok(None);
-    };
-    let payload: Option<Value> =
-        serde_json::from_str(&decompress_payload(&stored, PAYLOAD_FIELD)?).ok();
+        .optional()
+        .map_err(damaged)?;
+    let payload = stored.map(|stored| stored_payload(&stored)).transpose()?;
     Ok(payload.filter(|payload| item_id(payload) == Some(reference.item)))
 }
 
@@ -511,7 +507,9 @@ fn snippet(
     highlighter: Option<&Highlighter>,
     expression: &str,
 ) -> Result<Snippet, SessionError> {
-    let Some(body) = payload_at(connection, &candidate.reference, candidate.ordinal)?
+    let payload = payload_at(connection, &candidate.reference, candidate.ordinal);
+    let Some(body) = readable(candidate.reference.session, payload)?
+        .flatten()
         .as_ref()
         .and_then(index_body)
     else {
@@ -546,15 +544,13 @@ fn neighbours(
         to_i64(ordinal.saturating_add(around), ORDINAL_FIELD)?
     ])?;
     let (mut before, mut after) = (Vec::new(), Vec::new());
-    while let Some(row) = rows.next()? {
+    while let Some(row) = readable(reference.session, rows.next().map_err(damaged))?.flatten() {
         let neighbour = from_i64_usize(row.get(0)?, ORDINAL_FIELD)?;
         if neighbour == ordinal {
             continue;
         }
         let stored: Vec<u8> = row.get(1)?;
-        let Ok(payload) =
-            serde_json::from_str::<Value>(&decompress_payload(&stored, PAYLOAD_FIELD)?)
-        else {
+        let Some(payload) = readable(reference.session, stored_payload(&stored))? else {
             continue;
         };
         let (Some(item), Some((kind, call_tool)), Some(text)) =
@@ -616,8 +612,8 @@ mod tests {
 
     use super::super::ProjectScope;
     use super::super::fixtures::{
-        BASE_MS, OTHER_PROJECT, PROJECT, SHELL, assistant, catch_up, database, session_with,
-        tool_call, user, user_at,
+        BASE_MS, OTHER_PROJECT, PROJECT, SHELL, SPOIL_FIRST_ITEM, assistant, catch_up, database,
+        session_with, tool_call, user, user_at,
     };
     use super::*;
     use crate::StateDir;
@@ -1067,6 +1063,22 @@ mod tests {
             database.read_history(&missing, 0, PAGE_BYTES, 0).unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn a_damaged_item_hides_no_other() {
+        let (_temp, database) = seeded(vec![(PROJECT, vec![user(RETRY_LOOP), user(ONLY_RETRY)])]);
+        database.connection().execute(SPOIL_FIRST_ITEM, []).unwrap();
+
+        let page = database.search_history(&query("retry")).unwrap();
+        let [spoiled, hit] = ["", ONLY_RETRY].map(|text| {
+            let found = page.hits.iter().find(|hit| hit.snippet.text == text);
+            &found.unwrap().reference
+        });
+        let entry = database.read_history(hit, 0, PAGE_BYTES, 1).unwrap();
+
+        assert_eq!(entry.unwrap().before, []);
+        assert!(database.read_history(spoiled, 0, PAGE_BYTES, 1).is_err());
     }
 
     #[test]

@@ -11,7 +11,7 @@ use super::extract::{
     authored, call_id, classify, failed, full_text, interrupted, refused, typed_text,
 };
 use super::query::{in_list, kind_from_code, payload_at};
-use super::{HistoryKind, HistoryRef, HistoryScope, HistoryStream, MAIN_STREAM};
+use super::{HistoryKind, HistoryRef, HistoryScope, HistoryStream, MAIN_STREAM, readable};
 use crate::sessions::{
     SessionDatabase, SessionError, from_i64, from_i64_usize, id_from_row, to_i64,
 };
@@ -86,7 +86,8 @@ impl SessionDatabase {
             let kind = kind_from_code(row.get(3)?)?;
             let at_ms = from_i64(row.get(4)?, AT_FIELD)?;
             let session_title: String = row.get(5)?;
-            let Some(payload) = payload_at(connection, &reference, ordinal)? else {
+            let payload = payload_at(connection, &reference, ordinal);
+            let Some(payload) = readable(reference.session, payload)?.flatten() else {
                 continue;
             };
             let Some((_, tool)) = classify(&payload) else {
@@ -123,8 +124,8 @@ mod tests {
 
     use super::super::ProjectScope;
     use super::super::fixtures::{
-        BASE_MS, OTHER_PROJECT, PROJECT, assistant, catch_up, database, id_at, session_with,
-        user_at,
+        BASE_MS, OTHER_PROJECT, PROJECT, SPOIL_FIRST_ITEM, assistant, catch_up, database, id_at,
+        session_with, user_at,
     };
     use super::*;
 
@@ -190,6 +191,18 @@ mod tests {
             .map(|item| item.text)
             .collect();
         assert_eq!(texts, ["first", "second", "third"]);
+    }
+
+    #[test]
+    fn an_item_that_cannot_be_read_is_left_out() {
+        let items = vec![user_at(BASE_MS, TYPED), user_at(BASE_MS + 1, SHOWN)];
+        let (_temp, database) = seeded(vec![(PROJECT, items)]);
+        database.connection().execute(SPOIL_FIRST_ITEM, []).unwrap();
+
+        let items = timeline(&database, BASE_MS, BASE_MS + 2);
+
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].text, SHOWN);
     }
 
     #[test_case(json!({}), true ; "typed")]
