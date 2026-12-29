@@ -100,7 +100,7 @@ These are the main commands that run:
 | Files | `ls`, `cat`, `head`, `tail`, `stat`, `file`, `wc`, `du`, `df`, `tree`, `readlink` |
 | Search | `rg`, `grep`, and `find` without `-exec` and `-delete` |
 | Text | `sort`, `uniq`, `cut`, `tr`, `diff`, `cmp`, and `sed -n` with line numbers |
-| Git | `git status`, `log`, `show`, `diff`, `blame`, `grep`, `ls-files`, and the lists of branches, tags, stashes and worktrees |
+| Git | `git status`, `log`, `show`, `diff`, `blame`, `grep`, `ls-files`, and the lists of branches, tags, stashes, worktrees and remotes |
 | Other | `cd`, `pwd`, `echo`, `printf`, `test`, `which`, `date`, `uname`, `realpath`, `md5sum`, `sha1sum`, `sha256sum` |
 
 - Pipes and several commands in a line run when each of them only reads.

@@ -1179,7 +1179,10 @@ mod tests {
     #[test_case(itself, "objects/pack"; "its_packs")]
     #[test_case(itself, "packed-refs"; "its_packed_refs")]
     #[test_case(itself, "refs"; "its_refs")]
+    #[test_case(itself, "branches"; "its_remotes")]
+    #[test_case(itself, "remotes/origin"; "one_of_its_remotes")]
     #[test_case(a_linked_checkout, "packed-refs"; "what_a_linked_checkout_shares")]
+    #[test_case(a_linked_checkout, "branches/origin"; "a_remote_that_a_linked_checkout_shares")]
     #[test_case(a_linked_checkout, "worktrees/linked/index"; "what_a_linked_checkout_has_alone")]
     fn git_does_not_follow_a_link_into_a_repository_of_another_space(
         checkout: fn(&Path) -> PathBuf,
@@ -1196,6 +1199,7 @@ mod tests {
         if link.exists() {
             fs::rename(&link, link.with_extension("lost")).unwrap();
         }
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
         symlink(target, link).unwrap();
 
         assert_eq!(

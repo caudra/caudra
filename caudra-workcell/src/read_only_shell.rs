@@ -104,6 +104,9 @@ const GIT_GLUED_FLAGS: &[&str] = &["-U", "-M", "-C", "-B", "-S", "-G", "-n"];
 /// letters of their other flags with a value. Git prints lines of either file,
 /// in its matches or its errors.
 const GIT_FILE_FLAGS: &[(&str, char, &str)] = &[("blame", 'S', "L"), ("grep", 'f', "ABCem")];
+/// Where `git remote -v` finds the addresses it prints. One can hold a token,
+/// so reading this file takes an approval.
+const GIT_SETTINGS: &str = ".git/config";
 const GIT_READ_FLAGS: &[&str] = &[
     "--oneline",
     "--short",
@@ -1621,6 +1624,14 @@ fn git_is_read_only(arguments: &[&str]) -> bool {
                 .all(|argument| GIT_WORKTREE_LIST_FLAGS.contains(argument)),
             _ => false,
         },
+        "remote" => match arguments {
+            [] | ["-v" | "--verbose"] => true,
+            ["get-url", flags @ .., name] => {
+                !name.starts_with('-')
+                    && flags.iter().all(|flag| matches!(*flag, "--push" | "--all"))
+            }
+            _ => false,
+        },
         "grep" => !denies(arguments, GIT_GREP_DENIED_FLAGS),
         "cat-file" => match arguments {
             [mode, object] => {
@@ -1832,6 +1843,9 @@ fn command_paths(
                 };
                 paths.extend(argument_paths(file.as_slice(), &[], &folder)?);
                 text.push(globals + index);
+            }
+            if let ["remote", _, ..] = rest {
+                paths.push(folder.join(GIT_SETTINGS));
             }
             git_folder = Some(folder);
         }
@@ -3340,6 +3354,20 @@ mod tests {
     #[test_case("git blame -S notes.md src/lib.rs" => [false; 3]; "git_blame_with_a_file_of_revisions")]
     #[test_case("git rev-parse -S needle" => [false; 3]; "a_subcommand_that_prints_its_flags")]
     #[test_case("git shortlog -L 1,2:notes.md HEAD" => [false; 3]; "a_subcommand_without_the_flag")]
+    #[test_case("git remote" => [true; 3]; "the_names_of_the_remotes")]
+    #[test_case("git remote -v" => [true, true, false]; "their_addresses")]
+    #[test_case("git -C src remote --verbose" => [true, true, false]; "their_addresses_from_a_folder_below")]
+    #[test_case("cd src && git remote get-url origin" => [true, true, false]; "the_address_of_a_remote")]
+    #[test_case("git remote get-url --push --all origin" => [true, true, false]; "every_address_of_a_remote")]
+    #[test_case("git -C ../closed remote" => [true, false, false]; "the_names_of_the_remotes_of_a_closed_repository")]
+    #[test_case("git remote get-url" => [false; 3]; "the_address_of_no_remote")]
+    #[test_case("git remote get-url --verbose origin" => [false; 3]; "an_address_with_an_unknown_flag")]
+    #[test_case("git remote show origin" => [false; 3]; "a_remote_that_git_asks")]
+    #[test_case("git remote -v show" => [false; 3]; "a_remote_that_git_may_ask")]
+    #[test_case("git remote update" => [false; 3]; "remotes_that_git_fetches")]
+    #[test_case("git remote prune --dry-run origin" => [false; 3]; "a_remote_that_git_compares_with")]
+    #[test_case("git remote add origin https://example.com" => [false; 3]; "a_new_remote")]
+    #[test_case("git remote set-url origin https://example.com" => [false; 3]; "a_new_address")]
     fn every_gate_judges_a_line(command: &str) -> [bool; 3] {
         let neighbors = Neighbors::new();
         let open = neighbors.base.join(OPEN);
