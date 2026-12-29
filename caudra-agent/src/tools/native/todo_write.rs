@@ -14,7 +14,7 @@ use crate::tools::registry::{
     ExecFuture, HeaderFuture, HeaderResult, ParseError, Tool, ToolExecResult, ToolInvocation,
 };
 use crate::tools::schema::{ParamKind, ParamSchema, Property, to_json_schema, validate};
-use crate::tools::{DescriptionContext, ToolContext};
+use crate::tools::{DescriptionContext, TODOWRITE_TOOL_NAME, ToolContext};
 use crate::types::{TodoItem, TodoPriority, TodoStatus, ToolOutput};
 
 pub const DESCRIPTION: &str = "Create or update a structured todo list to track tasks.
@@ -30,6 +30,7 @@ pub const TOOL_USAGE: &str = "- Use todo_write for multi-step tasks (3+ steps); 
 
 const STATUSES: &[&str] = &["pending", "in_progress", "completed", "cancelled"];
 const PRIORITIES: &[&str] = &["high", "medium", "low"];
+const CLAUDE_WIRE_NAME: &str = "mcp_Todo_write";
 
 static CONTENT_PARAM: ParamSchema = ParamSchema::Primitive {
     kind: ParamKind::String,
@@ -68,7 +69,7 @@ pub struct TodoWrite;
 
 impl Tool for TodoWrite {
     fn name(&self) -> &str {
-        crate::tools::TODOWRITE_TOOL_NAME
+        TODOWRITE_TOOL_NAME
     }
 
     fn description(&self, _ctx: &DescriptionContext) -> Cow<'_, str> {
@@ -84,6 +85,11 @@ impl Tool for TodoWrite {
             todos: parse_list(input)?,
         }))
     }
+}
+
+/// A stored batch keeps the name Claude sent for its child, not the one it ran under.
+pub fn is_stored_name(name: &str) -> bool {
+    matches!(name, TODOWRITE_TOOL_NAME | CLAUDE_WIRE_NAME)
 }
 
 /// The list a call with `input` sets.
