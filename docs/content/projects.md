@@ -61,7 +61,7 @@ A project that Caudra creates for a new folder belongs to the space of the sessi
 
 - Inside a project folder that you bound, it joins the space of that project.
 - A folder that already has notes, board cards or private [graphs](/docs/code/#graphs) in `General` stays there.
-- A project that you make with `Split off` on the `Projects` page stays in the space that had the folder.
+- A project that you make with `Split off` on the `Projects` page stays in the space that had the folder. If the folder belonged to no project and neither case above applies, the project goes to the space of the session that worked there last. On a linked machine it goes to `General` instead, so move it from there.
 
 `caudra space move project <project> <space>` moves a project with its sessions, boards and notes, and with the [memory collections](/docs/memory/global/#collections-and-spaces) that show only in it.
 

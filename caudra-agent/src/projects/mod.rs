@@ -1107,6 +1107,12 @@ mod tests {
 
     #[test_case(bind_apart ; "through_its_own_project")]
     #[test_case(|fixture, folder| { refuse(fixture, folder); bind_around(fixture, folder) } ; "through_the_folder_around_it")]
+    #[test_case(|fixture, folder| { matched(fixture, folder, GENERAL); work_in(fixture, folder); GENERAL } ; "through_a_match_in_general_whoever_worked_there")]
+    #[test_case(work_in ; "through_the_last_session_there")]
+    #[test_case(work_in_a_repository ; "through_the_last_session_in_a_folder_of_the_repository")]
+    #[test_case(|fixture, folder| { work_in(fixture, folder); bind_around(fixture, folder) } ; "through_the_folder_around_it_whoever_worked_there")]
+    #[test_case(|fixture, folder| { work_in(fixture, folder); keep_a_note(fixture, folder) } ; "through_a_note_whoever_worked_there")]
+    #[test_case(|fixture, folder| { work_in(fixture, folder); keep_a_card(fixture, folder) } ; "through_a_card_whoever_worked_there")]
     fn a_folder_split_off_stays_in_the_space_that_had_it(own: fn(&Fixture, &Path) -> SpaceId) {
         let fixture = Fixture::new();
         let folder = fixture.folder(&format!("{PLAIN}/{SOURCE}"));
@@ -1443,6 +1449,29 @@ mod tests {
             .create_card(&board, card)
             .unwrap();
         GENERAL
+    }
+
+    /// Has a session of one space work in `folder` and then one of the space it returns.
+    fn work_in(fixture: &Fixture, folder: &Path) -> SpaceId {
+        let [first, last] = [SECOND, NAME].map(|name| space(&fixture.state, name));
+        let database = open(&fixture.state).unwrap();
+        for space in [first, last] {
+            resolve_session(&fixture.state, &ProjectsConfig::default(), folder, space);
+            let session = fixture.unused_session_in(folder);
+            let spaces = database.spaces();
+            spaces.move_sessions(&[session], space, ACTOR).unwrap();
+        }
+        last
+    }
+
+    /// [`work_in`] a folder of the repository that it makes of `folder`, which the user keeps
+    /// out of every project.
+    fn work_in_a_repository(fixture: &Fixture, folder: &Path) -> SpaceId {
+        let nested = folder.join(NESTED);
+        fs::create_dir_all(&nested).unwrap();
+        git(folder, &["init", "-q"]);
+        refuse(fixture, folder);
+        work_in(fixture, &nested)
     }
 
     /// Binds `folder` to a project of the space it returns, as the user.

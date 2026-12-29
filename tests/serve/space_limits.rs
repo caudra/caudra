@@ -55,6 +55,8 @@ const APP: &str = "jury";
 /// The tool of [`APP`], which asks [`EMBEDDER`] and [`JUDGE`].
 const ASK: &str = "ask";
 const APPS_PATH: &str = "/api/apps";
+const PROJECTS_REVIEW_PATH: &str = "/api/hub-projects/review";
+const PROJECTS_SPLIT_PATH: &str = "/api/hub-projects/split";
 
 fn list() -> Step {
     Step::call("file_glob", json!({"pattern": "*"}))
@@ -108,6 +110,12 @@ impl Hub {
         let rows = self.activity(space, "blocked").into_iter();
         rows.map(|row| json!([row["refusal"]["refusal"], row["refusal"]["reads"]]))
             .collect()
+    }
+
+    /// The folders that wait for a project on the `Projects` page.
+    fn waiting_folders(&self) -> Vec<Value> {
+        let review = self.browser.json(Method::GET, PROJECTS_REVIEW_PATH, None);
+        review["folders"].as_array().expect("folders").clone()
     }
 
     /// What the requests of this machine were made for.
@@ -390,6 +398,40 @@ fn a_session_changes_a_new_repository_in_its_first_turn() {
     acp.prompt(&session, PROMPT);
 
     assert!(note.exists(), "{:#?}", hub.model.answers());
+}
+
+/// The user may work in any folder, and the page that makes it a project lists it by then.
+#[test_case(GENERAL; "of_general")]
+#[test_case(INNER; "of_another_space")]
+fn a_session_changes_its_folder_once_the_user_makes_that_a_project(space: &str) {
+    let hub = Hub::start();
+    let folder = hub.home.0.path().join(NEW_FOLDER);
+    fs::create_dir(&folder).expect("a folder");
+    run(&mut hub.limit(space, ONLY_IN_PROJECTS));
+    assert_eq!(hub.waiting_folders(), Vec::<Value>::new());
+    let choices = json!({"model": MODEL, "space": hub.id(space)});
+    let (mut acp, session) = hub.open_in(&folder, choices);
+    let note = folder.join(NOTE);
+    let mut write_note = || {
+        hub.model.play([write(&note)]);
+        acp.prompt(&session, PROMPT);
+        (note.exists(), hub.model.answers().pop().expect("an answer"))
+    };
+
+    let (written, answer) = write_note();
+    let way_out = format!("The user can make {} a project", folder.display());
+    assert!(!written && answer.contains(&way_out), "{answer}");
+    let waiting = hub.waiting_folders();
+    let [listed] = waiting.as_slice() else {
+        panic!("{waiting:#?}");
+    };
+    assert_eq!(listed["path"], json!(folder));
+    let split = json!({"local_id": listed["local_id"]});
+    hub.browser
+        .json(Method::POST, PROJECTS_SPLIT_PATH, Some(split));
+
+    let (written, answer) = write_note();
+    assert!(written, "{answer}");
 }
 
 #[test_case("read_only_commands", |_| touch(NOTE), TASK_NOT_READING; "runs_only_commands_that_read")]

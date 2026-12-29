@@ -378,7 +378,7 @@ fn decide(
 /// around it that the user bound, else General while something is kept for it.
 /// A linked checkout belongs where its repository does. The folder it lies in
 /// comes last, because an agent can link one there to a repository elsewhere.
-fn owner(
+pub(super) fn owner(
     database: &SessionDatabase,
     state: &StateDir,
     folder: &Folder,

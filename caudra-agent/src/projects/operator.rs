@@ -21,6 +21,7 @@ use caudra_storage::sessions::SessionDatabase;
 use caudra_storage::spaces::{GENERAL, HUB_ACTOR, HubTree, ItemKind, SpaceError, SpaceTree};
 
 use super::matching::evidence;
+use super::resolve::owner;
 use super::sync::merge_candidates;
 use super::{
     BoundFolder, BoundFolders, Folder, ProjectsError, bound, keeper_home, open, project_kind,
@@ -423,11 +424,14 @@ pub fn answer_folder(
 }
 
 /// Binds this machine's folder `local_id` to a new project of its own, in the
-/// space that had the folder. The project takes no evidence, so it draws no
-/// other folder and suggests no merge back.
+/// space that had the folder, else in that of the session which worked there
+/// last. The project takes no evidence, so it draws no other folder and
+/// suggests no merge back.
 pub fn split_folder(state: &StateDir, local_id: &str) -> Result<ProjectRecord, ProjectsError> {
     let now = now_millis();
-    open(state)?.project_registry().atomically(|registry| {
+    let database = open(state)?;
+    let worked_in = last_worked_in(&database, local_id)?;
+    database.project_registry().atomically(|registry| {
         let binding = own_folder(registry, local_id)?;
         let kind = fingerprint_of(&binding).map_or(ProjectKind::Folder, |fingerprint| {
             project_kind(&fingerprint)
@@ -435,8 +439,32 @@ pub fn split_folder(state: &StateDir, local_id: &str) -> Result<ProjectRecord, P
         let place = Path::new(&binding.root);
         let keeper = BoundFolders::read(registry)?.keeper(local_id, Some(place));
         let created = create_for(registry, &binding.root, kind, keeper)?;
+        if let Some(space) = worked_in
+            && keeper.is_none()
+            && owner(&database, state, &Folder::of(place))?.is_none()
+        {
+            registry.place(created.id, space)?;
+        }
         registry.set_state(local_id, &bound(created.id, DecidedBy::Operator), now)?;
         Ok(created)
+    })
+}
+
+/// The space of the session that worked in the folder `local_id` last.
+fn last_worked_in(
+    database: &SessionDatabase,
+    local_id: &str,
+) -> Result<Option<SpaceId>, ProjectsError> {
+    let sessions = database.local_session_locations()?;
+    let last = sessions
+        .iter()
+        .find(|session| Folder::of(Path::new(&session.cwd)).local_id == local_id);
+    Ok(match last {
+        Some(session) => database
+            .spaces()
+            .session_space(session.id)
+            .map_err(ProjectRegistryError::from)?,
+        None => None,
     })
 }
 
