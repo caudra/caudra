@@ -257,6 +257,7 @@ impl ToolInvocation for ImageGenerateCall {
     ) -> BoxFuture<'a, Result<Option<PermissionIntent>, ToolError>> {
         Box::pin(async move {
             self.check_references(ctx).await?;
+            free_name(&self.local(ctx)?.out, &ctx.permissions)?;
             Ok(None)
         })
     }
@@ -550,10 +551,24 @@ fn read_references(paths: &[String]) -> Result<Vec<ImageSource>, ToolError> {
         .collect()
 }
 
+/// The name the file gets. It is checked, because a link at `requested` can
+/// lead to another folder than the one a new name is in.
+fn free_name(requested: &str, permissions: &PermissionManager) -> Result<String, ToolError> {
+    let name = non_overwriting_path(requested)?;
+    let file = filesystem_permission_resource(
+        PermissionResourceKind::File,
+        Path::new(&name),
+        PermissionResourceAccess::Write,
+        &permissions.project_cwd(),
+    );
+    permissions
+        .check_walls(&[file])
+        .map_err(|error| ToolError::new(ToolFailure::Denied, error.to_string()))?;
+    Ok(name)
+}
+
 /// The message names the file relative to the session's directory, so the
-/// model can hand it to `view_image`, which resolves against the same one. The
-/// name the file gets is checked here, because a link at `requested` can lead
-/// to another folder than the one a new name is in.
+/// model can hand it to `view_image`, which resolves against the same one.
 fn save(
     requested: &str,
     permissions: &PermissionManager,
@@ -563,16 +578,7 @@ fn save(
     store: Option<&MediaStore>,
 ) -> Result<ToolOutput, ToolError> {
     let cwd = &permissions.project_cwd();
-    let saved = non_overwriting_path(requested)?;
-    let file = filesystem_permission_resource(
-        PermissionResourceKind::File,
-        Path::new(&saved),
-        PermissionResourceAccess::Write,
-        cwd,
-    );
-    permissions
-        .check_walls(&[file])
-        .map_err(|error| ToolError::new(ToolFailure::Denied, error.to_string()))?;
+    let saved = free_name(requested, permissions)?;
     if let Some(parent) = Path::new(requested).parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
@@ -746,7 +752,8 @@ mod tests {
     #[test]
     fn a_new_name_is_checked_like_the_one_the_call_asked_for() {
         let fixture = Fixture::new(DecidedBy::Operator);
-        let permissions = permissions_in(&fixture.cwd);
+        let ctx = stub_ctx_in(&fixture.cwd, Vec::new());
+        let permissions = &ctx.permissions;
         permissions.enter(&only_in_projects(&fixture.context(fixture.home)));
         let [drawn, link] = [
             fixture.cwd.join("art.png"),
@@ -754,14 +761,21 @@ mod tests {
         ];
         std::fs::write(&drawn, png(1, 1)).unwrap();
         std::os::unix::fs::symlink(&drawn, &link).unwrap();
+        let before_paying = |out: &Path| {
+            let call = parse_call(&serde_json::json!({ "prompt": PROMPT, "out": out })).unwrap();
+            smol::block_on(call.preflight(&ctx)).map(drop)
+        };
         let save =
-            |requested: &Path| save_with(&permissions, &requested.to_string_lossy(), &png(1, 1));
+            |out: &Path| save_with(permissions, &out.to_string_lossy(), &png(1, 1)).map(drop);
 
-        let refused = save(&link).unwrap_err();
-
-        assert_eq!(refused.failure, ToolFailure::Denied, "{refused}");
+        for refused in [before_paying(&link), save(&link)] {
+            let refused = refused.unwrap_err();
+            assert_eq!(refused.failure, ToolFailure::Denied, "{refused}");
+        }
         assert!(!link.with_file_name("art-v2.png").exists());
-        save(&drawn).unwrap();
+        for allowed in [before_paying(&drawn), save(&drawn)] {
+            allowed.unwrap();
+        }
     }
 
     #[test]
