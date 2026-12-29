@@ -900,7 +900,7 @@ use crate::background::{JobOwner, accept_owned_job_event, copy_background_tasks}
 use crate::backups::{database_migration_backup, permission_review_backup};
 use crate::board::bump_linked_board_clocks;
 use crate::endpoint_usage::ledger_endpoints;
-use crate::history_search::{RESUME_MERGING, STOP_MERGING};
+use crate::history_search::{MERGE_ONCE, RESUME_MERGING, STOP_MERGING};
 use crate::hooks::{
     SESSION_HOOK_BYTES, accept_hook_delivery, hook_delivery_of, hook_running, hook_totals,
     relocate_hooks, trim_hooks,
@@ -6125,12 +6125,21 @@ impl SessionDatabase {
             (None, _) => return Err(StorageError::NotFound(id.to_string()).into()),
         };
         bump_linked_board_clocks(&transaction, id)?;
-        transaction.execute(STOP_MERGING, [])?;
+        let indexed: bool = transaction.query_row(
+            "SELECT EXISTS (SELECT 1 FROM history_search_docs WHERE session_id = ?1)",
+            params![id.as_bytes().as_slice()],
+            |row| row.get(0),
+        )?;
+        if indexed {
+            transaction.execute(STOP_MERGING, [])?;
+        }
         transaction.execute(
             "DELETE FROM sessions WHERE id = ?1",
             params![id.as_bytes().as_slice()],
         )?;
-        transaction.execute(RESUME_MERGING, [])?;
+        if indexed {
+            transaction.execute(RESUME_MERGING, [])?;
+        }
         transaction.execute(
             "INSERT INTO session_tombstones (session_id, deleted_version) \
              VALUES (?1, ?2) \
@@ -6141,6 +6150,9 @@ impl SessionDatabase {
         // temporarily; a later repository open resumes these idempotent jobs.
         enqueue_cleanup_jobs(&transaction, id, &DELETION_CLEANUP_KINDS)?;
         transaction.commit()?;
+        if indexed && let Err(error) = self.connection.execute(MERGE_ONCE, []) {
+            warn!(session_id = %id, %error, "history index not merged after a deletion");
+        }
         Ok(SessionRecreation {
             session_id: id,
             deleted_write_version,

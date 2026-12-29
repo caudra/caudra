@@ -44,10 +44,13 @@ const REF_SEPARATOR: char = '/';
 /// write lock.
 pub(crate) const STOP_MERGING: &str =
     "INSERT INTO history_search (history_search, rank) VALUES ('automerge', 0)";
-/// Merges 64 pages once, so that deleted items do not pile up for a later
-/// index batch, and returns to FTS5's default.
+/// Returns to FTS5's default.
 pub(crate) const RESUME_MERGING: &str =
-    "INSERT INTO history_search (history_search, rank) VALUES ('merge', 64), ('automerge', 4)";
+    "INSERT INTO history_search (history_search, rank) VALUES ('automerge', 4)";
+/// Merges 64 pages once, so that deleted items do not pile up for a later
+/// index batch.
+pub(crate) const MERGE_ONCE: &str =
+    "INSERT INTO history_search (history_search, rank) VALUES ('merge', 64)";
 
 /// The index as a fresh database creates it and as the schema 29 step adds
 /// it. FTS5 rows carry no foreign key, so the trigger removes a row's terms

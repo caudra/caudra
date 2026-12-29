@@ -682,6 +682,7 @@ mod tests {
     use std::thread;
     use std::time::{Duration, Instant};
 
+    use rusqlite::config::DbConfig;
     use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation};
     use rusqlite::params;
     use serde_json::Value;
@@ -692,12 +693,13 @@ mod tests {
         tool_result, user,
     };
     use super::super::{
-        CatchUp, HistoryKind, HistoryQuery, HistoryScope, HistoryStream, ProjectScope,
+        CatchUp, HistoryKind, HistoryQuery, HistoryScope, HistoryStream, MERGE_ONCE, ProjectScope,
     };
     use super::{
         BATCH_ITEMS, BATCH_PAUSE, DELETE_COST, INDEX_VERSION_KEY, INDEXER_LOCK_FILE,
         OWNER_FILE_MODE, SESSION_NOTE, index_current,
     };
+    use crate::id::SessionId;
     use crate::sessions::{SessionDatabase, compress_payload};
     use crate::{StateDir, try_exclusive_state_lock};
 
@@ -721,6 +723,16 @@ mod tests {
     const DEFAULT_PAGE_BYTES: i64 = 4050;
     const SMALLEST_PAGE_BYTES: i64 = 32;
     const MERGE_ALL: &str = "INSERT INTO history_search (history_search) VALUES ('optimize')";
+    /// FTS5 merges a level of the index once it has this many segments.
+    const MERGED_SEGMENTS: usize = 4;
+    const STRUCTURE: &str = "id = 10";
+    const LAST_SEGMENT: &str = "id = (SELECT max(id) FROM history_search_data)";
+    const MERGING_OFF: &str =
+        "SELECT count(*) FROM history_search_config WHERE k = 'automerge' AND v = 0";
+    /// Few enough that indexing them merges nothing, which would free pages.
+    const WORDS: usize = 20;
+    /// Enough for a deletion, too little for a merge.
+    const SPARE_PAGES: i64 = 8;
     const MIN_SQLITE: (u32, u32) = (3, 43);
     const SYNTHETIC_ITEMS: usize = 100_000;
     const SYNTHETIC_SESSIONS: usize = 100;
@@ -1265,6 +1277,68 @@ mod tests {
         database.save(&kept, None).unwrap();
         catch_up(&database, &HistoryScope::All);
         assert!(count(&database, INDEX_BYTES) < merged);
+    }
+
+    fn delete_with_failing_merge(database: &mut SessionDatabase, session: SessionId) {
+        assert!(database.connection().execute(MERGE_ONCE, []).is_err());
+        database.delete(session, None).unwrap();
+        assert!(database.tombstone_version(session).unwrap().is_some());
+        assert_eq!(count(database, MERGING_OFF), 0);
+    }
+
+    #[test_case(LAST_SEGMENT, true; "a_segment")]
+    #[test_case(LAST_SEGMENT, false; "a_segment_when_the_session_is_not_indexed")]
+    #[test_case(STRUCTURE, false; "the_structure_when_the_session_is_not_indexed")]
+    fn a_damaged_index_does_not_stop_a_deletion(damaged: &str, indexed: bool) {
+        let (_temp, mut database) = database();
+        let mut session = session_with(PROJECT, "t", vec![]);
+        for _ in 0..MERGED_SEGMENTS {
+            session = session_with(PROJECT, "t", vec![user("zebra")]);
+            database.save(&session, None).unwrap();
+            catch_up(&database, &HistoryScope::All);
+        }
+        if !indexed {
+            session = session_with(PROJECT, "t", vec![user("zebra")]);
+            database.save(&session, None).unwrap();
+        }
+        let connection = database.connection();
+        connection
+            .set_db_config(DbConfig::SQLITE_DBCONFIG_DEFENSIVE, false)
+            .unwrap();
+        connection
+            .execute(
+                &format!("DELETE FROM history_search_data WHERE {damaged}"),
+                [],
+            )
+            .unwrap();
+
+        let mut reopened = SessionDatabase::open_state(database.state_dir()).unwrap();
+        delete_with_failing_merge(&mut reopened, session.id);
+    }
+
+    #[test]
+    fn a_full_disk_while_merging_does_not_stop_a_deletion() {
+        let (_temp, mut database) = database();
+        for session in 0..MERGED_SEGMENTS {
+            let items = (0..LONG_STREAM).map(|item| {
+                let words = (0..WORDS).map(|word| format!("s{session}i{item}w{word} "));
+                user(&words.collect::<String>())
+            });
+            database
+                .save(&session_with(PROJECT, "t", items.collect()), None)
+                .unwrap();
+            catch_up(&database, &HistoryScope::All);
+        }
+        let short = session_with(PROJECT, "t", vec![user("zebra")]);
+        database.save(&short, None).unwrap();
+        catch_up(&database, &HistoryScope::All);
+        let pages = count(&database, "PRAGMA page_count") + SPARE_PAGES;
+        database
+            .connection()
+            .pragma_update(None, "max_page_count", pages)
+            .unwrap();
+
+        delete_with_failing_merge(&mut database, short.id);
     }
 
     #[test]
