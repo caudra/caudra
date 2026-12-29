@@ -5215,6 +5215,9 @@ mod tests {
 
     const RECORDED_FILE: &str = "notes.md";
     const LIMITED_TASK: &str = "survey";
+    const NO_LIMITS: &str = "{}";
+    const NO_TOOLS: &str = r#"{"tools": {"only": []}}"#;
+    const ONLY_READING: &str = r#"{"read_only_commands": true}"#;
 
     /// `ctx` for an agent that runs only commands that read.
     fn only_reading(ctx: &ToolContext) -> ToolContext {
@@ -5265,6 +5268,58 @@ mod tests {
             "{refusal}"
         );
         assert!(!root.path().join(RECORDED_FILE).exists());
+    }
+
+    fn command(line: &str) -> Value {
+        json!({"command": line})
+    }
+
+    /// The `limits` are those of a space, of one inside it, and of a task there.
+    #[test_case(SHELL_TOOL_NAME, command("ls"), [NO_LIMITS, NO_TOOLS, NO_LIMITS] => true; "a_command_that_reads")]
+    #[test_case(SHELL_TOOL_NAME, command("ls"), [NO_TOOLS, NO_LIMITS, NO_LIMITS] => true; "one_that_an_outer_space_blocks")]
+    #[test_case(SHELL_TOOL_NAME, command("ls"), [ONLY_READING, NO_TOOLS, NO_LIMITS] => true; "one_where_an_outer_space_allows_only_those")]
+    #[test_case(SHELL_TOOL_NAME, json!({"command": "ls", "background": true}), [NO_LIMITS, NO_TOOLS, NO_LIMITS] => true; "one_in_the_background")]
+    #[test_case(SHELL_TOOL_NAME, command("touch notes.md"), [NO_LIMITS, NO_TOOLS, NO_LIMITS] => false; "a_command_that_does_more")]
+    #[test_case(SHELL_TOOL_NAME, command("ls"), [NO_TOOLS, NO_TOOLS, NO_LIMITS] => false; "one_that_two_spaces_block")]
+    #[test_case(SHELL_TOOL_NAME, command("ls"), [NO_LIMITS, NO_LIMITS, NO_TOOLS] => false; "one_that_a_task_blocks")]
+    #[test_case(SHELL_TOOL_NAME, command("ls"), [NO_LIMITS, NO_TOOLS, NO_TOOLS] => false; "one_that_a_space_and_a_task_block")]
+    #[test_case(FILE_GLOB_TOOL_NAME, json!({"pattern": "*"}), [NO_LIMITS, NO_TOOLS, NO_LIMITS] => false; "another_tool")]
+    fn a_refusal_says_whether_the_shell_would_only_read(
+        tool: &str,
+        input: Value,
+        limits: [&str; 3],
+    ) -> bool {
+        let [outer, inner, task] =
+            limits.map(|limits| serde_json::from_str::<Limits>(limits).expect("limits"));
+        let (root, state) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let state = StateDir::from_path(state.path().to_path_buf());
+        let database = SessionDatabase::open_state(&state).unwrap();
+        let spaces = database.spaces();
+        let [around, space] = ["Caudra", "Release"].map(|name| spaces.made(name));
+        spaces.changed(around, |space| space.limits = outer);
+        spaces.changed(space, |space| {
+            space.parent = Some(around);
+            space.limits = inner;
+        });
+        let (_host, registry) = host_and_registry(root.path());
+        let mut ctx = context(root.path(), Arc::clone(&registry), CancelToken::none());
+        let entered = SpaceContext::enter(&state, None, space).expect("space");
+        ctx.space = entered.with_limits(LIMITED_TASK, task).expect("limits");
+
+        let done = smol::block_on(tool_dispatch::run(
+            &registry,
+            None,
+            tool.into(),
+            tool,
+            &input,
+            &ctx,
+            Emit::Silent,
+        ));
+
+        match done.output.refusal() {
+            Some(Refusal::Blocked(blocked)) => blocked.reads,
+            refusal => panic!("{refusal:?}"),
+        }
     }
 
     fn recorded(paths: &[&str]) -> Option<RecordScope> {

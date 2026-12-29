@@ -299,13 +299,19 @@ impl LevelError {
 /// What the limits of a space block and the user wants allowed again.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Allowance {
-    Item { part: LimitPart, item: String },
+    Item {
+        part: LimitPart,
+        item: String,
+    },
     Call(BlockedCall),
+    /// The shell, for commands that read.
+    ReadOnlyCommands,
 }
 
 /// `limits` with `what` allowed, and the entries that had to go for it. An
 /// entry with a pattern goes as a whole. Limits that allow it already stay as
-/// they are.
+/// they are. For commands that read, the entry of the shell itself is not
+/// among those that had to go, because the shell stays limited.
 pub fn allow(limits: &Limits, what: &Allowance) -> Result<(Limits, Vec<String>), LevelError> {
     let mut limits = limits.clone();
     let mut removed = Vec::new();
@@ -313,6 +319,18 @@ pub fn allow(limits: &Limits, what: &Allowance) -> Result<(Limits, Vec<String>),
         Allowance::Call(call) => {
             let gone = limits.blocked.extract_if(.., |blocked| blocked == call);
             removed.extend(gone.map(|call| call.to_string()));
+        }
+        Allowance::ReadOnlyCommands => {
+            let level = Level::new(LevelOwner::Task(String::new()), limits.clone())?;
+            if !level.allows(LimitPart::Tool, SHELL, None) {
+                let shell = Allowance::Item {
+                    part: LimitPart::Tool,
+                    item: SHELL.to_owned(),
+                };
+                (limits, removed) = allow(&limits, &shell)?;
+                removed.retain(|entry| entry != SHELL);
+                limits.read_only_commands = true;
+            }
         }
         Allowance::Item { part, item } => {
             let set = part.set_mut(&mut limits);
@@ -756,6 +774,13 @@ impl EffectiveLimits {
         refused.map_or(Ok(()), Err)
     }
 
+    /// Whether a single level blocks `item`, so that allowing it there is
+    /// enough.
+    pub fn blocked_once(&self, part: LimitPart, item: &str) -> bool {
+        let blocks = |level: &&Arc<Level>| !level.allows(part, item, None);
+        self.levels.iter().filter(blocks).count() == 1
+    }
+
     /// Refuses a call that may use any item of `part`, once a level limits
     /// them.
     pub fn check_unnamed(&self, part: LimitPart) -> Result<(), Refusal> {
@@ -1097,6 +1122,36 @@ mod tests {
         json!({"blocked": [{"tool": "shell", "scope": "rm *"}]}), &["shell git push *"];
         "a_blocked_call"
     )]
+    #[test_case(
+        json!({"tools": {"except": ["browser:*", "shell"]}, "effort": "low"}),
+        Allowance::ReadOnlyCommands,
+        json!({"tools": {"except": ["browser:*"]}, "read_only_commands": true, "effort": "low"}), &[];
+        "commands_that_read"
+    )]
+    #[test_case(
+        json!({"tools": {"except": ["s*"]}}),
+        Allowance::ReadOnlyCommands,
+        json!({"read_only_commands": true}), &["s*"];
+        "commands_that_read_out_of_a_pattern"
+    )]
+    #[test_case(
+        json!({"tools": {"only": ["file_read"]}}),
+        Allowance::ReadOnlyCommands,
+        json!({"tools": {"only": ["file_read", "shell"]}, "read_only_commands": true}), &[];
+        "commands_that_read_beside_the_only_tools"
+    )]
+    #[test_case(
+        json!({"tools": {"except": ["shell"]}, "blocked": [{"tool": "shell", "scope": "git log *"}]}),
+        Allowance::ReadOnlyCommands,
+        json!({"read_only_commands": true, "blocked": [{"tool": "shell", "scope": "git log *"}]}), &[];
+        "commands_that_read_but_no_blocked_call"
+    )]
+    #[test_case(
+        json!({"tools": {"except": []}}),
+        Allowance::ReadOnlyCommands,
+        json!({"tools": {"except": []}}), &[];
+        "commands_that_read_where_every_command_runs"
+    )]
     fn allowing_an_item_changes_only_its_part(
         before: Value,
         what: Allowance,
@@ -1109,6 +1164,14 @@ mod tests {
         if let Allowance::Item { part, item } = what {
             assert!(chain(&after.to_string(), "{}").allows(part, &item));
         }
+    }
+
+    #[test_case("{}", false; "by_the_inner_one")]
+    #[test_case(r#"{"tools": {"except": ["shell"]}}"#, true; "by_the_outer_one")]
+    fn one_allowance_is_enough_where_one_level_blocks(outer: &str, blocked: bool) {
+        let once = |inner: &str| chain(outer, inner).blocked_once(LimitPart::Tool, SHELL);
+        assert_eq!(once("{}"), blocked);
+        assert_eq!(once(r#"{"tools": {"only": ["file_read"]}}"#), !blocked);
     }
 
     #[test_case(

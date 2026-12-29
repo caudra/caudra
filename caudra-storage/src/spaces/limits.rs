@@ -16,6 +16,8 @@ use crate::thinking::effort_rank;
 const MAX_LIMITS_BYTES: usize = 256 * 1024;
 /// The part of the limits that names blocked calls.
 pub const BLOCKED: &str = "blocked";
+/// The part of the limits that leaves the shell only commands that read.
+pub const READ_ONLY_COMMANDS: &str = "read_only_commands";
 const EFFORT: &str = "effort";
 const BUDGET: &str = "budget";
 /// The part of the limits that names provider accounts.

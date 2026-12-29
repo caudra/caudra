@@ -35,7 +35,7 @@ use caudra_storage::messages::{
 use caudra_storage::provider_accounts::{ProviderAccountName, ProviderAccountSelection};
 use caudra_storage::retention::{Duration as RetentionDuration, GroupBy, KeepPolicy};
 use caudra_storage::sessions::PermissionMode;
-use caudra_storage::spaces::limits::{BLOCKED, Budget, BudgetPeriod};
+use caudra_storage::spaces::limits::{BLOCKED, Budget, BudgetPeriod, READ_ONLY_COMMANDS};
 use caudra_storage::spaces::{ItemKind, PATH_SEPARATOR};
 use caudra_storage::usage_merge::{UsageCutoff, UsageSubject};
 use caudra_storage::version::UpdateChannel;
@@ -2748,11 +2748,11 @@ pub enum SpaceAction {
     Allow {
         /// The space that blocks it
         space: String,
-        /// The part of its limits that blocks it
+        /// The part of its limits that blocks it, or read_only_commands to let a blocked shell run only commands that read
         #[arg(value_parser = limit_part_parser())]
         part: String,
-        /// What to allow. Under blocked it is the whole entry in one argument, such as "shell git push *"
-        item: String,
+        /// What to allow. Under blocked it is the whole entry in one argument, such as "shell git push *". Leave it out with read_only_commands
+        item: Option<String>,
     },
     /// Block something in a space, such as a tool or a website
     Block {
@@ -2840,7 +2840,7 @@ impl<T> OrNone<T> {
 /// The names of the parts `caudra space allow` can change.
 fn limit_part_parser() -> PossibleValuesParser {
     let parts = LimitPart::ALL.map(LimitPart::path).into_iter();
-    PossibleValuesParser::new(parts.chain([BLOCKED]))
+    PossibleValuesParser::new(parts.chain([BLOCKED, READ_ONLY_COMMANDS]))
 }
 
 fn blocked_part_parser() -> impl TypedValueParser<Value = LimitPart> {

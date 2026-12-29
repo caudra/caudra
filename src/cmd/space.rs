@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use caudra_agent::projects;
 use caudra_agent::secrets::scope::move_remembered;
+use caudra_agent::spaces::changes_files;
 use caudra_agent::spaces::owner::{self, Edit, Item, OwnerError, SpaceChange, Written, words};
 use caudra_agent::tools::SHELL_TOOL_NAME;
 use caudra_config::global_config_path;
@@ -15,7 +16,7 @@ use caudra_serve::has_linked_machine;
 use caudra_storage::StateDir;
 use caudra_storage::id::SpaceId;
 use caudra_storage::sessions::{PermissionMode, SessionDatabase};
-use caudra_storage::spaces::limits::Limits;
+use caudra_storage::spaces::limits::{BLOCKED, Limits, READ_ONLY_COMMANDS};
 use caudra_storage::spaces::{
     ALL_SPACES, Access, ItemKind, NewSpace, PATH_SEPARATOR, SpaceError, SpaceTree, Spaces,
 };
@@ -36,6 +37,7 @@ const NO_GLOBAL_CONFIG: &str = "no global config directory";
 const GONE: &str = "this space no longer exists";
 const SHELL_GETS_AROUND: &str =
     "An agent with shell on this machine runs as you and can get around a space.";
+const READ_ONLY_GETS_AROUND: &str = "Caudra checks each command before it runs, but does not sandbox it. Agents here can also change files on this machine, so they can still get around this limit.";
 const FEWER_MACHINES: &str = "Once you have a second space, a limit or a pause, this hub opens sessions only on linked machines that it manages and that run a Caudra with spaces. The sessions it has open on other linked machines end, and its agents can no longer use the computers there.";
 const CONTINUE: &str = "Continue?";
 /// Starts the alias of an agent where people write it.
@@ -180,24 +182,28 @@ fn perform(
         }
         SpaceAction::Allow { space, part, item } => {
             let space = tree.find(&space)?;
-            let what = match LimitPart::from_path(&part) {
-                Some(part) => Allowance::Item {
+            let what = match (LimitPart::from_path(&part), &item) {
+                (Some(part), Some(item)) => Allowance::Item {
                     part,
                     item: item.clone(),
                 },
-                None => {
+                (None, None) if part == READ_ONLY_COMMANDS => Allowance::ReadOnlyCommands,
+                (None, Some(item)) if part == BLOCKED => {
                     let blocked = &tree.get(space).ok_or_eyre(GONE)?.limits.blocked;
-                    let call = blocked.iter().find(|call| call.to_string() == item);
+                    let call = blocked.iter().find(|call| call.to_string() == *item);
                     Allowance::Call(call.cloned().ok_or_else(|| {
                         eyre!("{} has no blocked call {item:?}", tree.path(space))
                     })?)
                 }
+                (_, None) => bail!("name what to allow in {part}"),
+                (None, Some(item)) => bail!("{part} takes no item, so leave out {item:?}"),
             };
             let written = make(Edit::Allow { space, what })?;
             if written.change.is_none() {
                 eprintln!("note: {} allowed this already", tree.path(space));
             }
-            for entry in written.removed.iter().filter(|entry| **entry != item) {
+            let others = written.removed.iter();
+            for entry in others.filter(|entry| Some(*entry) != item.as_ref()) {
                 eprintln!(
                     "note: this removed the entry {entry}, so everything it blocked is allowed now"
                 );
@@ -423,7 +429,14 @@ fn show(
         writeln!(out, "{} {name} ({access})", item.kind)?;
     }
     if shell && tree.is_used() {
-        writeln!(out, "{SHELL_GETS_AROUND}")?;
+        let limits = view.limits();
+        let warning = match limits.read_only_commands() {
+            None => Some(SHELL_GETS_AROUND),
+            Some(_) => changes_files(limits).then_some(READ_ONLY_GETS_AROUND),
+        };
+        if let Some(warning) = warning {
+            writeln!(out, "{warning}")?;
+        }
     }
     Ok(())
 }
@@ -523,14 +536,13 @@ mod tests {
 
     use caudra_agent::permissions::SpaceBlock;
     use caudra_config::config_file::CONFIG_FILE;
-    use caudra_config::limits::Refusal;
+    use caudra_config::limits::{Blocked, Refusal};
     use caudra_storage::agents::{AgentDefinition, AgentRegistry, NewAgent};
     use caudra_storage::computers::{ComputerRecord, ComputerStore};
     use caudra_storage::id::AgentId;
     use caudra_storage::messages::{MessageLog, Retention};
     use caudra_storage::project_registry::{LOCAL_NODE, ProjectKind};
     use caudra_storage::secrets::{load_remembered_secret, save_remembered_secret};
-    use caudra_storage::spaces::limits::BLOCKED;
     use caudra_storage::spaces::{GENERAL, SpaceSpend, scoped};
     use clap::Parser;
     use serde_json::{Value, from_value};
@@ -888,6 +900,40 @@ mod tests {
         from_value(nested).unwrap()
     }
 
+    #[test_case(json!({}), Some(SHELL_GETS_AROUND) ; "with_every_command")]
+    #[test_case(json!({"read_only_commands": true}), Some(READ_ONLY_GETS_AROUND) ; "with_commands_that_read_beside_other_tools")]
+    #[test_case(json!({"read_only_commands": true, "tools": {"only": ["shell"]}}), None ; "with_commands_that_read_alone")]
+    fn show_warns_of_what_gets_around_the_limits(limits: Value, warning: Option<&str>) {
+        let (_directory, state) = nested();
+        let database = SessionDatabase::open_state(&state).unwrap();
+        let limits = from_value(limits).unwrap();
+        let spaces = database.spaces();
+        spaces.changed(GENERAL, |space| space.limits = limits);
+        let shown = ran(&state, &["show", GENERAL_NAME]).unwrap();
+        let warnings = [SHELL_GETS_AROUND, READ_ONLY_GETS_AROUND];
+        let printed = shown.lines().filter(|line| warnings.contains(line));
+        assert_eq!(printed.collect::<Vec<_>>(), Vec::from_iter(warning));
+    }
+
+    #[test]
+    fn the_command_after_a_refused_read_allows_only_commands_that_read() {
+        let (_directory, state) = nested();
+        let database = SessionDatabase::open_state(&state).unwrap();
+        let tree = Arc::new(database.spaces().tree().unwrap());
+        let view = SpaceView::of(tree.find(OUTER).unwrap(), tree).unwrap();
+        let blocked = view.limits().check(LimitPart::Tool, SHELL_TOOL_NAME);
+        let refused = Blocked {
+            reads: true,
+            ..blocked.unwrap_err()
+        };
+
+        pasted(&state, &owner::allow_command(&refused.into()).unwrap());
+
+        let limits = &shown_json(&state, OUTER)["space"]["limits"];
+        assert_eq!(limits["tools"], Value::Null);
+        assert_eq!(limits[READ_ONLY_COMMANDS], true);
+    }
+
     #[test_case("except", ITEM ; "an_item_it_leaves_out")]
     #[test_case("only", "example.org" ; "an_item_it_does_not_list")]
     fn the_command_a_refusal_names_lifts_it(list: &str, named: &str) {
@@ -944,14 +990,14 @@ mod tests {
         assert!(!allows(), "{command}");
     }
 
-    #[test]
-    fn a_call_that_is_not_blocked_cannot_be_allowed() {
+    #[test_case(&[BLOCKED, "shell git push"], "Caudra/Release has no blocked call \"shell git push\"" ; "a_call_that_is_not_blocked")]
+    #[test_case(&[BLOCKED], "name what to allow in blocked" ; "no_call")]
+    #[test_case(&["tools"], "name what to allow in tools" ; "no_tool")]
+    #[test_case(&[READ_ONLY_COMMANDS, "ls"], "read_only_commands takes no item, so leave out \"ls\"" ; "a_command_that_reads")]
+    fn a_space_refuses_to_allow(what: &[&str], reason: &str) {
         let (_directory, state) = nested();
-        let refused = ran(&state, &["allow", INNER, BLOCKED, "shell git push"]);
-        assert_eq!(
-            refused.unwrap_err().to_string(),
-            "Caudra/Release has no blocked call \"shell git push\""
-        );
+        let refused = ran(&state, &[&["allow", INNER], what].concat());
+        assert_eq!(refused.unwrap_err().to_string(), reason);
     }
 
     #[test]

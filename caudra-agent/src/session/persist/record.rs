@@ -12,7 +12,7 @@ use caudra_providers::{
 use caudra_storage::endpoint_usage::UsageClass;
 use caudra_storage::id::SpaceId;
 use caudra_storage::sessions::{ItemUse, SessionMeta, StoredMode};
-use caudra_storage::spaces::limits::BLOCKED;
+use caudra_storage::spaces::limits::{BLOCKED, READ_ONLY_COMMANDS};
 use caudra_storage::tool_ledger::{ToolCall, ToolOutcome};
 use caudra_storage::usage_ledger::{LedgerPurpose, TurnUsage};
 use serde_json::Value;
@@ -23,6 +23,7 @@ use crate::code::output::{CodeCall, CodeCallStatus};
 use crate::hooks::frontend::saved_controls;
 use crate::hooks::handle::HookHandle;
 use crate::prompt::profile::BUILTIN_PROFILE_NAME;
+use crate::spaces::activity::{READING_COMMAND, REFUSED_COMMAND};
 use crate::tools::WEBFETCH_TOOL_NAME;
 use crate::{AgentEvent, GoalHandle, HistorySnapshot, StoredSession, ToolDoneEvent, ToolOutput};
 
@@ -347,16 +348,22 @@ fn file_website(session: &mut StoredSession, url: &str) {
     }
 }
 
-/// Files an item or a call that a space blocks by name. A pause, a budget and
-/// the limits of a task or an agent are none of these.
+/// Files an item or a call that a space blocks by name, or a command that does
+/// more than read. A pause, a budget and the limits of a task or an agent are
+/// none of these.
 pub fn file_refusal(session: &mut StoredSession, refusal: &Refusal) {
-    let (kind, item, by) = match refusal {
+    let (kind, item, by): (_, &str, _) = match refusal {
         Refusal::Blocked(Blocked { part, item, by, .. }) => (part.path(), item, by),
         Refusal::BlockedCall { call, by } => (BLOCKED, &call.to_string(), by),
+        Refusal::NotReadOnly { by } => (READ_ONLY_COMMANDS, REFUSED_COMMAND, by),
         _ => return,
     };
-    if let LevelOwner::Space { id, .. } = by {
-        file_use(session, kind, item, Some(*id));
+    let LevelOwner::Space { id, .. } = by else {
+        return;
+    };
+    file_use(session, kind, item, Some(*id));
+    if let Refusal::Blocked(Blocked { reads: true, .. }) = refusal {
+        file_use(session, READ_ONLY_COMMANDS, READING_COMMAND, Some(*id));
     }
 }
 
@@ -444,7 +451,7 @@ mod tests {
     use caudra_storage::goal_log::GoalEvaluationOutcome;
     use caudra_storage::id::SpaceId;
     use caudra_storage::spaces::GENERAL;
-    use caudra_storage::spaces::limits::{BLOCKED, BlockedCall};
+    use caudra_storage::spaces::limits::{BLOCKED, BlockedCall, READ_ONLY_COMMANDS};
     use caudra_storage::tool_ledger::ToolOutcome;
     use caudra_storage::usage_ledger::LedgerPurpose;
     use serde_json::json;
@@ -454,6 +461,7 @@ mod tests {
     use crate::code::gateway::guard_name;
     use crate::code::names::{BROWSER_MODULE, INTEGRATIONS_MODULE};
     use crate::code::output::{CodeCall, CodeCallStatus, CodeOutput};
+    use crate::spaces::activity::{READING_COMMAND, REFUSED_COMMAND};
     use crate::spaces::tool_names;
     use crate::tools::{
         BATCH_TOOL_NAME, CODE_TOOL_NAME, SHELL_TOOL_NAME, ToolEffect, WEBFETCH_TOOL_NAME,
@@ -762,6 +770,15 @@ mod tests {
         })
     }
 
+    fn blocked_read() -> Refusal {
+        Refusal::Blocked(Blocked {
+            part: LimitPart::Tool,
+            item: SHELL_TOOL_NAME.into(),
+            by: space(),
+            reads: true,
+        })
+    }
+
     fn blocked_push(by: LevelOwner) -> Refusal {
         Refusal::BlockedCall {
             call: BlockedCall {
@@ -772,12 +789,15 @@ mod tests {
         }
     }
 
-    #[test_case(blocked(space()), Some((LimitPart::Website.path(), PAGE)); "an_item_a_space_blocks")]
-    #[test_case(blocked_push(space()), Some((BLOCKED, "shell git push *")); "a_call_a_space_blocks")]
-    #[test_case(blocked(LevelOwner::Task("scout".into())), None; "an_item_a_task_may_not_use")]
-    #[test_case(blocked_push(LevelOwner::Agent("scout".into())), None; "a_call_an_agent_may_not_make")]
-    #[test_case(Refusal::Paused { by: space() }, None; "a_paused_space")]
-    fn a_refusal_is_filed_only_for_a_space(refusal: Refusal, item: Option<(&str, &str)>) {
+    #[test_case(blocked(space()), &[(LimitPart::Website.path(), PAGE)]; "an_item_a_space_blocks")]
+    #[test_case(blocked_read(), &[(READ_ONLY_COMMANDS, READING_COMMAND), (LimitPart::Tool.path(), SHELL_TOOL_NAME)]; "a_command_that_reads")]
+    #[test_case(blocked_push(space()), &[(BLOCKED, "shell git push *")]; "a_call_a_space_blocks")]
+    #[test_case(Refusal::NotReadOnly { by: space() }, &[(READ_ONLY_COMMANDS, REFUSED_COMMAND)]; "a_command_that_does_more_than_read")]
+    #[test_case(blocked(LevelOwner::Task("scout".into())), &[]; "an_item_a_task_may_not_use")]
+    #[test_case(blocked_push(LevelOwner::Agent("scout".into())), &[]; "a_call_an_agent_may_not_make")]
+    #[test_case(Refusal::NotReadOnly { by: LevelOwner::Task("scout".into()) }, &[]; "a_command_a_task_may_not_run")]
+    #[test_case(Refusal::Paused { by: space() }, &[]; "a_paused_space")]
+    fn a_refusal_is_filed_only_for_a_space(refusal: Refusal, items: &[(&str, &str)]) {
         let refused = || {
             let output = TextOutput::refused(refusal.to_string(), &refusal);
             done(
@@ -791,9 +811,9 @@ mod tests {
             refusal: Some(Box::new(refusal.clone())),
             ..CodeCall::default()
         });
-        let expected: Vec<_> = item
-            .map(|(kind, item)| (kind, item, Some(GENERAL)))
-            .into_iter()
+        let expected: Vec<_> = items
+            .iter()
+            .map(|(kind, item)| (*kind, *item, Some(GENERAL)))
             .collect();
         for done in [refused(), batched(refused()), nested] {
             let mut session = StoredSession::new(MODEL, CWD);

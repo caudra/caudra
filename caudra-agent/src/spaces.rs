@@ -53,6 +53,9 @@ pub const COMPUTERS_ONLY_BLOCKS: [&str; 8] = [
     "pstack",
     "shell",
 ];
+/// Those of [`COMPUTERS_ONLY_BLOCKS`] that change no file, or that have a limit
+/// of their own for it.
+const CHANGE_NO_FILES: [&str; 3] = ["code_intel", "pstack", "shell"];
 /// Tools that no limit applies to, besides [`CARRIER_TOOLS`].
 const NEVER_LIMITED: [&str; 2] = [STRUCTURED_OUTPUT_TOOL, report_to_parent::NAME];
 /// How agents find and reach the tools of servers and apps. The usage of a
@@ -338,6 +341,15 @@ impl InstalledNames {
 fn granted_tools(binding: &AppBinding) -> impl Iterator<Item = String> {
     let tools = binding.methods.iter().map(|method| granted_tool(method).0);
     tools.map(|tool| guard_name(MCP_MODULE, &binding.connection, tool))
+}
+
+/// Whether `limits` allow a tool besides the shell that changes files on this
+/// machine.
+pub fn changes_files(limits: &EffectiveLimits) -> bool {
+    COMPUTERS_ONLY_BLOCKS
+        .iter()
+        .filter(|tool| !CHANGE_NO_FILES.contains(tool))
+        .any(|tool| limits.allows(LimitPart::Tool, tool))
 }
 
 fn limits_apply_to(tool: &str) -> bool {
@@ -1032,6 +1044,20 @@ pub(crate) mod tests {
             ..Limits::default()
         };
         assert_eq!(tool_warnings(&limits), Vec::<String>::new());
+    }
+
+    #[test_case(&CHANGE_NO_FILES, false; "none_that_does")]
+    #[test_case(&["file_edit"], true; "one_that_edits")]
+    #[test_case(&["browser"], true; "one_with_a_call_that_saves")]
+    fn a_space_changes_files_with_the_tools_it_has(only: &[&str], changes: bool) {
+        let tools = only.iter().map(|tool| (*tool).to_owned()).collect();
+        let limits = Limits {
+            tools: Some(ItemSet::Only(tools)),
+            ..Limits::default()
+        };
+        let level = Level::new(LevelOwner::Task(String::new()), limits).unwrap();
+        let limits = EffectiveLimits::new(vec![Arc::new(level)]);
+        assert_eq!(changes_files(&limits), changes);
     }
 
     #[test_case("batch", "native:workcell", &[]; "a_carrier")]

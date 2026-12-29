@@ -12,7 +12,7 @@ use caudra_storage::StateDir;
 use caudra_storage::id::{SessionId, SpaceId};
 use caudra_storage::sessions::{ItemUse, PermissionMode, SessionDatabase, SessionError};
 use caudra_storage::shell_history::{MAX_SHELL_EXECUTIONS, ShellExecutionState};
-use caudra_storage::spaces::limits::BLOCKED;
+use caudra_storage::spaces::limits::{BLOCKED, READ_ONLY_COMMANDS};
 use caudra_storage::spaces::{ALL_SPACES, ItemKind, RecordedSession, Space, SpaceTree};
 use serde::Serialize;
 
@@ -20,7 +20,13 @@ use super::owner::{OwnerError, model_of, unreadable};
 use super::{InstalledNames, open, unrecorded_tools, used_tool};
 use crate::code::gateway::guard_name;
 use crate::code::names::APPS_MODULE;
+use crate::tools::SHELL_TOOL_NAME;
 
+/// What a session files under [`READ_ONLY_COMMANDS`] for a command its space
+/// refused because it does more than read.
+pub(crate) const REFUSED_COMMAND: &str = "refused";
+/// The same for a command that reads, refused because the shell is blocked.
+pub(crate) const READING_COMMAND: &str = "reads";
 /// How many sessions in a row have to do without a new tool before the tools
 /// used so far are offered as a limit.
 const LAST_SESSIONS: usize = 5;
@@ -230,7 +236,7 @@ fn blocked(sessions: &[RecordedSession], tree: &Arc<SpaceTree>) -> Vec<BlockedLa
     rows.filter_map(|(session, row)| {
         let by = row.blocked_by?;
         let limits = own.entry(by).or_insert_with(|| own_limits(by, tree));
-        let refusal = refusal(limits.as_ref()?, row)?;
+        let refusal = refusal(limits.as_ref()?, row, &session.uses)?;
         Some(BlockedLately {
             text: refusal.to_string(),
             refusal,
@@ -249,8 +255,9 @@ fn own_limits(space: SpaceId, tree: &Arc<SpaceTree>) -> Option<EffectiveLimits> 
     Some(EffectiveLimits::new(vec![Arc::clone(own)]))
 }
 
-/// How `limits` refuse what `row` says was refused before.
-fn refusal(limits: &EffectiveLimits, row: &ItemUse) -> Option<Refusal> {
+/// How `limits` refuse what `row` says was refused before, one of the `uses`
+/// of a session.
+fn refusal(limits: &EffectiveLimits, row: &ItemUse, uses: &BTreeSet<ItemUse>) -> Option<Refusal> {
     if row.kind == BLOCKED {
         let mut calls = limits.blocked_calls();
         let (by, call, _) = calls.find(|(_, call, _)| call.to_string() == row.item)?;
@@ -259,8 +266,18 @@ fn refusal(limits: &EffectiveLimits, row: &ItemUse) -> Option<Refusal> {
             by: by.clone(),
         });
     }
+    if row.kind == READ_ONLY_COMMANDS {
+        let by = limits.read_only_commands()?.clone();
+        return (row.item == REFUSED_COMMAND).then_some(Refusal::NotReadOnly { by });
+    }
     let part = LimitPart::from_path(&row.kind)?;
-    let blocked = limits.check_either(part, &row.item, None).err()?;
+    let mut blocked = limits.check_either(part, &row.item, None).err()?;
+    blocked.reads = (part, row.item.as_str()) == (LimitPart::Tool, SHELL_TOOL_NAME)
+        && uses.contains(&ItemUse {
+            kind: READ_ONLY_COMMANDS.to_owned(),
+            item: READING_COMMAND.to_owned(),
+            blocked_by: row.blocked_by,
+        });
     Some(blocked.into())
 }
 
@@ -628,6 +645,38 @@ pub(crate) mod tests {
         let rows = read(&fixture.state, space).blocked;
         let texts: Vec<_> = rows.iter().map(|row| row.text.as_str()).collect();
         assert_eq!(texts, Vec::from_iter(shown));
+    }
+
+    /// `shown` holds whether a refusal says that the command reads, and nothing
+    /// for a command refused because it does more.
+    #[test_case(json!({"tools": {"except": [SHELL_TOOL_NAME]}}), &[Some(true), Some(false)]; "without_the_shell")]
+    #[test_case(json!({"read_only_commands": true}), &[None]; "with_commands_that_read")]
+    #[test_case(json!({}), &[]; "with_every_command")]
+    fn a_refused_command_shows_as_its_space_would_refuse_it_now(
+        limits: Value,
+        shown: &[Option<bool>],
+    ) {
+        let fixture = Fixture::new(DecidedBy::Operator);
+        let database = open(&fixture.state).unwrap();
+        limit(&database.spaces(), fixture.home, limits).unwrap();
+        let shell = (TOOLS, SHELL_TOOL_NAME);
+        let both = [REFUSED_COMMAND, READING_COMMAND].map(|item| (READ_ONLY_COMMANDS, item));
+        for (at, rows) in [(1, &[shell, both[0], both[1]][..]), (2, &[shell][..])] {
+            store(&fixture.state, fixture.home, at, |session| {
+                for (kind, refused) in rows {
+                    session.add_use(item(kind, refused, Some(fixture.home)));
+                }
+            });
+        }
+
+        let blocked = read(&fixture.state, fixture.home).blocked;
+
+        let rows = blocked.iter().map(|row| match &row.refusal {
+            Refusal::Blocked(blocked) => Some(blocked.reads),
+            Refusal::NotReadOnly { .. } => None,
+            other => panic!("{other}"),
+        });
+        assert_eq!(rows.collect::<Vec<_>>(), shown);
     }
 
     #[test]

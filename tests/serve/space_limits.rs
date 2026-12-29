@@ -9,6 +9,7 @@ use std::process::Command;
 
 use caudra_config::CODE_TOOL_NAME;
 use caudra_config::limits::{LimitPart, ModelUse};
+use caudra_storage::spaces::limits::READ_ONLY_COMMANDS;
 use caudra_storage::usage_ledger::LedgerPurpose;
 use http::Method;
 use serde_json::{Value, json};
@@ -25,9 +26,11 @@ const PROMPT: &str = "Look around.";
 const NOTE: &str = "note.md";
 const CONTENT: &str = "kept by the release";
 const NO_LISTING: &str = "[tools]\nexcept = [\"file_glob\"]\n";
+const NO_SHELL: &str = "[tools]\nexcept = [\"shell\"]\n";
 const BLOCKED: &str = "The space \\\"Caudra\\\" blocks the tool file_glob";
 pub(super) const ONLY_READING: &str = "read_only_commands = true\n";
 const NOT_READING: &str = "allows only commands that read";
+const STATUS: &str = "git status --short";
 const GIT_SETTINGS: &str = "No tool changes git's global settings";
 const SETTINGS: &str = "No tool changes Caudra's settings";
 const WALLED: &str = "is not open to the agents of this space";
@@ -74,18 +77,28 @@ impl Hub {
             .tokens
     }
 
-    /// The items of `part` that the page of `space` says its sessions used.
-    fn used(&self, space: &str, part: &str) -> Vec<String> {
+    /// The rows that the page of `space` shows of its sessions under `heading`.
+    fn activity(&self, space: &str, heading: &str) -> Vec<Value> {
         let tree = self.database().spaces().tree().expect("spaces");
         let id = tree.find(space).expect(space);
         let path = format!("/api/spaces/{id}/activity");
         let activity = self.browser.json(Method::GET, &path, None);
-        activity["used"]
-            .as_array()
-            .expect("what they used")
+        activity[heading].as_array().expect(heading).clone()
+    }
+
+    /// The items of `part` that the page of `space` says its sessions used.
+    fn used(&self, space: &str, part: &str) -> Vec<String> {
+        self.activity(space, "used")
             .iter()
             .filter(|used| used["part"] == part)
             .map(|used| used["item"].as_str().expect("an item").to_owned())
+            .collect()
+    }
+
+    /// Which refusals the page of `space` shows, and whether what they refused only reads.
+    fn refused(&self, space: &str) -> Vec<Value> {
+        let rows = self.activity(space, "blocked").into_iter();
+        rows.map(|row| json!([row["refusal"]["refusal"], row["refusal"]["reads"]]))
             .collect()
     }
 
@@ -284,6 +297,33 @@ fn no_tool_changes_global_settings_where_commands_only_read() {
     for (answer, refusal) in answers.iter().zip([GIT_SETTINGS, GIT_SETTINGS, SETTINGS]) {
         assert!(answer.contains(refusal), "{answer}");
     }
+}
+
+#[test]
+fn a_space_that_blocks_the_shell_allows_the_commands_that_read() {
+    let hub = Hub::start();
+    let folder = hub.folder(OUTER);
+    fs::write(folder.join(NOTE), CONTENT).expect("note");
+    let (mut acp, session) = hub.open(OUTER, MODEL);
+    let status = || Step::call("shell", json!({"command": STATUS}));
+
+    hub.model
+        .play([Step::User(hub.limit(OUTER, NO_SHELL)), status()]);
+    acp.prompt(&session, PROMPT);
+    assert_eq!(hub.refused(OUTER), [json!(["blocked", true])]);
+
+    run(&mut hub.space(&["allow", OUTER, READ_ONLY_COMMANDS]));
+    hub.model.play([status(), touch("made")]);
+    acp.prompt(&session, PROMPT);
+
+    let answers = hub.model.answers();
+    let [.., listed, refused] = answers.as_slice() else {
+        panic!("{answers:#?}");
+    };
+    assert!(listed.contains("?? note.md"), "{listed}");
+    assert!(refused.contains(NOT_READING), "{refused}");
+    assert!(!folder.join("made").exists());
+    assert_eq!(hub.refused(OUTER), [json!(["not_read_only", null])]);
 }
 
 #[test]
