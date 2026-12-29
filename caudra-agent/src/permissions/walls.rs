@@ -228,7 +228,7 @@ pub(crate) fn readable(
     space: &SpaceContext,
     cwd: &Path,
 ) -> impl Fn(&Path) -> Result<(), PermissionPolicyError> {
-    open_to(space, cwd, true)
+    open_to(space, cwd, |walls, path| walls.check_access(path, true))
 }
 
 /// [`readable`] for what Caudra changes there itself.
@@ -236,13 +236,25 @@ pub(crate) fn changeable(
     space: &SpaceContext,
     cwd: &Path,
 ) -> impl Fn(&Path) -> Result<(), PermissionPolicyError> {
-    open_to(space, cwd, false)
+    open_to(space, cwd, |walls, path| walls.check_access(path, false))
+}
+
+/// [`changeable`] for what Caudra writes there in the words of an agent, which
+/// a limit can keep in the projects of the space.
+pub(crate) fn changeable_by_agents(
+    space: &SpaceContext,
+    cwd: &Path,
+) -> impl Fn(&Path) -> Result<(), PermissionPolicyError> {
+    open_to(space, cwd, |walls, path| {
+        walls.check_access(path, false)?;
+        walls.check_in_projects(path)
+    })
 }
 
 fn open_to(
     space: &SpaceContext,
     cwd: &Path,
-    reading: bool,
+    check: impl Fn(&Walls, &Path) -> Result<(), WallError>,
 ) -> impl Fn(&Path) -> Result<(), PermissionPolicyError> {
     let walls = LazyCell::new(|| {
         Walls::around(space, cwd).inspect_err(|error| {
@@ -251,9 +263,7 @@ fn open_to(
     });
     let refusal = |error: &WallError| PermissionPolicyError(error.to_string());
     move |path| match walls.as_ref().map_err(refusal)? {
-        Some(walls) => walls
-            .check_access(&resolved(path), reading)
-            .map_err(|error| refusal(&error)),
+        Some(walls) => check(walls, &resolved(path)).map_err(|error| refusal(&error)),
         None => Ok(()),
     }
 }

@@ -46,7 +46,7 @@ use crate::history::{HistoryProject, HistoryStore};
 use crate::memory::collections::{Collections, SharedStore};
 use crate::memory::store::{MemoryError, MemoryStore, local_id_of_scope, now_ms};
 use crate::memory::visibility::{local_access, session_resolver};
-use crate::permissions::changeable;
+use crate::permissions::{changeable, changeable_by_agents};
 use crate::projects::bound_folders;
 use crate::session::control::LearnerControl;
 use crate::types::AgentEvent;
@@ -957,20 +957,22 @@ impl Shared {
     /// The instruction files of the enabled targets, as they are now. The
     /// local file is ignored by version control before it is first written.
     /// Only General's learner writes the user's own file, while General reads
-    /// what was learned there.
+    /// what was learned there. None writes a file that its agents may not.
     async fn files(&self) -> Vec<InstructionFile> {
         let targets: Vec<LearningTarget> = self.deps.targets.clone();
         let root = self.open_root(&self.root).await;
-        let space = self.host.space.clone();
+        let (space, cwd) = (self.host.space.clone(), self.deps.cwd.clone());
         let config_dir = self.deps.config_dir.clone();
         smol::unblock(move || {
             let config_dir = config_dir.filter(|_| {
                 space.held().space() == GENERAL && sees_learned_instructions(&space)
             });
+            let may_change = changeable_by_agents(&space, &cwd);
             targets
                 .into_iter()
                 .filter_map(|target| {
                     let path = targets::target_path(target, &root, config_dir.as_deref())?;
+                    may_change(&path).ok()?;
                     InstructionFile::read(target, path)
                         .map_err(|error| warn!(%error, target = target.as_str(), "instruction file unreadable"))
                         .ok()
@@ -1169,6 +1171,8 @@ fn signed(ms: u64) -> i64 {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use async_trait::async_trait;
@@ -1180,7 +1184,7 @@ mod tests {
     use caudra_storage::project_identity::{ProjectId, Target};
     use caudra_storage::project_registry::DecidedBy;
     use caudra_storage::sessions::SessionDatabase;
-    use caudra_storage::spaces::{Access, ItemKind};
+    use caudra_storage::spaces::{ALL_SPACES, Access, ItemKind};
     use test_case::test_case;
 
     use super::*;
@@ -1188,7 +1192,7 @@ mod tests {
     use crate::agent::task_runner::ModelResolver;
     use crate::cancel::CancelMap;
     use crate::decisions::learning_salience::tests::enforced;
-    use crate::hold::tests::pause;
+    use crate::hold::tests::{change, pause};
     use crate::learning::apply::CollectionItem;
     use crate::learning::digest::Signal;
     use crate::memory::collections::tests::everywhere_in;
@@ -1204,6 +1208,7 @@ mod tests {
     const SHORT_SCREEN: Duration = Duration::from_millis(20);
     const ACTOR: &str = "test";
     const STATE_FOLDER: &str = "state";
+    const PLAIN_FOLDER: &str = "plain";
     const NEW_COLLECTION: &str = "team-notes";
 
     /// An engine nobody can reach, counting the calls it refused.
@@ -1426,6 +1431,41 @@ mod tests {
         moved.unwrap();
 
         assert_eq!([GENERAL, fixture.home].map(written), [0, 0]);
+    }
+
+    /// How many files the learner writes that works in a project of its space,
+    /// and the one of General in a folder without a project.
+    #[test_case(false => [2, 3]; "anywhere")]
+    #[test_case(true => [2, 0]; "only_in_projects")]
+    fn a_learner_writes_where_its_agents_change_files(limited: bool) -> [usize; 2] {
+        let fixture = Fixture::new(DecidedBy::Operator);
+        let plain = fixture.cwd.with_file_name(PLAIN_FOLDER);
+        fs::create_dir(&plain).unwrap();
+        change(&fixture.state, ALL_SPACES, |space| {
+            space.limits.changes_only_in_projects = limited;
+        });
+        [(&fixture.cwd, fixture.home), (&plain, GENERAL)].map(|(cwd, space)| {
+            let mut learner = learner_in(&fixture, cwd, space);
+            learner.deps.targets = vec![
+                LearningTarget::Project,
+                LearningTarget::Local,
+                LearningTarget::Global,
+            ];
+            smol::block_on(learner.files()).len()
+        })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_learner_leaves_a_link_into_another_space_alone() {
+        let fixture = Fixture::new(DecidedBy::Operator);
+        let theirs = fixture.others_inside().join(LOCAL_INSTRUCTION_FILE);
+        fs::write(&theirs, "").unwrap();
+        symlink(&theirs, fixture.cwd.join(LOCAL_INSTRUCTION_FILE)).unwrap();
+        let mut learner = learner(&fixture, fixture.home);
+        learner.deps.targets = vec![LearningTarget::Local];
+
+        assert_eq!(smol::block_on(learner.files()), []);
     }
 
     #[test]
