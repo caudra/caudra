@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::mem;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1188,6 +1188,9 @@ async fn attempt_until_answered(
     };
     let unheard = Nudge::default();
     let retry_now = retry_now.unwrap_or(&unheard);
+    // The accounts that refused since the last wait. The answer to another request
+    // can reopen one that refuses this request each time.
+    let mut refused_by = HashSet::new();
     loop {
         if let Some(runs) = speculative {
             runs.begin_attempt();
@@ -1377,7 +1380,10 @@ async fn attempt_until_answered(
                         }
                         return Err(StreamError::Reroute { reroute, forwarded });
                     }
-                    Failover::Switched => (true, None),
+                    Failover::Switched => {
+                        let account = refused.as_ref().map(|account| account.name.clone());
+                        (refused_by.insert(account), None)
+                    }
                     Failover::Stay { exhausted } => {
                         if let (Some(exhaustion), Some(tx)) = (&exhausted, event_tx) {
                             let _ = tx.send(AgentEvent::ProviderAccountExhausted(Box::new(
@@ -1415,6 +1421,7 @@ async fn attempt_until_answered(
                     if live.is_some_and(LiveSwitch::is_pending) {
                         return Err(StreamError::SettingsChanged { forwarded });
                     }
+                    refused_by.clear();
                     continue;
                 }
                 // The status is reported but never the body: see
@@ -1542,6 +1549,7 @@ mod tests {
     const WEEKLY_RESET: Duration = Duration::from_secs(7 * 24 * 3_600);
     const RETRY_STATUS: u16 = 500;
     const FIRST_ACCOUNT: &str = "personal";
+    const SECOND_ACCOUNT: &str = "team";
     const RETRY_MODEL: &str = "anthropic/claude-sonnet-4-20250514";
     const PREFILLED: u32 = 100;
     const PROMPT: u32 = 1_000;
@@ -1754,13 +1762,12 @@ mod tests {
 
         fn failover<'a>(&'a self, request: RefusedRequest<'a>) -> BoxFuture<'a, Failover> {
             Box::pin(async move {
-                if request.account == FIRST_ACCOUNT {
-                    Failover::Switched
-                } else {
-                    assert_eq!(request.account, spent().provider_account);
+                if request.account == spent().provider_account {
                     Failover::Stay {
                         exhausted: Some(spent()),
                     }
+                } else {
+                    Failover::Switched
                 }
             })
         }
@@ -1999,20 +2006,46 @@ mod tests {
         }
     }
 
+    fn refused(name: String) -> ScriptedAnswer {
+        let account = RefusedProviderAccount {
+            provider: spent().provider,
+            name,
+            hub_name: None,
+            renewable: true,
+        };
+        (
+            vec![ProviderEvent::ProviderAccountRefused(Box::new(account))],
+            overloaded(),
+        )
+    }
+
+    #[test_case(&[FIRST_ACCOUNT, SECOND_ACCOUNT] => 0 ; "each_account_once")]
+    #[test_case(&[FIRST_ACCOUNT, SECOND_ACCOUNT, FIRST_ACCOUNT] => 1 ; "an_account_twice")]
+    #[test_case(&[FIRST_ACCOUNT; 3] => 1 ; "an_account_again_after_the_wait")]
+    fn a_request_that_goes_in_circles_waits(accounts: &[&str]) -> usize {
+        let refusals = accounts.iter().map(|account| refused((*account).into()));
+        let script = refusals.chain([(vec![], Ok(()))]).collect();
+        let (events, rx) = flume::unbounded();
+        smol::block_on(stream_silent_with_retry(
+            &ScriptedProvider(Mutex::new(script)),
+            &Model::from_spec(RETRY_MODEL).unwrap(),
+            &[],
+            "",
+            &json!([]),
+            Some(&EventSender::new(events, 0)),
+            &CancelToken::none(),
+            None,
+            RequestOptions::default(),
+            None,
+        ))
+        .unwrap();
+        rx.drain()
+            .filter(|message| matches!(message.event, AgentEvent::Retry { .. }))
+            .count()
+    }
+
     #[test]
     fn only_a_switch_skips_the_retry_wait() {
-        let refused = |name| {
-            let account = RefusedProviderAccount {
-                provider: spent().provider,
-                name,
-                hub_name: None,
-                renewable: true,
-            };
-            (
-                vec![ProviderEvent::ProviderAccountRefused(Box::new(account))],
-                overloaded(),
-            )
-        };
         let script = [
             refused(FIRST_ACCOUNT.into()),
             refused(spent().provider_account),
