@@ -645,6 +645,10 @@ const TAIL_OPTIONS: Options = Options::switches(
 )
 .valued("cn", &["--bytes", "--lines"]);
 const TR: &str = "tr";
+const TREE: &str = "tree";
+/// The flags of `tree` whose value is the next word, also where more flags
+/// follow them in their own word: `tree -Lo 2 OUT` writes `OUT`.
+const TREE_VALUED: &str = "ILP";
 const UNIQ: &str = "uniq";
 const END_OF_FLAGS: &str = "--";
 pub(crate) const REFUSAL_LEAD: &str = "This line does more than read.";
@@ -769,7 +773,7 @@ const GLOB_READERS: &[&str] = &[
     SORT,
     "stat",
     TAIL,
-    "tree",
+    TREE,
     "wc",
 ];
 /// `--files0-from` takes its operands from a file nobody reviewed, and the
@@ -838,8 +842,8 @@ const READERS: &[(&str, Options)] = &[
         ),
     ),
     (
-        "tree",
-        Options::switches("adfips", &["--dirsfirst", "--noreport"]),
+        TREE,
+        Options::switches("adfips", &["--dirsfirst", "--noreport"]).valued(TREE_VALUED, &[]),
     ),
     (SORT, SORT_OPTIONS),
     (
@@ -1223,6 +1227,7 @@ fn only_reads(executable: &str, arguments: &[&str]) -> Result<(), NotReadOnly> {
                         let first = parsed.operands.first();
                         first.is_none_or(|first| first + 1 == arguments.len())
                     }))
+                && (executable != TREE || !arguments.iter().any(|word| hides_a_tree_flag(word)))
         }
         FIND => !runs_flagged_command(FIND, arguments) && !denies(arguments, FIND_DENIED_FLAGS),
         DF => !denies(arguments, DF_DENIED_FLAGS),
@@ -1246,6 +1251,14 @@ fn only_reads(executable: &str, arguments: &[&str]) -> Result<(), NotReadOnly> {
     } else {
         Err(NotReadOnly::UnsupportedInvocation)
     }
+}
+
+/// Whether letters that `tree` may read as flags follow one of `TREE_VALUED`.
+/// Digits behind `-L` are its level.
+fn hides_a_tree_flag(word: &str) -> bool {
+    let cluster = word.strip_prefix('-').unwrap_or_default();
+    let flag = cluster.trim_start_matches(|letter| !TREE_VALUED.contains(letter));
+    flag.len() > 1 && !flag.strip_prefix('L').is_some_and(decimal)
 }
 
 /// [`only_reads`] for an agent that may only read. Its commands find the
@@ -3170,6 +3183,7 @@ mod tests {
     #[test_case("ls --recurs"; "ls_with_a_shortened_flag")]
     #[test_case("du"; "du")]
     #[test_case("tree"; "tree")]
+    #[test_case("tree -L 2"; "tree_down_to_a_level")]
     fn a_line_may_not_search_a_folder_that_holds_a_closed_one(command: &str) {
         let neighbors = Neighbors::new();
         assert_eq!(
@@ -3368,6 +3382,24 @@ mod tests {
     #[test_case("git remote prune --dry-run origin" => [false; 3]; "a_remote_that_git_compares_with")]
     #[test_case("git remote add origin https://example.com" => [false; 3]; "a_new_remote")]
     #[test_case("git remote set-url origin https://example.com" => [false; 3]; "a_new_address")]
+    #[test_case("tree -L 2 && tree -aL 2 src && tree src -L 2" => [true; 3]; "a_tree_down_to_a_level")]
+    #[test_case("tree -L2 src" => [true; 3]; "a_tree_with_its_level_in_one_word")]
+    #[test_case("tree -a -I 'node_modules|target' -P '*.rs' -L 3" => [true; 3]; "a_tree_of_some_names")]
+    #[test_case("tree -I /etc/passwd src" => [true; 3]; "a_tree_without_a_name_that_looks_like_a_path")]
+    #[test_case("tree -L 2 ../closed" => [true, false, false]; "a_tree_of_a_closed_folder")]
+    #[test_case("tree -Lo 2 found.txt src" => [false; 3]; "a_tree_that_writes_behind_its_level")]
+    #[test_case("tree -L2o found.txt src" => [false; 3]; "a_tree_that_writes_behind_a_level_in_one_word")]
+    #[test_case("tree -Io x found.txt src" => [false; 3]; "a_tree_that_writes_behind_a_pattern")]
+    #[test_case("tree -aPo x found.txt src" => [false; 3]; "a_tree_that_writes_behind_two_flags")]
+    #[test_case("tree -LP 2 x src" => [false; 3]; "a_tree_with_two_values_behind_one_word")]
+    #[test_case("tree -Inode_modules" => [false; 3]; "a_tree_with_a_pattern_in_one_word")]
+    #[test_case("tree -L 2 -o found.txt" => [false; 3]; "a_tree_that_writes")]
+    #[test_case("tree -L 2 -R" => [false; 3]; "a_tree_that_writes_in_each_folder")]
+    #[test_case("tree -L 2 -l" => [false; 3]; "a_tree_through_links")]
+    #[test_case("tree --fromfile notes.md" => [false; 3]; "a_tree_of_names_in_a_file")]
+    #[test_case("tree --gitignore" => [false; 3]; "a_tree_that_reads_what_git_ignores")]
+    #[test_case("tree --gitfile=notes.md" => [false; 3]; "a_tree_that_reads_such_a_file")]
+    #[test_case("tree --infofile=notes.md" => [false; 3]; "a_tree_that_reads_its_comments")]
     fn every_gate_judges_a_line(command: &str) -> [bool; 3] {
         let neighbors = Neighbors::new();
         let open = neighbors.base.join(OPEN);

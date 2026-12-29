@@ -104,7 +104,7 @@ These are the main commands that run:
 | Other | `cd`, `pwd`, `echo`, `printf`, `test`, `which`, `date`, `uname`, `realpath`, `md5sum`, `sha1sum`, `sha256sum` |
 
 - Pipes and several commands in a line run when each of them only reads.
-- Caudra refuses flags that write, start a program or follow links, such as `find -L`. It also refuses harmless flags that it does not know, such as `tree -L`.
+- Caudra refuses flags that write, start a program or follow links, such as `find -L`. It also refuses harmless flags that it does not know, such as `diff -w`.
 - You cannot add commands. `awk`, `jq`, `xargs`, `find -exec` and loops do not run, so agents read with the file tools and compute with [`code`](/docs/code/).
 - To refuse some of the commands that run, write them under [`blocked`](#block-single-commands-and-files).
 - The commands open only what the file tools may open in the space. When Caudra cannot tell which file a command opens, as in `cat "$FILE"`, it refuses the command.
