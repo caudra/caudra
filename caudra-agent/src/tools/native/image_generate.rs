@@ -36,7 +36,10 @@ use image::ImageFormat;
 use jiff::Timestamp;
 use serde_json::Value;
 
-use crate::permissions::{PermissionResourceAccess, PermissionResourceKind};
+use crate::permissions::{
+    PermissionManager, PermissionResourceAccess, PermissionResourceKind,
+    filesystem_permission_resource,
+};
 use crate::tools::image_bytes::{prepare, tokens_of_pixels};
 use crate::tools::json_repair::ToolSpend;
 use crate::tools::registry::{
@@ -371,11 +374,19 @@ impl ImageGenerateCall {
         let png = smol::unblock(move || as_png(generated)).await?;
 
         let requested = self.local(ctx)?.out.clone();
-        let cwd = ctx.permissions.project_cwd();
+        let permissions = Arc::clone(&ctx.permissions);
         let store = crate::media::store_for(ctx.tool_output_store.as_deref());
-        smol::unblock(move || save(&requested, &cwd, &png, provenance, &note, store.as_ref()))
-            .await
-            .map_err(ToolError::from)
+        smol::unblock(move || {
+            save(
+                &requested,
+                &permissions,
+                &png,
+                provenance,
+                &note,
+                store.as_ref(),
+            )
+        })
+        .await
     }
 }
 
@@ -539,21 +550,33 @@ fn read_references(paths: &[String]) -> Result<Vec<ImageSource>, ToolError> {
         .collect()
 }
 
-/// The message names the file relative to `cwd`, the session's directory, so
-/// the model can hand it to `view_image`, which resolves against the same one.
+/// The message names the file relative to the session's directory, so the
+/// model can hand it to `view_image`, which resolves against the same one. The
+/// name the file gets is checked here, because a link at `requested` can lead
+/// to another folder than the one a new name is in.
 fn save(
     requested: &str,
-    cwd: &Path,
+    permissions: &PermissionManager,
     bytes: &[u8],
     provenance: ImageProvenance,
     note: &str,
     store: Option<&MediaStore>,
-) -> Result<ToolOutput, String> {
+) -> Result<ToolOutput, ToolError> {
+    let cwd = &permissions.project_cwd();
+    let saved = non_overwriting_path(requested)?;
+    let file = filesystem_permission_resource(
+        PermissionResourceKind::File,
+        Path::new(&saved),
+        PermissionResourceAccess::Write,
+        cwd,
+    );
+    permissions
+        .check_walls(&[file])
+        .map_err(|error| ToolError::new(ToolFailure::Denied, error.to_string()))?;
     if let Some(parent) = Path::new(requested).parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
     }
-    let saved = non_overwriting_path(requested)?;
     File::create_new(&saved)
         .and_then(|mut file| file.write_all(bytes))
         .map_err(|e| format!("cannot write {saved}: {e}"))?;
@@ -622,7 +645,7 @@ mod tests {
 
     use super::*;
     use crate::AgentMode;
-    use crate::spaces::tests::Fixture;
+    use crate::spaces::tests::{Fixture, only_in_projects};
     use crate::tools::image_bytes::test_support::{png, write};
     use crate::tools::test_support::{stub_ctx, stub_ctx_in};
 
@@ -646,6 +669,22 @@ mod tests {
 
     fn call(input: Value) -> Result<Box<dyn ToolInvocation>, ParseError> {
         ImageGenerate.parse(&input)
+    }
+
+    fn save_in(cwd: &Path, requested: &str, bytes: &[u8]) -> ToolOutput {
+        save_with(&permissions_in(cwd), requested, bytes).unwrap()
+    }
+
+    fn save_with(
+        permissions: &PermissionManager,
+        requested: &str,
+        bytes: &[u8],
+    ) -> Result<ToolOutput, ToolError> {
+        save(requested, permissions, bytes, provenance(), NOTE, None)
+    }
+
+    fn permissions_in(cwd: &Path) -> Arc<PermissionManager> {
+        stub_ctx_in(cwd, Vec::new()).permissions
     }
 
     fn saved_image(output: &ToolOutput) -> (&str, &str) {
@@ -695,10 +734,34 @@ mod tests {
         std::os::unix::fs::symlink(&elsewhere, &requested).unwrap();
         let requested = requested.to_string_lossy();
 
-        let output = save(&requested, dir.path(), &png(1, 1), provenance(), NOTE, None).unwrap();
+        let output = save_in(dir.path(), &requested, &png(1, 1));
 
         assert!(saved_image(&output).0.ends_with("art-v2.png"), "{output:?}");
         assert!(!elsewhere.exists());
+    }
+
+    /// A link beside the project leads into it, so the call may write there, but
+    /// not to a new name beside the link.
+    #[cfg(unix)]
+    #[test]
+    fn a_new_name_is_checked_like_the_one_the_call_asked_for() {
+        let fixture = Fixture::new(DecidedBy::Operator);
+        let permissions = permissions_in(&fixture.cwd);
+        permissions.enter(&only_in_projects(&fixture.context(fixture.home)));
+        let [drawn, link] = [
+            fixture.cwd.join("art.png"),
+            fixture.cwd.with_file_name("art.png"),
+        ];
+        std::fs::write(&drawn, png(1, 1)).unwrap();
+        std::os::unix::fs::symlink(&drawn, &link).unwrap();
+        let save =
+            |requested: &Path| save_with(&permissions, &requested.to_string_lossy(), &png(1, 1));
+
+        let refused = save(&link).unwrap_err();
+
+        assert_eq!(refused.failure, ToolFailure::Denied, "{refused}");
+        assert!(!link.with_file_name("art-v2.png").exists());
+        save(&drawn).unwrap();
     }
 
     #[test]
@@ -720,7 +783,7 @@ mod tests {
         let nested = dir.path().join("a/b/art.png");
         let requested = nested.to_string_lossy().into_owned();
 
-        let output = save(&requested, dir.path(), &png(2, 2), provenance(), NOTE, None).unwrap();
+        let output = save_in(dir.path(), &requested, &png(2, 2));
 
         assert!(nested.exists());
         assert!(saved_image(&output).1.contains(SAVED), "{output:?}");
@@ -731,7 +794,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let requested = dir.path().join("art.png").to_string_lossy().into_owned();
 
-        let output = save(&requested, dir.path(), &png(2, 2), provenance(), NOTE, None).unwrap();
+        let output = save_in(dir.path(), &requested, &png(2, 2));
         let (path, message) = saved_image(&output);
 
         assert_eq!(path, requested);
@@ -744,7 +807,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let requested = write(&dir, "art.png", &png(1, 1));
 
-        let output = save(&requested, dir.path(), &png(2, 2), provenance(), NOTE, None).unwrap();
+        let output = save_in(dir.path(), &requested, &png(2, 2));
         let (path, message) = saved_image(&output);
 
         assert_eq!(path, dir.path().join("art-v2.png").to_string_lossy());
@@ -767,7 +830,7 @@ mod tests {
         let bytes = png(2, 2);
         let output = save(
             &requested,
-            dir.path(),
+            &permissions_in(dir.path()),
             &bytes,
             provenance(),
             NOTE,
@@ -1112,15 +1175,7 @@ mod tests {
         let session = tempfile::tempdir().unwrap();
         let requested = session.path().join(SESSION_OUT);
 
-        let output = save(
-            &requested.to_string_lossy(),
-            session.path(),
-            &png(2, 2),
-            provenance(),
-            NOTE,
-            None,
-        )
-        .unwrap();
+        let output = save_in(session.path(), &requested.to_string_lossy(), &png(2, 2));
 
         assert!(
             saved_image(&output)
