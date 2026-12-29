@@ -116,12 +116,15 @@ impl BoundFolders {
     /// that holds the user's home does not claim everything in it.
     pub(crate) fn around(&self, path: &Path) -> impl Iterator<Item = BoundFolder> {
         path.ancestors()
-            .filter(|root| {
-                self.home
-                    .as_ref()
-                    .is_none_or(|home| !home.starts_with(root))
-            })
+            .filter(|root| self.may_claim(root))
             .filter_map(|root| self.at(root))
+    }
+
+    /// Whether a project at `root` holds what is in it.
+    pub(crate) fn may_claim(&self, root: &Path) -> bool {
+        self.home
+            .as_ref()
+            .is_none_or(|home| !home.starts_with(root))
     }
 
     /// The nearest folder around the canonical `path` that the user bound.

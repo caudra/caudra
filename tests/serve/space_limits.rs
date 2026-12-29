@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::os::unix::fs::symlink;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 use caudra_config::CODE_TOOL_NAME;
@@ -24,12 +24,15 @@ use super::{CONFIG_HOME, NAMESPACE, eventually};
 
 const PROMPT: &str = "Look around.";
 const NOTE: &str = "note.md";
+const NEW_FOLDER: &str = "fresh";
 const CONTENT: &str = "kept by the release";
 const NO_LISTING: &str = "[tools]\nexcept = [\"file_glob\"]\n";
 const NO_SHELL: &str = "[tools]\nexcept = [\"shell\"]\n";
 const BLOCKED: &str = "The space \\\"Caudra\\\" blocks the tool file_glob";
 pub(super) const ONLY_READING: &str = "read_only_commands = true\n";
 const NOT_READING: &str = "allows only commands that read";
+pub(super) const ONLY_IN_PROJECTS: &str = "changes_only_in_projects = true\n";
+pub(super) const OUTSIDE: &str = "lets agents change files only in the projects of their space";
 const STATUS: &str = "git status --short";
 const GIT_SETTINGS: &str = "No tool changes git's global settings";
 const SETTINGS: &str = "No tool changes Caudra's settings";
@@ -40,6 +43,7 @@ const SPENT: &str = "has spent its budget of 5 tokens a day";
 const TASK: &str = "Survey";
 const TASK_BLOCKED: &str = "The task \\\"Survey\\\" blocks the tool file_glob";
 const TASK_NOT_READING: &str = "The task \\\"Survey\\\" allows only commands that read";
+const TASK_OUTSIDE: &str = "The task \\\"Survey\\\" lets agents change files only in the projects";
 const TASK_SPENT: &str = "The task \\\"Survey\\\" has spent its budget";
 const ASIDE: u64 = 20;
 const TITLED: &str = "the session gets a title";
@@ -61,27 +65,31 @@ fn touch(name: &str) -> Step {
     Step::call("shell", json!({"command": format!("touch {name}")}))
 }
 
+fn write(file: &Path) -> Step {
+    Step::call("file_write", writing(file))
+}
+
+fn writing(file: &Path) -> Value {
+    json!({"filePath": file, "content": CONTENT})
+}
+
 impl Hub {
     fn user(&self, args: &[&str]) -> Step {
         Step::User(self.space(args))
     }
 
     fn spent(&self, space: &str) -> u64 {
-        let database = self.database();
-        let spaces = database.spaces();
-        let space = spaces.tree().expect("spaces").find(space).expect(space);
         let every_day = 0..u32::MAX.into();
-        spaces
-            .spend(&[space].into(), every_day)
+        self.database()
+            .spaces()
+            .spend(&[self.id(space)].into(), every_day)
             .expect("spend")
             .tokens
     }
 
     /// The rows that the page of `space` shows of its sessions under `heading`.
     fn activity(&self, space: &str, heading: &str) -> Vec<Value> {
-        let tree = self.database().spaces().tree().expect("spaces");
-        let id = tree.find(space).expect(space);
-        let path = format!("/api/spaces/{id}/activity");
+        let path = format!("/api/spaces/{}/activity", self.id(space));
         let activity = self.browser.json(Method::GET, &path, None);
         activity[heading].as_array().expect(heading).clone()
     }
@@ -283,13 +291,9 @@ fn no_tool_changes_global_settings_where_commands_only_read() {
         config.join(NAMESPACE).join("mcp.toml"),
         project.join(NOTE),
     ];
-    let write = |file: &PathBuf| {
-        let input = json!({"filePath": file, "content": CONTENT});
-        Step::call("file_write", input)
-    };
 
     let (mut acp, session) = hub.open(GENERAL, MODEL);
-    hub.model.play(files.iter().map(write));
+    hub.model.play(files.iter().map(|file| write(file)));
     acp.prompt(&session, PROMPT);
 
     let answers = hub.model.answers();
@@ -326,17 +330,80 @@ fn a_space_that_blocks_the_shell_allows_the_commands_that_read() {
     assert_eq!(hub.refused(OUTER), [json!(["not_read_only", null])]);
 }
 
+/// However an agent names a file, a limit its space gets in the middle of a turn holds for it.
 #[test]
-fn a_task_runs_only_commands_that_read_where_its_call_says_so() {
+fn a_space_changes_files_only_in_its_projects() {
+    let hub = Hub::start();
+    let home = hub.home.0.path();
+    let own = hub.folder(INNER).join(NOTE);
+    let (mut acp, session) = hub.open(INNER, MODEL);
+    let batched = json!({"tool": "file_write", "parameters": writing(&home.join("batched"))});
+    let drawn = home.join("drawn.excalidraw");
+    let draws = snippet(&[("drawing.create", json!([drawn]))]);
+    hub.model.play([
+        write(&home.join("before")),
+        Step::User(hub.limit(OUTER, ONLY_IN_PROJECTS)),
+        write(&home.join("direct")),
+        Step::call("batch", json!({"tool_calls": [batched]})),
+        Step::call(CODE_TOOL_NAME, json!({CODE_FIELD: draws})),
+        write(&own),
+        Step::call("task", json!({"description": TASK, "prompt": PROMPT})),
+        write(&home.join("delegated")),
+    ]);
+    acp.prompt(&session, PROMPT);
+
+    let answers = hub.model.answers();
+    let [_, refused @ .., _, _] = answers.as_slice() else {
+        panic!("{answers:#?}");
+    };
+    assert_eq!(refused.len(), 3);
+    for answer in refused {
+        assert!(answer.contains(OUTSIDE), "{answer}");
+    }
+    let requests = hub.model.requests();
+    let [.., subagent, _] = requests.as_slice() else {
+        panic!("{requests:#?}");
+    };
+    assert!(subagent.contains(OUTSIDE), "{subagent}");
+    assert_eq!(fs::read_to_string(own).expect("its own file"), CONTENT);
+    let outside = [
+        "before",
+        "direct",
+        "batched",
+        "drawn.excalidraw",
+        "delegated",
+    ];
+    let made = outside.map(|name| home.join(name).exists());
+    assert_eq!(made, [true, false, false, false, false]);
+}
+
+/// It is a project from its first session on.
+#[test]
+fn a_session_changes_a_new_repository_in_its_first_turn() {
+    let hub = Hub::start();
+    let folder = hub.home.0.path().join(NEW_FOLDER);
+    run(Command::new("git").args(["init", "-q"]).arg(&folder));
+    run(&mut hub.limit(GENERAL, ONLY_IN_PROJECTS));
+    let (mut acp, session) = hub.open_in(&folder, json!({"model": MODEL}));
+    let note = folder.join(NOTE);
+    hub.model.play([write(&note)]);
+    acp.prompt(&session, PROMPT);
+
+    assert!(note.exists(), "{:#?}", hub.model.answers());
+}
+
+#[test_case("read_only_commands", |_| touch(NOTE), TASK_NOT_READING; "runs_only_commands_that_read")]
+#[test_case("changes_only_in_projects", |hub| write(&hub.home.0.path().join(NOTE)), TASK_OUTSIDE; "changes_files_only_in_projects")]
+fn a_task_where_its_call_says_so(limit: &str, step: fn(&Hub) -> Step, refusal: &str) {
     let hub = Hub::start();
     let (mut acp, session) = hub.open(INNER, MODEL);
-    let limits = json!({"read_only_commands": true});
+    let limits = json!({limit: true});
     hub.model.play([
         Step::call(
             "task",
             json!({"description": TASK, "prompt": PROMPT, "limits": limits}),
         ),
-        touch(NOTE),
+        step(&hub),
     ]);
     acp.prompt(&session, PROMPT);
 
@@ -344,8 +411,10 @@ fn a_task_runs_only_commands_that_read_where_its_call_says_so() {
     let [_, _, subagent, _] = requests.as_slice() else {
         panic!("{requests:#?}");
     };
-    assert!(subagent.contains(TASK_NOT_READING), "{subagent}");
-    assert!(!hub.folder(INNER).join(NOTE).exists());
+    assert!(subagent.contains(refusal), "{subagent}");
+    let folders = [hub.folder(INNER), hub.home.0.path().to_path_buf()];
+    let made = folders.map(|folder| folder.join(NOTE).exists());
+    assert_eq!(made, [false; 2]);
 }
 
 /// Nothing goes on with the turn of a run that has ended, so it only says why it ended.

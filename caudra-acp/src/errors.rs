@@ -496,7 +496,8 @@ mod tests {
                 },
             },
             Refusal::BlockedCall { .. } => Refusal::NotReadOnly { by: general() },
-            Refusal::NotReadOnly { .. } => Refusal::Unnamed {
+            Refusal::NotReadOnly { .. } => Refusal::OutsideProjects { by: general() },
+            Refusal::OutsideProjects { .. } => Refusal::Unnamed {
                 part: LimitPart::Repository,
                 by: LevelOwner::Agent("reviewer".to_owned()),
             },

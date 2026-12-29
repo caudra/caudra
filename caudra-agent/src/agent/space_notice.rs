@@ -10,8 +10,8 @@ use caudra_providers::Message;
 
 use super::{last_announced, standing_notice};
 use crate::prompt::{
-    LIMITS_SLOT, READ_ONLY_COMMANDS_PROMPT, SPACE_LIMITS_PROMPT, SPACE_MARKER, SPACE_PROMPT,
-    SPACE_SLOT, SPACE_UNLIMITED_PROMPT,
+    CHANGES_ONLY_IN_PROJECTS_PROMPT, LIMITS_SLOT, READ_ONLY_COMMANDS_PROMPT, SPACE_LIMITS_PROMPT,
+    SPACE_MARKER, SPACE_PROMPT, SPACE_SLOT, SPACE_UNLIMITED_PROMPT,
 };
 
 /// How much of one part is spelled out. The agent is not offered the tools,
@@ -38,6 +38,9 @@ pub(super) fn notice(history: &[Message], view: &SpaceView) -> Option<Message> {
         let mut limits = lines.join(LINE_SEPARATOR);
         if view.limits().read_only_commands().is_some() {
             limits += READ_ONLY_COMMANDS_PROMPT;
+        }
+        if view.limits().changes_only_in_projects().is_some() {
+            limits += CHANGES_ONLY_IN_PROJECTS_PROMPT;
         }
         says += &SPACE_LIMITS_PROMPT.replace(LIMITS_SLOT, &limits);
     }
@@ -82,6 +85,7 @@ mod tests {
     use caudra_storage::spaces::limits::Limits;
     use serde_json::json;
     use tempfile::TempDir;
+    use test_case::test_case;
 
     use super::*;
     use crate::hold::tests::change;
@@ -114,16 +118,21 @@ mod tests {
         assert!(!text(&stated).contains(READ_ONLY_COMMANDS_PROMPT));
     }
 
-    #[test]
-    fn read_only_commands_are_explained_below_the_limits() {
-        let limits = parsed(r#"{"read_only_commands":true}"#);
-        let limited = SpaceContext::detached().with_limits("scout", limits);
+    #[test_case(r#"{"read_only_commands":true}"#, "commands only read-only", &[READ_ONLY_COMMANDS_PROMPT]; "commands")]
+    #[test_case(r#"{"changes_only_in_projects":true}"#, "file changes only in projects", &[CHANGES_ONLY_IN_PROJECTS_PROMPT]; "file_changes")]
+    #[test_case(r#"{"read_only_commands":true,"changes_only_in_projects":true}"#, "commands only read-only; file changes only in projects", &[READ_ONLY_COMMANDS_PROMPT, CHANGES_ONLY_IN_PROJECTS_PROMPT]; "both")]
+    fn the_shortest_limits_are_explained_below_the_list(
+        limits: &str,
+        listed: &str,
+        explained: &[&str],
+    ) {
+        let limited = SpaceContext::detached().with_limits("scout", parsed(limits));
 
         let stated = notice(&[], &limited.unwrap().held()).unwrap();
 
-        let line = "- The task \"scout\": commands only read-only";
-        let explained = format!("{line}{READ_ONLY_COMMANDS_PROMPT}\n\nA call they block");
-        assert!(text(&stated).contains(&explained), "{}", text(&stated));
+        let explained = explained.concat();
+        let says = format!("- The task \"scout\": {listed}{explained}\n\nA call they block");
+        assert!(text(&stated).contains(&says), "{}", text(&stated));
     }
 
     #[test]

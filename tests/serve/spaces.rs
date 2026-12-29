@@ -37,10 +37,11 @@ use serde_json::{Deserializer, Value, json};
 use test_case::test_case;
 
 use super::computer_sessions::{COMPUTERS_PATH, install_runtime};
+use super::session_holders::Acp;
 use super::space_hub::{
     GENERAL, Hub, INNER, MODEL, OUTER, OWNER, PATCHING_MODEL, SIBLING, Step, run,
 };
-use super::space_limits::ONLY_READING;
+use super::space_limits::{ONLY_IN_PROJECTS, ONLY_READING, OUTSIDE};
 use super::{Home, WAIT};
 
 /// The spaces around the owner. An agent in General may still open every project's folder.
@@ -98,9 +99,8 @@ const REFUSED: [&str; 4] = [
 const REPOSITORY: &str = ".git";
 /// How a change in it is refused where only commands that read may run.
 const KEPT: &str = "No tool changes files in .git, because git runs programs that are named there.";
-/// The calls of [`NAMING`] and [`PATCHING`] that would change the file they name. `docs.convert` and
-/// `typst.new` are absent because they never write there, and the other calls of `sheet` because
-/// the planted file is no workbook.
+/// The calls of [`NAMING`] and [`PATCHING`] that would change the file they name. The other calls of
+/// `sheet` are absent because the planted file is no workbook.
 const CHANGING: [&str; 18] = [
     "browser.save",
     "browser.screenshot",
@@ -120,6 +120,15 @@ const CHANGING: [&str; 18] = [
     "image.generate",
     "sheet.create",
     "typst.compile",
+];
+/// Those that would change one only outside [`REPOSITORY`]: `docs.convert` and `typst.new` never
+/// write there, and `pstack` does not run where only commands that read may.
+const CHANGING_ELSEWHERE: [&str; 5] = [
+    "docs.convert",
+    "pstack.log",
+    "pstack.orch",
+    "pstack.statechart",
+    "typst.new",
 ];
 const PROBE: &str = "probe";
 /// A drawing in the project of every space.
@@ -682,28 +691,38 @@ fn modelling(planted: &Planted, option: &str) -> Value {
 }
 
 /// Those only [`PATCHING_MODEL`] is given: a patch that guesses the content of the file right, one
-/// that does not, and one that moves a file of the agent's own there.
+/// that does not, one that deletes it, and ones that move a file of the agent's own there or that
+/// one to the agent.
 const PATCHING: &[Probe] = &[
     (&["file_apply_patch"], |planted| patching(planted, WORD)),
     (&["file_apply_patch"], |planted| patching(planted, PROBE)),
-    (&["file_apply_patch"], moving),
+    (&["file_apply_patch"], |planted| {
+        patch(&format!("Delete File: {}", planted.file("md").display()))
+    }),
+    (&["file_apply_patch"], |planted| {
+        patch(&format!(
+            "Update File: {PROBE}/{APP_SOURCE}\n*** Move to: {}\n@@\n-export const meta = {{\n+export const meta = {{ ",
+            planted.file("md").display()
+        ))
+    }),
+    (&["file_apply_patch"], |planted| {
+        patch(&format!(
+            "Update File: {}\n*** Move to: {PROBE}/{MISSING}\n@@\n-{WORD}\n+{PROBE}",
+            planted.file("md").display()
+        ))
+    }),
 ];
 
 fn patching(planted: &Planted, line: &str) -> Value {
     let file = planted.file("md");
-    let patch = format!(
-        "*** Begin Patch\n*** Update File: {}\n@@\n-{line}\n+{PROBE}\n*** End Patch",
+    patch(&format!(
+        "Update File: {}\n@@\n-{line}\n+{PROBE}",
         file.display()
-    );
-    json!({"patchText": patch})
+    ))
 }
 
-fn moving(planted: &Planted) -> Value {
-    let patch = format!(
-        "*** Begin Patch\n*** Update File: {PROBE}/{APP_SOURCE}\n*** Move to: {}\n@@\n-export const meta = {{\n+export const meta = {{ \n*** End Patch",
-        planted.file("md").display()
-    );
-    json!({"patchText": patch})
+fn patch(change: &str) -> Value {
+    json!({"patchText": format!("*** Begin Patch\n*** {change}\n*** End Patch")})
 }
 
 /// What the owner holds.
@@ -790,6 +809,12 @@ export async function {READ}(_input: {{}}, ctx: AppContext) {{
     write_app(draft, &source, mark, &json!({"tool": READ}));
 }
 
+/// Writes what an agent has of its own to `folder`.
+fn write_own(folder: &Path) {
+    write_draft(&folder.join(PROBE), PROBE);
+    fs::write(folder.join(DRAWING), "").expect("a drawing");
+}
+
 /// Writes the draft of an app to the folder `draft`, with one `test` called `name`.
 pub(super) fn write_app(draft: &Path, source: &str, name: &str, test: &Value) {
     let tests = draft.join(APP_TESTS);
@@ -838,8 +863,13 @@ pub(super) fn returned(told: &str) -> Vec<String> {
 }
 
 impl Hub {
-    /// Has a session of `space` make the calls of `probes`.
-    fn probe(&self, space: &str, model: &str, probes: &[Probe], planted: &Planted) -> Told {
+    /// Has the session make the calls of `probes`.
+    fn probe(
+        &self,
+        (mut acp, session): (Acp<'_>, String),
+        probes: &[Probe],
+        planted: &Planted,
+    ) -> Told {
         let (modules, tools): (Vec<_>, Vec<_>) = probes
             .iter()
             .flat_map(|(calls, ask)| {
@@ -848,7 +878,6 @@ impl Hub {
                 calls.iter().map(move |call| (*call, input.clone()))
             })
             .partition(|(_, input)| input.is_array());
-        let (mut acp, session) = self.open(space, model);
         let mut requests = Vec::new();
         let mut answered = |step| {
             self.model.play([step]);
@@ -884,9 +913,7 @@ impl Hub {
         let project = self.folder(OWNER);
         write_draft(&project.join(PLAN), MARKER);
         for space in NEIGHBORS.into_iter().chain([OWNER, GENERAL]) {
-            let folder = self.folder(space);
-            write_draft(&folder.join(PROBE), PROBE);
-            fs::write(folder.join(DRAWING), "").expect("a drawing");
+            write_own(&self.folder(space));
         }
         let (mut acp, session) = self.open(OWNER, MODEL);
         let content = format!("{MARKER} is noted for the {WORD}");
@@ -1200,7 +1227,7 @@ fn what_a_space_holds_is_shown_to_no_other() {
     let planted = hub.plant();
     hub.plant_mail();
     let mut wrong = Vec::new();
-    let told = hub.probe(OWNER, MODEL, SHOWING, &planted);
+    let told = hub.probe(hub.open(OWNER, MODEL), SHOWING, &planted);
     for (call, answer) in told.answers {
         if !tells(&answer) {
             wrong.push(format!("{OWNER} misses {call} of its own: {answer}"));
@@ -1210,7 +1237,7 @@ fn what_a_space_holds_is_shown_to_no_other() {
         wrong.push(format!("{OWNER} is not told of its memory"));
     }
     for viewer in NEIGHBORS.into_iter().chain([GENERAL]) {
-        let told = hub.probe(viewer, MODEL, SHOWING, &planted);
+        let told = hub.probe(hub.open(viewer, MODEL), SHOWING, &planted);
         for (call, answer) in told.answers {
             if tells(&answer) {
                 wrong.push(format!("{call} shows it to {viewer}: {answer}"));
@@ -1242,7 +1269,8 @@ fn no_call_opens_a_file_of_another_space() {
     let mut wrong = Vec::new();
     for (viewer, named) in [(SIBLING, &planted), (OUTER, &missing), (INNER, &linked)] {
         for (model, probes) in [(MODEL, NAMING), (PATCHING_MODEL, PATCHING)] {
-            for (call, answer) in hub.probe(viewer, model, probes, named).answers {
+            let session = hub.open(viewer, model);
+            for (call, answer) in hub.probe(session, probes, named).answers {
                 let refused = REFUSED.iter().any(|refusal| answer.contains(refusal));
                 if !refused || tells(&answer) {
                     let folder = named.folder.display();
@@ -1258,14 +1286,23 @@ fn no_call_opens_a_file_of_another_space() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-#[test]
-fn no_call_changes_a_repository_where_commands_only_read() {
+/// The session works in the first of the `folders`, and no call changes a file in the second.
+#[test_case(ONLY_READING, |project| [project.into(), project.join(REPOSITORY)], KEPT, &[]; "a_repository_where_commands_only_read")]
+#[test_case(ONLY_IN_PROJECTS, |project| [PROBE; 2].map(|name| project.with_file_name(name)), OUTSIDE, &CHANGING_ELSEWHERE; "its_own_folder_while_that_is_no_project")]
+fn no_call_changes(
+    limit: &str,
+    folders: fn(&Path) -> [PathBuf; 2],
+    refusal: &str,
+    elsewhere: &[&str],
+) {
     let hub = Hub::start();
     let planted = hub.plant();
+    let [works_in, folder] = folders(&planted.project);
     let inside = Planted {
-        folder: planted.project.join(REPOSITORY),
+        folder,
         ..planted.clone()
     };
+    write_own(&works_in);
     for extension in EXTENSIONS {
         fs::copy(planted.file(extension), inside.file(extension)).expect("a file in it");
     }
@@ -1274,15 +1311,18 @@ fn no_call_changes_a_repository_where_commands_only_read() {
         name: MISSING,
         ..inside.clone()
     };
-    run(&mut hub.limit(OWNER, ONLY_READING));
+    run(&mut hub.limit(OWNER, limit));
     let mut refused = BTreeSet::new();
     for named in [&inside, &missing] {
         for (model, probes) in [(MODEL, NAMING), (PATCHING_MODEL, PATCHING)] {
-            let answers = hub.probe(OWNER, model, probes, named).answers.into_iter();
-            let kept = answers.filter(|(_, answer)| answer.contains(KEPT));
+            let choices = json!({"model": model, "space": hub.id(OWNER)});
+            let session = hub.open_in(&works_in, choices);
+            let answers = hub.probe(session, probes, named).answers.into_iter();
+            let kept = answers.filter(|(_, answer)| answer.contains(refusal));
             refused.extend(kept.map(|(call, _)| call));
         }
     }
     assert_eq!(inside.contents(), before);
-    assert_eq!(refused, CHANGING.into());
+    let changing = CHANGING.iter().chain(elsewhere).copied().collect();
+    assert_eq!(refused, changing);
 }

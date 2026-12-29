@@ -5,7 +5,7 @@ use std::env;
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -14,6 +14,7 @@ use caudra_agent::projects;
 use caudra_config::config_file::{CONFIG_FILE, CONFIG_VERSION};
 use caudra_config::providers::{PROVIDERS_FILE, PROVIDERS_FORMAT};
 use caudra_storage::StateDir;
+use caudra_storage::id::SpaceId;
 use caudra_storage::sessions::SessionDatabase;
 use serde_json::{Value, json};
 use tokio::runtime::Runtime;
@@ -340,6 +341,11 @@ continual_learning = false
         SessionDatabase::open_state(&StateDir::from_path(self.home.state())).expect("database")
     }
 
+    pub(super) fn id(&self, space: &str) -> SpaceId {
+        let tree = self.database().spaces().tree().expect("spaces");
+        tree.find(space).expect(space)
+    }
+
     /// The folder of the project in `space`.
     pub(super) fn folder(&self, space: &str) -> PathBuf {
         folder_of(&self.home, space)
@@ -371,9 +377,13 @@ continual_learning = false
 
     /// Starts a session of `model` in the folder of `space`'s project.
     pub(super) fn open(&self, space: &str, model: &str) -> (Acp<'_>, String) {
+        self.open_in(&self.folder(space), json!({"model": model}))
+    }
+
+    /// Starts a session in `folder` with the `choices` of its client.
+    pub(super) fn open_in(&self, folder: &Path, choices: Value) -> (Acp<'_>, String) {
         let mut acp = Acp::signed_in(&self.runtime, &self.browser);
-        let meta = json!({"caudra": {"model": model}});
-        let session = acp.create_with(&self.folder(space), meta);
+        let session = acp.create_with(folder, json!({"caudra": choices}));
         (acp, session)
     }
 }

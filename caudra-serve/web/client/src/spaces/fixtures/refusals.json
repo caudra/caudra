@@ -163,6 +163,15 @@
     }
   },
   {
+    "refusal": "outside_projects",
+    "by": {
+      "space": {
+        "id": "spc_00000000000000000000000002",
+        "name": "General"
+      }
+    }
+  },
+  {
     "refusal": "unnamed",
     "part": "repository",
     "by": {

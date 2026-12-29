@@ -215,6 +215,8 @@ pub enum Refusal {
     BlockedCall { call: BlockedCall, by: LevelOwner },
     #[error("{by} allows only commands that read")]
     NotReadOnly { by: LevelOwner },
+    #[error("{by} lets agents change files only in the projects of their space")]
+    OutsideProjects { by: LevelOwner },
     #[error("{by} does not allow every {}, and this call does not say which one it uses", .part.noun())]
     Unnamed { part: LimitPart, by: LevelOwner },
     #[error("{by} is paused")]
@@ -859,6 +861,13 @@ impl EffectiveLimits {
         self.levels.iter().find(level).map(|level| &level.owner)
     }
 
+    /// The first level that lets tools change files only in the projects of the
+    /// space, `None` when they may change them anywhere.
+    pub fn changes_only_in_projects(&self) -> Option<&LevelOwner> {
+        let level = |level: &&Arc<Level>| level.limits.changes_only_in_projects;
+        self.levels.iter().find(level).map(|level| &level.owner)
+    }
+
     /// The highest effort every level allows, `None` without a maximum.
     pub fn max_effort(&self) -> Option<&str> {
         self.levels
@@ -941,6 +950,17 @@ mod tests {
     #[test_case("{}", "{}" => None; "none")]
     fn one_level_keeps_commands_to_reading(outer: &str, inner: &str) -> Option<LevelOwner> {
         chain(outer, inner).read_only_commands().cloned()
+    }
+
+    const IN_PROJECTS: &str = r#"{"changes_only_in_projects":true}"#;
+
+    #[test_case(IN_PROJECTS, IN_PROJECTS => Some(LevelOwner::Task(OUTER.into())); "both")]
+    #[test_case(IN_PROJECTS, "{}" => Some(LevelOwner::Task(OUTER.into())); "the_outer_one")]
+    #[test_case("{}", IN_PROJECTS => Some(LevelOwner::Task(INNER.into())); "the_inner_one")]
+    #[test_case(IN_PROJECTS, r#"{"changes_only_in_projects":false}"# => Some(LevelOwner::Task(OUTER.into())); "an_inner_one_never_widens")]
+    #[test_case(READ_ONLY, READ_ONLY => None; "none")]
+    fn one_level_keeps_changes_in_projects(outer: &str, inner: &str) -> Option<LevelOwner> {
+        chain(outer, inner).changes_only_in_projects().cloned()
     }
 
     #[test_case("host:environment", false; "a_module_that_starts_programs")]
@@ -1439,6 +1459,7 @@ mod tests {
                 reads: false,
             }),
             Refusal::NotReadOnly { by: by() },
+            Refusal::OutsideProjects { by: by() },
             Refusal::Unnamed { part, by: by() },
             Refusal::Unpriced {
                 by: by(),

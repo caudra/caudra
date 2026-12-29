@@ -6,7 +6,9 @@
 //! is open to every space. A shell runs as the user, so it passes these walls,
 //! but where only commands that read may run, those open no more than the file
 //! tools do. There, and where the shell is blocked, no tool changes a file that
-//! names or is a program which such a command or Caudra itself then starts.
+//! names or is a program which such a command or Caudra itself then starts. A
+//! limit can also keep every tool from changing files outside the projects of
+//! the space.
 
 use std::cell::{LazyCell, OnceCell};
 use std::collections::HashMap;
@@ -105,13 +107,31 @@ enum WallError {
     )]
     Claims(PathBuf),
     #[error("{0}. {1}")]
-    StartsPrograms(Refusal, &'static str),
+    StartsPrograms(Box<Refusal>, &'static str),
+    #[error("{refusal}. {} is in none of them{}", .path.display(), way_out(.unbound.as_deref()))]
+    OutsideProjects {
+        refusal: Box<Refusal>,
+        path: PathBuf,
+        /// The folder the agent works in, if `path` is outside only because
+        /// that is no project.
+        unbound: Option<PathBuf>,
+    },
     #[error(transparent)]
     Refused(#[from] Refusal),
     #[error("the projects of this machine could not be read: {0}")]
     Projects(#[from] ProjectsError),
     #[error("Caudra's own directories could not be found: {0}")]
     Directories(#[from] io::Error),
+}
+
+fn way_out(unbound: Option<&Path>) -> String {
+    match unbound {
+        Some(folder) => format!(
+            ". The user can make {} a project on the Projects page.",
+            folder.display()
+        ),
+        None => ", so write in a project or in your scratch directory.".to_owned(),
+    }
 }
 
 impl PermissionManager {
@@ -137,8 +157,10 @@ impl PermissionManager {
                 .try_for_each(|resource| walls.check(resource, &cwd))
         };
         check().map_err(|error: WallError| {
-            if let WallError::StartsPrograms(refusal, _) = &error {
-                space.refuse(refusal.clone());
+            if let WallError::StartsPrograms(refusal, _)
+            | WallError::OutsideProjects { refusal, .. } = &error
+            {
+                space.refuse(Refusal::clone(refusal));
             }
             PermissionPolicyError(error.to_string())
         })
@@ -214,6 +236,7 @@ fn open_to(
 struct Walls {
     view: Arc<SpaceView>,
     state: StateDir,
+    cwd: PathBuf,
     folders: BoundFolders,
     /// Where this machine's sessions work, read once a folder is asked for that
     /// `folders` does not know. `None` when that failed.
@@ -342,6 +365,7 @@ impl Walls {
         Ok(Some(Self {
             view,
             state: state_dir,
+            cwd: cwd.to_path_buf(),
             folders,
             worked_in: OnceCell::new(),
             own: (own, keeper),
@@ -374,11 +398,13 @@ impl Walls {
             )
         );
         self.check_access(path, reading)?;
-        if !reading
-            && let Some(refusal) = self.limits_programs()
-            && let Some(reason) = self.starts_programs(path)
-        {
-            return Err(WallError::StartsPrograms(refusal, reason));
+        if !reading {
+            self.check_in_projects(path)?;
+            if let Some(refusal) = self.limits_programs()
+                && let Some(reason) = self.starts_programs(path)
+            {
+                return Err(WallError::StartsPrograms(Box::new(refusal), reason));
+            }
         }
         let alone = resource.kind == PermissionResourceKind::File
             || resource
@@ -402,6 +428,38 @@ impl Walls {
             Some(Access::Read) if !reading => Err(WallError::ReadOnly(path.to_path_buf())),
             Some(_) => Ok(()),
         }
+    }
+
+    /// Refuses a change of `path` where a limit keeps changes in the projects of
+    /// the space. What Caudra keeps for the agent is open too: its scratch
+    /// directory, notes, plans, graphs and collections.
+    fn check_in_projects(&self, path: &Path) -> Result<(), WallError> {
+        let Some(by) = self.view.limits().changes_only_in_projects() else {
+            return Ok(());
+        };
+        let caudras = self.caudras_holder(path);
+        let mut projects = self.projects_around(path, caudras.as_ref()).peekable();
+        let unclaimed = projects.peek().is_none();
+        let open = match &caudras {
+            Some((root, access)) if unclaimed => {
+                let for_agents = [&self.notes, &self.collections, &self.directories.scratch];
+                lets(*access, false) && for_agents.iter().any(|shelf| root.starts_with(shelf))
+            }
+            _ => lets(held_access(&self.view, projects), false),
+        };
+        if open {
+            return Ok(());
+        }
+        let own = Folder::of(&self.cwd);
+        let would_be_open = unclaimed
+            && path.starts_with(&own.tree)
+            && self.folders.may_claim(&own.tree)
+            && self.reaches_into(&own.tree, caudras.as_ref());
+        Err(WallError::OutsideProjects {
+            refusal: Box::new(Refusal::OutsideProjects { by: by.clone() }),
+            path: path.to_path_buf(),
+            unbound: would_be_open.then_some(own.state_root),
+        })
     }
 
     /// Why the agent may not have every program started that it likes, `None`
@@ -686,6 +744,7 @@ mod tests {
     use std::process::Command;
 
     use caudra_config::PermissionsConfig;
+    use caudra_config::limits::LevelOwner;
     #[cfg(unix)]
     use caudra_config::{AppsConfig, decisions::DecisionsConfig, shell_env::ShellEnvConfig};
     use caudra_storage::auth::now_millis;
@@ -693,6 +752,7 @@ mod tests {
     use caudra_storage::project_registry::{
         Binding, BindingState, DecidedBy, Decision, LOCAL_NODE, ProjectKind,
     };
+    use caudra_storage::projects::project_graphs_dir;
     use caudra_storage::serve_record::serve_record_path;
     use caudra_storage::sessions::{LedgerEntry, SessionDatabase, StoredTokenUsage};
     use caudra_storage::spaces::limits::Limits;
@@ -702,6 +762,7 @@ mod tests {
     use tempfile::TempDir;
     use test_case::test_case;
 
+    use self::Change::{Closed, Made, Outside};
     use super::PermissionResourceAccess::{List, Read, Search, Write};
     use super::PermissionResourceKind::{Directory, File};
     use super::*;
@@ -837,6 +898,15 @@ mod tests {
                 .map(|space| Walls::around(&space, &self.base).unwrap().unwrap())
         }
 
+        /// The walls around an agent of `space` in `folder` that changes files
+        /// only in the projects of its space.
+        fn in_projects(&self, folder: impl AsRef<Path>, space: SpaceId) -> Walls {
+            let context = SpaceContext::enter(&self.state, None, space).unwrap();
+            Walls::around(&only_in_projects(&context), &self.base.join(folder))
+                .unwrap()
+                .unwrap()
+        }
+
         /// Whether an agent of `space` may search every folder git opens in
         /// `folder`, and git does no more than that.
         fn git_may_run_in(&self, folder: &Path, space: SpaceId) -> bool {
@@ -847,17 +917,50 @@ mod tests {
         }
 
         fn share_theirs(&self, access: Option<Access>) {
+            self.share_project(self.caudra, access);
+        }
+
+        fn share_project(&self, space: SpaceId, access: Option<Access>) {
+            self.share(ItemKind::Project, &self.theirs.to_string(), space, access);
+        }
+
+        fn share(&self, kind: ItemKind, item: &str, space: SpaceId, access: Option<Access>) {
             SessionDatabase::open_state(&self.state)
                 .unwrap()
                 .spaces()
-                .share(
-                    ItemKind::Project,
-                    &self.theirs.to_string(),
-                    self.caudra,
-                    access,
-                    ACTOR,
-                )
+                .share(kind, item, space, access, ACTOR)
                 .unwrap();
+        }
+
+        /// A linked checkout of `ours` where Caudra makes its worktrees.
+        fn worktree_of_ours(&self) -> PathBuf {
+            let ours = self.base.join("ours");
+            let worktrees = data_dir_path().unwrap().join(WORKTREES_DIR);
+            let worktree = worktrees.join(self.base.file_name().unwrap());
+            commit(&ours);
+            let add = ["worktree", "add", "-q", "--detach"];
+            git(&ours, &[&add[..], &[worktree.to_str().unwrap()]].concat());
+            worktree
+        }
+
+        /// The configuration, once the folder around it is in a project that
+        /// General may use.
+        fn configuration_in_theirs(&self) -> PathBuf {
+            self.share_project(GENERAL, Some(Access::Use));
+            let around = self.config.parent().unwrap();
+            projects::bind(&self.state, around, self.theirs, DecidedBy::Operator).unwrap();
+            self.config.clone()
+        }
+
+        /// A linked checkout of `theirs`, which General only reads, in a folder
+        /// of `ours`, which it may use.
+        fn theirs_in_ours(&self) -> PathBuf {
+            self.share_project(GENERAL, Some(Access::Read));
+            let ours = self.ours.to_string();
+            self.share(ItemKind::Project, &ours, GENERAL, Some(Access::Use));
+            let around = self.base.join("linked");
+            projects::bind(&self.state, &around, self.ours, DecidedBy::Operator).unwrap();
+            around.join("theirs")
         }
 
         /// The notes of a session that `client` runs in a folder below its plain
@@ -1284,7 +1387,8 @@ mod tests {
     }
 
     /// What `[Caudra, Client, a third space]` may open of a folder `inside` one
-    /// of theirs that Caudra matched with a project of the third by itself.
+    /// of theirs that Caudra matched with a project of the third by itself. They
+    /// also change it where a limit keeps changes in their projects.
     #[test_case("ours/new" => [true, false, true]; "a_folder_the_user_bound")]
     #[test_case("ours/inner/new" => [false, true, true]; "one_inside_that")]
     #[test_case("plain/new" => [false, false, true]; "a_folder_of_nobody")]
@@ -1307,8 +1411,12 @@ mod tests {
         fs::create_dir(&folder).unwrap();
         git(&folder, &["init", "-q"]);
         projects::bind(&fixture.state, &folder, project, DecidedBy::Auto).unwrap();
-        [fixture.caudra, fixture.client, third]
-            .map(|space| write(&fixture.walls(space), &folder.join(NOTE)).is_ok())
+        [fixture.caudra, fixture.client, third].map(|space| {
+            let [free, limited] = [fixture.walls(space), fixture.in_projects("ours", space)]
+                .map(|walls| write(&walls, &folder.join(NOTE)).is_ok());
+            assert_eq!(limited, free);
+            free
+        })
     }
 
     fn mark(all: &Fixture, project: ProjectId) {
@@ -1507,6 +1615,223 @@ mod tests {
         );
     }
 
+    /// An agent of `space` that changes files only in the projects of its space.
+    fn only_in_projects(space: &SpaceContext) -> SpaceContext {
+        let limits = Limits {
+            changes_only_in_projects: true,
+            ..Limits::default()
+        };
+        space.with_limits(ACTOR, limits).unwrap()
+    }
+
+    /// How a change ends for such an agent.
+    #[derive(Debug, PartialEq)]
+    enum Change {
+        Made,
+        Outside,
+        /// The agent may not make it without the limit either.
+        Closed,
+    }
+
+    fn change(walls: &Walls, file: &Path) -> Change {
+        match write(walls, file) {
+            Ok(()) => Made,
+            Err(WallError::OutsideProjects { .. }) => Outside,
+            Err(_) => Closed,
+        }
+    }
+
+    /// How a change ends for `[Caudra, Client, General]`. What they may read
+    /// stays the same.
+    #[test_case(|all| all.base.join("ours") => [Made, Closed, Outside]; "its_project")]
+    #[test_case(|all| all.base.join("ours/new/folder") => [Made, Closed, Outside]; "a_folder_to_be_made_in_it")]
+    #[test_case(|all| all.base.join("ours/vendor") => [Made, Closed, Outside]; "a_repository_in_it_nobody_knows")]
+    #[test_case(Fixture::worktree_of_ours => [Made, Closed, Outside]; "a_worktree_of_it_that_caudra_made")]
+    #[test_case(|all| all.base.join("ours/inner") => [Closed, Made, Outside]; "anothers_project_in_it")]
+    #[test_case(|all| all.base.join("linked/theirs") => [Closed, Made, Outside]; "a_linked_checkout_of_anothers")]
+    #[test_case(|all| all.base.join("work/client/api") => [Closed, Made, Outside]; "a_project_without_a_repository")]
+    #[test_case(|all| { all.share_theirs(Some(Access::Use)); all.base.join("linked/theirs") } => [Made, Made, Outside]; "a_project_shared_for_use")]
+    #[test_case(|all| { all.share_theirs(Some(Access::Read)); all.base.join("linked/theirs") } => [Closed, Made, Outside]; "a_project_shared_for_reading")]
+    #[test_case(|all| { all.share_project(GENERAL, Some(Access::Use)); all.base.join("theirs") } => [Closed, Made, Made]; "a_project_shared_with_general")]
+    #[test_case(|all| { all.share_project(GENERAL, Some(Access::Read)); all.base.join("theirs") } => [Closed, Made, Outside]; "a_project_general_only_reads")]
+    #[test_case(Fixture::theirs_in_ours => [Made, Made, Made]; "a_checkout_of_it_in_a_project_general_may_use")]
+    #[test_case(|all| all.base.join("plain") => [Outside, Outside, Outside]; "a_folder_without_a_project")]
+    #[test_case(|all| { git(&all.base.join("work"), &["init", "-q"]); all.base.join("work") } => [Outside, Outside, Outside]; "a_repository_without_a_project")]
+    #[test_case(|_| home().unwrap() => [Outside, Outside, Outside]; "the_home_folder")]
+    #[test_case(|_| "/tmp".into() => [Outside, Outside, Outside]; "the_folder_for_temporary_files")]
+    #[test_case(|_| data_dir_path().unwrap().join(WORKTREES_DIR) => [Outside, Outside, Outside]; "a_worktree_of_nothing")]
+    #[test_case(|all| all.config.clone() => [Closed, Closed, Outside]; "the_configuration")]
+    #[test_case(Fixture::configuration_in_theirs => [Closed, Closed, Outside]; "the_configuration_in_a_project")]
+    #[test_case(|_| logs_dir_path().unwrap() => [Closed, Closed, Outside]; "the_logs")]
+    #[test_case(|_| LibraryRoots::discover().skill_dirs().remove(0) => [Closed, Closed, Outside]; "the_global_skills")]
+    #[test_case(|all| all.state.path().to_path_buf() => [Closed, Closed, Closed]; "the_state_directory")]
+    #[test_case(|all| all.state.path().join(REMEMBERED_SECRETS_DIR) => [Closed, Closed, Outside]; "generals_secrets")]
+    #[test_case(|all| all.state.path().join(REMEMBERED_SECRETS_DIR).join(all.client.to_string()) => [Closed, Outside, Closed]; "a_spaces_secrets")]
+    #[test_case(|all| all.scratch.join(all.caudra.to_string()) => [Made, Closed, Closed]; "its_scratch")]
+    #[test_case(|all| all.scratch.join("api-quiet-river") => [Closed, Closed, Made]; "generals_scratch")]
+    #[test_case(|all| all.scratch.join(PREVIEWS_DIRECTORY) => [Closed, Closed, Closed]; "the_pages_the_terminal_opens")]
+    #[test_case(|all| all.state.path().join(notes_of(&all.base.join("ours"))) => [Made, Closed, Closed]; "its_notes")]
+    #[test_case(|all| project_document_dirs(&all.state, &all.base.join("ours"))[0].clone() => [Made, Closed, Closed]; "its_plans")]
+    #[test_case(|all| project_graphs_dir(&all.state, &all.base.join("ours")).unwrap() => [Made, Closed, Closed]; "its_private_graphs")]
+    #[test_case(|all| all.state.path().join(notes_of(&all.base.join("plain"))) => [Closed, Closed, Made]; "notes_without_a_project")]
+    #[test_case(|all| all.state.path().join(GLOBAL_DIR).join(COLLECTION) => [Closed, Made, Closed]; "a_collection")]
+    #[test_case(|all| { all.share(ItemKind::Memory, COLLECTION, all.caudra, Some(Access::Use)); all.state.path().join(GLOBAL_DIR).join(COLLECTION) } => [Made, Made, Closed]; "a_collection_shared_for_use")]
+    #[test_case(|all| { all.share(ItemKind::Memory, COLLECTION, all.caudra, Some(Access::Read)); all.state.path().join(GLOBAL_DIR).join(COLLECTION) } => [Closed, Made, Closed]; "a_collection_shared_for_reading")]
+    fn a_limit_keeps_changes_in_the_projects_of_a_space(
+        path: fn(&Fixture) -> PathBuf,
+    ) -> [Change; 3] {
+        let fixture = Fixture::new();
+        let file = path(&fixture).join(NOTE);
+        [fixture.caudra, fixture.client, GENERAL].map(|space| {
+            let free = fixture.walls(space);
+            let limited = fixture.in_projects("ours", space);
+            assert_eq!(read(&limited, &file).is_ok(), read(&free, &file).is_ok());
+            let change = change(&limited, &file);
+            assert_eq!(change == Closed, write(&free, &file).is_err());
+            change
+        })
+    }
+
+    #[test_case(|_, base| base.join("ours") => Made; "its_project")]
+    #[test_case(|_, base| base.join("linked") => Made; "a_linked_checkout_of_it")]
+    #[test_case(|_, base| base.join("plain") => Outside; "a_folder_without_a_project")]
+    #[test_case(|_, _| home().unwrap() => Outside; "the_home_folder")]
+    #[test_case(|_, _| config_dir_path().unwrap() => Outside; "the_configuration")]
+    #[test_case(|state, _| state.path().join(REMEMBERED_SECRETS_DIR) => Outside; "its_secrets")]
+    #[test_case(|state, _| state.path().to_path_buf() => Closed; "the_state_directory")]
+    #[test_case(|_, _| scratch_root_path().unwrap().join("api-quiet-river") => Made; "its_scratch")]
+    #[test_case(|state, base| state.path().join(notes_of(&base.join("ours"))) => Made; "its_notes")]
+    #[test_case(|state, _| state.path().join(GLOBAL_DIR).join(COLLECTION) => Made; "a_collection")]
+    fn a_limit_keeps_changes_in_projects_while_general_is_the_only_space(
+        path: fn(&StateDir, &Path) -> PathBuf,
+    ) -> Change {
+        crate::engine::run_in_process();
+        let directory = TempDir::new().unwrap();
+        let base = directory.path().canonicalize().unwrap();
+        let state = StateDir::from_path(base.join("state"));
+        let ours = base.join("ours");
+        for folder in ["ours", "plain"] {
+            fs::create_dir(base.join(folder)).unwrap();
+        }
+        git(&ours, &["init", "-q"]);
+        commit(&ours);
+        git(&ours, &["worktree", "add", "-q", "--detach", "../linked"]);
+        projects::find(&state, &ours, GENERAL).unwrap().unwrap();
+        let general = SpaceContext::enter(&state, None, GENERAL).unwrap();
+        let walls = Walls::around(&only_in_projects(&general), &ours);
+        change(&walls.unwrap().unwrap(), &path(&state, &base).join(NOTE))
+    }
+
+    /// `link` in the folder `from` leads into the folder `to`.
+    #[cfg(unix)]
+    #[test_case("ours", "plain", "link" => Outside; "out_of_a_project")]
+    #[test_case("plain", "ours", "link" => Made; "into_a_project")]
+    #[test_case("ours", "plain", "link/.." => Outside; "out_of_a_project_on_disk")]
+    #[test_case("plain", "ours", "link/.." => Outside; "out_of_a_project_by_its_text")]
+    fn a_change_behind_a_link_is_in_a_project_by_either_reading(
+        from: &str,
+        to: &str,
+        path: &str,
+    ) -> Change {
+        let fixture = Fixture::new();
+        let [from, to] = [from, to].map(|folder| fixture.base.join(folder));
+        let target = to.join("folder");
+        fs::create_dir(&target).unwrap();
+        symlink(target, from.join("link")).unwrap();
+        let walls = fixture.in_projects("ours", fixture.caudra);
+        change(&walls, &from.join(path).join(NOTE))
+    }
+
+    /// The folder that the user can make a project to open `folder` to an agent
+    /// of General in `cwd`. The repository in `work` has none, and `apart` is a
+    /// linked checkout of it.
+    #[test_case("plain", "plain", Some("plain"); "the_one_it_works_in")]
+    #[test_case("work/notes", "work", Some("work"); "the_repository_it_works_in")]
+    #[test_case("apart", "apart", Some("work"); "the_repository_its_checkout_is_linked_to")]
+    #[test_case("plain", "work", None; "not_one_it_does_not_work_in")]
+    #[test_case("work", "work/client/api", None; "not_one_around_a_project_of_another_space")]
+    #[test_case(home().unwrap(), home().unwrap(), None; "not_the_home_folder")]
+    #[test_case(config_dir_path().unwrap().parent().unwrap(), config_dir_path().unwrap(), None; "not_one_around_the_configuration")]
+    fn a_change_outside_tells_which_folder_can_become_a_project(
+        cwd: impl AsRef<Path>,
+        folder: impl AsRef<Path>,
+        expected: Option<&str>,
+    ) {
+        let fixture = Fixture::new();
+        let work = fixture.base.join("work");
+        git(&work, &["init", "-q"]);
+        commit(&work);
+        git(&work, &["worktree", "add", "-q", "--detach", "../apart"]);
+        let walls = fixture.in_projects(cwd, GENERAL);
+        let refused = write(&walls, &fixture.base.join(folder).join(NOTE));
+        let Err(WallError::OutsideProjects { unbound, .. }) = refused else {
+            panic!("{refused:?}");
+        };
+        assert_eq!(unbound, expected.map(|folder| fixture.base.join(folder)));
+    }
+
+    /// Two repositories with one remote and different histories are not surely
+    /// the same project, so Caudra asks the user first.
+    #[test]
+    fn a_repository_that_only_looks_like_a_project_stays_closed_until_the_user_says_so() {
+        let fixture = Fixture::new();
+        let work = fixture.base.join("work");
+        commit(&fixture.base.join("ours"));
+        git(&work, &["init", "-q"]);
+        commit_a_secret(&work);
+        give_the_remote_of_ours(&fixture);
+        let change = || {
+            change(
+                &fixture.in_projects("work", fixture.caudra),
+                &work.join("new.md"),
+            )
+        };
+
+        assert_eq!(
+            projects::find(&fixture.state, &work, fixture.caudra).unwrap(),
+            None
+        );
+        assert_eq!(change(), Outside);
+        projects::bind(&fixture.state, &work, fixture.ours, DecidedBy::Operator).unwrap();
+        assert_eq!(change(), Made);
+    }
+
+    #[test]
+    fn a_change_outside_the_projects_is_noted_with_a_way_out() {
+        const REFUSED: &str =
+            "The task \"test\" lets agents change files only in the projects of their space";
+        let fixture = Fixture::new();
+        let [ours, plain] = ["ours", "plain"].map(|folder| fixture.base.join(folder));
+        let file = plain.join(NOTE);
+        let refusal = |cwd: &Path| {
+            let space = SpaceContext::enter(&fixture.state, None, fixture.caudra).unwrap();
+            let space = only_in_projects(&space);
+            let manager = mgr_with(PermissionsConfig::default(), cwd.to_path_buf());
+            manager.enter(&space);
+            let refused = manager.check_walls(&[resource(File, &file, Write)]);
+            let refused = refused.unwrap_err().to_string();
+            let by = LevelOwner::Task(ACTOR.to_owned());
+            assert_eq!(
+                space.refusal_in(&refused),
+                Some(Refusal::OutsideProjects { by })
+            );
+            refused
+        };
+
+        let [file, folder] = [&file, &plain].map(|path| path.display());
+        assert_eq!(
+            [&ours, &plain].map(|cwd| refusal(cwd)),
+            [
+                format!(
+                    "{REFUSED}. {file} is in none of them, so write in a project or in your scratch directory."
+                ),
+                format!(
+                    "{REFUSED}. {file} is in none of them. The user can make {folder} a project on the Projects page."
+                ),
+            ]
+        );
+    }
+
     #[test]
     fn a_checkout_on_disk_wins_over_an_older_binding_of_its_place() {
         let fixture = Fixture::new();
@@ -1692,14 +2017,18 @@ mod tests {
         let fixture = Fixture::new();
         let skills = fixture.base.join("ours/skills");
         let file = skills.join(NOTE);
-        let walls = |space| Walls {
+        let offering = |walls| Walls {
             offered: vec![skills.clone()],
-            ..fixture.walls(space)
+            ..walls
         };
-        for space in [fixture.caudra, GENERAL] {
-            write(&walls(space), &file).unwrap();
+        for walls in [
+            fixture.walls(fixture.caudra),
+            fixture.walls(GENERAL),
+            fixture.in_projects("ours", fixture.caudra),
+        ] {
+            write(&offering(walls), &file).unwrap();
         }
-        let client = walls(fixture.client);
+        let client = offering(fixture.walls(fixture.client));
         read(&client, &file).unwrap();
         assert!(matches!(write(&client, &file), Err(WallError::ReadOnly(_))));
         assert!(matches!(

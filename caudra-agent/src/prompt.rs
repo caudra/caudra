@@ -248,6 +248,7 @@ pub const SPACE_PROMPT: &str = include_str!("prompts/space.md");
 pub const SPACE_LIMITS_PROMPT: &str = include_str!("prompts/space_limits.md");
 /// Explains the shortest of the limits below the list of them.
 pub const READ_ONLY_COMMANDS_PROMPT: &str = "\n\nWith read-only commands, shell runs only commands that read, such as ls, cat, rg, git log and git diff, in the folders open to this space. Everything else is refused, also builds and tests.";
+pub const CHANGES_ONLY_IN_PROJECTS_PROMPT: &str = "\n\nWith file changes only in projects, you change files only in the projects of your space, in their worktrees and in your scratch directory. Elsewhere you can still read.";
 /// Withdraws them where there is neither a space to name nor a limit.
 pub const SPACE_UNLIMITED_PROMPT: &str = "\nNo space limits you any more.\n";
 pub const SPACE_MARKER: &str = "# Your space\n";

@@ -203,6 +203,7 @@ mod tests {
             "websites": {"only": ["example.com"]},
             "effort": "low",
             "budget": {"usd": 1.0, "per": "day"},
+            "changes_only_in_projects": true,
         });
         assert_eq!(sent(limits), Ok(Vec::new()));
     }
