@@ -60,6 +60,7 @@ caudra space allow Release read_only_commands
 
 - Under `blocked`, name the whole entry in one argument.
 - `read_only_commands` takes no `<ITEM>`. Where the space blocks `shell`, agents can then run [commands that only read](/docs/spaces/limits/#allow-only-commands-that-read), except those under `blocked`. Where it allows `shell`, nothing changes.
+- `allow` cannot lift [`changes_only_in_projects`](/docs/spaces/limits/#allow-file-changes-only-in-projects). Replace the limits of the space with [`caudra space set --limits`](/docs/spaces/limits/#write-limits-in-a-file) instead.
 - If a pattern such as `anthropic/*` blocks the item, the whole pattern goes. Caudra then says that everything it blocked is allowed now.
 - Only the limits of the space you name change. When a space around it blocks the item too, allow it there as well.
 

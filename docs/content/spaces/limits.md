@@ -71,7 +71,7 @@ A part you leave out adds no limit at this level. Caudra refuses a file with a p
 
 On a machine that a hub manages, the name of a profile or a skill also covers the copy from the [hub library](/docs/skills/#hub-library), so `review` covers `hub:review`.
 
-Four parts are not lists: [`read_only_commands`](#allow-only-commands-that-read), [`blocked`](#block-single-commands-and-files), [`effort`](#limit-models-and-effort) and [`budget`](#set-a-budget).
+Five parts are not lists: [`read_only_commands`](#allow-only-commands-that-read), [`changes_only_in_projects`](#allow-file-changes-only-in-projects), [`blocked`](#block-single-commands-and-files), [`effort`](#limit-models-and-effort) and [`budget`](#set-a-budget).
 
 ## Limit tools
 
@@ -119,7 +119,40 @@ These are the main commands that run:
 - On Windows, every command is refused.
 - `false` in an inner space does not lift the limit of the space around it.
 
-Caudra checks each command before it runs, but does not sandbox it. Agents that can also change files on this machine can still get around the limit. Block `file_write`, `file_edit`, `file_apply_patch`, `browser:save` and `computer:download` where that matters. They can then still [make documents and images](#block-single-commands-and-files) there.
+Caudra checks each command before it runs, but does not sandbox it. Agents that can also change files on this machine can still get around the limit. Where that matters, choose one of these:
+
+- [Allow file changes only in projects](#allow-file-changes-only-in-projects). Agents can then still change the files of projects.
+- Block `file_write`, `file_edit`, `file_apply_patch`, `browser:save` and `computer:download`. Agents can then still [make documents and images](#block-single-commands-and-files) on this machine.
+
+## Allow file changes only in projects
+
+With `changes_only_in_projects`, agents change files only in the [projects](/docs/projects/) of their space. What they can read stays the same. Set it at the top of the [limits file](#write-limits-in-a-file):
+
+```toml
+changes_only_in_projects = true
+```
+
+Agents can still change files in these places:
+
+- Projects of the space and projects [shared with it for use](/docs/spaces/#share-something-with-another-space), with their worktrees wherever they are
+- The scratch directory of the space
+- The notes, plans and private [graphs](/docs/code/#graphs) that Caudra keeps for the agent, and the [memory collections](/docs/memory/global/#collections-and-spaces) that it can write to
+
+Every other place is refused, such as your documents, settings in your home directory, folders of `PATH`, Caudra's own settings and your global skills. The limit holds for every tool that names the file it changes. That includes tools that make a document or an image or save a download.
+
+- A new repository becomes a project when a session starts in it, so agents can change files there from the first message on.
+- In any other folder, agents only read until you [make it a project](/docs/projects/#make-a-folder-a-project), also in a session that you started there. The refusal then names the folder and the `Projects` page.
+- You can start a session in any folder and move one there with `/cd`. An [app](/docs/apps/triggers/#sessions-from-a-trigger) can start sessions only in projects.
+- `false` in an inner space does not lift the limit of the space around it.
+
+The limit does not hold for:
+
+- Commands in the host shell. [Allow only commands that read](#allow-only-commands-that-read) or block the `shell` tool where that matters.
+- Tools of MCP servers and plugins
+- Files in a [computer](/docs/spaces/computers/)
+- Agents of another space that are shared with this one. They work under their own limits.
+
+Agents can still change project files that you or your CI run later, such as a script or a build file.
 
 ## Block single commands and files
 
@@ -128,7 +161,7 @@ Caudra checks each command before it runs, but does not sandbox it. Agents that 
 - A scope for `shell` also holds for commands that run in a computer, and for a program named by its path. `rm *` covers `/bin/rm`.
 - A scope for a file tool also holds for other tools that read or write the same files. A search that starts in a folder above them still finds them.
 - An agent that may run a shell can often reach the same result with another command. Block the `shell` tool where that matters, or [allow only commands that read](#allow-only-commands-that-read).
-- An agent that may write files can change a script that you run later. The choice [`Commands only in computers`](/docs/spaces/web/#create-a-space-on-the-page) blocks the shell and the file tools that change files. Agents can still make documents and images on this machine.
+- An agent that may write files can change a script that you run later. The choice [`Commands only in computers`](/docs/spaces/web/#create-a-space-on-the-page) blocks the shell and the file tools that change files. Agents can still make documents and images on this machine. To keep those in projects, [allow file changes only in projects](#allow-file-changes-only-in-projects).
 
 ## Limit websites
 
@@ -237,6 +270,7 @@ Agents are told their limits at the start of a session, and again when the limit
 | --- | --- |
 | `The space "Release" blocks the tool webfetch` | Allow the tool in the space named there. |
 | `The space "Release" allows only commands that read` | Let the agent follow the advice after this sentence, or remove [`read_only_commands`](#allow-only-commands-that-read) from the limits of the space. |
+| `The space "Release" lets agents change files only in the projects of their space` | Let the agent follow the advice after this sentence, [make the folder a project](/docs/projects/#make-a-folder-a-project), or remove [`changes_only_in_projects`](#allow-file-changes-only-in-projects) from the limits of the space. |
 | `The space "Release" has spent its budget of $20 a day` | Raise the budget, or wait until it starts over. |
 | `The space "Release" is paused` | Resume the space. |
 | `The space "Release" does not allow every repository, and this call does not say which one it uses` | Name a repository in the request, or lift the limit. |
@@ -255,7 +289,7 @@ When a space blocks a call or a message, the chat shows how to lift that limit:
 - The limit changes for every session in that space and in the spaces inside it. The web UI and the app show you what changes before they save it.
 - When that space alone blocks `shell` and the refused command only reads, the web UI and the Android app also offer `Allow read-only commands in Release`. The command in the terminal then allows only [commands that read](#allow-only-commands-that-read).
 - Caudra does not repeat the call. Ask the agent to try again. If the space refused your own message, send it again.
-- In the web UI, `Open Release` replaces the button when no single name can be allowed, such as for a spent budget or a request that names no repository.
+- In the web UI, `Open Release` replaces the button when no single name can be allowed, such as for a spent budget, a request that names no repository or a file outside the projects.
 - A limit of one persistent agent has no button. [Change its definition](#limit-one-persistent-agent) instead.
 
 ## Block a tool from a permission prompt

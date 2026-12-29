@@ -37,6 +37,14 @@ Set [`auto_bind = false`](/docs/configuration/#projects) under `[projects]` in t
 
 Until bound, a folder sees only what applies everywhere.
 
+### Make a folder a project
+
+A git repository becomes a project when a session starts in it, unless Caudra only [suggests projects](#how-a-folder-binds) for it. For every other folder, you decide:
+
+1. Start a session in the folder.
+2. Open `Settings` > `Projects` in the web UI. The folder is listed under `Needs review`, or under `Kept separate` if you unbound it.
+3. In its `⋯` menu, choose `Split off` to give the folder a project of its own, or `Bind to` to add it to a project you have, as `caudra project bind` does.
+
 ## Bound by you, bound by evidence
 
 A binding records who chose the project. Only a choice you make confirms it and grants access to sensitive memory collections. A clone can carry any remote or marker.
@@ -50,7 +58,7 @@ A binding records who chose the project. Only a choice you make confirms it and 
 Caudra never switches a bound folder to another project on its own.
 
 - If root commits stop matching after a history rewrite, the binding stays in effect. `Projects` flags it as `stale` for review.
-- `caudra project unbind` refuses all projects until you run `caudra project bind`. Agents of every space can then open the folder. Its notes and board cards belong to `General`, or to the project of a folder around it that you bound.
+- `caudra project unbind` refuses all projects until you run `caudra project bind`. Agents of every space can then open the folder. Its notes and board cards belong to `General`, or to the project of a folder around it that you bound. Where a space allows [file changes only in projects](/docs/spaces/limits/#allow-file-changes-only-in-projects), its agents only read in the folder.
 - A missing folder becomes `absent`, and keeps its project when it returns. Caudra forgets it after 90 days if all your projects belong to `General`.
 
 ## The space of a project

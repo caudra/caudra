@@ -88,6 +88,7 @@ These rules decide which folders an agent can open:
 - A folder that belongs to no project is open to every space. A skill or slash command in it is also offered to agents that work in a folder below it, unless that folder is part of a repository.
 - With the file tools, agents cannot make a repository or a project marker inside a folder that belongs to another space, or around one. This also holds for a project that is shared with them.
 - Agents in `General` can open the folders of every project, as they could before you created a space. Caudra's config and logs are open to them only. If a setting such as `mcp.toml` is a link, only they can open the file it leads to.
+- Where a space allows [file changes only in projects](/docs/spaces/limits/#allow-file-changes-only-in-projects), its agents only read in a folder that belongs to no project. When `General` has this limit, its agents also only read in projects of other spaces, except those shared with `General` for use.
 - Every space can read your global skills, slash commands and document templates. Agents outside `General` can change them only where they lie in a project folder their space may use.
 - Caudra's state, data and cache directories are closed to every space, `General` included. While `General` is your only space, they close as soon as you set a limit.
 - A search is refused when a closed folder lies below the place it starts from. The agent is told to search a narrower one. This also happens in your home directory, because Caudra keeps its state below it.

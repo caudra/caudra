@@ -180,7 +180,7 @@ const { session } = await ctx.sessions.commission("Merge main into this worktree
 
 | Option | Rules |
 | --- | --- |
-| `cwd` | Must be an existing directory, because Caudra creates none. Caudra follows its links and opens the session in the resolved path, which must lie under one of the listed directories. |
+| `cwd` | Must be an existing directory, because Caudra creates none. Caudra follows its links and opens the session in the resolved path, which must lie under one of the listed directories. Where the space of the app allows [file changes only in projects](/docs/spaces/limits/#allow-file-changes-only-in-projects), the path must also lie in a project of that space. |
 | `model` | Optional. A model the server cannot use refuses the call with the reason. |
 | `attach` | A string or up to 8 strings, 64 KiB in all. Put external text such as webhook bodies or chat messages here, never in the prompt. Caudra labels it as external data after the prompt. Attached text cannot close that block. |
 

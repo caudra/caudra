@@ -75,6 +75,8 @@ The learner reports its findings, and Caudra checks every item before it writes 
 
 In a linked git worktree, the project and local files are the worktree's own, which its sessions load.
 
+Where a space allows [file changes only in projects](/docs/spaces/limits/#allow-file-changes-only-in-projects), the learner writes to instruction files only inside a project of the space. It can still write memory notes.
+
 Each memory note names its [collection](/docs/memory/global/): `local`, the project's own memory and the default, or a shared collection the session sees.
 
 - The learner picks the collection whose description and rules fit the note, and keeps facts about this machine in `local`.
