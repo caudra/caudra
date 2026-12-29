@@ -449,17 +449,18 @@ impl Manager {
     async fn boot(mut self, boot: Boot) {
         #[cfg(debug_assertions)]
         super::testing::held_boot(self.shared.session_id).await;
+        let rules_changed = self.rules.as_ref().map(|rules| rules.changed());
         self.restore(boot.restored).await;
         drop(boot.booting);
-        self.serve(boot.inbox).await;
+        self.serve(boot.inbox, rules_changed).await;
     }
 
     /// Serves until shutdown. Due timers, schedules and expiries are handled before each
     /// command, so a request always sees the clock's present. A change of the permission mode
-    /// or rules stops at once each silently armed hook that nothing settles anymore.
-    async fn serve(mut self, inbox: Inbox) {
+    /// or rules since `rules_changed` was taken stops each silently armed hook that nothing
+    /// settles anymore, before any command sent after the change.
+    async fn serve(mut self, inbox: Inbox, mut rules_changed: Option<future::Boxed<()>>) {
         let mut ticked_at = self.shared.clock.now_ms();
-        let mut rules_changed = self.rules.as_ref().map(|rules| rules.changed());
         loop {
             let deadline = self.next_wake(ticked_at).await;
             let wake = async {
@@ -484,20 +485,23 @@ impl Manager {
             };
             let received = future::or(rules_wake, future::or(command, wake)).await;
             ticked_at = self.shared.clock.now_ms();
-            match received {
-                Wake::Tick => self.tick().await,
-                Wake::Rules => {
-                    rules_changed = self.rules.as_ref().map(|rules| rules.changed());
-                    self.tick().await;
-                    if self.stopping.is_none() {
-                        self.recheck_silent().await;
-                    }
-                }
-                Wake::Command(command) => {
-                    self.tick().await;
-                    self.handle(*command).await;
-                }
-                Wake::Closed => break,
+            // The wait looks for a change before it looks for a command, so both can come in
+            // between.
+            let changed = match (&received, &mut rules_changed) {
+                (Wake::Closed, _) => break,
+                (Wake::Rules, _) => true,
+                (_, Some(changed)) => future::poll_once(changed).await.is_some(),
+                (_, None) => false,
+            };
+            if changed {
+                rules_changed = self.rules.as_ref().map(|rules| rules.changed());
+            }
+            self.tick().await;
+            if changed && self.stopping.is_none() {
+                self.recheck_silent().await;
+            }
+            if let Wake::Command(command) = received {
+                self.handle(*command).await;
             }
             if self.stopping.is_some() && self.running.is_empty() {
                 break;
@@ -3050,8 +3054,8 @@ pub(super) fn delivery_terms(
 mod tests {
     use std::fs;
     use std::pin::pin;
-    use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Mutex, Once};
     use std::thread;
 
     use event_listener::Event as Notifier;
@@ -4943,6 +4947,102 @@ state.seen = seen;"#
             );
             assert_eq!(live.snapshot(COURIER).availability, needs_approval);
             assert!(live.firings(COURIER).is_empty(), "{STOPS_AT_ONCE}");
+            live.stop().await;
+        });
+    }
+
+    #[derive(PartialEq, Eq)]
+    enum LeavesYolo {
+        WhileRestoring,
+        WhileWaiting,
+    }
+
+    /// [`Rules`] that `leave` Yolo at a point no test reaches from outside: once they let the
+    /// runtime arm what it restores, or once it looked for a change and not yet for a command.
+    struct LeavingYolo {
+        rules: Arc<Rules>,
+        when: LeavesYolo,
+        leave: Arc<dyn Fn() + Send + Sync>,
+    }
+
+    impl HookRules for LeavingYolo {
+        fn standing(&self, scope: &str, input: &Value) -> ArmStanding {
+            let standing = self.rules.standing(scope, input);
+            if self.when == LeavesYolo::WhileRestoring {
+                (self.leave)();
+            }
+            standing
+        }
+
+        fn still_settles(&self, by: &str, scope: &str, input: &Value) -> bool {
+            self.rules.still_settles(by, scope, input)
+        }
+
+        fn changed(&self) -> Boxed<()> {
+            let changed = self.rules.changed();
+            if self.when == LeavesYolo::WhileRestoring {
+                return changed;
+            }
+            let leave = Arc::clone(&self.leave);
+            Box::pin(async move {
+                leave();
+                future::yield_now().await;
+                changed.await;
+            })
+        }
+    }
+
+    #[test_case(LeavesYolo::WhileRestoring; "while_the_runtime_restores_the_hook")]
+    #[test_case(LeavesYolo::WhileWaiting; "while_the_runtime_waits_for_a_command")]
+    fn leaving_yolo_stops_a_yolo_armed_hook_before_the_next_command(when: LeavesYolo) {
+        smol::block_on(async {
+            let fixture = Fixture::new();
+            fixture.script(COURIER, &[IDLE], &[], &message_body());
+            let rules = Arc::new(Rules::default());
+            let armed = under(&fixture, &rules).await;
+            tool_arm(
+                &armed.handle,
+                fixture.arming(COURIER, None),
+                Some(DECISION_SOURCE_YOLO),
+            )
+            .await
+            .unwrap();
+            armed.stop().await;
+
+            let (reply, listed) = flume::bounded(1);
+            let session_id = fixture.session.id;
+            let left = Once::new();
+            let yolo = Arc::clone(&rules);
+            let leave = move || {
+                left.call_once(|| {
+                    yolo.set(ArmStanding::Asks);
+                    let command = Command::Request {
+                        request: HookRequest::List,
+                        requester: Requester::Client,
+                        reply: reply.clone(),
+                    };
+                    let handle = HookHandle::lookup(session_id).unwrap();
+                    handle.shared().commands.send(command).unwrap();
+                });
+            };
+            let live = boot(RuntimeDeps {
+                rules: Some(Arc::new(LeavingYolo {
+                    rules,
+                    when,
+                    leave: Arc::new(leave),
+                })),
+                ..fixture.deps()
+            })
+            .await;
+            let listed = listed.recv_async().await.unwrap();
+
+            let needs_approval = Availability::NeedsApproval {
+                reason: format!("{ARMED_UNDER}{DECISION_SOURCE_YOLO}"),
+            };
+            assert!(
+                matches!(&listed, Ok(HookResponse::Hooks(hooks)) if hooks.iter().any(|hook| hook.availability == needs_approval)),
+                "{STOPS_AT_ONCE}: {listed:?}"
+            );
             live.stop().await;
         });
     }
