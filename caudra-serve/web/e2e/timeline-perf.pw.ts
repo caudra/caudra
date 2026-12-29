@@ -1,4 +1,4 @@
-import { test, expect, type Page } from "@playwright/test"
+import { test, expect, type Page } from "./test"
 import { execFile } from "node:child_process"
 import { readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
@@ -68,8 +68,6 @@ async function newSession(page: Page) {
 
 test("5000-call replay bounds the DOM and measures streaming frames", async ({ page }, info) => {
   test.setTimeout(120_000)
-  const errors: string[] = []
-  page.on("pageerror", (error) => errors.push(error.message))
   await tapSocket(page)
   await newSession(page)
   const results: unknown[] = []
@@ -248,7 +246,6 @@ test("5000-call replay bounds the DOM and measures streaming frames", async ({ p
     calls: CALLS,
     textBytes: Math.ceil(TEXT_BYTES / CALLS) * CALLS,
     runs: RUNS,
-    errors,
     results
   }
   await writeFile(
@@ -256,12 +253,9 @@ test("5000-call replay bounds the DOM and measures streaming frames", async ({ p
     JSON.stringify(report, null, 2)
   )
   console.log(`${info.project.name} timeline perf ${JSON.stringify(report)}`)
-  expect(errors).toEqual([])
 })
 
 test("a reply of thousands of paragraphs mounts one page of them however long it grows", async ({ page }) => {
-  const errors: string[] = []
-  page.on("pageerror", (error) => errors.push(error.message))
   await tapSocket(page)
   await newSession(page)
   const say = (text: string) =>
@@ -299,5 +293,4 @@ test("a reply of thousands of paragraphs mounts one page of them however long it
   const paged = await mounted()
   expect(paged.paragraphs).toBeLessThanOrEqual(2 * PAGE_LINES)
   expect(paged.nodes).toBeLessThan(2 * PAGE_NODES)
-  expect(errors).toEqual([])
 })

@@ -1,4 +1,4 @@
-import { test, expect, type Locator, type Page } from "@playwright/test"
+import { test, expect, type Locator, type Page } from "./test"
 import { execFile } from "node:child_process"
 import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
@@ -55,8 +55,6 @@ async function dragToRightEdge(page: Page, tab: Locator, pane: Locator, holdMs =
 
 test("a slow tab drag splits a pane without opening its menu, the split resizes and survives a reload, and the menu joins it back", async ({ page }, info) => {
   test.skip(info.project.name !== "desktop", "dragging tabs needs a fine pointer")
-  const errors: string[] = []
-  page.on("pageerror", (error) => errors.push(error.message))
   await signIn(page)
   const panes = page.getByTestId("center-pane")
   await expect(panes).toHaveCount(1)
@@ -95,7 +93,6 @@ test("a slow tab drag splits a pane without opening its menu, the split resizes 
   await page.getByTestId("close-terminal").click()
   await expect(terminalTab).toHaveCount(0)
   await expect(page.getByTestId("chat-tab")).toHaveAttribute("aria-selected", "true")
-  expect(errors).toEqual([])
 })
 
 test("file actions wait for a sustained hover in the focused window", async ({ page }, info) => {
@@ -120,8 +117,6 @@ test("file actions wait for a sustained hover in the focused window", async ({ p
 
 test("files and diffs open as preview tabs that edits keep, split beside the chat, and stay through a reload and a session switch", async ({ page }, info) => {
   test.skip(info.project.name !== "desktop", "dragging tabs needs a fine pointer")
-  const errors: string[] = []
-  page.on("pageerror", (error) => errors.push(error.message))
   const root = await repository(`center-files-${info.project.name}`, ["a.ts", "b.ts", "c.ts"])
   await signIn(page, root)
   const session = new URL(page.url()).pathname
@@ -176,13 +171,10 @@ test("files and diffs open as preview tabs that edits keep, split beside the cha
   await expect(fileTab("a.ts").getByTestId("tab-worktree")).toHaveText(`center-files-${info.project.name}`)
   await fileTab("a.ts").click()
   await expect(editor).toContainText(DRAFT)
-  expect(errors).toEqual([])
 })
 
 test("pinned tabs lead the bar, survive bulk closing and a reload, and answer the tab keys", async ({ page }, info) => {
   const phone = info.project.name !== "desktop"
-  const errors: string[] = []
-  page.on("pageerror", (error) => errors.push(error.message))
   const root = await repository(`center-pins-${info.project.name}`, ["a.ts", "b.ts", "c.ts", "d.ts"])
   await signIn(page, root)
   const session = new URL(page.url()).pathname
@@ -277,5 +269,4 @@ test("pinned tabs lead the bar, survive bulk closing and a reload, and answer th
   await expect(fileTab("c.ts", tabs)).toHaveAttribute("aria-selected", "false")
   await expect(fileTab("c.ts", tabs)).toHaveCount(1)
   await closeTabList(page)
-  expect(errors).toEqual([])
 })

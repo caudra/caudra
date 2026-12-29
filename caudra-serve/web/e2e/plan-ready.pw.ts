@@ -1,4 +1,4 @@
-import { test, expect, type Page, type TestInfo } from "@playwright/test"
+import { test, expect, type Page, type TestInfo } from "./test"
 import { execFile } from "node:child_process"
 import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
@@ -85,8 +85,6 @@ async function expectAttention(page: Page, info: TestInfo, session: string, atte
 
 test("a finished plan waits under Needs you, and Implement plan runs it in Build in the same session", async ({ page }, info) => {
   test.setTimeout(120_000)
-  const errors: string[] = []
-  page.on("pageerror", (error) => errors.push(error.message))
   const session = await finishPlan(page, info, "plan-ready-here")
   const card = chatOf(page, session).getByTestId("plan-ready")
   await expect(card).toContainText(PLAN_READY_TEXTS.title)
@@ -127,7 +125,6 @@ test("a finished plan waits under Needs you, and Implement plan runs it in Build
   const implemented = (await modelRequests(start)).filter((request) => request.turn.text === PLAN_READY_DONE)
   const opened = implemented.map((request) => from(request, PLAN_READY_STEPS))
   expect(opened.map((messages) => [messages.length > 0, messages.some((message) => message.includes(PLAN_REMINDER))])).toEqual([[true, false]])
-  expect(errors).toEqual([])
 })
 
 test("a project whose default mode is Plan starts its sessions in Plan unless the starter picks Build", async ({ page }, info) => {
@@ -162,8 +159,6 @@ test("a project whose default mode is Plan starts its sessions in Plan unless th
 
 test("Refine plan hides the card until the page loads again, and Clear context and implement opens the fresh session", async ({ page }, info) => {
   test.setTimeout(120_000)
-  const errors: string[] = []
-  page.on("pageerror", (error) => errors.push(error.message))
   const session = await finishPlan(page, info, "plan-ready-fresh")
   const card = chatOf(page, session).getByTestId("plan-ready")
   await card.getByTestId("plan-refine").click()
@@ -177,5 +172,4 @@ test("Refine plan hides the card until the page loads again, and Clear context a
   const fresh = routed(page)
   await expect(chatOf(page, fresh).getByText(PLAN_READY_DONE, { exact: true })).toBeVisible()
   await expectAttention(page, info, session, null)
-  expect(errors).toEqual([])
 })

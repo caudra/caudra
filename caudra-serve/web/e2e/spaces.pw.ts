@@ -1,4 +1,4 @@
-import { expect, test, type Locator, type Page } from "@playwright/test"
+import { expect, test, type Locator, type Page } from "./test"
 import { execFile } from "node:child_process"
 import { existsSync } from "node:fs"
 import { rm } from "node:fs/promises"
@@ -16,7 +16,7 @@ import { asOwner, runtime, signIn } from "./linked-machine"
 import { appAction } from "./menus"
 import { ASK_REGION, HOLD_DONE, HOLD_PROMPT, HOLD_STATUS, NODE_NOTE, NODE_PROMPT, NODE_REPLY, SMOKE_PROMPT, SMOKE_REPLY, WEB_ASK_NOTE_PROMPT, WEB_ASK_REPLY } from "./model"
 import { hideSidebarSheet, sidebar } from "./settings"
-import { chat, deleteSpaces, EVERY_SPACE, expectNoOverflow, limitRow, NEW_SESSION, newSpace, openLimits, openOverview, openSpacePage, pageErrors, pickSpace, reply, repositories, save, send, sessionRow, spaceRow, toast } from "./spaces"
+import { chat, deleteSpaces, EVERY_SPACE, expectNoOverflow, limitRow, NEW_SESSION, newSpace, openLimits, openOverview, openSpacePage, pickSpace, reply, repositories, save, send, sessionRow, spaceRow, toast } from "./spaces"
 import { releaseModel } from "./timeline"
 
 const exec = promisify(execFile)
@@ -55,7 +55,6 @@ test.afterEach("each test starts with only General", ({ page }) => deleteSpaces(
 
 test("a space blocks its chats without a question, a card allows it again, and an undo takes that back", async ({ page }, info) => {
   test.setTimeout(JOURNEY_MS)
-  const errors = pageErrors(page)
   const hub = await runtime()
   const [app, site] = (await repositories(hub, info, "app", "site")) as [string, string]
   await signIn(page, hub)
@@ -144,12 +143,10 @@ test("a space blocks its chats without a question, a card allows it again, and a
     await send(page, SMOKE_PROMPT)
     await expect(reply(page, SMOKE_REPLY)).toBeVisible({ timeout: REPLY_MS })
   })
-  expect(errors).toEqual([])
 })
 
 test("spaces keep their chats apart, share a project, and pause with what runs in them", async ({ page }, info) => {
   test.setTimeout(JOURNEY_MS)
-  const errors = pageErrors(page)
   const hub = await runtime()
   const [app, site, core] = (await repositories(hub, info, "release", "client", "caudra")) as [string, string, string]
   await signIn(page, hub)
@@ -283,12 +280,10 @@ test("spaces keep their chats apart, share a project, and pause with what runs i
     await page.goto(held)
     await expect(reply(page, HOLD_DONE)).toBeVisible({ timeout: REPLY_MS })
   })
-  expect(errors).toEqual([])
 })
 
 test("a space whose chats need no new tool offers the ones they used as a limit", async ({ page }, info) => {
   test.setTimeout(JOURNEY_MS)
-  const errors = pageErrors(page)
   const hub = await runtime()
   const [root] = (await repositories(hub, info, "learned")) as [string]
   const note = join(root, NODE_NOTE)
@@ -354,12 +349,10 @@ test("a space whose chats need no new tool offers the ones they used as a limit"
     await expect(card).toContainText(words.blockedBy(RELEASE), { timeout: REPLY_MS })
     await expect(card).toContainText(READ)
   })
-  expect(errors).toEqual([])
 })
 
 test("a change in a second window asks for another look before a save", async ({ page }) => {
   test.setTimeout(JOURNEY_MS)
-  const errors = pageErrors(page)
   const hub = await runtime()
   await signIn(page, hub)
   await newSpace(page, { name: RELEASE, parent: ALL_SPACES })
@@ -378,12 +371,10 @@ test("a change in a second window asks for another look before a save", async ({
   await expect(dialog.getByTestId("space-changed")).toHaveText(words.SPACE_CHANGED)
   await save(page, "space-limit", words.limitsSaved(RELEASE))
   await expect(limitRow(page, "tools").getByTestId("space-limit-value")).toHaveText(words.partWords(NO_SHELL))
-  expect(errors).toEqual([])
 })
 
 test("a folder that Caudra matched with a project asks once whether it belongs there", async ({ page }, info) => {
   test.setTimeout(JOURNEY_MS)
-  const errors = pageErrors(page)
   const hub = await runtime()
   const [app] = (await repositories(hub, info, "matched")) as [string]
   const clone = `${app}-clone`
@@ -415,5 +406,4 @@ test("a folder that Caudra matched with a project asks once whether it belongs t
   const again = await chat(page, clone, SMOKE_PROMPT)
   await expect(reply(page, SMOKE_REPLY)).toBeVisible({ timeout: REPLY_MS })
   await expect(sessionRow(await sidebar(page), again)).toBeVisible()
-  expect(errors).toEqual([])
 })

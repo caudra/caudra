@@ -1,4 +1,4 @@
-import { expect, test, type Locator } from "@playwright/test"
+import { expect, test, type Locator } from "./test"
 import { execFile } from "node:child_process"
 import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
@@ -46,7 +46,6 @@ test("manage conversations, search messages, fork and finish a background turn",
   await git("commit", "-m", "test: session fixture")
   const errors: string[] = []
   const forks: { sessionId: string; messageId?: string; at?: RevertAnchor }[] = []
-  page.on("pageerror", (error) => errors.push(error.message))
   page.on("console", (message) => {
     if (message.type() === "error" && message.text().includes("Content Security Policy"))
       errors.push(message.text())

@@ -8,6 +8,7 @@ import { RouterProvider } from "@tanstack/react-router"
 import { openAcpSocket, socketUrl } from "@/acp/socket"
 import { appRouter, routerSessionRoute, syncSessionRoute, takePromptLink } from "#web/router"
 import { frameScheduler } from "@/lib/frame"
+import { LOG_CRASHES } from "#web/lib/crash-log"
 import { takeLoginCode } from "#web/lib/login-link"
 import { treatPenHoverAsMouse } from "#web/lib/pen-hover"
 import { randomId } from "@/lib/random-id"
@@ -83,7 +84,7 @@ addEventListener("hashchange", redeem)
 void store.getState().connect(loginCode)
 store.getState().watch()
 
-createRoot(document.getElementById("root")!).render(
+createRoot(document.getElementById("root")!, LOG_CRASHES).render(
   <StrictMode>
     <StoreContext.Provider value={store}>
       <RouterProvider router={router} />

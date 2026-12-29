@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test"
+import { expect, test } from "./test"
 
 import { NOT_OPENED, OPEN_ANYWAY, SAVED } from "../src/media/sheet-words"
 import { inFiles, opened, SHEET, status, trap, WORKBOOK } from "./workbook"

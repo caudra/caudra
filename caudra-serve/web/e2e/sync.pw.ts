@@ -1,4 +1,4 @@
-import { test, expect, type Page } from "@playwright/test"
+import { test, expect, type Page } from "./test"
 import { execFile } from "node:child_process"
 import { readFile } from "node:fs/promises"
 import { promisify } from "node:util"
@@ -30,8 +30,6 @@ const wire = (page: Page) => page.evaluate(() => structuredClone((window as unkn
 
 test("a terminal set to the latest screen asks for sync, draws its frames, and acks them", async ({ page }, info) => {
   test.skip(info.project.name !== "desktop", "one viewport covers screen updates")
-  const errors: string[] = []
-  page.on("pageerror", (error) => errors.push(error.message))
   await page.addInitScript((tags) => {
     const state: Wire = { hellos: [], acks: [], frames: "" }
     ;(window as unknown as WireWindow).wire = state
@@ -84,5 +82,4 @@ test("a terminal set to the latest screen asks for sync, draws its frames, and a
 
   await page.getByTestId("close-terminal").click()
   await expect(page.getByTestId("terminal-tab")).toHaveCount(0)
-  expect(errors).toEqual([])
 })

@@ -1,4 +1,4 @@
-import { expect, test, type Locator, type Page } from "@playwright/test"
+import { expect, test, type Locator, type Page } from "./test"
 import { execFile } from "node:child_process"
 import { mkdir, readFile, realpath, writeFile } from "node:fs/promises"
 import { basename, join } from "node:path"
@@ -115,8 +115,6 @@ test("a branch collision keeps the prompt and checkout intact until the user cho
 })
 
 test("Home opens first, starts a session from its prompt beside itself, can't be closed, and the palette brings it back", async ({ page }, info) => {
-  const errors: string[] = []
-  page.on("pageerror", (error) => errors.push(error.message))
   const { runtime, root } = await fixture(`home-start-${info.project.name}`, "Start Home")
   await signIn(page, runtime)
   const home = shownHome(page)
@@ -153,14 +151,11 @@ test("Home opens first, starts a session from its prompt beside itself, can't be
   await closeTab(page, chatTab)
   await expect(home).toBeVisible()
   await expectTabCount(page, (scope) => scope.getByTestId("home-tab"), 1)
-  expect(errors).toEqual([])
 })
 
 test("Home's rows open a session, a commit and a board card in tabs, and a project row scopes it", async ({ page }, info) => {
   test.skip(info.project.name !== "desktop", "the rows open the same tabs on a phone")
   test.setTimeout(150_000)
-  const errors: string[] = []
-  page.on("pageerror", (error) => errors.push(error.message))
   const commit = `Scope Home to its project ${info.project.name}`
   const picked = await fixture(`home-rows-a-${info.project.name}`, commit)
   const other = await fixture(`home-rows-b-${info.project.name}`, "Elsewhere")
@@ -214,5 +209,4 @@ test("Home's rows open a session, a commit and a board card in tabs, and a proje
   await dialog.getByRole("button", { name: "Cancel", exact: true }).click()
   await expect(dialog).toBeHidden()
   await expect(homeTab).toHaveCount(1)
-  expect(errors).toEqual([])
 })

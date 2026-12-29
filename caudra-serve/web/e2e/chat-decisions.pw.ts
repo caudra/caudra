@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test"
+import { expect, test } from "./test"
 import { execFile } from "node:child_process"
 import { appendFile, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"

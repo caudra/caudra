@@ -1,4 +1,4 @@
-import { test, expect, type Page } from "@playwright/test"
+import { test, expect, type Page } from "./test"
 import { execFile } from "node:child_process"
 import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { basename, join } from "node:path"
@@ -59,8 +59,6 @@ test("phone and tablet layouts keep every flow on screen and reachable by touch"
   await git("-c", "user.name=Mobile test", "-c", "user.email=mobile@example.invalid", "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "test: empty")
   await git("add", ".")
   await git("-c", "user.name=Mobile test", "-c", "user.email=mobile@example.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "test: wide fixture")
-  const errors: string[] = []
-  page.on("pageerror", (error) => errors.push(error.message))
   await page.addInitScript(() => {
     (window as unknown as CspWindow).violations = []
     document.addEventListener("securitypolicyviolation", (event) => (window as unknown as CspWindow).violations.push(`${event.violatedDirective} ${event.blockedURI}`))
@@ -298,7 +296,6 @@ test("phone and tablet layouts keep every flow on screen and reachable by touch"
   expect.soft(await noPageScroll(page)).toBe(true)
   await page.getByTestId("close-terminal").and(page.getByLabel(`Close ${basename(root)}`, { exact: true })).filter({ visible: true }).click()
   expect(await page.evaluate(() => (window as unknown as CspWindow).violations)).toEqual([])
-  expect(errors).toEqual([])
 })
 
 test("the phone layout ends at 1024 px", async ({ page }, info) => {

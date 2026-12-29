@@ -1,4 +1,4 @@
-import { test, expect, type Page } from "@playwright/test"
+import { test, expect, type Page } from "./test"
 import { execFile } from "node:child_process"
 import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
@@ -53,8 +53,6 @@ test("the merge editor accepts incoming, current and a hand edit, completes the 
   test.setTimeout(120_000)
   const { runtime, root, git } = await fixture(`merge-${info.project.name}`)
   expect(await git("diff", "--name-only", "--diff-filter=U")).toBe(`${DELETED}\n${CONFLICTED}`)
-  const errors: string[] = []
-  page.on("pageerror", error => errors.push(error.message))
   const session = await signIn(page, runtime, root)
   await page.goto(`${session}?panel=changes`)
 
@@ -97,5 +95,4 @@ test("the merge editor accepts incoming, current and a hand edit, completes the 
   await expect(chooser).toHaveCount(0)
   await expect.poll(() => git("status", "--porcelain"), { timeout: GIT_TIMEOUT }).toBe(`D  ${DELETED}\nM  ${CONFLICTED}`)
   await expect(conflicts).toHaveCount(0)
-  expect(errors).toEqual([])
 })

@@ -1,4 +1,4 @@
-import { test, expect as baseExpect, type Page, type TestStepInfo } from "@playwright/test"
+import { test, expect as baseExpect, type Page, type TestStepInfo } from "./test"
 import { execFile } from "node:child_process"
 import { randomUUID } from "node:crypto"
 import { readFile, writeFile } from "node:fs/promises"
@@ -200,10 +200,8 @@ test("creates, edits, reviews, searches and merges its own live pull request", a
   let addedLabel: string | null = null
   let viewed = false
   let titleEdited = false
-  const errors: string[] = []
   cleanups.set(info.testId, () => cleanupRun({ number, reactionAdded, commentPosted, addedLabel, viewed, titleEdited, base, head, login, title, commentText, editedComment }))
   const { runtime, root } = await liveStep("Prepare the isolated run branches", () => liveWorktree(stamp, base, head))
-  page.on("pageerror", error => errors.push(error.message))
   try {
     const session = await liveStep("Sign in and connect before recording the trace", async () => {
       const session = await signIn(page, runtime, root)
@@ -440,6 +438,5 @@ test("creates, edits, reviews, searches and merges its own live pull request", a
       expect(JSON.parse(await gh("api", `repos/${LIVE_REPO}/pulls/${number}`, "--jq", "{merged: .merged}"))).toEqual({ merged: true })
     })
   } finally {
-    expect.soft(errors).toEqual([])
   }
 })

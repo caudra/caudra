@@ -1,4 +1,4 @@
-import { expect, test, type Page } from "@playwright/test"
+import { expect, test, type Page } from "./test"
 import { execFile } from "node:child_process"
 import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
@@ -42,7 +42,6 @@ test("Markdown images, fullscreen HTML, a search link and the panel tabs", async
   const errors: string[] = []
   const external: string[] = []
   const reads: string[] = []
-  page.on("pageerror", (error) => errors.push(error.message))
   page.on("console", (message) => {
     if (/Content Security Policy|violates.*directive/i.test(message.text())) errors.push(message.text())
   })

@@ -1,4 +1,4 @@
-import { test, expect, type Page } from "@playwright/test"
+import { test, expect, type Page } from "./test"
 import { execFile } from "node:child_process"
 import { once } from "node:events"
 import { readFile, writeFile } from "node:fs/promises"
@@ -141,8 +141,6 @@ test("a terminal over the slow link answers keys and floods in each mode", async
   test.skip(process.env[LINK_VARIABLE] === undefined, `measures only behind ${LINK_VARIABLE}`)
   test.skip(info.project.name !== "desktop", "one viewport measures the link")
   test.setTimeout(TEST_TIMEOUT_MS)
-  const errors: string[] = []
-  page.on("pageerror", (error) => errors.push(error.message))
   await page.addInitScript((tags) => {
     const host = window as unknown as CaptureWindow
     host.capture = { text: "", messages: [] }
@@ -177,5 +175,4 @@ test("a terminal over the slow link answers keys and floods in each mode", async
 
   const [raw, sync] = results
   expect(sync.floodScreenBytes).toBeLessThan(raw.floodScreenBytes)
-  expect(errors).toEqual([])
 })

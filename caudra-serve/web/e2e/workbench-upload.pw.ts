@@ -1,4 +1,4 @@
-import { test, expect, type FileChooser } from "@playwright/test"
+import { test, expect, type FileChooser } from "./test"
 import { execFile } from "node:child_process"
 import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
@@ -19,8 +19,6 @@ test("upload files and folders into the Files tree from its menus and by droppin
   await mkdir(join(root, "assets"), { recursive: true })
   await writeFile(join(root, "assets", "logo.txt"), OLD_LOGO)
   await writeFile(join(root, "README.md"), "# Upload fixture\n")
-  const errors: string[] = []
-  page.on("pageerror", error => errors.push(error.message))
   const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
   await startSession(page, root)
@@ -89,5 +87,4 @@ test("upload files and folders into the Files tree from its menus and by droppin
   })
   await disk("assets/dropped.txt").toBe("dropped\n")
 
-  expect(errors).toEqual([])
 })

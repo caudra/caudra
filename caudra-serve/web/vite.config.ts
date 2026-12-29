@@ -50,9 +50,11 @@ const IMAGE_TILE_COLUMNS: [string, string][] = [
 ]
 
 function standalone(name: string, entry: string, file: string): Plugin {
+  let outDir: string
   return {
     name: file,
     apply: "build",
+    configResolved(config) { outDir = resolve(config.root, config.build.outDir) },
     async closeBundle() {
       await build({
         configFile: false,
@@ -60,6 +62,7 @@ function standalone(name: string, entry: string, file: string): Plugin {
         publicDir: false,
         resolve: { alias },
         build: {
+          outDir,
           emptyOutDir: false,
           lib: {
             entry: resolve(import.meta.dirname, entry),
@@ -108,11 +111,13 @@ function appFrameEntries(): Plugin {
   }
 }
 
-/** The runtime an app's UI runs on in its frame, in `dist/app-frame/` with the `manifest.json` that serve reads. */
+/** The runtime an app's UI runs on in its frame, in the build's `app-frame/` with the `manifest.json` that serve reads. */
 function appFrame(): Plugin {
+  let outDir: string
   return {
     name: "app-frame",
     apply: "build",
+    configResolved(config) { outDir = resolve(config.root, config.build.outDir, APP_FRAME_DIR) },
     async closeBundle() {
       const virtual = (name: string) => `${APP_FRAME_VIRTUAL}/${name}`
       await build({
@@ -123,7 +128,7 @@ function appFrame(): Plugin {
         resolve: { alias },
         plugins: [react(), tailwindcss(), appFrameEntries()],
         build: {
-          outDir: resolve(import.meta.dirname, "dist", APP_FRAME_DIR),
+          outDir,
           emptyOutDir: true,
           target: "es2022",
           modulePreload: false,

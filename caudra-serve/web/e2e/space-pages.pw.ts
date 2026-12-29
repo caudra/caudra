@@ -1,4 +1,4 @@
-import { expect, test, type Page } from "@playwright/test"
+import { expect, test, type Page } from "./test"
 
 import { ALL_SPACES } from "../client/src/spaces/api"
 import * as words from "../client/src/spaces/text"
@@ -6,7 +6,7 @@ import { pasteText } from "./actions"
 import { runtime, signIn } from "./linked-machine"
 import { NODE_NOTE, NODE_PROMPT, NODE_REPLY, SMOKE_PROMPT, SMOKE_REPLY } from "./model"
 import { isPhone, sidebar } from "./settings"
-import { chat, deleteSpaces, EVERY_SPACE, expectNoOverflow, limitRow, newSpace, openLimits, openOverview, openSpacePage, pageErrors, pickSpace, reply, repositories, save, send, sessionRow, spaceRow, switchPage } from "./spaces"
+import { chat, deleteSpaces, EVERY_SPACE, expectNoOverflow, limitRow, newSpace, openLimits, openOverview, openSpacePage, pickSpace, reply, repositories, save, send, sessionRow, spaceRow, switchPage } from "./spaces"
 
 const RELEASE = "Release"
 const CLIENT = "Client"
@@ -29,7 +29,6 @@ test.afterEach("each test starts with only General", ({ page }) => deleteSpaces(
 
 test("a page follows the switcher and closes to the chat behind it, and the overview moves a space", async ({ page }, info) => {
   test.setTimeout(JOURNEY_MS)
-  const errors = pageErrors(page)
   const hub = await runtime()
   const [root] = (await repositories(hub, info, "followed")) as [string]
   await signIn(page, hub)
@@ -89,12 +88,10 @@ test("a page follows the switcher and closes to the chat behind it, and the over
       await expectAt(page, now)
     }
   })
-  expect(errors).toEqual([])
 })
 
 test("what is made on a page of a space is in that space, and all spaces list it with its space", async ({ page }, info) => {
   test.setTimeout(JOURNEY_MS)
-  const errors = pageErrors(page)
   const hub = await runtime()
   const [root] = (await repositories(hub, info, "made")) as [string]
   await signIn(page, hub)
@@ -157,12 +154,10 @@ test("what is made on a page of a space is in that space, and all spaces list it
       await switchPage(page, RELEASE)
     })
   }
-  expect(errors).toEqual([])
 })
 
 test("a limit takes the website of a pasted link, a command that ran and a whole module, and the next chat is held to it", async ({ page }, info) => {
   test.setTimeout(JOURNEY_MS)
-  const errors = pageErrors(page)
   const hub = await runtime()
   const [root] = (await repositories(hub, info, "picked")) as [string]
   await signIn(page, hub)
@@ -215,12 +210,10 @@ test("a limit takes the website of a pasted link, a command that ran and a whole
     await send(page, NODE_PROMPT)
     await expect(page.getByTestId("refusal-card")).toContainText(words.blockedBy(RELEASE), { timeout: REPLY_MS })
   })
-  expect(errors).toEqual([])
 })
 
 test("the providers page tells which spaces may use a chat model, and blocks it in one", async ({ page }, info) => {
   test.setTimeout(JOURNEY_MS)
-  const errors = pageErrors(page)
   const hub = await runtime()
   const [root] = (await repositories(hub, info, "providers")) as [string]
   await signIn(page, hub)
@@ -246,5 +239,4 @@ test("the providers page tells which spaces may use a chat model, and blocks it 
   await send(page, SMOKE_PROMPT)
   await expect(page.locator('[data-testid="refusal-card"][data-ended="error"]')).toContainText(words.blockedBy(RELEASE), { timeout: REPLY_MS })
   await expect(sessionRow(await sidebar(page), path)).toBeVisible()
-  expect(errors).toEqual([])
 })

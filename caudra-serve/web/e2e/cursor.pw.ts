@@ -1,4 +1,4 @@
-import { test, expect } from "@playwright/test"
+import { test, expect } from "./test"
 import { execFile } from "node:child_process"
 import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
@@ -33,8 +33,6 @@ test("controls and menu items show a hand, list rows an arrow, disabled actions 
   await git("config", "commit.gpgsign", "false")
   await git("add", ".")
   await git("commit", "-m", COMMIT)
-  const errors: string[] = []
-  page.on("pageerror", (error) => errors.push(error.message))
 
   const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
@@ -93,5 +91,4 @@ test("controls and menu items show a hand, list rows an arrow, disabled actions 
   await expect(screen).toHaveCSS("cursor", TERMINAL_TEXT)
   await page.getByTestId("close-terminal").click()
   await expect(page.getByTestId("terminal-tab")).toHaveCount(0)
-  expect(errors).toEqual([])
 })

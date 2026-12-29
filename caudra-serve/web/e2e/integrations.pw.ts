@@ -1,4 +1,4 @@
-import { test, expect, type Page } from "@playwright/test"
+import { test, expect, type Page } from "./test"
 import { execFile } from "node:child_process"
 import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
@@ -69,8 +69,6 @@ async function write(page: Page, path: string, method: string, status: number, a
 test("connects an integration, reviews a pull request, replies, resolves and merges", async ({ page }, info) => {
   test.setTimeout(120_000)
   const { runtime, root } = await fixture(`integrations-${info.project.name}`)
-  const errors: string[] = []
-  page.on("pageerror", error => errors.push(error.message))
   try {
     const session = await signIn(page, runtime, root)
     await openManage(page)
@@ -209,7 +207,6 @@ test("connects an integration, reviews a pull request, replies, resolves and mer
     expect(merge.expected_head_sha).toBe("c0ffee0000000000000000000000000000000007")
     await expect(confirmation).not.toBeVisible()
   } finally {
-    expect(errors).toEqual([])
   }
 })
 
@@ -298,10 +295,8 @@ test("the palette opens repository search, filters by label, loads more and open
 test("connects an issue tracker, attaches an issue and switches to repository issues", async ({ page }, info) => {
   test.setTimeout(120_000)
   const { runtime, root } = await fixture(`issues-${info.project.name}`)
-  const errors: string[] = []
   const foreignMedia: string[] = []
   page.on("request", request => { if (/^(?:.*\.)?github(?:usercontent)?\.com$/.test(new URL(request.url()).hostname)) foreignMedia.push(request.resourceType()) })
-  page.on("pageerror", error => errors.push(error.message))
   try {
     const session = await signIn(page, runtime, root)
     await openManage(page)
@@ -370,7 +365,6 @@ test("connects an issue tracker, attaches an issue and switches to repository is
     await expect(chat.getByTestId("prompt")).toHaveValue(COMMENT)
     await expect(chat.getByTestId("user-message")).toHaveCount(0)
   } finally {
-    expect(errors).toEqual([])
   }
 })
 
@@ -385,36 +379,32 @@ test("creates a pull request from a published branch with commit prefills and ge
   await git("config", "branch.feature2.remote", "origin")
   await git("config", "branch.feature2.merge", "refs/heads/feature2")
   await git("update-ref", "refs/remotes/origin/feature2", "HEAD")
-  const errors: string[] = []
   const pushes: string[] = []
-  page.on("pageerror", error => errors.push(error.message))
   page.on("request", request => { if (new URL(request.url()).pathname.endsWith("/git/push")) pushes.push(request.url()) })
-  try {
-    const session = await signIn(page, runtime, root)
-    await openManage(page)
-    await page.getByTestId("open-integrations").click()
-    const settings = page.getByRole("main")
-    const service = settings.locator("section").filter({ has: page.getByRole("heading", { name: "GitHub", exact: true }) })
-    await service.getByRole("button", { name: "Add connection", exact: true }).click()
-    await service.getByRole("radio", { name: "Token", exact: true }).check()
-    await service.locator('input[type="password"]').fill(TOKEN)
-    await write(page, "/api/integrations/connections", "POST", 201, () => service.getByRole("button", { name: "Connect", exact: true }).click())
-    await page.getByTestId("leave-fleet").click()
-    await hideSidebarSheet(page)
-    await page.goto(`${session}?panel=changes`)
-    await page.getByRole("button", { name: "Create pull request", exact: true }).filter({ visible: true }).click()
-    const dialog = page.getByRole("dialog", { name: "Create pull request", exact: true })
-    await expect(dialog.getByRole("textbox", { name: "Base branch", exact: true })).toHaveValue("main")
-    await expect(dialog.getByRole("textbox", { name: "Title", exact: true })).toHaveValue(CREATE_TITLE)
-    await expect(dialog.getByRole("textbox", { name: "Description", exact: true })).toHaveValue(CREATE_BODY)
-    await dialog.getByRole("button", { name: "Generate", exact: true }).click()
-    await expect(dialog.getByRole("textbox", { name: "Title", exact: true })).toHaveValue(CHANGE_REQUEST_COMPOSED.title)
-    await expect(dialog.getByRole("textbox", { name: "Description", exact: true })).toHaveValue(CHANGE_REQUEST_COMPOSED.body)
-    const create = dialog.locator('[data-slot="dialog-footer"]').getByRole("button", { name: "Create pull request", exact: true })
-    const request = await write(page, "/api/integrations/change-requests", "POST", 201, () => create.click())
-    expect(request).toEqual({ head: "feature2", base: "main", ...CHANGE_REQUEST_COMPOSED, draft: false })
-    await expect(dialog).not.toBeVisible()
-    await expect(page.getByRole("tab", { name: /^#8(?:\s|$)/ }).filter({ visible: true })).toHaveAttribute("aria-selected", "true")
-    expect(pushes).toEqual([])
-  } finally { expect(errors).toEqual([]) }
+  const session = await signIn(page, runtime, root)
+  await openManage(page)
+  await page.getByTestId("open-integrations").click()
+  const settings = page.getByRole("main")
+  const service = settings.locator("section").filter({ has: page.getByRole("heading", { name: "GitHub", exact: true }) })
+  await service.getByRole("button", { name: "Add connection", exact: true }).click()
+  await service.getByRole("radio", { name: "Token", exact: true }).check()
+  await service.locator('input[type="password"]').fill(TOKEN)
+  await write(page, "/api/integrations/connections", "POST", 201, () => service.getByRole("button", { name: "Connect", exact: true }).click())
+  await page.getByTestId("leave-fleet").click()
+  await hideSidebarSheet(page)
+  await page.goto(`${session}?panel=changes`)
+  await page.getByRole("button", { name: "Create pull request", exact: true }).filter({ visible: true }).click()
+  const dialog = page.getByRole("dialog", { name: "Create pull request", exact: true })
+  await expect(dialog.getByRole("textbox", { name: "Base branch", exact: true })).toHaveValue("main")
+  await expect(dialog.getByRole("textbox", { name: "Title", exact: true })).toHaveValue(CREATE_TITLE)
+  await expect(dialog.getByRole("textbox", { name: "Description", exact: true })).toHaveValue(CREATE_BODY)
+  await dialog.getByRole("button", { name: "Generate", exact: true }).click()
+  await expect(dialog.getByRole("textbox", { name: "Title", exact: true })).toHaveValue(CHANGE_REQUEST_COMPOSED.title)
+  await expect(dialog.getByRole("textbox", { name: "Description", exact: true })).toHaveValue(CHANGE_REQUEST_COMPOSED.body)
+  const create = dialog.locator('[data-slot="dialog-footer"]').getByRole("button", { name: "Create pull request", exact: true })
+  const request = await write(page, "/api/integrations/change-requests", "POST", 201, () => create.click())
+  expect(request).toEqual({ head: "feature2", base: "main", ...CHANGE_REQUEST_COMPOSED, draft: false })
+  await expect(dialog).not.toBeVisible()
+  await expect(page.getByRole("tab", { name: /^#8(?:\s|$)/ }).filter({ visible: true })).toHaveAttribute("aria-selected", "true")
+  expect(pushes).toEqual([])
 })

@@ -2,7 +2,7 @@ import { execFile } from "node:child_process"
 import { readFile } from "node:fs/promises"
 import { join } from "node:path"
 import { promisify } from "node:util"
-import { expect, test, type Page, type TestInfo } from "@playwright/test"
+import { expect, test, type Page, type TestInfo } from "./test"
 
 import {
   AFTER_COMPACT_PROMPT,
@@ -316,7 +316,7 @@ test("a page a TUI tab renders opens in the browser while its snippet still runs
   test.skip(process.platform !== "linux", "The native PTY fixture requires Linux")
   test.skip(info.project.name === "phone", "Artifacts opens beside the chat on desktop only")
   test.setTimeout(120_000 + ARTIFACTS_LIVE_SECONDS * 1000)
-  await page.addInitScript((key) => localStorage.setItem(key, "on"), ARTIFACTS_AUTO_OPEN_KEY)
+  await page.addInitScript((key) => { if (window === window.top) localStorage.setItem(key, "on") }, ARTIFACTS_AUTO_OPEN_KEY)
   const tui = await openHeld(page, info, "artifacts", IMAGE_PROMPT)
   try {
     await expect(page.getByText(IMAGE_REPLY, { exact: true })).toBeVisible()

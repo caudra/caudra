@@ -1,4 +1,4 @@
-import { test, expect, type Page } from "@playwright/test"
+import { test, expect, type Page } from "./test"
 import { execFile } from "node:child_process"
 import { randomBytes } from "node:crypto"
 import { mkdtemp, readFile, writeFile } from "node:fs/promises"
@@ -193,14 +193,11 @@ for (const renderer of ["webgl", "dom"] as const) {
   for (const mode of ["raw", "sync"]) {
     test(`a terminal drawn with ${renderer} in ${mode} mode shows inline images and sixels`, async ({ page }, info) => {
       test.skip(info.project.name !== "desktop", "one viewport covers images")
-      const errors: string[] = []
-      page.on("pageerror", (error) => errors.push(error.message))
       await openPage(page, renderer, mode)
 
       await drawsBoth(page)
 
       await closeTerminal(page)
-      expect(errors).toEqual([])
     })
   }
 }
@@ -208,8 +205,6 @@ for (const renderer of ["webgl", "dom"] as const) {
 for (const mode of ["raw", "sync"]) {
   test(`a page that reloads after a picture larger than the kept output shows no base64 in ${mode} mode, and keeps the modes`, async ({ page }, info) => {
     test.skip(info.project.name !== "desktop", "one viewport covers images")
-    const errors: string[] = []
-    page.on("pageerror", (error) => errors.push(error.message))
     await openPage(page, "dom", mode)
     const noise = join(await mkdtemp(join(tmpdir(), "e2e-images-")), "noise.iip")
     await writeFile(noise, inlineImage(noisePng(NOISE_SIDE), IIP_COLUMNS, IIP_ROWS))
@@ -226,7 +221,6 @@ for (const mode of ["raw", "sync"]) {
     await run(page, "echo answer-$((6*7))")
     await expect(rows).toContainText("answer-42")
     await closeTerminal(page)
-    expect(errors).toEqual([])
   })
 }
 

@@ -1,4 +1,4 @@
-import { test, expect, type Page, type TestInfo } from "@playwright/test"
+import { test, expect, type Page, type TestInfo } from "./test"
 import { execFile } from "node:child_process"
 import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
@@ -135,8 +135,6 @@ test("a server session offers only its own controls, fences Stop to the seen run
   test.setTimeout(120_000)
   const runtime: Runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
   const answered = recordAnswers(page)
-  const errors: string[] = []
-  page.on("pageerror", (error) => errors.push(error.message))
   try {
     await openSession(page, info, runtime, "controls")
     const input = page.getByTestId("prompt")
@@ -240,7 +238,6 @@ test("a server session offers only its own controls, fences Stop to the seen run
     await expect(page.getByText(AFTER_COMPACT_REPLY, { exact: true })).toBeVisible()
     await expect(page.getByTestId("chat")).toHaveAttribute("data-busy", "false")
     await page.screenshot({ path: join(process.env.E2E_ARTIFACTS!, `${info.project.name}-controls-compacted.png`), animations: "disabled" })
-    expect(errors).toEqual([])
   } finally {
     await page.request.post(`${runtime.modelOrigin}/release`)
   }
@@ -250,8 +247,6 @@ test("a goal set from Controls shows in Controls and on the strip, and both surv
   test.setTimeout(120_000)
   const runtime: Runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
   const answered = recordAnswers(page)
-  const errors: string[] = []
-  page.on("pageerror", (error) => errors.push(error.message))
   const phone = info.project.name === "phone"
   const chip = page.getByTestId("goal-chip")
   const card = page.getByTestId("active-goal")
@@ -287,7 +282,6 @@ test("a goal set from Controls shows in Controls and on the strip, and both surv
     await expect(page.getByTestId("controls-panel")).toBeVisible()
     await expect(page.getByLabel(GOAL_CONDITION_LABEL)).toBeVisible()
     await expect(chip).toHaveCount(0)
-    expect(errors).toEqual([])
   } finally {
     await page.request.post(`${runtime.modelOrigin}/release`)
   }
@@ -320,8 +314,6 @@ test("a prompt that would plan behind Build work asks how it goes in, and keeps 
   test.setTimeout(120_000)
   const runtime: Runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
   const answered = recordAnswers(page)
-  const errors: string[] = []
-  page.on("pageerror", (error) => errors.push(error.message))
   const phone = info.project.name === "phone"
   const chat = page.getByTestId("chat")
   try {
@@ -371,7 +363,6 @@ test("a prompt that would plan behind Build work asks how it goes in, and keeps 
     const stopPrompt = await resent(answered, "stop")
     expect(stopPrompt.error).toBeUndefined()
     expect(stopPrompt.params._meta?.caudra?.messageId).not.toBe(stopped.messageId)
-    expect(errors).toEqual([])
   } finally {
     await page.request.post(`${runtime.modelOrigin}/release`)
   }

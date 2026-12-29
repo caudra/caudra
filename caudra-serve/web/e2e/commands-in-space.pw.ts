@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test"
+import { expect, test } from "./test"
 import { existsSync } from "node:fs"
 import { join } from "node:path"
 
@@ -7,7 +7,7 @@ import { SHELL } from "../client/src/spaces/model"
 import * as words from "../client/src/spaces/text"
 import { runtime, signIn } from "./linked-machine"
 import { LOOK_PROMPT, LOOK_REPLY, NODE_NOTE, NODE_PROMPT, NODE_REPLY, SMOKE_PROMPT, SMOKE_REPLY } from "./model"
-import { chat, deleteSpaces, expectNoOverflow, limitRow, newSpace, openLimits, pageErrors, pickSpace, reply, repositories, save, send } from "./spaces"
+import { chat, deleteSpaces, expectNoOverflow, limitRow, newSpace, openLimits, pickSpace, reply, repositories, save, send } from "./spaces"
 
 const RELEASE = "Release"
 const STEP_MS = 15_000
@@ -19,7 +19,6 @@ test.afterEach("each test starts with only General", ({ page }) => deleteSpaces(
 
 test("a space runs only the commands that read, then none, and a card brings back those that read", async ({ page }, info) => {
   test.setTimeout(JOURNEY_MS)
-  const errors = pageErrors(page)
   const hub = await runtime()
   const [root] = (await repositories(hub, info, "looked")) as [string]
   await signIn(page, hub)
@@ -82,5 +81,4 @@ test("a space runs only the commands that read, then none, and a card brings bac
     await send(page, LOOK_PROMPT)
     await ranLast()
   })
-  expect(errors).toEqual([])
 })

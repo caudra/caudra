@@ -1,4 +1,4 @@
-import { test, expect, type Locator, type Page, type WebSocketRoute } from "@playwright/test"
+import { test, expect, type Locator, type Page, type WebSocketRoute } from "./test"
 import { execFile } from "node:child_process"
 import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises"
 import { join } from "node:path"
@@ -75,7 +75,6 @@ test("edit, watch, resolve a conflict, search, stage, commit with hooks, and rev
   const external: string[] = []
   const watchers: WebSocketRoute[] = []
   await page.routeWebSocket(/\/watch\/connect(\?|$)/, socket => { socket.connectToServer(); watchers.push(socket) })
-  page.on("pageerror", error => errors.push(error.message))
   page.on("console", message => { if (message.type() === "error" && message.text().includes("Content Security Policy")) errors.push(message.text()) })
   page.on("request", request => { const url = new URL(request.url()); if (url.pathname.startsWith("/assets/")) assets.push(url.pathname); if (url.origin !== runtime.origin) external.push(url.origin) })
   const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })

@@ -1,4 +1,4 @@
-import { test, expect, type Page } from "@playwright/test"
+import { test, expect, type Page } from "./test"
 import { execFile } from "node:child_process"
 import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
@@ -82,8 +82,6 @@ async function signIn(page: Page, runtime: { binary: string; env: Record<string,
 test("commit, amend, undo and stash in the sidebar, then browse, search and cherry-pick in the graph tab", async ({ page }, info) => {
   test.setTimeout(120_000)
   const { runtime, root, git } = await fixture(`scm-${info.project.name}`)
-  const errors: string[] = []
-  page.on("pageerror", error => errors.push(error.message))
   const session = await signIn(page, runtime, root)
   await page.goto(`${session}?panel=changes`)
 
@@ -220,7 +218,6 @@ test("commit, amend, undo and stash in the sidebar, then browse, search and cher
   await expect.poll(() => git("status", "--porcelain"), { timeout: GIT_TIMEOUT }).toBe(`R  a.ts -> ${RENAMED}`)
   await renamed(staged).click()
   await expect(page.getByTestId("diff-tab").filter({ hasText: `a.ts → ${RENAMED}` })).toHaveAttribute("aria-selected", "true")
-  expect(errors).toEqual([])
 })
 
 test("staging one hunk of two leaves the file both staged and changed, and reverting the other offers Undo", async ({ page }, info) => {
@@ -232,8 +229,6 @@ test("staging one hunk of two leaves the file both staged and changed, and rever
   await git("add", HUNKS_FILE)
   await git("commit", "-q", "-m", HUNKS_COMMIT)
   await writeFile(join(root, HUNKS_FILE), edited)
-  const errors: string[] = []
-  page.on("pageerror", error => errors.push(error.message))
   const session = await signIn(page, runtime, root)
   await page.goto(`${session}?panel=changes`)
 
@@ -271,7 +266,6 @@ test("staging one hunk of two leaves the file both staged and changed, and rever
   await page.locator("[data-sonner-toast]").filter({ hasText: `Reverted a hunk of ${HUNKS_FILE}` }).getByRole("button", { name: "Undo", exact: true }).click()
   await expect.poll(() => readFile(join(root, HUNKS_FILE), "utf8"), { timeout: GIT_TIMEOUT }).toBe(edited)
   await expect(button("Revert hunk")).toHaveCount(1)
-  expect(errors).toEqual([])
 })
 
 async function openGraph(page: Page, session: string) {
@@ -291,8 +285,6 @@ test("a commit opens in a tab of its own, with every file's diff, its parents an
   await git("commit", "-q", "-m", TWO_FILES)
   await git("remote", "add", "origin", HOSTED_REMOTE)
   const head = await git("rev-parse", "HEAD")
-  const errors: string[] = []
-  page.on("pageerror", error => errors.push(error.message))
   const session = await signIn(page, runtime, root)
 
   const commits = await openGraph(page, session)
@@ -379,15 +371,12 @@ test("a commit opens in a tab of its own, with every file's diff, its parents an
     await expect(card).toHaveCount(0)
     await followed(TWO_FILES, MERGE)
   }
-  expect(errors).toEqual([])
 })
 
 test("beside another pane, the graph opens commits there as one preview and keeps the keyboard", async ({ page }, info) => {
   test.skip(!!info.project.use.isMobile, "a phone shows one pane")
   test.setTimeout(120_000)
   const { runtime, root } = await fixture(`scm-panes-${info.project.name}`)
-  const errors: string[] = []
-  page.on("pageerror", error => errors.push(error.message))
   const session = await signIn(page, runtime, root)
 
   const commits = await openGraph(page, session)
@@ -408,7 +397,6 @@ test("beside another pane, the graph opens commits there as one preview and keep
   await expect(commitTab("Add a")).toHaveAttribute("aria-selected", "true")
   await expect(commitTab(EDGE_COMMIT)).toHaveCount(0)
   await expect(commits).toBeFocused()
-  expect(errors).toEqual([])
 })
 
 test("a shallow clone notes where its history ends, its edge commit links no parent, and Fetch More brings the rest", async ({ page }, info) => {
@@ -451,8 +439,6 @@ test("a merged branch and its upstream share one muted label, and Local + Upstre
   await git("commit", "-q", "-m", UPSTREAM_WORK)
   await git("switch", "-q", "main")
   await cloned("fetch", "-q")
-  const errors: string[] = []
-  page.on("pageerror", error => errors.push(error.message))
   const session = await signIn(page, runtime, clone)
 
   const commits = await openGraph(page, session)
@@ -473,15 +459,12 @@ test("a merged branch and its upstream share one muted label, and Local + Upstre
   await choose("Local Branches", "Local + Upstreams")
   await expect(row(UPSTREAM_WORK)).toBeVisible()
   await expect(row(PICKED).getByText("↓1", { exact: true })).toBeVisible()
-  expect(errors).toEqual([])
 })
 
 test("deep in a history longer than a page, the graph keeps its place across a chat round trip and new commits, and jumps back to the newest", async ({ page }, info) => {
   test.setTimeout(180_000)
   const { runtime, root, git } = await fixture(`scm-deep-${info.project.name}`)
   await exec("sh", ["-c", `for step in $(seq 1 ${DEEP_STEPS}); do git commit -q --allow-empty -m "Step $step"; done`], { cwd: root, env: runtime.env })
-  const errors: string[] = []
-  page.on("pageerror", error => errors.push(error.message))
   const session = await signIn(page, runtime, root)
 
   const commits = await openGraph(page, session)
@@ -516,5 +499,4 @@ test("deep in a history longer than a page, the graph keeps its place across a c
   await git("commit", "-q", "--allow-empty", "-m", AT_THE_TOP)
   await expect(row(AT_THE_TOP)).toBeInViewport({ timeout: GIT_TIMEOUT })
   await expect(page.getByRole("button", { name: new RegExp(`^${JUMP_TO_LATEST}`) })).toHaveCount(0)
-  expect(errors).toEqual([])
 })

@@ -1,4 +1,4 @@
-import { test, expect, type Page } from "@playwright/test"
+import { test, expect, type Page } from "./test"
 import { execFile } from "node:child_process"
 import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
@@ -60,8 +60,6 @@ async function signIn(page: Page, runtime: { binary: string; env: Record<string,
 test("compares branches from the merge base or directly, previews the conflict, and aborts the conflicted merge", async ({ page }) => {
   test.setTimeout(120_000)
   const { runtime, root, git } = await fixture(`compare-branches-${test.info().project.name}`)
-  const errors: string[] = []
-  page.on("pageerror", error => errors.push(error.message))
   const session = await signIn(page, runtime, root)
   await page.goto(`${session}?panel=changes`)
 
@@ -118,14 +116,11 @@ test("compares branches from the merge base or directly, previews the conflict, 
   await expect.poll(() => git("status", "--porcelain"), { timeout: GIT_TIMEOUT }).toBe("")
   await expect(git("rev-parse", "-q", "--verify", "MERGE_HEAD")).rejects.toThrow()
   await expect(page.getByText(IN_PROGRESS).filter({ visible: true })).toHaveCount(0)
-  expect(errors).toEqual([])
 })
 
 test("Files compares two selected files in a diff, two folders in a compare tab, and a file with a revision", async ({ page }) => {
   test.setTimeout(120_000)
   const { runtime, root } = await fixture(`compare-files-${test.info().project.name}`)
-  const errors: string[] = []
-  page.on("pageerror", error => errors.push(error.message))
   const session = await signIn(page, runtime, root)
   await page.goto(`${session}?panel=files`)
   const tree = page.getByRole("tree", { name: "Worktree files" }).filter({ visible: true })
@@ -159,5 +154,4 @@ test("Files compares two selected files in a diff, two folders in a compare tab,
   await expect(diffTab("one.txt")).toHaveAttribute("aria-selected", "true")
   await expect(page.getByText("one.txt (HEAD) ↔ one.txt (Working tree)")).toBeVisible()
   await expect(page.getByLabel("Diff for one.txt", { exact: true })).toContainText(CHANGED_ONE)
-  expect(errors).toEqual([])
 })

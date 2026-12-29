@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test"
+import { expect, test } from "./test"
 import { existsSync } from "node:fs"
 import { mkdir, readFile } from "node:fs/promises"
 import { basename, join } from "node:path"
@@ -7,7 +7,7 @@ import { ALL_SPACES } from "../client/src/spaces/api"
 import * as words from "../client/src/spaces/text"
 import { runtime, signIn } from "./linked-machine"
 import { NOTE_FILE, NOTE_PROMPT, NOTE_REPLY, NOTE_TEXT, SMOKE_PROMPT, SMOKE_REPLY } from "./model"
-import { chat, deleteSpaces, expectNoOverflow, limitRow, newSpace, openLimits, pageErrors, pickSpace, reply, repositories, save, send } from "./spaces"
+import { chat, deleteSpaces, expectNoOverflow, limitRow, newSpace, openLimits, pickSpace, reply, repositories, save, send } from "./spaces"
 
 const SUPPORT = "Support"
 const STEP_MS = 15_000
@@ -19,7 +19,6 @@ test.afterEach("each test starts with only General", ({ page }) => deleteSpaces(
 
 test("an agent can write in the space's project but not in an ordinary folder", async ({ page }, info) => {
   test.setTimeout(JOURNEY_MS)
-  const errors = pageErrors(page)
   const hub = await runtime()
   const [project] = (await repositories(hub, info, "support-tools")) as [string]
   const plain = join(hub.project, `plain-${info.project.name}`)
@@ -63,5 +62,4 @@ test("an agent can write in the space's project but not in an ordinary folder", 
     await expect(page.getByTestId("refusal-card")).toHaveCount(0)
     expect(await readFile(join(project, NOTE_FILE), "utf8")).toBe(NOTE_TEXT)
   })
-  expect(errors).toEqual([])
 })

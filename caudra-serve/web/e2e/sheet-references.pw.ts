@@ -1,4 +1,4 @@
-import { expect, test, type Locator } from "@playwright/test"
+import { expect, test, type Locator } from "./test"
 
 import { ON_A_PHONE, SAVED, STORED_VERSION } from "../src/media/sheet-words"
 import { REFERENCES_BOOK, REFERENCES_FORMULA, REFERENCES_PROMPT, REFERENCES_REPLY } from "./model"
@@ -50,8 +50,6 @@ function colors(viewer: Locator, points: Point[]): Promise<string[]> {
 
 test("a formula cell entered with F2, a double-click or the formula bar boxes each reference in its own color before any typing", async ({ page }, info) => {
   test.skip(info.project.name === "phone", PHONE_READS)
-  const errors: string[] = []
-  page.on("pageerror", (error) => errors.push(error.message))
   const values = [1, 2, 3].map((value, row) => ({ at: `A${row + 1}`, value }))
   await opened(page, "references", { [REFERENCES_BOOK]: workbook(SHEET, [...values, { at: "B1", value: 4 }, { at: "C1", formula: REFERENCES_FORMULA }]) })
   const viewer = await inFiles(page, REFERENCES_BOOK)
@@ -71,7 +69,6 @@ test("a formula cell entered with F2, a double-click or the formula bar boxes ea
     await page.keyboard.press("Escape")
     await expect.poll(() => colors(viewer, [range, cell]), { message: `leaving the edit after ${how} clears the boxes` }).toEqual([blank, blank])
   }
-  expect(errors).toEqual([])
 })
 
 /** Waits for the grid to box the range and the cell of `cells` in two colors, and leave the
@@ -96,8 +93,6 @@ async function expectSelectionBoxed(viewer: Locator, where: string) {
 }
 
 test("a formula cell selected in a stored version, or in a phone's read-only view, boxes each reference in its own color", async ({ page }, info) => {
-  const errors: string[] = []
-  page.on("pageerror", (error) => errors.push(error.message))
   await opened(page, `references-read-${info.project.name}`, {})
   await page.getByTestId("prompt").fill(REFERENCES_PROMPT)
   await page.getByTestId("send").click()
@@ -113,5 +108,4 @@ test("a formula cell selected in a stored version, or in a phone's read-only vie
     await expect(status(file)).toHaveText(ON_A_PHONE)
     await expectSelectionBoxed(file, "a phone's view of the file")
   }
-  expect(errors).toEqual([])
 })

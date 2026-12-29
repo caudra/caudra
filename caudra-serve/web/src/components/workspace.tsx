@@ -7,6 +7,7 @@ import { toast } from "sonner"
 import { CenterArea } from "#web/center/center-area"
 import { isWorktreeTab, tabId, worktreeKey } from "@/center/model"
 import { AppSidebar } from "#web/components/app-sidebar"
+import { Region } from "#web/components/region"
 import { AppMenu, DrawerToggle } from "#web/components/shell"
 import { Button } from "#web/components/ui/button"
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "#web/components/ui/resizable"
@@ -20,7 +21,7 @@ import { isEdgeSwipe, type Point } from "#web/lib/edge-swipe"
 import { draggedWidths, PANEL_IDS, readLayout, saveLayout, SIDEBAR_RAIL_PX, type PanelSelection } from "#web/lib/layout"
 import { undoToast } from "#web/lib/toast"
 import { NewCount, useNewArtifacts, withNewCount } from "#web/media/new-artifacts"
-import { useCloseFleetDocs, useFleetDocs, useFleetShown, usePanel, useSpacePageShown } from "#web/router"
+import { useAddress, useCloseFleetDocs, useFleetDocs, useFleetShown, usePanel, useSpacePageShown } from "#web/router"
 import { StoreContext, useApp } from "@/store"
 import { useCaudraFilesView } from "#web/workbench/files-view-setting"
 import { fileLocation, pathBelow } from "@/workbench/model"
@@ -132,6 +133,7 @@ function PanelTab({ id, phone = false, fit, current, select }: { id: PanelSelect
 
 function RightPanel({ phone = false, workbenchLoaded }: { phone?: boolean; workbenchLoaded: boolean }) {
   const { panel, setPanel } = usePanel()
+  const address = useAddress()
   const close = () => {
     setPanel("chat")
     undoToast("Panel closed", () => setPanel(panel))
@@ -145,11 +147,15 @@ function RightPanel({ phone = false, workbenchLoaded }: { phone?: boolean; workb
       {phone && <AppMenu />}
     </div>}
     {workbenchLoaded && <div className={isWorkbenchPanel(panel) ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
-      <Suspense fallback={<p className="p-6 text-sm text-muted-foreground">Loading workbench…</p>}><WorkbenchPanel /></Suspense>
+      <Region part="This panel" resetKey={address}>
+        <Suspense fallback={<p className="p-6 text-sm text-muted-foreground">Loading workbench…</p>}><WorkbenchPanel /></Suspense>
+      </Region>
     </div>}
-    {panel === "preview" && <Suspense fallback={<p className="p-6 text-sm text-muted-foreground">Loading artifacts…</p>}><ArtifactsPanel /></Suspense>}
-    {panel === "tasks" && <Suspense fallback={<p className="p-6 text-sm text-muted-foreground">Loading tasks…</p>}><OrchestrationPanel /></Suspense>}
-    {panel === "docs" && <Suspense fallback={<p className="p-6 text-sm text-muted-foreground">Loading docs…</p>}><DocsPanel /></Suspense>}
+    <Region part="This panel" resetKey={address}>
+      {panel === "preview" && <Suspense fallback={<p className="p-6 text-sm text-muted-foreground">Loading artifacts…</p>}><ArtifactsPanel /></Suspense>}
+      {panel === "tasks" && <Suspense fallback={<p className="p-6 text-sm text-muted-foreground">Loading tasks…</p>}><OrchestrationPanel /></Suspense>}
+      {panel === "docs" && <Suspense fallback={<p className="p-6 text-sm text-muted-foreground">Loading docs…</p>}><DocsPanel /></Suspense>}
+    </Region>
   </section>
 }
 

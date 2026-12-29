@@ -1,4 +1,4 @@
-import { expect, test, type Locator } from "@playwright/test"
+import { expect, test, type Locator } from "./test"
 import { execFile } from "node:child_process"
 import { readFile, rm, stat, writeFile } from "node:fs/promises"
 import { join } from "node:path"
@@ -92,7 +92,6 @@ test("guide, replace and cancel a real subagent through the Tasks panel", async 
   const guidance: { text: string; interrupt: boolean }[] = []
   const saves: { taskId: string; invocationId: string; messages: number }[] = []
   const requests: { method: string; params: Record<string, unknown> }[] = []
-  page.on("pageerror", (error) => errors.push(error.message))
   page.on("console", (message) => {
     if (message.type() === "error" && message.text().includes("Content Security Policy"))
       errors.push(message.text())
@@ -283,9 +282,7 @@ const SHORT_IN_PLACE_VIEWPORT = { width: 1100, height: 560 }
 test("two children stream into their cards and conversations, take guidance and a stop, and survive a reload", async ({ page, request }, info) => {
   test.setTimeout(240_000)
   const phone = info.project.use.isMobile === true
-  const errors: string[] = []
   const sent: { method: string; params: Record<string, unknown> }[] = []
-  page.on("pageerror", (error) => errors.push(error.message))
   page.on("websocket", (socket) => {
     socket.on("framesent", ({ payload }) => {
       const frame = JSON.parse(payload.toString())
@@ -418,7 +415,6 @@ test("two children stream into their cards and conversations, take guidance and 
   await expect(first.locator(CALL_STEP).first()).toBeVisible()
   expect(await first.locator(CALL_STEP).locator(".tool-target").allInnerTexts()).not.toContain("")
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
-  expect(errors).toEqual([])
 })
 
 /** Where the background shots go, beside the run's other artifacts. */
@@ -428,11 +424,9 @@ const TASK_BACKGROUND = "_caudra/task/background"
 test("a running child moves to the background from its card, and its card and the Tasks panel agree after a reload", async ({ page, request }, info) => {
   test.setTimeout(120_000)
   const phone = info.project.use.isMobile === true
-  const errors: string[] = []
   const sent: { id: number; method: string; params: Record<string, unknown> }[] = []
   const answers = new Map<number, unknown>()
   let features: string[] = []
-  page.on("pageerror", (error) => errors.push(error.message))
   page.on("websocket", (socket) => {
     socket.on("framesent", ({ payload }) => {
       const frame = JSON.parse(payload.toString())
@@ -506,7 +500,6 @@ test("a running child moves to the background from its card, and its card and th
     await request.post(`${runtime.modelOrigin}/release`)
     await expect(card).toHaveAttribute("data-state", "completed")
     expect(sent).toHaveLength(1)
-    expect(errors).toEqual([])
   } finally {
     await request.post(`${runtime.modelOrigin}/release`)
   }
@@ -516,8 +509,6 @@ const BATCH_SHOTS = "batch-children-shots"
 
 test("children a batch started show inside the batch after its prompt, and its shell leaves no row", async ({ page, request }, info) => {
   test.setTimeout(180_000)
-  const errors: string[] = []
-  page.on("pageerror", (error) => errors.push(error.message))
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
   const modelLog = join(process.env.E2E_ARTIFACTS!, "model.jsonl")
   const modelStart = (await readFile(modelLog, "utf8").catch(() => "")).length
@@ -556,7 +547,6 @@ test("children a batch started show inside the batch after its prompt, and its s
     await expect(page.getByText(BATCH_CHILDREN_REPLY, { exact: true })).toBeVisible()
     await inBatch()
     await shoot(page, info, BATCH_SHOTS, "02-settled", batch)
-    expect(errors).toEqual([])
   } finally {
     await request.post(`${runtime.modelOrigin}/release`)
   }
@@ -570,8 +560,6 @@ test("a page joining a terminal's session sees its running child's batch, decisi
   const providers = join(runtime.env.XDG_CONFIG_HOME, runtime.env.CAUDRA_NAMESPACE, "providers.toml")
   const originalProviders = await readFile(providers)
   const originalDecisions = activeDecisions((await cli("decisions", "list")).stdout)
-  const errors: string[] = []
-  page.on("pageerror", (error) => errors.push(error.message))
   await watchLinkStatuses(page)
   const root = join(runtime.project, `child-tui-${info.project.name}`)
   const markers = [TUI_CHILD_READY, ...TUI_CHILD_LATER.map(({ marker }) => marker), TUI_CHILD_RELEASE].map((file) => join(root, file))
@@ -658,7 +646,6 @@ test("a page joining a terminal's session sees its running child's batch, decisi
     await request.post(`${runtime.modelOrigin}/release`)
     await expect(card).toHaveAttribute("data-state", "completed")
     await expect(page.getByText(TUI_PARENT_REPLY, { exact: true })).toBeVisible()
-    expect(errors).toEqual([])
   } finally {
     try {
       await request.post(`${runtime.modelOrigin}/release`)

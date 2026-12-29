@@ -1,4 +1,4 @@
-import { test, expect, type Locator, type Page } from "@playwright/test"
+import { test, expect, type Locator, type Page } from "./test"
 import { execFile } from "node:child_process"
 import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
@@ -58,8 +58,6 @@ const scrollTo = (scroller: Locator, top: number) => scroller.evaluate((element,
 test("folders pin over the files tree while their files scroll, and a pinned folder scrolls back or folds", async ({ page }, info) => {
   test.setTimeout(120_000)
   const { runtime, root } = await fixture(`sticky-files-${info.project.name}`, false)
-  const errors: string[] = []
-  page.on("pageerror", error => errors.push(error.message))
   const session = await signIn(page, runtime, root)
   await page.goto(`${session}?panel=files`)
   const tree = page.getByRole("tree", { name: "Worktree files" })
@@ -92,15 +90,12 @@ test("folders pin over the files tree while their files scroll, and a pinned fol
   await expect(lib).toHaveAttribute("aria-expanded", "false")
   await expect(lib).toBeInViewport()
   await expect.poll(() => pinnedPaths(scroller)).toEqual([])
-  expect(errors).toEqual([])
 })
 
 test("change groups, their folders and an expanded commit pin over Source Control while their rows scroll", async ({ page }, info) => {
   test.skip(info.project.name === "phone", "The phone's Source Control panel is too short to pin three rows")
   test.setTimeout(120_000)
   const { runtime, root, git } = await fixture(`sticky-scm-${info.project.name}`, true)
-  const errors: string[] = []
-  page.on("pageerror", error => errors.push(error.message))
   const session = await signIn(page, runtime, root)
   await page.goto(`${session}?panel=changes`)
 
@@ -120,5 +115,4 @@ test("change groups, their folders and an expanded commit pin over Source Contro
   await graphScroller.locator(PINNED_ROW).first().locator("button").click()
   await expect(commit).toHaveAttribute("aria-expanded", "false")
   await expect.poll(() => pinnedPaths(graphScroller)).toEqual([])
-  expect(errors).toEqual([])
 })

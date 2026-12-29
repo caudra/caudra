@@ -1,4 +1,4 @@
-import { test, expect, type Page } from "@playwright/test"
+import { test, expect, type Page } from "./test"
 import { execFile } from "node:child_process"
 import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
@@ -95,8 +95,6 @@ test.describe("local git checkout", { tag: "@checkout" }, () => {
     test(`checks out ${scenario.name} through a local bare remote`, async ({ page }, info) => {
       test.setTimeout(120_000)
       const { runtime, root, head, git, gitAt } = await fixture(`checkout-${scenario.number}-${scenario.conflict}-${info.project.name}-${info.retry}`, scenario.conflict)
-      const errors: string[] = []
-      page.on("pageerror", error => errors.push(error.message))
       await openRequest(page, runtime, root, scenario.number)
       await page.getByRole("button", { name: "Check out", exact: true }).filter({ visible: true }).click()
       const fetched = page.waitForResponse(response => new URL(response.url()).pathname.endsWith("/git/fetch") && response.request().method() === "POST")
@@ -120,7 +118,6 @@ test.describe("local git checkout", { tag: "@checkout" }, () => {
         else expect(await gitAt(tree.root, "for-each-ref", "--format=%(upstream)", "refs/heads/pr/11-typo")).toBe("")
       }
       expect(await git("branch", "--show-current")).toBe("main")
-      expect(errors).toEqual([])
     })
   }
 })

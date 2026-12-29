@@ -1,4 +1,4 @@
-import { expect, test, type Locator, type Page } from "@playwright/test"
+import { expect, test, type Locator, type Page } from "./test"
 import { readFile } from "node:fs/promises"
 
 import { AGENT_EDITING, SAVED, STOP, STORED_VERSION } from "../src/media/sheet-words"

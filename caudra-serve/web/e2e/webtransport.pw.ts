@@ -1,4 +1,4 @@
-import { chromium, expect, test, type Page } from "@playwright/test"
+import { chromium, expect, test, type Page } from "./test"
 import { spawn, type ChildProcess } from "node:child_process"
 import { createHash } from "node:crypto"
 import { once } from "node:events"
@@ -210,7 +210,7 @@ test.describe("sockets through a connect host", () => {
     test.setTimeout(180_000)
   })
 
-  test("chat and a terminal run over WebTransport where the browser reaches QUIC", async () => {
+  test("chat and a terminal run over WebTransport where the browser reaches QUIC", async ({ watchCrashes }) => {
     const runtime: Runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
     const dir = await artifacts("quic")
     const relay = await startRelay(runtime, dir, true)
@@ -224,6 +224,7 @@ test.describe("sockets through a connect host", () => {
         `--ignore-certificate-errors-spki-list=${await certificateKey(relay, host)}`,
       ],
     })
+    watchCrashes(browser)
     try {
       const page = await browser.newPage()
       const sockets = await chatAndTerminal(page, server, await signInLink(server, host), "over-webtransport")
@@ -235,7 +236,7 @@ test.describe("sockets through a connect host", () => {
     }
   })
 
-  test("chat and a terminal fall back to WebSockets where the browser's QUIC reaches nothing", async () => {
+  test("chat and a terminal fall back to WebSockets where the browser's QUIC reaches nothing", async ({ watchCrashes }) => {
     const runtime: Runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
     const dir = await artifacts("fallback")
     const relay = await startRelay(runtime, dir, false)
@@ -248,6 +249,7 @@ test.describe("sockets through a connect host", () => {
         `--ignore-certificate-errors-spki-list=${await certificateKey(relay, host)}`,
       ],
     })
+    watchCrashes(browser)
     try {
       const page = await browser.newPage()
       const sockets = await chatAndTerminal(page, server, await signInLink(server, host), "over-websocket")
