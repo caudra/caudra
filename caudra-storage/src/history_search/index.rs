@@ -98,9 +98,11 @@ impl SessionDatabase {
         if let Some(progress) = self.try_catch_up_history(scope, deadline, deadline)? {
             return Ok(progress);
         }
+        let pending_sessions = pending_sessions(self.connection(), scope)?.len();
         Ok(CatchUp {
             indexed_items: 0,
-            pending_sessions: pending_sessions(self.connection(), scope)?.len(),
+            pending_sessions,
+            behind: pending_sessions > 0,
         })
     }
 
@@ -182,25 +184,27 @@ fn catch_up(
                         batch(transaction, queue, until).map(Some)
                     })?;
                 let Some((items, finished)) = progress else {
-                    return Ok(());
+                    return Ok(false);
                 };
                 indexed_items += items;
                 queue = &queue[finished..];
             }
         }
-        Ok(())
+        Ok(pending.peek().is_none())
     })();
-    match outcome {
-        Ok(())
-        | Err(SessionError::RuntimeDeadline { .. } | SessionError::RuntimeContention { .. }) => {}
+    let finished = match outcome {
+        Ok(finished) => finished,
+        Err(SessionError::RuntimeDeadline { .. } | SessionError::RuntimeContention { .. }) => false,
         Err(error) => return Err(error),
-    }
+    };
     if first {
         return Ok(CatchUp::default());
     }
+    let pending_sessions = pending_sessions(connection, scope)?.len();
     Ok(CatchUp {
         indexed_items,
-        pending_sessions: pending_sessions(connection, scope)?.len(),
+        pending_sessions,
+        behind: !finished && pending_sessions > 0,
     })
 }
 
@@ -900,7 +904,8 @@ mod tests {
             catch_up(&database, &HistoryScope::All),
             CatchUp {
                 indexed_items: 1,
-                pending_sessions: 1
+                pending_sessions: 1,
+                behind: false
             }
         );
         assert_eq!(count(&database, TERM_ROWS), 0);
@@ -908,7 +913,8 @@ mod tests {
             catch_up(&database, &HistoryScope::All),
             CatchUp {
                 indexed_items: 1,
-                pending_sessions: 0
+                pending_sessions: 0,
+                behind: false
             }
         );
         assert_eq!(count(&database, TERM_ROWS), 1);
@@ -979,7 +985,8 @@ mod tests {
             progress,
             CatchUp {
                 indexed_items: 0,
-                pending_sessions: 1
+                pending_sessions: 1,
+                behind: true
             }
         );
         assert!(search(&database, "zebra").is_empty());
@@ -1094,7 +1101,8 @@ mod tests {
                 progress,
                 CatchUp {
                     indexed_items: 0,
-                    pending_sessions: 1
+                    pending_sessions: 1,
+                    behind: true
                 }
             );
             let now = count(&database, INVALIDATED) as usize;
@@ -1260,7 +1268,8 @@ mod tests {
             progress,
             CatchUp {
                 indexed_items: 0,
-                pending_sessions: 1
+                pending_sessions: 1,
+                behind: true
             }
         );
         assert_eq!(search(&database, "zebra"), [HistoryKind::User]);
@@ -1323,7 +1332,8 @@ mod tests {
             progress,
             CatchUp {
                 indexed_items: 0,
-                pending_sessions: 1
+                pending_sessions: 1,
+                behind: true
             }
         );
     }
@@ -1349,7 +1359,8 @@ mod tests {
             progress,
             CatchUp {
                 indexed_items: 1,
-                pending_sessions: 0
+                pending_sessions: 0,
+                behind: false
             }
         );
     }

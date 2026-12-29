@@ -458,6 +458,9 @@ pub struct CatchUp {
     pub indexed_items: usize,
     /// Sessions in scope with items still unindexed when the deadline came.
     pub pending_sessions: usize,
+    /// Whether items stored before this call may still be unindexed. A session saved while it
+    /// ran is pending, but does not put it behind.
+    pub behind: bool,
 }
 
 /// Stops the query running on the connection it came from, which then fails

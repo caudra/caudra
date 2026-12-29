@@ -16,7 +16,6 @@ use caudra_providers::{
     AgentError, CacheKey, ContentBlock, Message, Model, ModelInfo, ProviderEvent, RequestOptions,
     Role, StopReason, StreamResponse, TokenUsage,
 };
-use caudra_storage::StateDir;
 use caudra_storage::history_search::{HistoryQuery, HistoryRef, HistoryScope, TimelineItem};
 use caudra_storage::id::{SessionId, SessionRef};
 use caudra_storage::learning::{DREAM, FinishedRun, LEARN, LearningRun, LearningStore, Proposal};
@@ -24,6 +23,7 @@ use caudra_storage::memory_journal::EntryOrigin;
 use caudra_storage::paths::canonicalize_clean;
 use caudra_storage::sessions::SessionDatabase;
 use caudra_storage::usage_ledger::{LedgerPurpose, UsageLedger};
+use caudra_storage::{StateDir, try_exclusive_state_lock};
 use flume::Receiver;
 use serde_json::{Map, Value, json};
 use tempfile::TempDir;
@@ -33,7 +33,9 @@ use super::digest::KINDS;
 use super::dream::worklist::MAX_NOTES;
 use super::dream::{self, Place};
 use super::problem;
-use super::pump::{DEFERRED, FAILED, LEARNED, NOTHING_SALIENT, NOTHING_TO_DREAM, PARTIAL, SKIPPED};
+use super::pump::{
+    DEFERRED, FAILED, INDEX_BEHIND, LEARNED, NOTHING_SALIENT, NOTHING_TO_DREAM, PARTIAL, SKIPPED,
+};
 use super::runner::{LOOK_UP_FIRST, MAX_TOKENS, REPORT_NOW, SpendFiler};
 use super::skills::{SKILL_SESSIONS, SKILL_TARGET};
 use super::targets::{BLOCK_OPEN, bullets};
@@ -50,7 +52,7 @@ use crate::code::runner::{
 use crate::decisions::Decisions;
 use crate::decisions::learning_salience::tests::routine_decisions;
 use crate::history::HistoryProject;
-use crate::history::tests::{seed, seeded_text, stamped};
+use crate::history::tests::{INDEXER_LOCK_FILE, save, seed, seeded_text, stamped};
 use crate::memory::compactor::Ledger;
 use crate::memory::store::{MemoryStore, now_ms};
 use crate::permissions::{PermissionManager, PermissionMode};
@@ -89,6 +91,8 @@ const TOOL_STARTED: &str = "tool started";
 const INDEX_BUDGET: Duration = Duration::from_secs(5);
 const SEEDED_MESSAGES: usize = 4;
 const SEEDED_SESSIONS: usize = 2;
+const UNINDEXED: &str = "the quokka build needs two passes";
+const LOCK_FILE_MODE: u32 = 0o600;
 const TURN: TokenUsage = TokenUsage {
     input: 100,
     output: 20,
@@ -669,6 +673,40 @@ fn a_run_with_nothing_salient_is_skipped() {
     );
     assert!(fixture.cursor() > 0);
     assert_eq!(fixture.cursor(), run.through_ms);
+}
+
+/// A run asked for while the history index is behind says so and reads nothing, so the next one
+/// reads the message that was not indexed yet.
+#[test]
+fn a_run_leaves_unindexed_history_to_the_next() {
+    if env::var_os(ISOLATED_ENV).is_none() {
+        run_isolated(
+            "a_run_leaves_unindexed_history_to_the_next",
+            TempDir::new().unwrap().path(),
+        );
+        return;
+    }
+    let fixture = Fixture::new(quiet_script, None);
+    let state = fixture.state.path();
+    let at_ms = u64::try_from(now_ms()).unwrap() - HOUR_MS;
+    let project = fixture.project.display().to_string();
+    save(state, &project, &[(at_ms, UNINDEXED.to_owned())]);
+
+    let lock = state.join(INDEXER_LOCK_FILE);
+    let indexing = try_exclusive_state_lock(&lock, LOCK_FILE_MODE).unwrap();
+    assert!(indexing.is_some());
+    let (behind, _) = fixture.run();
+    drop(indexing);
+    let (run, _) = fixture.run();
+
+    let requests = fixture.requests.lock().unwrap();
+    let read: String = requests[0].iter().filter_map(Message::user_text).collect();
+    assert!(read.contains(UNINDEXED), "{read}");
+    assert_eq!(
+        (behind.outcome.as_str(), behind.summary.as_str()),
+        (SKIPPED, INDEX_BEHIND)
+    );
+    assert_eq!(run.outcome, LEARNED, "{}", run.summary);
 }
 
 const CAP_NOTE: &str = "release-cap.md";

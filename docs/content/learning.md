@@ -18,6 +18,7 @@ The learner runs while an interactive TUI, SDK, or ACP session is idle. Press `n
 - `--print` runs and ephemeral sessions never learn.
 - When you use [spaces](/docs/spaces/), only sessions in the space that holds the project learn, and nothing learns while that space is paused. The learner and dreams read only the sessions of that space.
 - The first run in a project reads the last 7 days. Each later run reads from where the last one stopped.
+- The learner reads the [search index](/docs/sessions/#search-index) and does not run while saved messages are still missing from it. A run you request then appears as `skipped` in `/learn` with the reason. The next run starts at the same point.
 - Learning works in any folder, including one of notes, documents, or research that is not a git repository. The checks that read git apply only in a repository.
 
 ## What it reads
