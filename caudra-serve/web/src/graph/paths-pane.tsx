@@ -1,6 +1,7 @@
 import { Fragment, useState } from "react"
 import { XIcon } from "lucide-react"
 
+import { Sticky } from "#web/components/surfaces/sticky"
 import { Button } from "#web/components/ui/button"
 import type { GraphClient } from "@/graph/client"
 import { nodeName, typeName } from "@/graph/focus"
@@ -72,13 +73,13 @@ export function PathsPane({ graph, target, view, scope, outline, state, update, 
         </select>
       </label>
     </div>
-    <div className="min-h-0 flex-1 overflow-y-auto p-3 text-sm">
+    <div className="min-h-0 flex-1 overflow-y-auto p-3 text-sm [--sticky-inset:-0.75rem]">
       {!(from && to) && <p className="text-muted-foreground">{PICK_ENDS}</p>}
       {read.kind === "failed" && <div role="alert" className="wb-error">{read.error} <Button size="xs" variant="outline" onClick={() => setNonce(value => value + 1)}>{TRY_AGAIN}</Button></div>}
       {answer && answer.lengths.length === 0 && <p className="text-muted-foreground">{noPaths(hops)}</p>}
       {answer && !answer.exact && <p className="mb-2 text-xs text-muted-foreground">{PATHS_FLOOR}</p>}
       {answer && byLength(answer).map(length => <section key={length.hops} className="mb-3" aria-labelledby={`hops-${length.hops}`}>
-        <h3 id={`hops-${length.hops}`} className="mb-1 font-medium">{lengthHeading(length.hops, length.total, answer.exact)}</h3>
+        <Sticky className="-mx-3 -mt-1 px-3 py-1"><h3 id={`hops-${length.hops}`} className="font-medium">{lengthHeading(length.hops, length.total, answer.exact)}</h3></Sticky>
         <ol className="space-y-1">{length.routes.map((route, index) => <li key={index}>
           <RouteLine route={route} outline={outline} choose={() => choose(routeIds(route))} />
         </li>)}</ol>

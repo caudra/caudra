@@ -924,6 +924,29 @@ pub struct ProfileView {
     pub extensions: Vec<Extension>,
 }
 
+/// A running browser, as `GET /api/n/<node>/browser/running` lists it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunningBrowser {
+    /// The profile it runs with, by which `DELETE /api/n/<node>/browser/running/{name}` stops it.
+    pub profile: String,
+    /// The projects that use the profile or have tabs open in it.
+    pub projects: Vec<RunningProject>,
+    pub pid: Option<u32>,
+    /// What its processes hold that no other process shares, `None` where the system does not
+    /// tell.
+    pub memory_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunningProject {
+    pub id: String,
+    /// `None` once the project is not listed any more.
+    pub name: Option<String>,
+    pub tabs: usize,
+}
+
 /// The body of `PUT /api/n/<node>/browser/profiles/{name}/filters`: the named profile's lists, in
 /// the order they apply.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

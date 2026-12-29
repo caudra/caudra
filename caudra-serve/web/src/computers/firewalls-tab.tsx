@@ -75,6 +75,7 @@ import { EmptyState } from "#web/components/surfaces/empty-state"
 import { ListCard, RowMenu } from "#web/components/surfaces/list-card"
 import { Notice } from "#web/components/surfaces/notice"
 import { StatusPill } from "#web/components/surfaces/status-pill"
+import { Sticky, StickyStack } from "#web/components/surfaces/sticky"
 import { Button } from "#web/components/ui/button"
 import { Checkbox } from "#web/components/ui/checkbox"
 import { Input } from "#web/components/ui/input"
@@ -428,7 +429,7 @@ function MachineFirewalls({ node, choosing, presets = false }: { node: NodeId; c
   return (
     <div className="flex flex-col gap-4">
       <section className="flex flex-col gap-2" aria-labelledby={`profiles-${node}`}>
-        <div className="flex flex-wrap items-center gap-2">
+        <Sticky className="-mx-4 -mt-1 -mb-1.25 flex flex-wrap items-center gap-2 px-4 py-1 max-sm:static">
           <div className="flex min-w-0 flex-1 basis-64 flex-col">
             <h3 id={`profiles-${node}`} className="text-sm font-medium">{PROFILES}</h3>
             <p className="text-xs text-muted-foreground">{PROFILES_DETAIL}</p>
@@ -439,7 +440,7 @@ function MachineFirewalls({ node, choosing, presets = false }: { node: NodeId; c
               {NEW_PROFILE}
             </Button>
           )}
-        </div>
+        </Sticky>
         {said && <p role="status" className="text-sm" data-testid="profile-said">{said}</p>}
         {refusal && <RefusalNotice refusal={refusal} testId="profile-refused" />}
         {catalog.profiles.length === 0 ? (
@@ -464,7 +465,7 @@ function MachineFirewalls({ node, choosing, presets = false }: { node: NodeId; c
       </section>
       {presets && catalog.presets && <BuiltInPresets presets={catalog.presets} duplicate={setEditing} />}
       <section className="flex flex-col gap-2" aria-labelledby={`firewall-computers-${node}`}>
-        <h3 id={`firewall-computers-${node}`} className="text-sm font-medium">{COMPUTERS}</h3>
+        <Sticky className="-mx-4 -mt-1 -mb-1.25 px-4 py-1"><h3 id={`firewall-computers-${node}`} className="text-sm font-medium">{COMPUTERS}</h3></Sticky>
         {listing.length === 0 ? (
           canAdd
             ? <ActionCard title={NEW_COMPUTER} detail={NO_FIREWALL_COMPUTERS} onClick={() => newComputer(node)} data-testid="firewall-computers-empty" />
@@ -486,12 +487,18 @@ function MachineSection({ node, choosing }: { node: NodeId; choosing: Choosing }
   const offline = useApp((state) => nodeOffline(state, node))
   return (
     <section className="flex min-w-0 flex-col gap-2" data-testid="firewalls-machine" data-node={node}>
-      <h2 className="flex items-center gap-1.5 text-sm font-medium">
-        <MachineMark node={node} className="size-3.5" />
-        {label}
-        {offline && <StatusPill size="sm" tone="warn" label={OFFLINE} />}
-      </h2>
-      <MachineFirewalls node={node} choosing={choosing} />
+      <StickyStack
+        className="-mx-4 -mt-1.5 -mb-1.75 px-4 py-1.5"
+        header={
+          <h2 className="flex items-center gap-1.5 text-sm font-medium">
+            <MachineMark node={node} className="size-3.5" />
+            {label}
+            {offline && <StatusPill size="sm" tone="warn" label={OFFLINE} />}
+          </h2>
+        }
+      >
+        <MachineFirewalls node={node} choosing={choosing} />
+      </StickyStack>
     </section>
   )
 }

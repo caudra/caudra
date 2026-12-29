@@ -73,6 +73,7 @@ import {
 } from "@/composer/lanes"
 import { AREA_ATTRIBUTE, ROW_ATTRIBUTE, SECTION_ATTRIBUTE, useQueueDrag } from "#web/composer/sortable"
 import { focusDropped, useAnnouncer } from "#web/composer/use-announcer"
+import { Sticky, StickyScope } from "#web/components/surfaces/sticky"
 import { Button } from "#web/components/ui/button"
 import { DropdownMenu, DropdownMenuContent, DropdownMenuTrigger } from "#web/components/ui/dropdown-menu"
 import { MenuActions } from "#web/components/ui/menu-parts"
@@ -506,9 +507,11 @@ function TrayBody({
               role="group"
               aria-label={SECTION_NAMES[section]}
             >
-              <h3 className="queue-section-name">
-                {sectionHeading(section, items.filter((item) => item.lane !== "compact").length)}
-              </h3>
+              <StickyScope>
+                <Sticky className="queue-section-name">
+                  <h3>{sectionHeading(section, items.filter((item) => item.lane !== "compact").length)}</h3>
+                </Sticky>
+              </StickyScope>
               <ol className="flex flex-col gap-1">
                 {items.map((item) => {
                   const actions = ready && editing !== item.id ? queueActions(queue.items, item, abilities, mode) : []

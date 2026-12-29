@@ -11,6 +11,7 @@ import { isComputerRefusal, useApp } from "@/store"
 import { ServerText } from "#web/components/server-text"
 import { Notice } from "#web/components/surfaces/notice"
 import { StatusPill } from "#web/components/surfaces/status-pill"
+import { StickyStack } from "#web/components/surfaces/sticky"
 import { Button } from "#web/components/ui/button"
 import { Checkbox } from "#web/components/ui/checkbox"
 import { Dialog, DialogBody, DialogClose, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "#web/components/ui/dialog"
@@ -89,8 +90,12 @@ export function FleetUpdateDialog({ picks, close }: { picks: FleetPick[]; close:
           {view.state === "failed" && <Notice tone="danger" role="alert"><ServerText message={sentence(view.refusal.error)} /></Notice>}
           {ready?.machines.map((machine) => (
             <section key={machine.node} aria-label={name(machine.node)} className="flex flex-col gap-2" data-testid="computer-fleet-update-machine" data-node={machine.node}>
-              <h3 className="flex items-center gap-1.5 text-sm font-medium"><MachineMark node={machine.node} className="size-3.5" />{name(machine.node)}</h3>
-              {silent(machine) ? <Notice tone="danger"><ServerText message={sentence(machine.error)} /></Notice> : <PlanView plan={machine} />}
+              <StickyStack
+                className="-mx-4 -mt-0.5 -mb-1.25 px-4 pt-0.5 pb-1"
+                header={<h3 className="flex items-center gap-1.5 text-sm font-medium"><MachineMark node={machine.node} className="size-3.5" />{name(machine.node)}</h3>}
+              >
+                {silent(machine) ? <Notice tone="danger"><ServerText message={sentence(machine.error)} /></Notice> : <PlanView plan={machine} />}
+              </StickyStack>
             </section>
           ))}
           {ready && ready.followers.length > 0 && (

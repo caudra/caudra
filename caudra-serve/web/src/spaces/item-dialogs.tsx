@@ -1,12 +1,15 @@
 import { useState, type ReactNode } from "react"
 import { FolderInputIcon, PlusIcon, Share2Icon, UnlinkIcon } from "lucide-react"
 
+import { SearchBox } from "#web/bulk/grouped-choices"
 import { Notice } from "#web/components/surfaces/notice"
+import { StickyStack } from "#web/components/surfaces/sticky"
+import { Checkbox } from "#web/components/ui/checkbox"
 import { Choice, Group, ItemChecks, SpaceSelect } from "#web/spaces/parts"
 import { problemAt, ReviewedDialog, useReviewedEdit } from "#web/spaces/reviewed-edit"
 import { useSaidSaved } from "#web/spaces/saved"
 import { ALL_SPACES, ITEM_KINDS, type Access, type ItemKind, type ItemRef, type SpaceId, type SpaceItem, type SpacesView, type SpaceView, type Written } from "@/spaces/api"
-import { isMovable, isReadable, proposedAccess, tickOf } from "@/spaces/model"
+import { isMovable, isReadable, proposedAccess, spaceOf, tickOf } from "@/spaces/model"
 import {
   ACCESS,
   ACCESS_NAMES,
@@ -19,8 +22,10 @@ import {
   MOVE_OR_SHARE,
   movedItems,
   moveItemTitle,
+  NO_ITEM,
   NOTHING_TO_ADD,
   notReadOnly,
+  SEARCH_ITEMS,
   SHARE,
   sharedItems,
   shareItemTitle,
@@ -36,6 +41,15 @@ const refOf = ({ kind, item }: ItemRef): ItemRef => ({ kind, item })
 /** The change to offer an undo of, or null as soon as a topic or a saved secret is among `items`, as the server refuses to
  * undo those. */
 const undoable = (items: ItemRef[], { change }: Written) => (items.every(({ kind }) => isMovable(kind)) ? change : null)
+
+/** What of `items` has every word of `query` in its name, its detail, its kind or the space it is in. */
+function matching(view: SpacesView, items: SpaceItem[], query: string) {
+  const words = query.toLowerCase().split(/\s+/).filter(Boolean)
+  return items.filter(({ name, detail, kind, home }) => {
+    const text = `${name} ${detail} ${KIND_NAMES[kind]} ${spaceOf(view, home)?.path ?? ""}`.toLowerCase()
+    return words.every((word) => text.includes(word))
+  })
+}
 
 interface ItemDialogProps {
   view: SpacesView
@@ -101,8 +115,10 @@ export function AddItemsDialog({ view, space, items, close, children }: { view: 
   const said = useSaidSaved()
   const [way, setWay] = useState<keyof typeof ADD_WAYS>("move")
   const [checked, setChecked] = useState<string[]>([])
+  const [query, setQuery] = useState("")
   const [asked, setAsked] = useState<Access | null>(null)
   const offered = items?.filter(({ kind, shared }) => (way === "move" ? isMovable(kind) : !shared.some((share) => share.space === space.id))) ?? []
+  const shown = matching(view, offered, query)
   const ticked = offered.filter((item) => checked.includes(tickOf(item)))
   const access = asked ?? (ticked.every(({ kind }) => isReadable(kind)) ? proposedAccess(ticked) : "use")
   const isOff = (kind: ItemKind) => way === "share" && access === "read" && !isReadable(kind)
@@ -124,16 +140,39 @@ export function AddItemsDialog({ view, space, items, close, children }: { view: 
       </div>
       {children}
       {items !== null && offered.length === 0 && <p className="text-muted-foreground">{NOTHING_TO_ADD[way]}</p>}
-      {ITEM_KINDS.map((kind) => {
-        const some = offered.filter((item) => item.kind === kind)
-        return some.length > 0 && (
-          <Group key={kind} title={KIND_NAMES[kind]}>
-            {kind === "project" && <p className="text-xs text-muted-foreground">{way === "move" ? THEIR_SESSIONS_COME : SHARES_BROWSER}</p>}
-            {isOff(kind) && <p className="text-xs text-muted-foreground">{notReadOnly(kind)}</p>}
-            <ItemChecks view={view} items={some} checked={checked} disabled={isOff(kind)} onChange={setChecked} />
-          </Group>
-        )
-      })}
+      {offered.length > 0 && (
+        <StickyStack
+          className="-mx-4 -mb-2 px-4 pb-2"
+          header={<SearchBox label={SEARCH_ITEMS} value={query} onChange={setQuery} testId="space-add-search" />}
+          onKeyDown={(event) => { if (event.key === "Enter") event.preventDefault() }}
+        >
+          {shown.length === 0 && <p className="text-muted-foreground">{NO_ITEM}</p>}
+          {ITEM_KINDS.map((kind) => {
+            const some = shown.filter((item) => item.kind === kind)
+            const ticks = some.map(tickOf)
+            const on = ticks.filter((tick) => checked.includes(tick)).length
+            return some.length > 0 && (
+              <Group
+                key={kind}
+                title={KIND_NAMES[kind]}
+                box={
+                  <Checkbox
+                    checked={!isOff(kind) && on > 0 && (on === ticks.length || "indeterminate")}
+                    disabled={isOff(kind)}
+                    onCheckedChange={(all) => setChecked([...checked.filter((tick) => !ticks.includes(tick)), ...(all === true ? ticks : [])])}
+                    data-testid="space-kind-check"
+                    data-kind={kind}
+                  />
+                }
+              >
+                {kind === "project" && <p className="text-xs text-muted-foreground">{way === "move" ? THEIR_SESSIONS_COME : SHARES_BROWSER}</p>}
+                {isOff(kind) && <p className="text-xs text-muted-foreground">{notReadOnly(kind)}</p>}
+                <ItemChecks view={view} items={some} among={offered} checked={checked} disabled={isOff(kind)} onChange={setChecked} />
+              </Group>
+            )
+          })}
+        </StickyStack>
+      )}
     </ReviewedDialog>
   )
 }

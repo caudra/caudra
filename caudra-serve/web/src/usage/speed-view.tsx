@@ -2,6 +2,7 @@ import { useState } from "react"
 
 import { ConfirmAction } from "#web/components/surfaces/confirm-action"
 import { Notice } from "#web/components/surfaces/notice"
+import { Sticky } from "#web/components/surfaces/sticky"
 import { Badge } from "#web/components/ui/badge"
 import { Button } from "#web/components/ui/button"
 import { Card, CardAction, CardContent, CardHeader, CardTitle } from "#web/components/ui/card"
@@ -83,8 +84,10 @@ export function SpeedView({ only }: { only?: NodeId }) {
         {nodes.map((row) => row.problem && <p key={row.node}><strong>{row.label}:</strong> {row.problem}</p>)}
       </div>}
       {included.map((row) => (
-        <Card key={row.node} size="sm">
-          <CardHeader><CardTitle>{row.label}</CardTitle>{row.canReset && row.endpoints.length > 0 && <CardAction><ResetSpeed node={row} refresh={() => refresh(row.node)} /></CardAction>}</CardHeader>
+        <Card key={row.node} size="sm" className="overflow-clip [--sticky-surface:var(--card)]">
+          <Sticky className="-mt-1.5 -mb-1.75 py-1.5">
+            <CardHeader><CardTitle>{row.label}</CardTitle>{row.canReset && row.endpoints.length > 0 && <CardAction><ResetSpeed node={row} refresh={() => refresh(row.node)} /></CardAction>}</CardHeader>
+          </Sticky>
           <CardContent className="overflow-x-auto">
             {!row.endpoints.length ? <p className="text-sm text-muted-foreground">{EMPTY}</p> : <StackTable aria-label={`Model speeds on ${row.label}`}>
               <caption className="pb-2 text-left text-xs text-muted-foreground">Rates and first-token times use a typical uncached prompt. The range under each estimate is its 80% confidence interval. {SPREAD} shows how far 80% of single responses stray from the predicted time.</caption>

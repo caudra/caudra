@@ -15,6 +15,7 @@ import type { NodeId } from "@/lib/node"
 import { useApp } from "@/store"
 import { ConfirmAction } from "#web/components/surfaces/confirm-action"
 import { RowMenu, type RowAction } from "#web/components/surfaces/list-card"
+import { Sticky } from "#web/components/surfaces/sticky"
 import { Button } from "#web/components/ui/button"
 import { Checkbox } from "#web/components/ui/checkbox"
 import { Label } from "#web/components/ui/label"
@@ -77,7 +78,7 @@ export function MachineBar({ label, section, selection, chooseAll, updateAll, te
   const count = section.filter((key) => selection.keys.has(key)).length
   const all = count === 0 ? false : count === section.length ? true : "indeterminate"
   return (
-    <div className="flex flex-wrap items-center gap-x-4 gap-y-2" data-testid={`${testId}-machine-bar`}>
+    <Sticky className="-mx-4 -mt-1 -mb-1.25 flex flex-wrap items-center gap-x-4 gap-y-2 px-4 py-1" data-testid={`${testId}-machine-bar`}>
       {section.length > 0 && (
         <div className="flex items-center gap-2">
           <Checkbox id={`${id}-all`} checked={all} onCheckedChange={() => chooseAll(count < section.length)} aria-label={label} className="pointer-coarse:size-5" data-testid={`${testId}-select-all`} />
@@ -90,7 +91,7 @@ export function MachineBar({ label, section, selection, chooseAll, updateAll, te
           {UPDATE_ALL}
         </Button>
       )}
-    </div>
+    </Sticky>
   )
 }
 

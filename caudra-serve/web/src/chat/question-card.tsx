@@ -54,6 +54,7 @@ import {
   type QuestionDraft,
 } from "@/chat/question"
 import { BoundedText } from "#web/chat/show-more"
+import { Sticky } from "#web/components/surfaces/sticky"
 import { Button } from "#web/components/ui/button"
 import { Card, CardAction, CardContent, CardHeader, CardTitle } from "#web/components/ui/card"
 import { Input } from "#web/components/ui/input"
@@ -64,6 +65,10 @@ import { moveKeyboardTo } from "#web/lib/soft-keyboard"
 import { cn } from "#web/lib/utils"
 import { sharingSpace } from "@/spaces/place"
 import { useApp } from "@/store"
+
+export const QUESTION_HEADING = "-mx-(--card-spacing) px-(--card-spacing) [--sticky-surface:color-mix(in_oklab,var(--tool-attention)_4%,var(--card))]"
+// Longer titles need to scroll with the answers in the short attention card.
+export const MAX_STICKY_TITLE = 32
 
 function AnsweredMark({ answered }: { answered: boolean }) {
   const Icon = answered ? CircleCheckIcon : CircleDashedIcon
@@ -92,12 +97,12 @@ function QuestionField({
 }) {
   const typed = isTyped(question)
   const number = question.answer?.kind === "number"
+  const title = <>{answered !== null && <AnsweredMark answered={answered} />}{question.header}</>
+  const stick = question.options.length > 1 && question.header.length <= MAX_STICKY_TITLE
   return (
-    <fieldset className="flex flex-col gap-1 text-sm" data-question={question.header} data-answered={answered ?? undefined}>
-      <legend className="mb-1 flex items-center gap-1.5 font-medium">
-        {answered !== null && <AnsweredMark answered={answered} />}
-        {question.header}
-      </legend>
+    <fieldset className={cn("relative flex flex-col gap-1 text-sm", stick && "-scroll-mt-5.25")} data-question={question.header} data-answered={answered ?? undefined}>
+      <legend className={stick ? "sr-only" : "mb-1 flex items-center gap-1.5 font-medium"}>{title}</legend>
+      {stick && <Sticky aria-hidden className={`${QUESTION_HEADING} flex items-center gap-1.5 font-medium`}>{title}</Sticky>}
       <BoundedText text={question.question} className="font-sans whitespace-pre-wrap" />
       {question.options.map((option) => (
         <label key={option.label} className="flex items-start gap-2">

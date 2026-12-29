@@ -3,6 +3,7 @@ import { EyeIcon, PencilIcon, PlusIcon, TextCursorInputIcon, Trash2Icon } from "
 
 import { Notice } from "#web/components/surfaces/notice"
 import { RefreshButton, ResourceHeader } from "#web/components/surfaces/panel-header"
+import { Sticky } from "#web/components/surfaces/sticky"
 import { Button } from "#web/components/ui/button"
 import { Checkbox } from "#web/components/ui/checkbox"
 import { Dialog, DialogBody, DialogContent, DialogDescription, DialogFooter, DialogHeader } from "#web/components/ui/dialog"
@@ -137,7 +138,7 @@ export function HubCustomProviders({ usage, added, changed }: { usage: ProviderU
   const entries = data.providers.filter((p) => p.kind === "custom")
   return <section aria-label={P.customProviders} className="flex flex-col gap-4">
     {pageProblem && <Problem manager={manager} />}
-    <section aria-label={P.custom}><h2 className="mb-1 font-semibold">{P.customProviders}</h2>
+    <section aria-label={P.custom}><Sticky className="-mx-4 -mt-1 -mb-0.25 px-4 py-1"><h2 className="font-semibold">{P.customProviders}</h2></Sticky>
       {entries.length === 0 && <p className="text-sm text-muted-foreground">{P.empty}</p>}
       {entries.map((entry) => <DefinitionRow key={entry.slug} entry={entry} definition={definitionOf(entry, manager, open, usageFor(entry.slug, usage, label), added === entry.slug ? P.options : P.edit)} />)}
     </section>
@@ -187,7 +188,7 @@ export function ProvidersPage({ node }: { node: NodeId }) {
       const entries = data.providers.filter((entry) => entry.kind === kind)
       const rest = entries.filter((entry) => !changeable?.providers.some((pool) => pool.provider === entry.slug))
       if (entries.length > 0 && rest.length === 0) return null
-      return <section key={kind} aria-label={P[kind]}><h2 className="mb-1 font-semibold">{P[kind]}</h2>
+      return <section key={kind} aria-label={P[kind]}><Sticky className="-mx-4 -mt-1 -mb-0.25 px-4 py-1"><h2 className="font-semibold">{P[kind]}</h2></Sticky>
         {entries.length === 0 && <p className="text-sm text-muted-foreground">{P.empty}</p>}
         {rest.map((entry) => <DefinitionRow key={entry.slug} entry={entry} definition={definition(entry)} />)}
       </section>

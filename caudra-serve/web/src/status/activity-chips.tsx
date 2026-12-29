@@ -4,6 +4,7 @@ import { BotIcon, MessageCircleQuestionIcon, SquareTerminalIcon, ZapIcon, type L
 
 import { Clock } from "#web/chat/clock-leaf"
 import { LiveDot, StatusPill, stateTone } from "#web/components/surfaces/status-pill"
+import { Sticky, StickyScope } from "#web/components/surfaces/sticky"
 import { Popover, PopoverContent, PopoverTrigger } from "#web/components/ui/popover"
 import { Sheet, SheetBody, SheetContent, SheetHeader, SheetTitle, SheetTrigger } from "#web/components/ui/sheet"
 import { usePhoneLayout } from "#web/hooks/use-mobile"
@@ -49,7 +50,6 @@ const FAILED_BADGE = "bg-destructive/15 text-destructive"
 const NEEDS_APPROVAL = "text-amber-700 dark:text-amber-400"
 const ROW =
   "flex w-full min-w-0 flex-col gap-0.5 rounded-md px-2 py-1.5 text-start text-sm hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring pointer-coarse:min-h-11"
-const GROUP_TITLE = "px-2 pb-1 text-xs font-medium text-muted-foreground"
 const META = "shrink-0 text-xs text-muted-foreground tabular-nums"
 
 /** Opens the session's controls at its hooks, where the chat offers them. */
@@ -230,7 +230,7 @@ function Chips({ sessionId, activity }: { sessionId: string; activity: Activity 
 function Group({ title, children }: { title: string; children: ReactNode }) {
   return (
     <section aria-label={title} className="flex flex-col">
-      <h3 className={GROUP_TITLE}>{title}</h3>
+      <Sticky className="-mx-1 px-3 pb-1 max-lg:-mx-2 max-lg:px-4"><h3 className="text-xs font-medium text-muted-foreground">{title}</h3></Sticky>
       {children}
     </section>
   )
@@ -308,8 +308,8 @@ function Summary({ sessionId, activity }: { sessionId: string; activity: Activit
       <PopoverTrigger className={CHIP} data-testid="activity-summary">
         {chip}
       </PopoverTrigger>
-      <PopoverContent align="start" className="max-h-[min(28rem,70dvh)] w-80 max-w-[calc(100vw-1rem)] overflow-y-auto p-1 py-2" data-testid="activity-popover">
-        {groups}
+      <PopoverContent align="start" className="max-h-[min(28rem,70dvh)] w-80 max-w-[calc(100vw-1rem)] overflow-y-auto p-1 py-2 [--sticky-inset:-0.5rem] [--sticky-surface:var(--popover)]" data-testid="activity-popover">
+        <StickyScope>{groups}</StickyScope>
       </PopoverContent>
     </Popover>
   )

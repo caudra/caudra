@@ -107,7 +107,7 @@ function Way({ label, value, ways, onChange, testId }: { label: string; value: s
 }
 
 function useAgentChoices(part: "models.chat" | "profiles", space: SpaceId | null, node: NodeId | null, activity: ReturnType<typeof useActivity>) {
-  const { lists, status } = useLists(part, activity, node)
+  const { lists, status } = useLists(part, activity, { node })
   const items = useMemo(() => entriesIn(lists).map(({ id }) => id), [lists])
   const blocker = useBlockers(part, space, items)
   const mark = (entry: Entry) => {

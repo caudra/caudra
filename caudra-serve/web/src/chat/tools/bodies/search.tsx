@@ -2,6 +2,7 @@ import { useMemo } from "react"
 
 import { CodeBlock } from "#web/chat/code-block"
 import { FileLink, LineLink } from "#web/chat/file-link"
+import { STICKY_HEADER, STICKY_SCOPE } from "#web/chat/sticky"
 import { Entries, type BodyProps, type OutputOf } from "#web/chat/tools/bodies/kit"
 import { languageOf } from "@/chat/tools/bodies"
 import { graphRowDetail, markedLines, markedPieces, matcherOf, searchCounts, type GrepLine } from "@/chat/tools/search"
@@ -17,8 +18,10 @@ export function GrepBody({ value, input }: BodyProps<OutputOf<"GrepResult">>) {
       </p>
       <Entries entries={value.entries}>
         {(entry) => (
-          <section key={entry.path} className="overflow-hidden rounded border p-2">
-            <FileLink path={entry.path} />
+          <section key={entry.path} className={`${STICKY_SCOPE} overflow-clip rounded border p-2`}>
+            <div className={`${STICKY_HEADER} -mx-2 -my-1 px-2 py-1 max-sm:in-[.tool[data-nested]]:static!`}>
+              <FileLink path={entry.path} />
+            </div>
             <Entries entries={entry.groups}>
               {(group, index) => (
                 <div key={index} className="my-1 border-t pt-1">

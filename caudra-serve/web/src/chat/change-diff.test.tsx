@@ -8,6 +8,7 @@ import TurnFiles from "#web/changes/turn-files"
 import { SIDE_BY_SIDE } from "#web/chat/change-diff"
 import { LiveOutput } from "#web/chat/tools/bodies/kit"
 import { OutputBody } from "#web/chat/tools/bodies/output"
+import "#web/diff/view"
 import { ServicesContext } from "@/chat/transcript"
 import { createAppStore, StoreContext, type AppState } from "@/store"
 

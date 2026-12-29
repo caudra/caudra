@@ -129,7 +129,7 @@ export function RunTrace({ run }: { run: AppRun }) {
           </Notice>
         </DetailSection>
       )}
-      <DetailSection title="Effects">
+      <DetailSection title="Effects" sticky>
         {effects.length > 0 ? (
           <JsonTree value={effects} />
         ) : (
@@ -139,7 +139,7 @@ export function RunTrace({ run }: { run: AppRun }) {
         )}
       </DetailSection>
       {outcome && outcome.logs.length > 0 && (
-        <DetailSection title="Logs">
+        <DetailSection title="Logs" sticky>
           <JsonTree value={outcome.logs} />
         </DetailSection>
       )}

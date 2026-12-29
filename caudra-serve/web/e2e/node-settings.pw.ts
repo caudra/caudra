@@ -27,6 +27,8 @@ const SETTINGS = "/api/n/self/manage/settings"
 const CONFIG_VERSION = 9
 const CANARY = "sk-e2e-canary-0123456789"
 const FLASH_DURATION = "ui.flash_duration_ms"
+/** Below the 40rem from which the node's header keeps its first row in sight. */
+const LOW_WINDOW_PX = 500
 const path = (page: Page) => new URL(page.url()).pathname
 const field = (page: Page, key: string) => page.getByRole("main").getByTestId(`settings-field-${key}`)
 
@@ -213,4 +215,27 @@ test("a control stepped back to from the keyboard comes out from under the node'
   await expect(input).toBeVisible()
 
   await stepBackUnderHeaders(page, input)
+})
+
+test("in a low window the node's name and picker scroll away, and come back when the keyboard reaches them", async ({ page }) => {
+  await signIn(page)
+  await page.setViewportSize({ width: page.viewportSize()!.width, height: LOW_WINDOW_PX })
+  await page.goto(UI_SECTION)
+  const picker = page.getByTestId("node-picker")
+  const help = page.getByTestId("node-header").getByRole("button", { name: /^Help with/ })
+  const input = field(page, FLASH_DURATION).locator("input")
+  await expect(picker).toBeInViewport()
+  await input.focus()
+  await expect(picker).not.toBeInViewport()
+  await page.getByTestId("node-section-overview").focus()
+  await expect(picker).not.toBeInViewport()
+  const place = await input.boundingBox()
+
+  for (const control of [picker, help]) {
+    await page.keyboard.press("Shift+Tab")
+    await expect(control).toBeFocused()
+    await expect(control).toBeInViewport({ ratio: 1 })
+  }
+
+  expect(await input.boundingBox()).toEqual(place)
 })

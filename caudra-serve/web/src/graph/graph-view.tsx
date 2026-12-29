@@ -107,7 +107,7 @@ export default function GraphView({ tab, path, client, version, focused, source 
         <summary className="cursor-pointer px-3 py-1.5 text-xs font-medium text-muted-foreground pointer-coarse:py-3">{OUTLINE_LABEL}</summary>
         <OutlineTree outline={schema} query={query} show={next => { setQuery(next); update({ pane: "table" }) }} />
       </details>
-      <Tabs value={state.pane} onValueChange={pane => update({ pane: pane as GraphPane })} className="flex min-h-[70dvh] min-w-0 flex-1 flex-col gap-0 @3xl:min-h-0">
+      <Tabs value={state.pane} onValueChange={pane => update({ pane: pane as GraphPane })} className="flex min-h-[max(70dvh,32rem)] min-w-0 flex-1 flex-col gap-0 @3xl:min-h-0">
         <TabsList aria-label={GRAPH_PANES_LABEL} className="m-1.5 shrink-0">
           {GRAPH_PANES.map(pane => <TabsTrigger key={pane} value={pane} className="px-3 pointer-coarse:min-h-10">{PANE_NAMES[pane]}</TabsTrigger>)}
         </TabsList>

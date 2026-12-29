@@ -7,7 +7,7 @@ import { ListCard } from "#web/components/surfaces/list-card"
 import { Notice } from "#web/components/surfaces/notice"
 import { RefreshButton, ResourceHeader } from "#web/components/surfaces/panel-header"
 import { StatusPill } from "#web/components/surfaces/status-pill"
-import { Sticky } from "#web/components/surfaces/sticky"
+import { Sticky, StickyStack } from "#web/components/surfaces/sticky"
 import { HelpButton } from "#web/docs/help-button"
 import { AddServer, ICONS, LivePill, LOADING_MCP, McpNotices, ServerCard, ServerList, Target, useServerEditor } from "#web/mcp-servers/server-list"
 import { McpSignInDialog } from "#web/mcp-servers/sign-in-dialog"
@@ -73,7 +73,9 @@ function LentServers({ lent }: { lent: Lent }) {
   const heading = useId()
   return (
     <section aria-labelledby={heading} className="flex flex-col gap-2" data-testid="mcp-lent">
-      <h2 id={heading} className="font-medium">{LENT_SERVERS}</h2>
+      <Sticky className="-mx-4 -mt-1 -mb-1.25 px-4 py-1">
+        <h2 id={heading} className="font-medium">{LENT_SERVERS}</h2>
+      </Sticky>
       <p className="text-sm text-muted-foreground">{LENT_DETAIL}</p>
       {lent.refused.map((refused) => <Notice key={refused.name} tone="warning" data-testid="mcp-lent-refused">{lentRefused(refused.name, refused.code)}</Notice>)}
       {lent.servers.length > 0 && (
@@ -125,21 +127,29 @@ function ProjectServers({ projects, omitted }: { projects: McpProject[]; omitted
   const heading = useId()
   return (
     <section aria-labelledby={heading} className="flex flex-col gap-2" data-testid="mcp-projects">
-      <div className="flex items-center gap-1">
-        <h2 id={heading} className="font-medium">{PROJECT_SERVERS}</h2>
-        <HelpButton topic="mcp-project-trust" label={PROJECT_SERVERS} className="pointer-coarse:size-11" />
-      </div>
-      <p className="text-sm text-muted-foreground">{PROJECT_DETAIL}</p>
-      {projects.map((project) => (
-        <section key={project.root} aria-label={project.root} className="flex flex-col gap-2" data-testid="mcp-project">
-          <h3 className="font-mono text-xs break-all text-muted-foreground">{project.root}</h3>
-          {project.problem && <Notice tone="warning">{PROJECT_PROBLEMS[project.problem]}</Notice>}
-          <ul className="flex flex-col gap-2">
-            {project.servers.map((server) => <ProjectServerCard key={server.name} server={server} />)}
-          </ul>
-        </section>
-      ))}
-      {omitted > 0 && <p className="text-xs text-muted-foreground">{projectsOmitted(omitted)}</p>}
+      <StickyStack
+        className="-mx-4 -mt-1 -mb-1.25 flex items-center gap-1 px-4 py-1"
+        header={
+          <>
+            <h2 id={heading} className="font-medium">{PROJECT_SERVERS}</h2>
+            <HelpButton topic="mcp-project-trust" label={PROJECT_SERVERS} className="pointer-coarse:size-11" />
+          </>
+        }
+      >
+        <p className="text-sm text-muted-foreground">{PROJECT_DETAIL}</p>
+        {projects.map((project) => (
+          <section key={project.root} aria-label={project.root} className="flex flex-col gap-2" data-testid="mcp-project">
+            <Sticky className="-mx-4 -mt-1 -mb-1.25 px-4 py-1">
+              <h3 className="font-mono text-xs break-all text-muted-foreground">{project.root}</h3>
+            </Sticky>
+            {project.problem && <Notice tone="warning">{PROJECT_PROBLEMS[project.problem]}</Notice>}
+            <ul className="flex flex-col gap-2">
+              {project.servers.map((server) => <ProjectServerCard key={server.name} server={server} />)}
+            </ul>
+          </section>
+        ))}
+        {omitted > 0 && <p className="text-xs text-muted-foreground">{projectsOmitted(omitted)}</p>}
+      </StickyStack>
     </section>
   )
 }

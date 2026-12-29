@@ -6,13 +6,13 @@ import { entriesIn, useActivity, useBlockers, useLists } from "#web/spaces/entri
 import { EntryField, matching, type Entry, type Said } from "#web/spaces/entry-field"
 import { sayWebsite, siteOfLink } from "#web/spaces/website-entry"
 import type { ItemSet, SetPart, SpaceId } from "@/spaces/api"
-import { covering, namesIn, withNames, withoutNames } from "@/spaces/model"
+import { covering, heldBy, namesIn, withNames, withoutNames } from "@/spaces/model"
 import {
   ALL_EXCEPT_THESE,
   ALL_EXCEPT_THESE_DETAIL,
   alreadyCovers,
   blockedBy,
-  IN_THIS_LIMIT,
+  coveredBy,
   ONLY_THESE,
   ONLY_THESE_DETAIL,
   partTitle,
@@ -27,6 +27,8 @@ const FORMS = ["unset", "only", "except"] as const
 type Form = (typeof FORMS)[number]
 const NOTHING_OPENED = "No website was opened here yet. Paste a link or type one."
 const NOTHING_KNOWN = "Nothing to choose from yet. Type a name."
+const TICK_NAMES = "Tick a name to add it, or tick it again to leave it out."
+const OTHER_NAMES = "Blocking a model also blocks its other names, such as a dated release."
 const CHECK_NAME_MS = 300
 
 const setOf = (form: Form, names: string[]): ItemSet | undefined => (form === "unset" ? undefined : form === "only" ? { only: names } : { except: names })
@@ -38,7 +40,7 @@ interface NameContext {
   known: Entry[]
   /** Whether the list has something for the text. */
   finds: boolean
-  /** Whether something was ticked while the text stood there, so the text is a search and no name to add. */
+  /** Whether the text is a search that something was ticked by. */
   searched: boolean
 }
 
@@ -46,7 +48,7 @@ interface NameContext {
 function sayName(text: string, { part, only, names, known, finds, searched }: NameContext): { said: Said; name: string | null; held?: boolean } {
   const name = text.trim()
   const lower = name.toLowerCase()
-  if (name === "") return { said: { text: names.length > 0 ? (spellingText(part) ?? "Tick a name to add it, or tick it again to leave it out.") : only ? "Nothing is picked yet, so agents here could use none of them." : "Nothing is picked yet, so this blocks none of them." }, name: null }
+  if (name === "") return { said: { text: names.length > 0 ? (spellingText(part) ?? (!only && part.startsWith("models.") ? OTHER_NAMES : TICK_NAMES)) : only ? "Nothing is picked yet, so agents here could use none of them." : "Nothing is picked yet, so this blocks none of them." }, name: null }
   const holder = names.find((entry) => covering(part, entry)(name))
   if (holder !== undefined) return { said: { text: alreadyCovers(holder, name) }, name: null, held: true }
   if (known.some(({ id }) => id === name)) return { said: { text: `${name} is not picked yet.` }, name }
@@ -76,29 +78,26 @@ export function SetEditor({ part, space, value, onChange, unset, above, problem,
 }) {
   const id = useId()
   const focusChosen = useAutoFocus<HTMLInputElement>(undefined, true)
-  const { lists, status } = useLists(part, useActivity(space))
   const [form, setForm] = useState<Form>(value === undefined ? "unset" : "only" in value ? "only" : "except")
   const [names, setNames] = useState(() => (value ? namesIn(value) : []))
   const [first, setFirst] = useState(names)
+  const { lists, status } = useLists(part, useActivity(space), { first })
   const [text, setText] = useState("")
-  /** The text that something was ticked by. */
-  const [search, setSearch] = useState("")
+  /** Whether something was ticked while the text stood there, so the text is a search and no name to add. */
+  const [searched, setSearched] = useState(false)
   const [link, setLink] = useState<string | null>(null)
   const websites = part === "websites"
   const known = useMemo(() => entriesIn(lists), [lists])
-  const wholes = lists.flatMap(({ whole }) => whole ?? [])
+  const items = useMemo(() => known.map((entry) => entry.id), [known])
+  const wholes = useMemo(() => lists.flatMap(({ whole }) => whole ?? []), [lists])
   const only = form === "only"
-  const all = [
-    { title: IN_THIS_LIMIT, entries: first.map((name) => known.find((entry) => entry.id === name) ?? { id: name }) },
-    ...lists.map((list) => ({ ...list, members: list.members ?? list.entries, entries: list.entries.filter(({ id }) => !first.includes(id)) })),
-  ]
   const { said, name, held = false } = websites
-    ? sayWebsite(text, { only, names, known: known.map((entry) => entry.id), link })
-    : sayName(text, { part, only, names, known: [...known, ...wholes.map((id) => ({ id }))], finds: matching(all, text).length > 0, searched: text === search })
-  const waiting = form !== "unset" && text.trim() !== "" && !held && text !== search
+    ? sayWebsite(text, { only, names, known: items, link })
+    : sayName(text, { part, only, names, known: [...known, ...wholes.map((id) => ({ id }))], finds: matching(lists, text).length > 0, searched })
+  const waiting = form !== "unset" && text.trim() !== "" && !held && !searched
   const written = useDebounced(name, CHECK_NAME_MS)
-  const items = useMemo(() => [...new Set([...first, ...known.map((entry) => entry.id), ...(written ? [written] : [])])], [first, known, written])
-  const blockerOf = useBlockers(part, above, items)
+  const asked = useMemo(() => (written === null || items.includes(written) ? items : [...items, written]), [items, written])
+  const blockerOf = useBlockers(part, above, asked)
   const blocker = name && blockerOf(name)
   const help = blocker ? { text: `${blockedBy(blocker)}. ${only ? `Adding ${name} here won't allow it.` : `You don't need to block ${name} here too.`}` } : said
   const forms = {
@@ -106,22 +105,24 @@ export function SetEditor({ part, space, value, onChange, unset, above, problem,
     only: { label: ONLY_THESE, detail: ONLY_THESE_DETAIL },
     except: { label: ALL_EXCEPT_THESE, detail: ALL_EXCEPT_THESE_DETAIL },
   }
+  const holders = useMemo(() => heldBy(part, names, items, wholes), [part, names, items, wholes])
+  const ticked = [...holders.keys()]
   const noted = (entry: Entry): Entry => {
+    const holder = holders.get(entry.id)
     const blocker = blockerOf(entry.id)
-    return blocker ? { ...entry, note: blockedBy(blocker) } : entry
+    const notes = [holder && coveredBy(holder), blocker && blockedBy(blocker)].filter(Boolean)
+    return { ...entry, off: holder !== undefined, note: notes.join(" · ") || entry.note }
   }
-  const holds = names.map((name) => covering(part, name))
-  const ticked = [...items, ...wholes].filter((id) => holds.some((held) => held(id)))
 
   useEffect(() => { onChange(setOf(form, names), waiting) }, [form, names, waiting])
 
   const tick = (ids: string[], on: boolean) => {
     setNames(on ? withNames(part, names, ids) : withoutNames(part, names, ids, items))
-    setSearch(text)
+    setSearched(true)
   }
   const add = () => {
     if (name === null) return
-    if (!known.some((entry) => entry.id === name) && !first.includes(name)) setFirst([name, ...first])
+    if (!items.includes(name)) setFirst([name, ...first])
     setNames(withNames(part, names, [name]))
     setText("")
   }
@@ -155,8 +156,13 @@ export function SetEditor({ part, space, value, onChange, unset, above, problem,
         <EntryField
           label={known.length > 0 ? (websites ? SEARCH_OR_PASTE : SEARCH_OR_TYPE) : websites ? PASTE_OR_TYPE : TYPE_A_NAME}
           value={text}
-          onChange={(next) => { setText(next); setLink((link) => next === link ? link : null) }}
-          lists={all.map((list) => ({ ...list, entries: list.entries.map(noted) }))}
+          onChange={(next) => { setText(next); setSearched(false); setLink((link) => next === link ? link : null) }}
+          lists={lists.map(({ title, entries, members, whole }) => ({
+            title,
+            entries: entries.map(noted),
+            members: members?.map(noted),
+            whole: whole !== undefined && holders.get(whole) === undefined ? whole : undefined,
+          }))}
           status={status}
           ticked={ticked}
           pick={({ id }) => tick([id], !ticked.includes(id))}

@@ -51,6 +51,7 @@ import { ReorderList } from "#web/provider-accounts/reorder-list"
 import { RenameProviderAccountDialog } from "#web/provider-accounts/rename-dialog"
 import { Notice } from "#web/components/surfaces/notice"
 import { StatusPill, type PillTone } from "#web/components/surfaces/status-pill"
+import { Sticky } from "#web/components/surfaces/sticky"
 import { Badge } from "#web/components/ui/badge"
 import { Button } from "#web/components/ui/button"
 import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "#web/components/ui/card"
@@ -147,19 +148,23 @@ function PoolCard({ node, provider, editor, definition, renamed }: { node: NodeI
     return providerAccount ? providerAccountName(providerAccount) : selection
   }
   return (
-    <Card role="region" aria-label={provider.name} data-testid="provider-pool" data-provider={provider.provider} className={cn("gap-4", focus.focused && FOCUSED_RING)} {...focus.attributes}>
+    <Card role="region" aria-label={provider.name} data-testid="provider-pool" data-provider={provider.provider} className={cn("relative gap-4 overflow-clip [--sticky-surface:var(--card)]", focus.focused && FOCUSED_RING)} {...focus.attributes}>
+      <Sticky className="-mt-1 -mb-4 py-1">
+        <CardHeader>
+          <CardTitle className="flex flex-wrap items-center gap-2 text-base">{provider.name}<AttentionMark path={`pool:${node}:${provider.provider}`} /></CardTitle>
+          <CardAction className="flex flex-wrap items-center justify-end gap-2">
+            {provider.auto ? (
+              <StatusPill size="sm" tone={provider.next?.exhausted ? "warn" : "busy"} icon={ArrowRightIcon} label={nextUpText(provider.next, nameOf)} data-testid="next-up" />
+            ) : (
+              <StatusPill size="sm" icon={PinIcon} label={`${PINNED}: ${selectionName(effectiveSelection(provider))}`} data-testid="next-up" />
+            )}
+            {definition?.actions}
+          </CardAction>
+        </CardHeader>
+      </Sticky>
       <CardHeader>
-        <CardTitle className="flex flex-wrap items-center gap-2 text-base">{provider.name}<AttentionMark path={`pool:${node}:${provider.provider}`} /></CardTitle>
-        {definition && <div className="col-start-1 flex min-w-0 flex-col text-xs text-muted-foreground">{definition.details}</div>}
+        {definition && <div className="flex min-w-0 flex-col text-xs text-muted-foreground">{definition.details}</div>}
         {provider.auto && <CardDescription className="text-xs">{NEXT_UP_DETAIL}</CardDescription>}
-        <CardAction className="flex flex-wrap items-center justify-end gap-2">
-          {provider.auto ? (
-            <StatusPill size="sm" tone={provider.next?.exhausted ? "warn" : "busy"} icon={ArrowRightIcon} label={nextUpText(provider.next, nameOf)} data-testid="next-up" />
-          ) : (
-            <StatusPill size="sm" icon={PinIcon} label={`${PINNED}: ${selectionName(effectiveSelection(provider))}`} data-testid="next-up" />
-          )}
-          {definition?.actions}
-        </CardAction>
       </CardHeader>
       <CardContent className="flex flex-col gap-5">
         {focus.note}
@@ -171,7 +176,7 @@ function PoolCard({ node, provider, editor, definition, renamed }: { node: NodeI
         <Group title={SELECTION} topic="provider-account-selection" id={`${ids}-selection`}>
           <div className="flex flex-wrap items-center gap-2">
             <ToggleGroup
-              type="single" variant="outline" size="sm" spacing={0} aria-labelledby={`${ids}-selection`} value={pinned ? PINNED : AUTO}
+              className="isolate" type="single" variant="outline" size="sm" spacing={0} aria-labelledby={`${ids}-selection`} value={pinned ? PINNED : AUTO}
               onValueChange={(chosen) => {
                 if (chosen === AUTO) edit({ selection: AUTO })
                 else if (chosen === PINNED && !pinned) edit({ selection: firstPin(provider) ?? AUTO })
@@ -339,13 +344,15 @@ function AcrossCard({ providerAccounts, editor }: { providerAccounts: ProviderAc
   const left = providerAccounts.providers.map((provider) => provider.provider).filter((provider) => !chosen.includes(provider))
   const problem = acrossProblem(chosen)
   return (
-    <Card role="region" aria-labelledby={id} data-testid="across-providers" className="gap-3">
-      <CardHeader>
-        <CardTitle id={id} className="flex items-center gap-1 text-base">
-          {ACROSS}
-          <HelpButton topic="provider-account-across" label={ACROSS} className="size-6 pointer-coarse:size-11" />
-        </CardTitle>
-      </CardHeader>
+    <Card role="region" aria-labelledby={id} data-testid="across-providers" className="relative gap-3 overflow-clip [--sticky-surface:var(--card)]">
+      <Sticky className="-mt-1 -mb-1.25 py-1">
+        <CardHeader>
+          <CardTitle id={id} className="flex items-center gap-1 text-base">
+            {ACROSS}
+            <HelpButton topic="provider-account-across" label={ACROSS} className="size-6 pointer-coarse:size-11" />
+          </CardTitle>
+        </CardHeader>
+      </Sticky>
       <CardContent className="flex flex-col gap-3">
         <p className="text-xs text-muted-foreground">{ACROSS_DETAIL}</p>
         {chosen.length === 0 && <p className="text-sm text-muted-foreground" data-testid="across-off">{ACROSS_OFF}</p>}

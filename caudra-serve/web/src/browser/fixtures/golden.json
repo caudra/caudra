@@ -1251,6 +1251,37 @@
       ]
     }
   ],
+  "running": [
+    {
+      "profile": "work",
+      "projects": [
+        {
+          "id": "p1",
+          "name": "shop",
+          "tabs": 2
+        },
+        {
+          "id": "p2",
+          "name": "blog",
+          "tabs": 0
+        }
+      ],
+      "pid": 4242,
+      "memoryBytes": 327155712
+    },
+    {
+      "profile": "project-p3",
+      "projects": [
+        {
+          "id": "p3",
+          "name": null,
+          "tabs": 0
+        }
+      ],
+      "pid": null,
+      "memoryBytes": null
+    }
+  ],
   "createProfile": {
     "name": "work"
   },

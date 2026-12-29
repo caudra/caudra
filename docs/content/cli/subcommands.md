@@ -618,7 +618,15 @@ caudra skills 'caudra-docs?shell timeout'
 
 ## `caudra browser`
 
-`caudra browser profile` manages [built-in browser profiles](/docs/serve/browser/#browser-profiles) for `caudra serve`.
+`caudra browser` lists and stops the [browsers that `caudra serve` runs](/docs/serve/browser/#running-browsers) and manages their [profiles](/docs/serve/browser/#browser-profiles).
+
+```bash
+caudra browser list [--json]
+caudra browser stop <profile>...
+caudra browser stop --all
+```
+
+`list` prints each running browser's profile, projects with their open tabs, memory, and process ID. `--json` prints each browser as a line of JSON. `stop` closes the tabs of the named browsers and keeps their cookies and logins.
 
 ```bash
 caudra browser profile list [--json]
@@ -630,7 +638,7 @@ caudra browser profile extensions <name> [--add <dir>]... [--remove <dir>]...
 caudra browser profile cookies import [<name> | --project <dir>] --from <path> --domain <domain>... [--yes]
 ```
 
-| Command | Action |
+| `caudra browser profile` | Action |
 |---------|--------|
 | `list` | List the named profiles and the projects that use each. `--json` prints each profile as a line of JSON |
 | `create <NAME>` | Create a named profile. Names use lowercase letters, digits, `-`, and `_` |

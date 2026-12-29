@@ -118,9 +118,9 @@ export const TONES: Record<Attention, string> = {
  * once a pointer or the keyboard shows it. */
 const UNDER_ACTIONS =
   "min-w-8 text-right group-hover/menu-item:invisible group-has-[:focus-visible]/menu-item:invisible group-has-[[aria-expanded=true]]/menu-item:invisible"
-/** Leaves room for the rows at the top of the list and the heading of a section, which stay above the row. */
+/** Leaves room for the search bar, the shelf and, in Recent, the day. */
 const BELOW_HEADING =
-  "scroll-mt-[calc(var(--list-top,0px)+2rem)] max-md:scroll-mt-[calc(var(--list-top,0px)+2.75rem)] pointer-coarse:scroll-mt-[calc(var(--list-top,0px)+2.75rem)]"
+  "scroll-mt-[calc(var(--list-top,0px)+var(--shelf-height,2rem)+var(--day-height,0px))]"
 /** Over the end of the row's title line, opaque so the title never shows through. */
 const OVER_ROW =
   "absolute top-0 right-1 size-7 bg-sidebar-accent text-sidebar-accent-foreground opacity-0 hover:bg-[color-mix(in_oklch,var(--sidebar-accent),var(--sidebar-foreground)_8%)] aria-expanded:bg-[color-mix(in_oklch,var(--sidebar-accent),var(--sidebar-foreground)_8%)] dark:hover:bg-[color-mix(in_oklch,var(--sidebar-accent),var(--sidebar-foreground)_8%)] group-hover/menu-item:opacity-100 group-has-[:focus-visible]/menu-item:opacity-100 aria-expanded:opacity-100"

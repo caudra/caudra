@@ -57,7 +57,7 @@ const INSERTED = "bg-emerald-500/10"
 const DELETED = "bg-red-500/10 text-muted-foreground line-through"
 /** Toolbar-sized options whose hit area still reaches 44px on a coarse pointer. */
 const OPTION = "h-7 px-2.5 text-xs pointer-coarse:min-h-11 pointer-coarse:px-3"
-const HEADING = "sticky bg-muted px-2 py-0.5 text-center font-normal text-muted-foreground"
+const HEADING = "sticky px-2 py-0.5 text-center font-normal text-muted-foreground"
 const CELL = "max-w-48 truncate border px-1.5 py-0.5 text-left font-normal whitespace-pre focus-visible:outline-2 focus-visible:outline-ring"
 const NOTE = "px-3 py-1 text-xs text-muted-foreground"
 
@@ -206,6 +206,8 @@ function lineName(line: Line, name: (number: number) => string): string {
   return line.old === null || line.old === line.new ? named(line.new) : `${named(line.old)}→${named(line.new)}`
 }
 const lineStyle = (line: Line) => line.old === null ? INSERTED : line.new === null ? DELETED : ""
+const headingStyle = (line: Line) => line.old === null ? "bg-[color-mix(in_oklab,var(--color-emerald-500)_10%,var(--muted))]"
+  : line.new === null ? "bg-[color-mix(in_oklab,var(--color-red-500)_10%,var(--muted))] line-through" : "bg-muted"
 const lineMark = (line: Line) => line.old === null ? MARKS.added : line.new === null ? MARKS.removed : ""
 
 /** A window of the aligned grid, `start` at its top left. */
@@ -219,12 +221,12 @@ function Grid({ diff, start, setStart, focus }: { diff: SheetDiff; start: { row:
     <div className="min-h-0 flex-1 overflow-auto">
       <table className="border-collapse text-xs" aria-label={sheetName(diff)}>
         <thead><tr>
-          <th className={`${HEADING} top-0 left-0 z-20`} />
-          {columns.map((column, offset) => <th key={offset} scope="col" className={`${HEADING} top-0 z-10 ${lineStyle(column)}`}>{lineMark(column)}{lineName(column, columnName)}</th>)}
+          <th className={`${HEADING} top-0 left-0 z-20 bg-muted`} />
+          {columns.map((column, offset) => <th key={offset} scope="col" className={`${HEADING} top-0 z-10 ${headingStyle(column)}`}>{lineMark(column)}{lineName(column, columnName)}</th>)}
         </tr></thead>
         <tbody>
           {rows.map((row, rowOffset) => <tr key={rowOffset} className={lineStyle(row)}>
-            <th scope="row" className={`${HEADING} left-0 z-10 tabular-nums ${lineStyle(row)}`}>{lineMark(row)}{lineName(row, String)}</th>
+            <th scope="row" className={`${HEADING} left-0 z-10 tabular-nums ${headingStyle(row)}`}>{lineMark(row)}{lineName(row, String)}</th>
             {columns.map((column, columnOffset) => {
               const cell = changed.get(place(start.row + rowOffset, start.column + columnOffset))
               const text = cell ? (cell.change === "removed" ? cell.before.shown : String(cell.after.value)) : shownCell(row, column)?.shown ?? ""

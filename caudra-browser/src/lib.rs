@@ -26,6 +26,7 @@ mod identity;
 pub mod ladder;
 mod launch;
 pub mod marks;
+mod memory;
 pub mod names;
 pub mod network;
 pub mod observe;

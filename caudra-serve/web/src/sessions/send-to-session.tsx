@@ -2,6 +2,7 @@ import { useEffect, useId, useRef, useState, useSyncExternalStore, type Keyboard
 import { ChevronDownIcon, PlusIcon, SendIcon } from "lucide-react"
 import { useShallow } from "zustand/react/shallow"
 
+import { Sticky, StickyScope } from "#web/components/surfaces/sticky"
 import { Button } from "#web/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "#web/components/ui/dialog"
 import { menuParts, type MenuKind } from "#web/components/ui/menu-parts"
@@ -141,22 +142,24 @@ export function SessionPickerBody({ sendTo, pick, start }: { sendTo: SendTo; pic
         }}
       />
       {sendTo.lost && <p className="px-3 text-sm text-muted-foreground">{noLongerAvailable(sendTo.lost.title)}</p>}
-      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto overscroll-contain">
+      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto overscroll-contain [--sticky-surface:var(--popover)]">
         <div ref={list} id={`${prefix}-list`} role="listbox" aria-label={PICKER_TITLE}>
-          {TARGET_GROUPS.map((group) => {
-            const grouped = rows.flatMap((row, index) => (row.group === group ? [{ row, index }] : []))
-            if (grouped.length === 0) return null
-            return (
-              <div key={group} role="group" aria-labelledby={`${prefix}-${group}`}>
-                <div id={`${prefix}-${group}`} className="px-3 pt-2 pb-1 text-xs font-medium text-muted-foreground">
-                  {GROUP_LABELS[group]}
+          <StickyScope>
+            {TARGET_GROUPS.map((group) => {
+              const grouped = rows.flatMap((row, index) => (row.group === group ? [{ row, index }] : []))
+              if (grouped.length === 0) return null
+              return (
+                <div key={group} role="group" aria-labelledby={`${prefix}-${group}`}>
+                  <Sticky id={`${prefix}-${group}`} className="px-3 pt-2 pb-1 text-xs font-medium text-muted-foreground">
+                    {GROUP_LABELS[group]}
+                  </Sticky>
+                  {grouped.map(({ row, index }) => (
+                    <CandidateRow key={row.id} candidate={row} id={optionId(index)} selected={index === selected} onPick={() => pick(row)} onHover={() => setSelection(index)} />
+                  ))}
                 </div>
-                {grouped.map(({ row, index }) => (
-                  <CandidateRow key={row.id} candidate={row} id={optionId(index)} selected={index === selected} onPick={() => pick(row)} onHover={() => setSelection(index)} />
-                ))}
-              </div>
-            )
-          })}
+              )
+            })}
+          </StickyScope>
         </div>
         {status && (
           <p role="status" className="px-3 py-2 text-sm text-muted-foreground">

@@ -137,7 +137,7 @@ function Picker({ worktree, kind, link = {}, close, busy, setBusy }: { worktree:
     {replacing ? <Replacements key={JSON.stringify(replacementRequest)} hostKey={keyOf(worktree)} client={client} request={replacementRequest} busy={busy} setBusy={setBusy} close={close} /> : <>
     <div className="flex items-center justify-between text-xs text-muted-foreground"><span role="status">{phase}{hits.length > 0 ? ` · ${hits.length} matches` : ""}</span>{kind === "search" && phase === "Searching…" && <button className="wb-action" onClick={() => { if (socket.current?.readyState === WebSocket.OPEN) sendSearch(socket.current, { op: "cancel", id: run.current }) }}>Cancel search</button>}</div>
     {error && <p role="alert" className="wb-error">{error}</p>}
-    <div ref={results} className="min-h-0 overflow-auto overscroll-contain" aria-label="Search results">
+    <div ref={results} className="min-h-0 overflow-auto overscroll-contain has-[h3]:scroll-pt-8" aria-label="Search results">
       {kind === "quick" ? paths.map((path, index) => <button key={path} data-result={index} className={`block min-h-11 w-full truncate rounded px-3 text-left text-sm ${selection === index ? "bg-accent" : "hover:bg-accent"}`} onClick={() => open(path)}>{path}</button>) : [...groups].map(([path, hits]) => <section key={path} className="mb-3">
         <h3 className="sticky top-0 truncate bg-popover py-2 text-xs font-medium" title={path}>{path}</h3>
         {hits.map(hit => {

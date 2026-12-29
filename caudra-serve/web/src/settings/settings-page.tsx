@@ -7,10 +7,10 @@ import { BulkApply } from "#web/bulk/bulk-apply"
 import { APPLY_TO_OTHERS, applyKeyLabel } from "@/bulk/words"
 import { EmptyState } from "#web/components/surfaces/empty-state"
 import { Notice } from "#web/components/surfaces/notice"
-import { Sticky, useStickyTop } from "#web/components/surfaces/sticky"
+import { Sticky, StickyStack, useStickyTop } from "#web/components/surfaces/sticky"
 import { Badge } from "#web/components/ui/badge"
 import { Button } from "#web/components/ui/button"
-import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from "#web/components/ui/card"
+import { Card, CardContent, CardDescription, CardTitle } from "#web/components/ui/card"
 import { Checkbox } from "#web/components/ui/checkbox"
 import { Input } from "#web/components/ui/input"
 import { Label } from "#web/components/ui/label"
@@ -129,19 +129,26 @@ export function SettingsPage({ node, section, instances }: { node: NodeId; secti
               ))}
             </nav>
             <div className="flex min-w-0 flex-1 flex-col gap-4">
-              <Sticky className="-mx-1 -my-2 flex flex-wrap items-center gap-2 px-1 py-2" data-testid="settings-section-bar">
-                <SectionPicker node={node} sections={sections} current={shown?.id} />
-                <h2 className="text-base font-semibold @max-2xl:sr-only">{shown?.title}</h2>
-              </Sticky>
-              <p className="text-sm text-muted-foreground" data-testid="settings-target">{SETTINGS_DETAIL}</p>
-              <ProjectPicker node={node} form={form} />
-              {form.project?.state === "failed" && <Notice tone="danger" data-testid="settings-project-failed">{form.project.message}</Notice>}
-              {shown ? (
-                <SectionForm key={shown.id} section={shown} form={form} settings={view.reply.settings} project={project} apply={apply} />
-              ) : (
-                section !== undefined && <p role="status" className="text-muted-foreground">{NO_SUCH_SECTION}</p>
-              )}
-              <SaveBar form={form} />
+              <StickyStack
+                className="-mx-1 -my-2 flex flex-wrap items-center gap-2 px-1 py-2"
+                data-testid="settings-section-bar"
+                header={
+                  <>
+                    <SectionPicker node={node} sections={sections} current={shown?.id} />
+                    <h2 className="text-base font-semibold @max-2xl:sr-only">{shown?.title}</h2>
+                  </>
+                }
+              >
+                <p className="text-sm text-muted-foreground" data-testid="settings-target">{SETTINGS_DETAIL}</p>
+                <ProjectPicker node={node} form={form} />
+                {form.project?.state === "failed" && <Notice tone="danger" data-testid="settings-project-failed">{form.project.message}</Notice>}
+                {shown ? (
+                  <SectionForm key={shown.id} section={shown} form={form} settings={view.reply.settings} project={project} apply={apply} />
+                ) : (
+                  section !== undefined && <p role="status" className="text-muted-foreground">{NO_SUCH_SECTION}</p>
+                )}
+                <SaveBar form={form} />
+              </StickyStack>
             </div>
           </div>
           {seed && <BulkApply start={seed} open={applying} onOpenChange={setApplying} opener={opener} />}
@@ -246,19 +253,15 @@ function TableCard({ table, form, settings, project, apply }: Omit<SectionProps,
   const title = tableTitle(table)
   const path = table.path.length > 0 ? `[${table.path.join(".")}]` : null
   return (
-    <Card size="sm" aria-label={title} role="group" data-testid={`settings-table-${table.path.join(".") || "top"}`}>
-      <CardHeader className="border-b">
-        <CardTitle className="flex flex-wrap items-baseline gap-x-2">
+    <Card size="sm" aria-label={title} role="group" className="overflow-clip [--sticky-surface:var(--card)]" data-testid={`settings-table-${table.path.join(".") || "top"}`}>
+      <Sticky className="-mt-2 -mb-3 flex items-center gap-1 px-3 pt-2 pb-0.75">
+        <CardTitle className="flex flex-1 flex-wrap items-baseline gap-x-2">
           {title}
           {path && <code className="text-xs font-normal text-muted-foreground">{path}</code>}
         </CardTitle>
-        {table.summary && <CardDescription>{table.summary}</CardDescription>}
-        {table.docs && (
-          <CardAction>
-            <HelpButton address={table.docs} label={title} className="pointer-coarse:size-11" />
-          </CardAction>
-        )}
-      </CardHeader>
+        {table.docs && <HelpButton address={table.docs} label={title} className="-mt-1.25 -mb-0.75" />}
+      </Sticky>
+      <CardDescription className="border-b px-3 pb-3">{table.summary}</CardDescription>
       <CardContent className="flex flex-col divide-y">
         {table.fields.map((field) => (
           <FieldRow
@@ -470,7 +473,7 @@ function ValueControl({ id, labelId, field, input, invalid, disabled, set }: Val
       )
     case "choice":
       return segmented(field) ? (
-        <ToggleGroup id={id} aria-labelledby={labelId} type="single" variant="outline" size="sm" spacing={0} disabled={disabled} value={String(input)} onValueChange={(chosen) => { if (chosen) set(chosen) }} aria-invalid={invalid} className="flex-wrap">
+        <ToggleGroup id={id} aria-labelledby={labelId} type="single" variant="outline" size="sm" spacing={0} disabled={disabled} value={String(input)} onValueChange={(chosen) => { if (chosen) set(chosen) }} aria-invalid={invalid} className="isolate flex-wrap">
           {field.choices.map((choice) => <ToggleGroupItem key={choice} value={choice} className="px-3 text-muted-foreground data-[state=on]:bg-primary data-[state=on]:text-primary-foreground pointer-coarse:min-h-11">{choice}</ToggleGroupItem>)}
         </ToggleGroup>
       ) : (
