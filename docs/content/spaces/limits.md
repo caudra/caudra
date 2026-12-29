@@ -142,12 +142,13 @@ Every other place is refused, such as your documents, settings in your home dire
 
 - A new repository becomes a project when a session starts in it, so agents can change files there from the first message on.
 - In any other folder, agents only read until you [make it a project](/docs/projects/#make-a-folder-a-project), also in a session that you started there. The refusal then names the folder and the `Projects` page.
+- Your home directory never counts as a project, even after you choose `Split off` for it. Start the session in a folder below it instead.
 - You can start a session in any folder and move one there with `/cd`. An [app](/docs/apps/triggers/#sessions-from-a-trigger) can start sessions only in projects.
 - `false` in an inner space does not lift the limit of the space around it.
 
 The limit does not hold for:
 
-- Commands in the host shell. [Allow only commands that read](#allow-only-commands-that-read) or block the `shell` tool where that matters.
+- Commands in the host shell, and the `git` and `gh` commands that [`pstack`](/docs/code/#pstack-scripts) runs. [Allow only commands that read](#allow-only-commands-that-read) or block the `shell` tool where that matters. Both also refuse `pstack`.
 - Tools of MCP servers and plugins
 - Files in a [computer](/docs/spaces/computers/)
 - Agents of another space that are shared with this one. They work under their own limits.

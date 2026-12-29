@@ -158,7 +158,7 @@ Choose `Pause…` in the overview row menu to [stop work](/docs/spaces/#pause-a-
 | --- | --- |
 | `Used so far` | The tools, websites, models, provider accounts and connections that sessions used, how many sessions used each one, and a link to the first of them |
 | `Latest shell commands` | Up to ten commands that succeeded in the last five sessions that used a tool |
-| `Blocked lately` | Up to 20 refusals that would happen again now, each with its session. Those of the session that was active last come first. `Allow in Release` [lifts the limit](/docs/spaces/limits/#allow-something-from-a-chat). If the space allows no commands, one that only reads also gets `Allow read-only commands in Release`, which leaves all other commands blocked. |
+| `Blocked lately` | Up to 20 refusals by limits that still hold, each with its session. Those of the session that was active last come first. `Allow in Release` [lifts the limit](/docs/spaces/limits/#allow-something-from-a-chat). If the space allows no commands, one that only reads also gets `Allow read-only commands in Release`, which leaves all other commands blocked. |
 
 - `Websites` lists the pages that agents opened or fetched. It leaves out what a page loads by itself.
 - [Linked machines](/docs/serve/nodes/) and [sessions in a computer](/docs/computers/sessions/) follow the same limits. The page leaves out what they used.
