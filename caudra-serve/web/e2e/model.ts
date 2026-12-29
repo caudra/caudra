@@ -775,7 +775,8 @@ export const SCENARIOS: Scenario[] = [{
   { prompt: BTW_SUMMARY_PROMPT, turns: [{ text: BTW_SUMMARY_ANSWER }] },
   { prompt: BTW_REFINE_PROMPT, turns: [{ text: BTW_REFINE_ANSWER }] },
   { prompt: NODE_PROMPT, turns: [{ tool: { name: "shell", arguments: { command: `printf '%s\\n' '${NODE_NOTE_TEXT.trim()}' > ${NODE_NOTE}` } } }, { text: NODE_REPLY }] },
-  { prompt: LOOK_PROMPT, turns: [{ tool: { name: "shell", arguments: { command: "cat fixture.txt" } } }, { text: LOOK_REPLY }] },
+  // Without a flag, Caudra refuses `cat` anywhere and names `file_read` instead.
+  { prompt: LOOK_PROMPT, turns: [{ tool: { name: "shell", arguments: { command: "cat -n fixture.txt" } } }, { text: LOOK_REPLY }] },
   { prompt: CANCEL_PROMPT, turns: [{ tool: { name: "file_read", arguments: { filePath: "fixture.txt" } } }, { text: CANCEL_STATUS, hold: true }] },
   { prompt: AFTER_COMPACT_PROMPT, turns: [{ text: AFTER_COMPACT_REPLY }] },
   { prompt: PLAN_QUEUE_PROMPT, turns: [{ text: PLAN_QUEUE_REPLY }] },
