@@ -98,15 +98,34 @@ class SpacesTest {
         assertEquals(listOf("Write more than the $20.30 that were spent.", "Write more than the 5,200,000 tokens that were spent."), spent.problems("20.30", "1"))
     }
 
+    private val forEverySession = "This changes the limits for every session in this space and its inner spaces."
+
     @Test fun allowNamesTheEntriesThatGo() {
         val release = tree.spaces.last()
-        val limits = "This changes the limits for every session in this space and its inner spaces."
         val open = SpaceBlock(release.id, "browser:open", "{}")
-        assertEquals(listOf(limits), allowLines(open, listOf("browser:open")))
-        assertEquals(listOf(limits, "Removes the entry browser:*.", "Removes the entry browser."), allowLines(open, listOf("browser:*", "browser:open", "browser")))
-        assertEquals(listOf(limits, "An agent with shell on this machine runs as you and can get around a space."),
-            allowLines(SpaceBlock(release.id, "shell", "{}", shell = true), listOf("shell")))
+        assertEquals(listOf(forEverySession), allowLines(release, open, listOf("browser:open")))
+        assertEquals(listOf(forEverySession, "Removes the entry browser:*.", "Removes the entry browser."), allowLines(release, open, listOf("browser:*", "browser:open", "browser")))
         assertEquals("Release allows browser:open now. Ask the agent to try again.", allowedText(release, open, Written(7, 7, listOf("browser:*"))))
         assertEquals("Release allows this already.", allowedText(release, open, Written(7, null, emptyList())))
+    }
+
+    @Test fun readOnlyCommandsAreAllowedWithoutTheRestOfTheShell() {
+        val refusal = JSONObject("""{"refusal":"blocked","part":"tool","item":"shell","by":{"space":{"id":"spc_a"}}}""")
+        val wholeShell = JSONObject().put("part", "tool").put("item", "shell").toString()
+        assertEquals(listOf(wholeShell), spaceBlock(refusal)!!.offers.map { it.body })
+        val offers = spaceBlock(refusal.put("reads", true))!!.offers
+        assertEquals(listOf("""{"read_only_commands":true}""", wholeShell), offers.map { it.body })
+        val (readOnly, shell) = offers
+        assertEquals("Release allows read-only commands now. Ask the agent to try again.", allowedText(tree.spaces.last(), readOnly, Written(7, 7, listOf("shell"))))
+
+        fun lines(block: SpaceBlock, writes: Boolean?): List<String> {
+            val hub = JSONObject(File(spaceFixtures, "spaces.json").readText())
+            hub.getJSONArray("spaces").getJSONObject(0).put("writes", writes)
+            return allowLines(parseSpaces(hub.toString()).spaces.first(), block, listOf("shell"))
+        }
+        assertEquals(listOf(forEverySession, "Removes the entry shell."), lines(readOnly, writes = null))
+        assertEquals(listOf(forEverySession, "Removes the entry shell.", "Caudra checks each command before it runs, but does not sandbox it. " +
+            "Agents here can also change files on this machine, so they can still get around this limit."), lines(readOnly, writes = true))
+        assertEquals(listOf(forEverySession, "An agent with shell on this machine runs as you and can get around a space."), lines(shell, writes = true))
     }
 }

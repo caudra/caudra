@@ -43,8 +43,10 @@ internal data class Budget(val usd: Double?, val tokens: Long?)
 /** What a space and those inside it spent in the period of its budget, or this month without one. */
 internal data class Spent(val usd: Double, val tokens: Long, val per: Period)
 
+/** `writes` says that agents there can also change files on the hub's machine. */
 internal data class Space(
     val id: String, val parent: String?, val name: String, val path: String, val depth: Int, val limits: JSONObject, val paused: Boolean, val spent: Spent,
+    val writes: Boolean,
 ) {
     val budget = limits.optJSONObject("budget")?.run { Budget((opt("usd") as? Number)?.toDouble(), (opt("tokens") as? Number)?.toLong()) }
 }
@@ -62,8 +64,12 @@ internal data class SpaceTree(val revision: Long, val used: Boolean, val spaces:
     fun canPause(space: Space): Boolean = space.parent != null && pausedBy(space) == null
 }
 
-/** One thing a space blocks, and the `body` that allows it there. */
-internal data class SpaceBlock(val space: String, val item: String, val body: String, val shell: Boolean = false)
+/** One thing a space blocks, and the `body` that allows it there. `reads` is true for commands that only read. */
+internal data class SpaceBlock(val space: String, val item: String, val body: String, val shell: Boolean = false, val reads: Boolean = false) {
+    /** What the card offers to allow, the least first. A command that only reads does not need all of the shell. */
+    val offers get() =
+        if (shell && reads) listOf(copy(item = "read-only commands", body = """{"read_only_commands":true}""", shell = false), this) else listOf(this)
+}
 
 /** The answer to a change or to its preview. `change` is null while nothing changed, and `removed` are the entries that go. */
 internal data class Written(val revision: Long, val change: Long?, val removed: List<String>)
@@ -74,7 +80,7 @@ internal val LocalSpaces = compositionLocalOf<SpaceTree?> { null }
 private fun JSONObject.space(): Space {
     val spent = getJSONObject("spent")
     return Space(getString("id"), text("parent"), getString("name"), getString("path"), getInt("depth"), getJSONObject("limits"), getBoolean("paused"),
-        Spent(spent.getDouble("usd"), spent.getLong("tokens"), Period.valueOf(spent.getString("per").uppercase(Locale.ROOT))))
+        Spent(spent.getDouble("usd"), spent.getLong("tokens"), Period.valueOf(spent.getString("per").uppercase(Locale.ROOT))), optBoolean("writes"))
 }
 
 internal fun parseSpaces(text: String): SpaceTree =
@@ -86,7 +92,8 @@ internal fun spaceBlock(refusal: JSONObject?): SpaceBlock? {
     return when (refusal.text("refusal")) {
         "blocked" -> refusal.text("item")?.let { item ->
             val part = refusal.opt("part")
-            SpaceBlock(space, item, JSONObject().put("part", part).put("item", item).toString(), shell = part == "tool" && item == "shell")
+            SpaceBlock(space, item, JSONObject().put("part", part).put("item", item).toString(),
+                shell = part == "tool" && item == "shell", reads = refusal.optBoolean("reads"))
         }
         "blocked_call" -> refusal.optJSONObject("call")?.let {
             SpaceBlock(space, "${it.text("tool")} ${it.text("scope")}", JSONObject().put("call", it).toString())
