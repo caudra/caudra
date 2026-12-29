@@ -93,23 +93,28 @@ With `read_only_commands`, `shell` runs only commands that read files and Git hi
 read_only_commands = true
 ```
 
-| For | Commands that run |
+These are the main commands that run:
+
+| For | Commands |
 | --- | --- |
 | Files | `ls`, `cat`, `head`, `tail`, `stat`, `file`, `wc`, `du`, `df`, `tree`, `readlink` |
 | Search | `rg`, `grep`, and `find` without `-exec` and `-delete` |
 | Text | `sort`, `uniq`, `cut`, `tr`, `diff`, `cmp`, and `sed -n` with line numbers |
 | Git | `git status`, `log`, `show`, `diff`, `blame`, `grep`, `ls-files`, and the lists of branches, tags, stashes and worktrees |
+| Other | `cd`, `pwd`, `echo`, `printf`, `test`, `which`, `date`, `uname`, `realpath`, `md5sum`, `sha1sum`, `sha256sum` |
 
 - Pipes and several commands in a line run when each of them only reads.
-- You cannot add commands to this list. To refuse some of them as well, write them under [`blocked`](#block-single-commands-and-files).
+- Caudra refuses flags that write, start a program or follow links, such as `find -L`. It also refuses harmless flags that it does not know, such as `tree -L`.
+- You cannot add commands. `awk`, `jq`, `xargs`, `find -exec` and loops do not run, so agents read with the file tools and compute with [`code`](/docs/code/).
+- To refuse some of the commands that run, write them under [`blocked`](#block-single-commands-and-files).
 - The commands open only what the file tools may open in the space. When Caudra cannot tell which file a command opens, as in `cat "$FILE"`, it refuses the command.
 - A refusal says why, so that the agent can choose another command or a file tool.
-- Git does not run in a repository whose own settings name a program that these commands would start, such as `filter.<name>.clean` or `diff.external`, or include another file. The refusal names the setting.
+- Git does not run in a repository whose own settings name a program that these commands could start, such as `filter.<name>.clean` or `diff.external`, or include another file. The refusal names the setting. For example, `git lfs install --local` writes such a setting.
 - No tool can change files that name such programs or hold them. These are Git folders, Git's global settings, Caudra's config folder and the files directly in a folder of `PATH`.
 - Of your global and system Git settings, only `safe.directory`, `core.autocrlf`, `core.eol` and `core.longpaths` count. `git status` then also lists files that you ignore through `core.excludesFile`.
 - A command that already runs when you set the limit goes on until it ends. Every later one is checked, also when it waited for your permission.
-- `host` and `pstack` are refused too, because they start programs on this machine.
-- The limit does not hold for commands in a [computer](/docs/spaces/computers/#sessions-in-a-computer-of-a-space) or for the tools of MCP servers.
+- The modules `host` and `pstack` of [`code`](/docs/code/) are refused too, because they start programs on this machine.
+- Agents that have to build or test can do so in a [computer](/docs/spaces/computers/#sessions-in-a-computer-of-a-space), where the limit does not hold. It does not hold for the tools of MCP servers either.
 - On Windows, every command is refused.
 - `false` in an inner space does not lift the limit of the space around it.
 
@@ -122,7 +127,7 @@ Caudra checks each command before it runs, but does not sandbox it. Agents that 
 - A scope for `shell` also holds for commands that run in a computer, and for a program named by its path. `rm *` covers `/bin/rm`.
 - A scope for a file tool also holds for other tools that read or write the same files. A search that starts in a folder above them still finds them.
 - An agent that may run a shell can often reach the same result with another command. Block the `shell` tool where that matters, or [allow only commands that read](#allow-only-commands-that-read).
-- An agent that may write files can change a script that you run later. The choice [`Commands only in computers`](/docs/spaces/web/#create-a-space-on-the-page) blocks the file tools together with the shell. Agents can still make documents and images on this machine.
+- An agent that may write files can change a script that you run later. The choice [`Commands only in computers`](/docs/spaces/web/#create-a-space-on-the-page) blocks the shell and the file tools that change files. Agents can still make documents and images on this machine.
 
 ## Limit websites
 
@@ -247,7 +252,7 @@ When a space blocks a call or a message, the chat shows how to lift that limit:
 | Terminal | Copy the [`caudra space allow`](/docs/cli/spaces/#allow-what-a-space-blocks) command below the refused call, and run it in a terminal outside Caudra. On a machine that a hub manages, run it on the hub. |
 
 - The limit changes for every session in that space and in the spaces inside it. The web UI and the app show you what changes before they save it.
-- When a space blocks `shell` and the refused command only reads, the web UI and the Android app also offer `Allow read-only commands in Release`. The command in the terminal then allows only [commands that read](#allow-only-commands-that-read).
+- When that space alone blocks `shell` and the refused command only reads, the web UI and the Android app also offer `Allow read-only commands in Release`. The command in the terminal then allows only [commands that read](#allow-only-commands-that-read).
 - Caudra does not repeat the call. Ask the agent to try again. If the space refused your own message, send it again.
 - In the web UI, `Open Release` replaces the button when no single name can be allowed, such as for a spent budget or a request that names no repository.
 - A limit of one persistent agent has no button. [Change its definition](#limit-one-persistent-agent) instead.
