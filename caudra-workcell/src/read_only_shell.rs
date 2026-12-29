@@ -2982,6 +2982,8 @@ mod tests {
     #[test_case("cd src && cd ../.. && cat open/notes.md"; "a_move_up_by_two")]
     #[test_case("cd src; ls; cd ../lent; ls"; "moves_that_may_fail")]
     #[test_case("cd src\nls\ncd ../lent\nls"; "moves_on_lines_of_their_own")]
+    #[test_case("cd src; git status; cd ../src; git log -1"; "git_between_moves_that_may_fail")]
+    #[test_case("git -C missing status"; "git_in_a_missing_folder")]
     #[test_case("cd ../missing && ls"; "a_move_to_a_missing_folder")]
     #[test_case("test -f notes.md/x && git show HEAD:notes.md/x && git grep notes.md/x"; "names_behind_a_file")]
     #[test_case("cd .. && ls -ltr"; "beside_a_closed_folder")]
@@ -3019,6 +3021,7 @@ mod tests {
     #[test_case("find . -samefile ../closed/notes.md", "closed/notes.md"; "a_file_find_compares_with")]
     #[test_case("du -sh ../closed", CLOSED; "a_size")]
     #[test_case("git -C ../closed log -3", CLOSED; "git_moved_there")]
+    #[test_case("git -C ../closed/missing log", "closed/missing"; "git_moved_to_a_missing_folder_there")]
     #[test_case("git -C lent log", "closed/.git"; "a_git_file_that_leads_there")]
     #[test_case("git diff --no-index notes.md ../closed/notes.md", "closed/notes.md"; "git_outside_its_repository")]
     fn a_line_may_not_read_what_is_closed(command: &str, path: &str) {
@@ -3385,6 +3388,7 @@ mod tests {
     #[test_case("cat < /proc/self/cwd/../closed/notes.md"; "an_input_redirect")]
     #[test_case("grep -rh needle /proc/self/cwd/../closed/notes.md"; "a_search")]
     #[test_case("cat process.md"; "a_link")]
+    #[test_case("git -C /proc/self/cwd/../closed grep --no-index -h needle notes.md"; "git_moved_there")]
     fn a_line_may_not_read_through_a_process(command: &str) {
         let neighbors = Neighbors::new();
         let open = neighbors.base.join(OPEN);

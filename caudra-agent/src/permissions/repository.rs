@@ -4,6 +4,7 @@
 
 use std::ffi::OsString;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
 use caudra_storage::paths::normalize_path;
@@ -86,7 +87,12 @@ pub struct RefusedSetting {
 /// and the first setting there that has it do more. `None` when git may read
 /// another repository.
 pub fn opened_by_git(folder: &Path) -> Option<(Vec<PathBuf>, Option<RefusedSetting>)> {
-    let folder = folder.canonicalize().ok()?;
+    let folder = match folder.canonicalize().map_err(|error| error.kind()) {
+        Ok(folder) => folder,
+        // No command runs in a folder that isn't there.
+        Err(ErrorKind::NotFound | ErrorKind::NotADirectory) => return Some((Vec::new(), None)),
+        Err(_) => return None,
+    };
     for root in folder.ancestors() {
         let marker = root.join(GIT_MARKER);
         if marker.symlink_metadata().is_ok() {

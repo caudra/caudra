@@ -1204,7 +1204,7 @@ mod tests {
     }
 
     #[test_case("plain" => true; "a_folder_outside_every_repository")]
-    #[test_case("plain/missing" => false; "a_missing_folder")]
+    #[test_case("plain/missing" => true; "a_missing_folder")]
     #[test_case("ours/vendor/.git" => false; "a_git_directory")]
     #[test_case("ours/vendor/.git/refs" => false; "a_folder_in_a_git_directory")]
     fn git_runs_only_where_it_surely_finds_a_checkout_or_nothing(folder: &str) -> bool {
