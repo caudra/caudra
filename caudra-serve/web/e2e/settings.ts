@@ -8,9 +8,11 @@ export const PLAN_MODE = "Plan"
 export const isPhone = (page: Page) => page.viewportSize()!.width < PHONE_LAYOUT_PX
 const sidebarSheet = (page: Page) => page.getByRole("dialog", { name: "Sidebar", exact: true })
 
-/** The sidebar, which a phone opens over the page. */
+/** The sidebar, which a phone opens over the page. One that still slides shut has to be gone first. While a menu closes,
+ * no role finds it, so this looks for the element. */
 export async function sidebar(page: Page): Promise<Page | Locator> {
   if (!isPhone(page)) return page
+  await expect(page.locator('[data-mobile="true"][data-state="closed"]')).toHaveCount(0)
   const sheet = sidebarSheet(page)
   if (!(await sheet.isVisible())) await page.getByRole("button", { name: "Toggle Sidebar", exact: true }).click()
   await expect(sheet).toBeVisible()
