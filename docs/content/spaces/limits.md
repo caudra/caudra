@@ -81,6 +81,7 @@ The name of a tool covers everything below it. `computer` covers `computer:exec`
 - `decisions`, `embeddings` and `models:structured` cover calls in snippets. An [app](/docs/apps/#models) that asks a model keeps to `models.decisions`, `models.embeddings` and `models.chat` instead.
 - `batch`, `code` and `tool_output` only carry other calls. They are always available, even if a list under `except` names them, and the calls inside them are checked one by one.
 - Blocking `shell` also blocks `host` and `pstack`, because they start programs on this machine. A list under `only` has to name each of them.
+- Blocking `shell` also keeps every tool from changing Git folders, Git's global settings, Caudra's config folder and the files directly in a folder of `PATH`, because Caudra itself starts programs that are named or kept there.
 - With a list under `only`, name each MCP tool, such as `mcp:github.list_issues`, or every tool of a server with `mcp:github`. `mcp:search`, `mcp:servers`, `mcp:resources` and `mcp:read_resource` need entries of their own. If you also limit `mcp_servers`, the server has to be allowed there.
 - A tool that a plugin adds later is blocked under `only` and allowed under `except`.
 - Caudra warns about a name that has no effect, such as one that no tool has.
