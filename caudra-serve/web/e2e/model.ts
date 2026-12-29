@@ -435,6 +435,10 @@ export const NODE_NOTE_TEXT = "# Written on the linked node\n"
 export const NODE_REPLY = "The note is written on the linked node."
 export const LOOK_PROMPT = "Print the fixture with a command that only reads."
 export const LOOK_REPLY = "The command printed the fixture."
+export const NOTE_PROMPT = "Write a note in the current folder with the file tool."
+export const NOTE_FILE = "support-note.md"
+export const NOTE_TEXT = "# Support\n"
+export const NOTE_REPLY = "I tried to write the support note."
 export const CANCEL_PROMPT = "Read the fixture, then wait for the fenced stop."
 export const CANCEL_STATUS = "The fenced turn is waiting for Stop."
 export const AFTER_COMPACT_PROMPT = "Answer once the context is compacted."
@@ -777,6 +781,7 @@ export const SCENARIOS: Scenario[] = [{
   { prompt: NODE_PROMPT, turns: [{ tool: { name: "shell", arguments: { command: `printf '%s\\n' '${NODE_NOTE_TEXT.trim()}' > ${NODE_NOTE}` } } }, { text: NODE_REPLY }] },
   // Without a flag, Caudra refuses `cat` anywhere and names `file_read` instead.
   { prompt: LOOK_PROMPT, turns: [{ tool: { name: "shell", arguments: { command: "cat -n fixture.txt" } } }, { text: LOOK_REPLY }] },
+  { prompt: NOTE_PROMPT, turns: [{ tool: { name: "file_write", arguments: { filePath: NOTE_FILE, content: NOTE_TEXT } } }, { text: NOTE_REPLY }] },
   { prompt: CANCEL_PROMPT, turns: [{ tool: { name: "file_read", arguments: { filePath: "fixture.txt" } } }, { text: CANCEL_STATUS, hold: true }] },
   { prompt: AFTER_COMPACT_PROMPT, turns: [{ text: AFTER_COMPACT_REPLY }] },
   { prompt: PLAN_QUEUE_PROMPT, turns: [{ text: PLAN_QUEUE_REPLY }] },
