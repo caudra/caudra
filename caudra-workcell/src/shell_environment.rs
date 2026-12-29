@@ -31,6 +31,8 @@ pub(crate) const BUILT_IN_ONLY: &str =
 const GIT_VARIABLES: &str = "GIT_";
 /// Names a file of flags for `rg`, and one of them runs a program.
 const RIPGREP_FLAGS: &str = "RIPGREP_CONFIG_PATH";
+/// Names the folders where Bash looks for a program.
+const PATH_VARIABLE: &str = "PATH";
 /// Keep git from writing its index, from asking another host for objects, and
 /// from the settings of the user and the machine, which can name programs.
 /// Older versions know only some of them.
@@ -72,12 +74,25 @@ pub(crate) fn local_shell_environment(
 
 /// Has the programs of a line that only reads take no settings from `overlay`,
 /// and git the ones that keep it to reading, beside those it can't work without.
+/// Bash finds them only in absolute folders: it follows any other from the
+/// folder it is in or from the home folder, where an agent may have put one.
 pub(crate) fn keep_to_reading(overlay: &mut Vec<(String, OsString)>) {
     let environment: HashMap<_, _> = command_environment(overlay, |name| env::var_os(name))
         .into_iter()
         .collect();
+    let folders = environment
+        .get(PATH_VARIABLE)
+        .into_iter()
+        .flat_map(env::split_paths)
+        .filter(|folder| folder.is_absolute());
+    // Bash takes an empty `PATH` for the folder it is in.
+    let path = env::join_paths(folders)
+        .ok()
+        .filter(|path| !path.is_empty())
+        .unwrap_or_else(|| NULL_DEVICE.into());
     let needed = needed_settings(|name| environment.get(name).cloned());
     overlay.retain(|(name, _)| !name.starts_with(GIT_VARIABLES) && name != RIPGREP_FLAGS);
+    overlay.push((PATH_VARIABLE.to_owned(), path));
     overlay.extend(GIT_READS.map(|(name, value)| (name.to_owned(), value.into())));
     let fixed = GIT_SETTINGS.map(|(name, value)| (name, value.into()));
     push_git_config(overlay, 0, needed.into_iter().chain(fixed));

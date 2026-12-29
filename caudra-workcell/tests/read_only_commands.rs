@@ -5,6 +5,7 @@
 #[cfg(all(test, caudra_dev_dylib))]
 extern crate dev_dylib;
 
+use std::env;
 use std::fs::{self, File, Permissions};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
@@ -31,6 +32,7 @@ const STATUS_IN_FOLDER: &str = "git -C folder status --short";
 const LOG: &str = "git log";
 const PGP: &str = "PGP SIGNATURE";
 const HOME: &str = "HOME";
+const PATH: &str = "PATH";
 const DIFF: &str = "git diff";
 const USER_SETTINGS: &str = ".gitconfig";
 const REPOSITORY_SETTINGS: &str = "project/.git/config";
@@ -352,6 +354,35 @@ fn git_runs_no_program_for_a_command_that_only_reads(
     assert!(!project.trace().exists());
 
     project.shell(command, false);
+    assert!(project.trace().exists(), "without the limit it runs");
+}
+
+/// Bash follows each of these to a `grep` of the project or of the home folder.
+#[test_case("~/tools", true; "from_the_home_folder")]
+#[test_case("tools", true; "from_the_folder_it_is_in")]
+#[test_case("", true; "in_the_folder_it_is_in")]
+#[test_case(".", true; "in_that_folder_by_its_name")]
+#[test_case("tools", false; "nowhere_else")]
+fn a_command_that_only_reads_is_a_program_of_the_machine(folder: &str, before_others: bool) {
+    let mut project = Project::new();
+    let tools = [project.home.path(), &project.root].map(|folder| folder.join("tools"));
+    for folder in tools.iter().chain([&project.root]) {
+        fs::create_dir_all(folder).expect("a folder");
+        project.script(&folder.join("grep"));
+    }
+    let mut path = folder.to_owned();
+    if before_others {
+        path = format!("{path}:{}", env::var(PATH).expect("the machine's"));
+    }
+    project.ctx.config.shell_env.set.insert(PATH.into(), path);
+    let search = format!("{LOG} | grep {WORD}");
+
+    let limited = project.shell(&search, true).output;
+    let found = limited.is_ok_and(|output| output.as_text().contains(WORD));
+    assert_eq!(found, before_others);
+    assert!(!project.trace().exists());
+
+    project.shell(&search, false);
     assert!(project.trace().exists(), "without the limit it runs");
 }
 
