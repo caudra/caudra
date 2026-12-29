@@ -45,7 +45,7 @@ const REFUSED_SETTINGS: [(&str, &str, &str); 8] = [
     ("filter", "process", STARTS_A_PROGRAM),
     ("filter", "smudge", STARTS_A_PROGRAM),
     ("include", "path", INCLUDES_A_FILE),
-    ("includeIf", "path", INCLUDES_A_FILE),
+    ("includeif", "path", INCLUDES_A_FILE),
 ];
 /// Tells how far git looks into a submodule, which has settings of its own.
 const IGNORE_KEY: &str = "ignore";
@@ -189,13 +189,15 @@ fn refused_setting(file: &Path, settings: &ConfigFile) -> Option<RefusedSetting>
     }
     settings.sections().find_map(|section| {
         let header = section.header();
-        let (name, key, does) = REFUSED_SETTINGS.into_iter().find(|(name, key, _)| {
-            header.name().eq_ignore_ascii_case(name.as_bytes()) && section.contains_value_name(key)
+        let mut name = header.name().to_string().to_ascii_lowercase();
+        if let Some(subsection) = header.subsection_name() {
+            name = format!("{name}.{subsection}");
+        }
+        // Git reads `[filter.own "x"]` as the filter `own.x`.
+        let (_, key, does) = REFUSED_SETTINGS.into_iter().find(|(start, key, _)| {
+            name.split('.').next() == Some(start) && section.contains_value_name(key)
         })?;
-        let name = match header.subsection_name() {
-            Some(subsection) => format!("{name}.{subsection}.{key}"),
-            None => format!("{name}.{key}"),
-        };
+        let name = format!("{name}.{key}");
         Some(RefusedSetting { does, name })
     })
 }
@@ -264,13 +266,17 @@ fn object_stores(first: &Path) -> Option<Vec<PathBuf>> {
     Some(stores)
 }
 
-/// The folders that `settings` name as the checkout.
+/// The folders that `settings` name as the checkout, `None` for a name with a
+/// tab or a return, which git before 2.45 reads as a space.
 fn worktrees(settings: &ConfigFile, git_dir: &Path) -> Option<Vec<PathBuf>> {
     settings
         .raw_values(WORKTREE_KEY)
         .unwrap_or_default()
         .iter()
-        .map(|folder| Some(git_dir.join(folder.to_str().ok()?)))
+        .map(|folder| {
+            let folder = folder.to_str().ok()?;
+            (!folder.contains(['\t', '\r'])).then(|| git_dir.join(folder))
+        })
         .collect()
 }
 
@@ -282,13 +288,15 @@ fn optional_contents(file: &Path) -> Option<String> {
     contents(file)
 }
 
-/// The text of `file`, unless it is longer than any git itself writes there.
+/// The text of `file`, unless it is longer than any git itself writes there or
+/// holds a zero byte, where git ends a name.
 fn contents(file: &Path) -> Option<String> {
     let found = file.metadata().ok()?;
     if !found.is_file() || found.len() > MAX_FILE_BYTES {
         return None;
     }
-    fs::read_to_string(file).ok()
+    let text = fs::read_to_string(file).ok()?;
+    (!text.contains('\0')).then_some(text)
 }
 
 #[cfg(test)]
@@ -333,9 +341,13 @@ mod tests {
     #[test_case(CONFIG, "[filter \"own\"]\n\tprocess = x" => named(STARTS_A_PROGRAM, "filter.own.process"); "a_filter_for_both")]
     #[test_case(CONFIG, "[FILTER \"own\"] Clean = x" => named(STARTS_A_PROGRAM, "filter.own.clean"); "a_filter_in_other_letters")]
     #[test_case(CONFIG, "[filter.own]\n\tclean = x" => named(STARTS_A_PROGRAM, "filter.own.clean"); "a_filter_in_the_old_way")]
+    #[test_case(CONFIG, "[filter.own \"x\"]\n\tclean = x" => named(STARTS_A_PROGRAM, "filter.own.x.clean"); "a_filter_in_both_ways")]
+    #[test_case(CONFIG, "[filter. \"x\"]\n\tclean = x" => named(STARTS_A_PROGRAM, "filter..x.clean"); "a_filter_with_a_dot_in_front")]
+    #[test_case(CONFIG, "[diff.own \"x\"]\n\tcommand = x" => named(STARTS_A_PROGRAM, "diff.own.x.command"); "a_diff_in_both_ways")]
+    #[test_case(CONFIG, "[diff.own \"x\"]\n\ttextconv = x" => named(STARTS_A_PROGRAM, "diff.own.x.textconv"); "a_conversion_in_both_ways")]
     #[test_case(CHECKOUT_CONFIG, "[filter \"own\"]\n\tclean = x" => named(STARTS_A_PROGRAM, "filter.own.clean"); "a_filter_of_one_checkout")]
     #[test_case(CONFIG, "[include]\n\tpath = x" => named(INCLUDES_A_FILE, "include.path"); "another_file")]
-    #[test_case(CONFIG, "[includeIf \"gitdir:x\"]\n\tpath = x" => named(INCLUDES_A_FILE, "includeIf.gitdir:x.path"); "another_file_for_some_folders")]
+    #[test_case(CONFIG, "[includeIf \"gitdir:x\"]\n\tpath = x" => named(INCLUDES_A_FILE, "includeif.gitdir:x.path"); "another_file_for_some_folders")]
     #[test_case(CONFIG, "[submodule \"own\"]\n\tignore = none" => named(ENTERS_A_SUBMODULE, IGNORE_SETTING); "a_submodule")]
     #[test_case(CHECKOUT_CONFIG, "[submodule \"own\"]\n\tignore = none" => named(ENTERS_A_SUBMODULE, IGNORE_SETTING); "a_submodule_of_one_checkout")]
     #[test_case(CONFIG, "[core]\n\tignorecase = true\n\thooksPath = x\n[diff \"own\"]\n\tbinary = true\n[filter \"own\"]\n\trequired = true\n[merge \"own\"]\n\tdriver = x\n[submodule \"own\"]\n\tactive = true\n\tignore = dirty\n[remote \"origin\"]\n\turl = x\n[branch \"main\"]\n\tremote = origin" => None; "nothing_that_matters")]
@@ -423,6 +435,15 @@ mod tests {
         let modules = elsewhere.path().join(MODULES_FILE);
         fs::write(modules, "[submodule \"own\"]\n\tignore = none").unwrap();
         assert_eq!(refusal(&root), named(ENTERS_A_SUBMODULE, IGNORE_SETTING));
+    }
+
+    #[test_case("a\tb"; "a_tab")]
+    #[test_case("a\rb"; "a_return")]
+    fn git_does_not_run_where_the_name_of_a_checkout_has(name: &str) {
+        let root = repository();
+        let checkout = format!("[core]\n\tworktree = {name}");
+        fs::write(root.path().join(CONFIG), checkout).unwrap();
+        assert!(opened_by_git(root.path()).is_none());
     }
 
     #[cfg(unix)]

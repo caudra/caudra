@@ -284,6 +284,16 @@ fn a_filter(project: &mut Project, settings: &str) {
     project.age_the_note();
 }
 
+/// Git reads the name of the filter as `own.x`.
+fn a_filter_with_a_name_in_two_parts(project: &mut Project) {
+    a_filter(project, REPOSITORY_SETTINGS);
+    let settings = project.home.path().join(REPOSITORY_SETTINGS);
+    let text = fs::read_to_string(&settings).expect("settings");
+    let text = text.replace("[filter \"own\"]", "[filter.own \"x\"]");
+    fs::write(settings, text).expect("settings");
+    project.write_attributes("* filter=own.x");
+}
+
 fn a_filter_of_a_linked_checkout(project: &mut Project) {
     project.git(&["worktree", "add", "-q", FOLDER]);
     project.configure(&[("extensions.worktreeConfig", "true")]);
@@ -325,6 +335,7 @@ fn a_folder_that_looks_like_a_repository(project: &mut Project) {
 #[test_case(a_conversion, DIFF, false; "a_conversion")]
 #[test_case(|project| a_filter(project, USER_SETTINGS), STATUS, true; "a_filter_of_the_user")]
 #[test_case(|project| a_filter(project, REPOSITORY_SETTINGS), STATUS, false; "a_filter")]
+#[test_case(a_filter_with_a_name_in_two_parts, STATUS, false; "a_filter_with_a_name_in_two_parts")]
 #[test_case(a_filter_of_a_linked_checkout, STATUS_IN_FOLDER, false; "a_filter_of_a_linked_checkout")]
 #[test_case(a_folder_that_looks_like_a_repository, STATUS_IN_FOLDER, false; "a_folder_that_looks_like_a_repository")]
 fn git_runs_no_program_for_a_command_that_only_reads(

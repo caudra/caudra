@@ -3265,9 +3265,15 @@ mod tests {
     #[cfg(target_os = "linux")]
     fn assert_leaves_open(neighbors: &Neighbors, command: &str, reason: &str) {
         let open = neighbors.base.join(OPEN);
-        let printed = output_of(command, &open);
-        assert!(printed.contains(CLOSED_NOTE), "{printed}");
         assert!(unasked(command, &open, &ReadRoots::project(&open)).contains(&false));
+        assert_limited(neighbors, command, reason);
+    }
+
+    /// The same for the limit alone.
+    #[cfg(target_os = "linux")]
+    fn assert_limited(neighbors: &Neighbors, command: &str, reason: &str) {
+        let printed = output_of(command, &neighbors.base.join(OPEN));
+        assert!(printed.contains(CLOSED_NOTE), "{printed}");
         let checked = neighbors.check(command);
         assert!(
             matches!(&checked, Err(NotRead::Unproven(refusal)) if refusal.contains(reason)),
@@ -3433,6 +3439,31 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    fn a_checkout_before_a_zero_byte(open: &Path, closed: &Path) -> String {
+        let config = format!(
+            "[core]\n\trepositoryformatversion = 0\n\tworktree = {}\0\n",
+            closed.display()
+        );
+        fs::write(open.join(".git/config"), config).expect("config");
+        fs::write(closed.join(CLOSED_NOTE), "").expect("file");
+        "git ls-files -o".into()
+    }
+
+    /// The rest of the name leads back to the objects of `open`.
+    #[cfg(target_os = "linux")]
+    fn objects_before_a_zero_byte(open: &Path, closed: &Path) -> String {
+        let id = output_of("git hash-object -w notes.md", closed);
+        let info = open.join(".git/objects/info");
+        fs::create_dir(&info).expect("folder");
+        let objects = format!(
+            "{}/.git/objects\0/../../../open/.git/objects",
+            closed.display()
+        );
+        fs::write(info.join("alternates"), objects).expect("alternates");
+        format!("git cat-file -p {}", id.trim())
+    }
+
+    #[cfg(target_os = "linux")]
     #[test_case(|open, closed| format!("cat {}/theirs/notes.md", deep_folder_with(open, closed)), UNFOLLOWED_REFUSAL; "a_file")]
     #[test_case(|open, closed| { deep_folder_with(open, closed); format!("cat {DEEP_LEVELS}/theirs/notes.md") }, UNFOLLOWED_REFUSAL; "a_file_behind_short_links")]
     #[test_case(|open, closed| format!("git -C {}/theirs grep --no-index -h needle", deep_folder_with(open, closed)), REPOSITORY_REFUSAL; "a_repository")]
@@ -3446,6 +3477,17 @@ mod tests {
         assert_leaves_open(&neighbors, &command, reason);
     }
 
+    /// Git reads a name in its files up to a zero byte.
+    #[cfg(target_os = "linux")]
+    #[test_case(a_checkout_before_a_zero_byte; "a_checkout")]
+    #[test_case(objects_before_a_zero_byte; "objects")]
+    fn git_does_not_run_where_a_zero_byte_ends_the_name_of(prepare: fn(&Path, &Path) -> String) {
+        let neighbors = Neighbors::new();
+        let [open, closed] = [OPEN, CLOSED].map(|folder| neighbors.base.join(folder));
+        let command = prepare(&open, &closed);
+        assert_limited(&neighbors, &command, REPOSITORY_REFUSAL);
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn a_command_asks_in_a_folder_caudra_cannot_follow() {
@@ -3456,28 +3498,6 @@ mod tests {
         assert_eq!(
             unasked(&line, &open, &ReadRoots::project(&open)),
             [false, false]
-        );
-    }
-
-    /// Git reads its name up to the zero byte.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_line_may_not_open_a_checkout_with_a_zero_byte_in_its_name() {
-        let neighbors = Neighbors::new();
-        let [open, closed] = [OPEN, CLOSED].map(|folder| neighbors.base.join(folder));
-        let config = format!(
-            "[core]\n\trepositoryformatversion = 0\n\tworktree = {}\0\n",
-            closed.display()
-        );
-        fs::write(open.join(".git/config"), config).expect("config");
-        fs::write(closed.join("needle"), "").expect("file");
-        let command = "git ls-files -o";
-        assert!(output_of(command, &open).contains("needle"));
-
-        let checked = neighbors.check(command);
-        assert!(
-            matches!(&checked, Err(NotRead::Unproven(refusal)) if refusal.contains(UNFOLLOWED_REFUSAL)),
-            "{checked:?}"
         );
     }
 
