@@ -7,7 +7,8 @@ use std::fs;
 use std::io;
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use caudra_workspace::RecordHolder;
 use jiff::ZonedDateTime;
@@ -41,6 +42,8 @@ const ORPHAN_GRACE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 pub(super) const LEGACY_SNAPSHOT_DIRS: [&str; 2] = ["session-snapshots", "workspace-snapshots"];
 /// The file in a change store that every write to it rewrites.
 const CHANGE_STORE_STATE_FILE: &str = "state";
+/// A save that waits for the write lock tries again at least this often.
+const LONGEST_PAUSE: Duration = Duration::from_millis(100);
 const SKIP_OPEN: &str = "open in another Caudra instance";
 const SKIP_PINNED: &str = "pinned";
 
@@ -307,12 +310,11 @@ pub fn execute(
         }
         report.outcomes.push(Outcome { session, kind });
     }
-    if plan.action == Action::Forget && report.acted() > 0 {
-        database.process_cleanup_jobs()?;
-    }
     Ok(report)
 }
 
+/// Cleans up after the action too, then leaves other writers as long as all of
+/// it took, up to [`LONGEST_PAUSE`].
 fn act_on(
     database: &mut SessionDatabase,
     state_dir: &StateDir,
@@ -331,12 +333,18 @@ fn act_on(
             };
         }
     };
+    let started = Instant::now();
     let result = match action {
         Action::Trim => database.trim(&lease).map(OutcomeKind::Trimmed),
         Action::Forget => database.delete(id, None).map(|_| OutcomeKind::Forgotten {
             artifact_bytes: candidate.artifact_bytes,
         }),
     };
+    drop(lease);
+    if let Err(error) = database.process_cleanup_jobs() {
+        warn!(%error, %id, "session artifact cleanup deferred");
+    }
+    thread::sleep(started.elapsed().min(LONGEST_PAUSE));
     result.unwrap_or_else(|error| OutcomeKind::Failed {
         error: error.to_string(),
     })
@@ -369,9 +377,6 @@ pub fn apply_ids(
             act_on(database, state_dir, action, &candidate)
         };
         report.outcomes.push(Outcome { session, kind });
-    }
-    if report.acted() > 0 {
-        database.process_cleanup_jobs()?;
     }
     Ok(report)
 }
@@ -712,10 +717,11 @@ fn is_past_grace(metadata: &fs::Metadata, now: SystemTime) -> Result<bool, Sessi
 mod tests {
     #[cfg(windows)]
     use std::os::windows::fs::OpenOptionsExt;
-    use std::sync::Arc;
+    use std::sync::{Arc, mpsc};
 
     use jiff::civil::date;
     use jiff::tz::TimeZone;
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization, TransactionOperation};
     use serde_json::{Value, json};
     use tempfile::TempDir;
     use test_case::test_case;
@@ -736,6 +742,9 @@ mod tests {
     const OPEN_SESSION_SKIPPED: &str = "an open session must be skipped, not trimmed";
     const PLAN_IS_READ_ONLY: &str = "planning must not modify the repository";
     const PREVIEW_IS_READ_ONLY: &str = "a dry run must not change anything";
+    const CLEANED_UP_AT_ONCE: &str = "a deletion must clean up before the next one";
+    const WRITERS_GET_A_TURN: &str =
+        "after a slow deletion, the next one must wait for the longest pause";
     const ONLY_STALE_ORPHANS: &str =
         "only a session id past the grace period with no session may be released";
     const CLEANED_TO_BUDGET: &str = "every store must be cleaned to the budget, once";
@@ -950,6 +959,63 @@ mod tests {
         assert_eq!(remaining, vec![newest.id]);
         assert!(database.tombstone_version(old.id).unwrap().is_some());
         assert_eq!(database.stats().unwrap().pending_cleanup_jobs, 0);
+    }
+
+    #[test_case(false; "chosen_by_policy")]
+    #[test_case(true; "named_by_id")]
+    fn deletions_in_a_row_leave_pauses_for_other_writers(named: bool) {
+        let (_temp, state_dir) = state_dir();
+        let mut database = SessionDatabase::open(&state_dir).unwrap();
+        let now = now();
+        let [_kept, forgotten @ ..] = [1, 200, 201]
+            .map(|days_ago| saved_session(&mut database, CWD, epoch(&now, days_ago)).id);
+        let plan = plan(
+            &database,
+            Action::Forget,
+            keep_last(1),
+            GroupBy::None,
+            None,
+            &now,
+        )
+        .unwrap();
+        let (begins, began) = mpsc::channel();
+        let (commits, committed) = mpsc::channel();
+        let connection = database.connection_mut();
+        connection
+            .authorizer(Some(move |ctx: AuthContext<'_>| {
+                if let AuthAction::Transaction {
+                    operation: TransactionOperation::Begin,
+                } = ctx.action
+                {
+                    begins.send(Instant::now()).unwrap();
+                    thread::sleep(LONGEST_PAUSE);
+                }
+                Authorization::Allow
+            }))
+            .unwrap();
+        connection
+            .commit_hook(Some(move || {
+                commits.send(Instant::now()).unwrap();
+                false
+            }))
+            .unwrap();
+
+        let report = if named {
+            apply_ids(&mut database, &state_dir, Action::Forget, &forgotten)
+        } else {
+            execute(&mut database, &state_dir, &plan)
+        }
+        .unwrap();
+
+        assert_eq!(report.acted(), forgotten.len());
+        let next_began = began.try_iter().nth(1).unwrap();
+        let (first, second): (Vec<_>, Vec<_>) =
+            committed.try_iter().partition(|at| *at < next_began);
+        assert_eq!(first.len(), second.len(), "{CLEANED_UP_AT_ONCE}");
+        assert!(
+            next_began.duration_since(*first.last().unwrap()) >= LONGEST_PAUSE,
+            "{WRITERS_GET_A_TURN}"
+        );
     }
 
     #[test]
