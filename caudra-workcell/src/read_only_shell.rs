@@ -104,6 +104,10 @@ const GIT_GLUED_FLAGS: &[&str] = &["-U", "-M", "-C", "-B", "-S", "-G", "-n"];
 /// letters of their other flags with a value. Git prints lines of either file,
 /// in its matches or its errors.
 const GIT_FILE_FLAGS: &[(&str, char, &str)] = &[("blame", 'S', "L"), ("grep", 'f', "ABCem")];
+/// What the words of `git stash show` may hold beside letters and digits. Git
+/// before 2.22 runs it as a shell script that splits its flags at spaces, fills
+/// in the names of files for patterns, and hands the other words to `eval`.
+const GIT_STASH_SHOW_MARKS: &str = "-_./:=%@{}^~";
 /// Where `git remote -v` finds the addresses it prints. One can hold a token,
 /// so reading this file takes an approval.
 const GIT_SETTINGS: &str = ".git/config";
@@ -1731,7 +1735,13 @@ fn git_is_read_only(arguments: &[&str]) -> bool {
             _ => false,
         },
         "stash" => match arguments {
-            ["list" | "show", ..] => git_read_arguments(words),
+            ["list", ..] => git_read_arguments(words),
+            ["show", rest @ ..] => {
+                let plain = |letter: char| {
+                    letter.is_ascii_alphanumeric() || GIT_STASH_SHOW_MARKS.contains(letter)
+                };
+                rest.iter().all(|word| word.chars().all(plain)) && git_read_arguments(words)
+            }
             _ => false,
         },
         "worktree" => match arguments {
@@ -3482,6 +3492,13 @@ mod tests {
     #[test_case("git log -S -- needle" => [false; 3]; "a_flag_that_would_take_two_dashes")]
     #[test_case("git log -- -S needle" => [false; 3]; "a_flag_behind_two_dashes")]
     #[test_case("git stash list -- -S needle" => [false; 3]; "a_flag_that_git_stash_moves_ahead_of_them")]
+    #[test_case(r#"git stash show "x';touch y;'""# => [false; 3]; "a_stash_whose_name_old_versions_run")]
+    #[test_case(r#"git stash show -- "x';touch y;'""# => [false; 3]; "such_a_name_behind_two_dashes")]
+    #[test_case("git stash show 'a*'" => [false; 3]; "a_pattern_that_old_versions_fill_in_with_such_a_name")]
+    #[test_case("git stash show -- ./src/*" => [false; 3]; "a_glob_that_matches_such_a_name")]
+    #[test_case("git stash show '--format=%h --output=y'" => [false; 3]; "a_flag_of_git_stash_that_old_versions_split")]
+    #[test_case("git stash show -p 'stash@{1}' --format=%h" => [true; 3]; "a_stash_by_its_number")]
+    #[test_case(r#"git stash list -S "it's" '--format=%h %s'"# => [true; 3]; "a_list_of_stashes_with_such_words")]
     #[test_case("git blame notes.md -- -L 1,3" => [false; 3]; "a_flag_that_git_blame_moves_ahead_of_them")]
     #[test_case("git blame -S notes.md src/lib.rs" => [false; 3]; "git_blame_with_a_file_of_revisions")]
     #[test_case("git rev-parse -S needle" => [false; 3]; "a_subcommand_that_prints_its_flags")]
