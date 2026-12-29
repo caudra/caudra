@@ -63,7 +63,7 @@ const NEEDED_SETTINGS: [&str; 4] = [
 ];
 /// What else git reads in a repository, wherever a link leads it. `hooks` is
 /// absent: many people link it to a folder of their own.
-const LINKABLE: [&str; 8] = [
+const LINKABLE: [&str; 9] = [
     "index",
     "info",
     "info/exclude",
@@ -72,7 +72,11 @@ const LINKABLE: [&str; 8] = [
     "objects/pack",
     "packed-refs",
     REFS_DIR,
+    "shallow",
 ];
+/// Where git looks for a remote that its settings do not name, in a file of
+/// that name. It prints the address it finds there.
+const REMOTE_DIRS: [&str; 2] = ["branches", "remotes"];
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
 
 /// A setting of a repository that has git do more than read it.
@@ -177,6 +181,11 @@ fn opened_through(marker: &Path, root: &Path) -> Option<(Vec<PathBuf>, Option<Re
     opened.extend([git_dir.clone(), common.clone()]);
     for folder in [&git_dir, &common] {
         let entries = LINKABLE.iter().map(|entry| folder.join(entry));
+        opened.extend(entries.filter(|entry| entry.is_symlink()));
+    }
+    for folder in REMOTE_DIRS.map(|folder| common.join(folder)) {
+        let files = fs::read_dir(&folder).into_iter().flatten().flatten();
+        let entries = files.map(|file| file.path()).chain([folder]);
         opened.extend(entries.filter(|entry| entry.is_symlink()));
     }
     opened.extend(object_stores(&common.join(OBJECTS_DIR))?);

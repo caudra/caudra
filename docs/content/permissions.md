@@ -359,9 +359,9 @@ Plan mode uses the same classifier. A command that Plan refuses also fails in a 
 
 | Classification | Examples |
 | --- | --- |
-| Read-only | `git diff`, `git log`, `git grep`, `git -C <dir> status`, `rg`, `wc -l`, `sort`, `uniq`, `cut`, `diff`, `sha256sum` |
+| Read-only | `git diff`, `git log`, `git grep`, `git remote -v`, `git -C <dir> status`, `rg`, `jq`, `wc -l`, `sort`, `uniq`, `cut`, `diff`, `sha256sum` |
 | Git output options in `=` form | `--format='%h %ci'`, `--date=short`, `--since=2.weeks` |
-| Refused | Loops, redirects that write, `$(...)`, `$VAR`, `xargs`, inline code, unknown commands, and formats containing `%G` because signature placeholders run `gpg` |
+| Refused | Loops, redirects that write, `$(...)`, `$VAR`, `xargs`, inline code, unknown commands, `ps auxe` because it shows environment variables, and formats containing `%G` because signature placeholders run `gpg` |
 
 The refusal explains why and suggests a tool such as `file_read`, `webfetch`, or `code` so the agent can retry.
 
@@ -373,7 +373,7 @@ The built-in read allow covers the following locations for both shell and file t
 
 Caudra resolves symlinks first. The check does not limit which files an allowed command reads inside these locations. Git needs a repository checkout for automatic approval because repository configuration can run programs. Elsewhere, a read asks by default.
 
-Caudra also asks when a link can lead a command out of these locations, as in `cd link/..`, `find src -follow`, or a `diff` of folders.
+Caudra also asks when a link can lead a command out of these locations, as in `cd link/..`, `find src -follow`, or a `diff` of folders. It asks before `git remote` too, because the address of a remote can hold a token.
 
 ### Globs in read-only commands
 
@@ -382,7 +382,7 @@ For a [shell glob](/docs/permissions/shell/) such as `src/*`, Caudra checks ever
 Expansion follows Bash defaults. `*` skips names starting with a dot and never crosses `/`. A glob qualifies only where the command reads the matching files:
 
 - As an operand of a file reader such as `ls`, `cat`, `head`, `wc`, `du`, `stat`, `tree`, `sort`, or `diff`
-- After the search pattern in `grep` or `rg`
+- After the search pattern in `grep` or `rg`, or the filter of `jq`
 - After `--` in a Git read
 
 For example, `echo src/*` fails this check. Caudra asks if a match resolves outside the [allowed locations](#shell-commands-in-read-only-tasks) or expansion exceeds 4,096 directory entries or 1,024 matches.

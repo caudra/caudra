@@ -396,6 +396,8 @@ pub struct BashProgram {
     /// The deadline every parse lowering makes shares with the first, only while lowering.
     #[serde(skip)]
     deadline: Option<Instant>,
+    #[serde(skip)]
+    home: Option<String>,
 }
 
 impl BashProgram {
@@ -433,10 +435,16 @@ impl BashProgram {
         &self.reading
     }
 
+    /// The `HOME` the program will run with, or `None` where the host does not know it.
+    pub fn home(&self) -> Option<&str> {
+        self.home.as_deref()
+    }
+
     /// Decodes each word opening with a tilde that names the home directory,
     /// `~` alone or `~/…`, as Bash does with `home` for `HOME`. A `~user`
     /// names another account's home and stays undecodable.
     pub(crate) fn expand_home(&mut self, home: &str) {
+        self.home = Some(home.to_owned());
         let source = &self.source;
         for node in &mut self.nodes {
             let BashNodeKind::Command { command } = &mut node.structure else {
@@ -913,7 +921,9 @@ mod tests {
     #[test]
     fn a_leading_tilde_decodes_to_the_home_the_command_runs_with() {
         let mut program = parse_bash("cat ~ ~/notes ~dev HEAD~1 '~/quoted' < ~/input").unwrap();
+        assert_eq!(program.home(), None);
         program.expand_home(HOME);
+        assert_eq!(program.home(), Some(HOME));
         let command = first_command(&program);
         assert_eq!(
             command
@@ -1546,10 +1556,12 @@ mod tests {
                 })
                 .await
                 .unwrap();
-            assert_eq!(
-                prepared.bash_program().unwrap(),
-                &parse_bash(source).unwrap()
-            );
+            let program = prepared.bash_program().unwrap();
+            let mut parsed = parse_bash(source).unwrap();
+            if let Some(home) = program.home() {
+                parsed.expand_home(home);
+            }
+            assert_eq!(program, &parsed);
             if source == REDIRECT_TAILS {
                 assert_eq!(
                     prepared.analysis().scopes[0].arguments,

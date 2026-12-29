@@ -60,7 +60,7 @@ const VERSION_PROBES: &[(&str, &[&str])] = &[
     (GIT, VERSION_ONLY),
     ("just", VERSION_ONLY),
     (RG, VERSION_ONLY),
-    ("jq", VERSION_ONLY),
+    (JQ, VERSION_ONLY),
     ("uv", VERSION_ONLY),
     ("pip", VERSION_ONLY),
     ("pip3", VERSION_ONLY),
@@ -103,7 +103,14 @@ const GIT_GLUED_FLAGS: &[&str] = &["-U", "-M", "-C", "-B", "-S", "-G", "-n"];
 /// Subcommands with a short flag whose value is a file they read, and the
 /// letters of their other flags with a value. Git prints lines of either file,
 /// in its matches or its errors.
-const GIT_FILE_FLAGS: &[(&str, char, &str)] = &[("blame", 'S', ""), ("grep", 'f', "ABCem")];
+const GIT_FILE_FLAGS: &[(&str, char, &str)] = &[("blame", 'S', "L"), ("grep", 'f', "ABCem")];
+/// What the words of `git stash show` may hold beside letters and digits. Git
+/// before 2.22 runs it as a shell script that splits its flags at spaces, fills
+/// in the names of files for patterns, and hands the other words to `eval`.
+const GIT_STASH_SHOW_MARKS: &str = "-_./:=%@{}^~";
+/// Where `git remote` finds what it prints. An address can hold a token, also
+/// where it is the name of a remote, so reading this file takes an approval.
+const GIT_SETTINGS: &str = ".git/config";
 const GIT_READ_FLAGS: &[&str] = &[
     "--oneline",
     "--short",
@@ -629,7 +636,55 @@ const SORT_OPTIONS: Options = Options::switches(
 const SED: &str = "sed";
 const DIFF: &str = "diff";
 const LS: &str = "ls";
+const JQ: &str = "jq";
+/// `-f`, `-L`, `--slurpfile` and `--rawfile` read a file nobody reviewed,
+/// `--arg` takes two words, and behind `--args` no word is a file, so all are
+/// absent.
+const JQ_OPTIONS: Options = Options::switches(
+    "CMRSacejnrs",
+    &[
+        "--ascii-output",
+        "--color-output",
+        "--compact-output",
+        "--exit-status",
+        "--join-output",
+        "--monochrome-output",
+        "--null-input",
+        "--raw-input",
+        "--raw-output",
+        "--raw-output0",
+        "--seq",
+        "--slurp",
+        "--sort-keys",
+        "--stream",
+        "--tab",
+    ],
+)
+.valued("", &["--indent"]);
+/// What prints the environment or opens another file in a `jq` filter.
+const JQ_REACHING_WORDS: [&str; 5] = ["env", "ENV", "import", "include", "modulemeta"];
+/// The files of the home folder that `jq` runs ahead of every filter.
+const JQ_STARTUP_FILES: [&str; 2] = [".jq", "jq/main.jq"];
 const PS: &str = "ps";
+/// Without `-D`, because `ps` reads what is attached to it again as flags.
+const PS_OPTIONS: Options = Options::switches(
+    "AFHLMNPTZacdefjlmwxy",
+    &[
+        "--forest",
+        "--headers",
+        "--help",
+        "--no-headers",
+        "--version",
+    ],
+)
+.valued("CGOUgopqstu", &["--pid", "--ppid", "--sort"]);
+/// The short flags that make sense to `ps` beside its UNIX `-e`: those that
+/// come with columns of their own, and those around a list of columns.
+const PS_BESIDE_EVERY_PROCESS: [&str; 2] = ["eFHLfjlw", "eLopw"];
+/// What a word of `ps` without a dash may hold so that it takes no other word
+/// for a value: BSD flags and the number of a process. `e` is left out, because
+/// it shows environments.
+const PS_BSD_SWITCHES: &str = "0123456789HMSTXZacfghjlmnrsuvwx";
 const ECHO: &str = "echo";
 const PRINTF: &str = "printf";
 const TAIL: &str = "tail";
@@ -642,6 +697,10 @@ const TAIL_OPTIONS: Options = Options::switches(
 )
 .valued("cn", &["--bytes", "--lines"]);
 const TR: &str = "tr";
+const TREE: &str = "tree";
+/// The flags of `tree` whose value is the next word, also where more flags
+/// follow them in their own word: `tree -Lo 2 OUT` writes `OUT`.
+const TREE_VALUED: &str = "ILP";
 const UNIQ: &str = "uniq";
 const END_OF_FLAGS: &str = "--";
 pub(crate) const REFUSAL_LEAD: &str = "This line does more than read.";
@@ -656,6 +715,8 @@ const REDIRECT_REFUSAL: &str = "It writes through a redirect or feeds a command 
 const DYNAMIC_REFUSAL: &str = "Part of it is only known when it runs, such as `$VAR`, `$(...)` or a \
      bare `*.md`. Spell out the values. Name files as `./*.md`, and quote a pattern for a flag, as \
      in `--include='*.md'`.";
+const WORD_REFUSAL: &str =
+    "has a word that is only known when it runs. Spell it out, or quote it if it is text.";
 const WRAPPER_REFUSAL: &str =
     "It runs a command through another program, such as `xargs` or `env`. Run the command itself.";
 const INLINE_SCRIPT_REFUSAL: &str = "It runs inline code through an interpreter.";
@@ -664,6 +725,13 @@ const PRIVILEGE_REFUSAL: &str = "It runs with elevated privileges.";
 pub(crate) const UNPARSED_REFUSAL: &str = "Caudra couldn't read it. Run each command on its own.";
 const UNKNOWN_SHELL_REFUSAL: &str = "Caudra can't read the commands of this machine's shell.";
 const PS_REFUSAL: &str = "`ps` shows the commands of every space.";
+const JQ_FILTER_REFUSAL: &str = "A `jq` filter that holds `env`, `ENV`, `import`, `include` or \
+     `modulemeta` can read more than its input. Caudra also refuses these words in a string or a \
+     comment. Only a field may have such a name, directly behind a dot, as in `.env`. Otherwise \
+     read the file with file_read.";
+const JQ_STARTUP_REFUSAL: &str = "`jq` runs `~/.jq` or `~/jq/main.jq` ahead of its filter, and such \
+     a file can read anything. Caudra found one, or couldn't look for it. Read the input with \
+     file_read, or use the code tool to compute.";
 const SPELL_OUT: &str = "Name each path in full, as a word of its own.";
 const DEVICE_REFUSAL: &str = "is a device or a pipe. Reading it can take input that another \
      program waits for. Name only files and folders.";
@@ -689,7 +757,7 @@ pub(crate) const SHELL_STATE_VARIABLES: &[&str] = &[
 /// same is true of `sed`, which is why `sed` is recognized by its script rather
 /// than by its flags and is not in the list below.
 const READ_ONLY_COMMANDS: &[&str] = &[
-    "[", "basename", "cat", "cd", "dirname", ECHO, "head", LS, PS, "pwd", "readlink", "realpath",
+    "[", "basename", "cat", "cd", "dirname", ECHO, "head", LS, "pwd", "readlink", "realpath",
     "stat", TAIL, "test", "true", "uname", "which",
 ];
 /// Commands that open what they name and nothing below it, unless one of
@@ -711,6 +779,7 @@ const NAMED_ONLY: &[&str] = &[
     "file",
     GREP,
     "head",
+    JQ,
     LS,
     "md5sum",
     "nl",
@@ -766,7 +835,7 @@ const GLOB_READERS: &[&str] = &[
     SORT,
     "stat",
     TAIL,
-    "tree",
+    TREE,
     "wc",
 ];
 /// `--files0-from` takes its operands from a file nobody reviewed, and the
@@ -835,8 +904,8 @@ const READERS: &[(&str, Options)] = &[
         ),
     ),
     (
-        "tree",
-        Options::switches("adfips", &["--dirsfirst", "--noreport"]),
+        TREE,
+        Options::switches("adfips", &["--dirsfirst", "--noreport"]).valued(TREE_VALUED, &[]),
     ),
     (SORT, SORT_OPTIONS),
     (
@@ -944,6 +1013,7 @@ const READERS: &[(&str, Options)] = &[
     ("md5sum", CHECKSUM_OPTIONS),
     ("sha1sum", CHECKSUM_OPTIONS),
     ("sha256sum", CHECKSUM_OPTIONS),
+    (JQ, JQ_OPTIONS),
 ];
 
 /// A getopt command line's grammar: one-letter switches, one-letter flags that
@@ -1154,6 +1224,10 @@ pub(crate) enum NotReadOnly {
     UnknownCommand,
     #[error("invocation is not supported by the executable's read-only rule")]
     UnsupportedInvocation,
+    #[error("filter may read more than its input")]
+    ReachingFilter,
+    #[error("a file of the home folder may run first")]
+    StartupFile,
 }
 
 pub(crate) fn scope_is_read_only(scope: &ShellCommandScope, globs: &[Option<&str>]) -> bool {
@@ -1176,7 +1250,7 @@ pub(crate) fn shell_read_only_verdict(
 fn verdict(
     scope: &ShellCommandScope,
     globs: &[Option<&str>],
-    judge: fn(&str, &[&str]) -> Result<(), NotReadOnly>,
+    judge: impl Fn(&str, &[&str]) -> Result<(), NotReadOnly>,
 ) -> Result<(), NotReadOnly> {
     let arguments = decoded_arguments(scope, globs)?;
     if version_probe(&scope.executable, &arguments) {
@@ -1211,6 +1285,7 @@ fn only_reads(executable: &str, arguments: &[&str]) -> Result<(), NotReadOnly> {
                 && !attaches(arguments, PATTERN_FILE_FLAG)
         }
         GREP => GREP_OPTIONS.admits(arguments),
+        JQ if jq_reaches_further(arguments) => return Err(NotReadOnly::ReachingFilter),
         executable if let Some(options) = reader_options(executable) => {
             options.admits(arguments)
                 // `uniq` writes its second operand, and the BSD one takes every
@@ -1220,6 +1295,7 @@ fn only_reads(executable: &str, arguments: &[&str]) -> Result<(), NotReadOnly> {
                         let first = parsed.operands.first();
                         first.is_none_or(|first| first + 1 == arguments.len())
                     }))
+                && (executable != TREE || !arguments.iter().any(|word| hides_a_tree_flag(word)))
         }
         FIND => !runs_flagged_command(FIND, arguments) && !denies(arguments, FIND_DENIED_FLAGS),
         DF => !denies(arguments, DF_DENIED_FLAGS),
@@ -1234,6 +1310,7 @@ fn only_reads(executable: &str, arguments: &[&str]) -> Result<(), NotReadOnly> {
                 && tests_or_prints(&[&[PRINTF], arguments].concat())
         }
         LOOKUP_COMMAND | LOOKUP_TYPE => name_lookup(executable, arguments),
+        PS => ps_hides_environments(arguments),
         UNSET | SET => inert_variables(executable, arguments),
         executable if READ_ONLY_COMMANDS.contains(&executable) => true,
         _ => return Err(NotReadOnly::UnknownCommand),
@@ -1245,13 +1322,103 @@ fn only_reads(executable: &str, arguments: &[&str]) -> Result<(), NotReadOnly> {
     }
 }
 
-/// [`only_reads`] for an agent that may only read. Its commands find the
-/// variables Caudra gave them, and they end.
-fn reads_alone(executable: &str, arguments: &[&str]) -> Result<(), NotReadOnly> {
+/// Whether letters that `tree` may read as flags follow one of `TREE_VALUED`.
+/// Digits behind `-L` are its level.
+fn hides_a_tree_flag(word: &str) -> bool {
+    let cluster = word.strip_prefix('-').unwrap_or_default();
+    let flag = cluster.trim_start_matches(|letter| !TREE_VALUED.contains(letter));
+    flag.len() > 1 && !flag.strip_prefix('L').is_some_and(decimal)
+}
+
+/// Whether `ps` surely leaves out the environment of the processes it shows. An
+/// `e` without a dash asks for it. A line that makes no sense as UNIX flags is
+/// read again as BSD ones, and there `-e` asks for it too.
+fn ps_hides_environments(arguments: &[&str]) -> bool {
+    let mut suspects = arguments
+        .iter()
+        .enumerate()
+        .filter(|(_, word)| word.contains(['e', 'E']))
+        .peekable();
+    if suspects.peek().is_none() {
+        return true;
+    }
+    let Some(parsed) = PS_OPTIONS.parse(arguments) else {
+        return false;
+    };
+    let is_unix = PS_BESIDE_EVERY_PROCESS.iter().any(|letters| {
+        let mut short = parsed.flags.iter().filter(|flag| !flag.starts_with("--"));
+        short.all(|flag| flag[1..].chars().all(|letter| letters.contains(letter)))
+    });
+    let takes_no_value = |word: &str| word.chars().all(|flag| PS_BSD_SWITCHES.contains(flag));
+    // BSD flags such as `axo` take the next word for a list of columns.
+    let lists_columns = parsed.operands.starts_with(&[0, 1])
+        && arguments[0].strip_suffix('o').is_some_and(takes_no_value);
+    let mut others = parsed
+        .operands
+        .iter()
+        .skip(if lists_columns { 2 } else { 0 });
+    // Any other BSD flag with a value takes even a flag for it, and then no word
+    // behind it is what it seems.
+    others.all(|&index| takes_no_value(arguments[index]))
+        && suspects.all(|(index, word)| {
+            if parsed.values.contains(&index) {
+                !word.starts_with('-') || arguments[index - 1].starts_with("--")
+            } else {
+                parsed.operands.contains(&index) || word.starts_with("--") || is_unix
+            }
+        })
+}
+
+/// Whether the filter of `jq` holds one of `JQ_REACHING_WORDS`. A string counts
+/// too, because `"\(env)"` runs what it holds. Directly behind a dot such a
+/// word is a field.
+fn jq_reaches_further(arguments: &[&str]) -> bool {
+    let named = |letter: char| letter.is_ascii_alphanumeric() || letter == '_';
+    let parsed = JQ_OPTIONS.parse(arguments);
+    let filter = parsed.and_then(|parsed| parsed.operands.first().map(|&word| arguments[word]));
+    filter.is_some_and(|filter| {
+        JQ_REACHING_WORDS.iter().any(|word| {
+            filter.match_indices(word).any(|(start, _)| {
+                !filter[..start].ends_with(|letter| letter == '.' || named(letter))
+                    && !filter[start + word.len()..].starts_with(named)
+            })
+        })
+    })
+}
+
+/// [`only_reads`] for a command that runs with `home` as its `HOME`.
+fn only_reads_with_home(
+    executable: &str,
+    arguments: &[&str],
+    home: Option<&str>,
+) -> Result<(), NotReadOnly> {
+    only_reads(executable, arguments)?;
+    if executable == JQ && home.is_none_or(starts_jq_with_a_file) {
+        return Err(NotReadOnly::StartupFile);
+    }
+    Ok(())
+}
+
+/// Whether `jq` finds one of `JQ_STARTUP_FILES` in `home`. It passes over a
+/// folder with such a name.
+fn starts_jq_with_a_file(home: &str) -> bool {
+    JQ_STARTUP_FILES
+        .iter()
+        .map(|file| Path::new(home).join(file))
+        .any(|file| unfollowed(&file) || file.metadata().is_ok_and(|found| !found.is_dir()))
+}
+
+/// [`only_reads_with_home`] for an agent that may only read. Its commands find
+/// the variables Caudra gave them, and they end.
+fn reads_alone(
+    executable: &str,
+    arguments: &[&str],
+    home: Option<&str>,
+) -> Result<(), NotReadOnly> {
     match executable {
         UNSET => Err(NotReadOnly::UnknownCommand),
         TAIL if !tail_ends(arguments) => Err(NotReadOnly::UnsupportedInvocation),
-        executable => only_reads(executable, arguments),
+        executable => only_reads_with_home(executable, arguments, home),
     }
 }
 
@@ -1266,13 +1433,16 @@ fn tail_ends(arguments: &[&str]) -> bool {
         })
 }
 
-/// Why a line is not a read, as a read-only agent is told when its call is
-/// refused, or `None` when it is one.
-pub(crate) fn refusal(facts: &ShellFacts) -> Option<String> {
+/// Why a line that runs with `home` is not a read, as a read-only agent is told
+/// when its call is refused, or `None` when it is one.
+pub(crate) fn refusal(facts: &ShellFacts, home: Option<&str>) -> Option<String> {
     let reason = match facts.read_opacity {
         Some(cause) => opacity_refusal(cause),
         None => facts.commands.iter().find_map(|command| {
-            let cause = verdict(&command.scope, &command.globs, reads_alone).err()?;
+            let cause = verdict(&command.scope, &command.globs, |executable, arguments| {
+                reads_alone(executable, arguments, home)
+            })
+            .err()?;
             Some(command_refusal(&command.scope, &cause))
         })?,
     };
@@ -1291,16 +1461,24 @@ pub(crate) fn check_read_only(
     let contexts = shell
         .bash_command_contexts()
         .map_err(|_| NotRead::Unproven(format!("{UNKNOWN_SHELL_REFUSAL} {FILE_TOOLS}")))?;
-    check_commands(&shell_facts(program, &contexts), permissions)
+    check_commands(
+        &shell_facts(program, &contexts),
+        program.home(),
+        permissions,
+    )
 }
 
-fn check_commands(facts: &ShellFacts, permissions: &PermissionManager) -> Result<(), NotRead> {
+fn check_commands(
+    facts: &ShellFacts,
+    home: Option<&str>,
+    permissions: &PermissionManager,
+) -> Result<(), NotRead> {
     if let Some(cause) = facts.read_opacity {
         return Err(NotRead::Unproven(opacity_refusal(cause)));
     }
     let mut opened = Opened::default();
     for command in &facts.commands {
-        opened.add(command).map_err(NotRead::Unproven)?;
+        opened.add(command, home).map_err(NotRead::Unproven)?;
     }
     permissions
         .check_reads(opened.resources(&permissions.project_cwd()))
@@ -1348,11 +1526,11 @@ impl Opened {
     /// Adds what `command` opens, or says why Caudra can't tell that it only
     /// reads. A version probe does not count as a read: a file of the project
     /// can name the program that answers it.
-    fn add(&mut self, command: &CommandFacts) -> Result<(), String> {
+    fn add(&mut self, command: &CommandFacts, home: Option<&str>) -> Result<(), String> {
         let scope = &command.scope;
         let executable = scope.executable.as_str();
         let arguments = decoded_arguments(scope, &command.globs)
-            .and_then(|arguments| reads_alone(executable, &arguments).map(|()| arguments))
+            .and_then(|arguments| reads_alone(executable, &arguments, home).map(|()| arguments))
             .map_err(|cause| command_refusal(scope, &cause))?;
         if executable == PS {
             return Err(PS_REFUSAL.into());
@@ -1494,9 +1672,9 @@ fn command_refusal(scope: &ShellCommandScope, cause: &NotReadOnly) -> String {
             "Caudra doesn't know whether `{source}` only reads. One of its subcommands or flags \
              isn't on the read-only list. {FILE_TOOLS}"
         ),
-        NotReadOnly::UndecodableWord => {
-            format!("`{source}` has a word that is only known when it runs. Spell it out.")
-        }
+        NotReadOnly::ReachingFilter => JQ_FILTER_REFUSAL.into(),
+        NotReadOnly::StartupFile => JQ_STARTUP_REFUSAL.into(),
+        NotReadOnly::UndecodableWord => format!("`{source}` {WORD_REFUSAL}"),
         NotReadOnly::SourceMismatch => format!(
             "`{source}` names its program by a path or in quotes. Use the bare name, \
              `{executable}`."
@@ -1517,7 +1695,7 @@ fn pointer(executable: &str) -> &'static str {
 
 /// Whether every safe glob stands where its matches can only be paths to
 /// read: among the operands of a `GLOB_READERS` command, after the pattern of
-/// `grep` or `rg`, or as a pathspec after `--` for `git`.
+/// `grep` or `rg` or the filter of `jq`, or as a pathspec after `--` for `git`.
 fn globs_name_read_paths(executable: &str, arguments: &[&str], globs: &[Option<&str>]) -> bool {
     let Some(first) = globs.iter().position(Option::is_some) else {
         return true;
@@ -1525,6 +1703,10 @@ fn globs_name_read_paths(executable: &str, arguments: &[&str], globs: &[Option<&
     let mut before = arguments.iter().take(first);
     match executable {
         GREP | RG => before.any(|argument| !argument.starts_with('-')),
+        JQ => told_words(JQ, arguments, globs).is_some_and(|parsed| {
+            let filter = parsed.operands.first();
+            filter.is_some_and(|filter| *filter < first)
+        }),
         GIT => before.any(|argument| *argument == END_OF_FLAGS),
         executable => GLOB_READERS.contains(&executable),
     }
@@ -1587,10 +1769,10 @@ fn runs_flagged_command(executable: &str, arguments: &[&str]) -> bool {
 }
 
 fn git_is_read_only(arguments: &[&str]) -> bool {
-    let Some((_, arguments)) = read_git_globals(arguments) else {
+    let Some((_, words)) = read_git_globals(arguments) else {
         return false;
     };
-    let Some((&subcommand, arguments)) = arguments.split_first() else {
+    let Some((&subcommand, arguments)) = words.split_first() else {
         return false;
     };
     match subcommand {
@@ -1608,17 +1790,31 @@ fn git_is_read_only(arguments: &[&str]) -> bool {
         }
         "reflog" => match arguments {
             [] => true,
-            ["show", rest @ ..] => git_read_arguments(rest),
+            ["show", ..] => git_read_arguments(words),
             _ => false,
         },
         "stash" => match arguments {
-            ["list" | "show", rest @ ..] => git_read_arguments(rest),
+            ["list", ..] => git_read_arguments(words),
+            ["show", rest @ ..] => {
+                let plain = |letter: char| {
+                    letter.is_ascii_alphanumeric() || GIT_STASH_SHOW_MARKS.contains(letter)
+                };
+                rest.iter().all(|word| word.chars().all(plain)) && git_read_arguments(words)
+            }
             _ => false,
         },
         "worktree" => match arguments {
             ["list", rest @ ..] => rest
                 .iter()
                 .all(|argument| GIT_WORKTREE_LIST_FLAGS.contains(argument)),
+            _ => false,
+        },
+        "remote" => match arguments {
+            [] | ["-v" | "--verbose"] => true,
+            ["get-url", flags @ .., name] => {
+                !name.starts_with('-')
+                    && flags.iter().all(|flag| matches!(*flag, "--push" | "--all"))
+            }
             _ => false,
         },
         "grep" => !denies(arguments, GIT_GREP_DENIED_FLAGS),
@@ -1629,25 +1825,51 @@ fn git_is_read_only(arguments: &[&str]) -> bool {
             }
             _ => false,
         },
-        subcommand => GIT_READ_SUBCOMMANDS.contains(&subcommand) && git_read_arguments(arguments),
+        subcommand => GIT_READ_SUBCOMMANDS.contains(&subcommand) && git_read_arguments(words),
     }
 }
 
-/// Judges the words behind `--` too, because git reads flags there: `git stash
-/// list` hands them to a `git log` without the `--`, and `git blame -- FILE
-/// REVISION` moves the revision ahead of it.
-fn git_read_arguments(arguments: &[&str]) -> bool {
-    let mut arguments = arguments.iter().copied();
-    while let Some(argument) = arguments.next() {
+/// The flags whose value is text and may be the next word: what `-S` and `-G`
+/// look for, and the lines of `-L`. To other subcommands the same letters mean
+/// something else, as in `git blame -S FILE`.
+fn git_text_flags(words: &[&str]) -> &'static [&'static str] {
+    match words {
+        ["log", ..] => &["-S", "-G", "-L"],
+        ["diff" | "show", ..] | ["reflog", "show", ..] | ["stash", "list", ..] => &["-S", "-G"],
+        ["blame", ..] => &["-L"],
+        _ => &[],
+    }
+}
+
+/// Where such a value is a word of its own. One that starts with a dash is
+/// none, so that no version of git can read it another way. Neither is an empty
+/// one, because git 2.43 aborts on it.
+fn git_text_values(words: &[&str]) -> impl Iterator<Item = usize> {
+    let flags = git_text_flags(words);
+    let ends = words.iter().position(|word| *word == END_OF_FLAGS);
+    (1..ends.unwrap_or(words.len())).filter(|&index| {
+        let value = words[index];
+        flags.contains(&words[index - 1]) && !value.is_empty() && !value.starts_with('-')
+    })
+}
+
+/// Judges the words from the subcommand on, also those behind `--`, because git
+/// reads flags there: `git stash list` hands them to a `git log` without the
+/// `--`, and `git blame -- FILE REVISION` moves the revision ahead of it.
+fn git_read_arguments(words: &[&str]) -> bool {
+    let text_flags = git_text_flags(words);
+    let mut arguments = words.iter().copied().enumerate();
+    while let Some((index, argument)) = arguments.next() {
         if matches!(argument, "-n" | "--max-count") {
-            if !arguments.next().is_some_and(decimal) {
+            if !arguments.next().is_some_and(|(_, count)| decimal(count)) {
                 return false;
             }
         } else if argument.starts_with('-')
             && argument != END_OF_FLAGS
+            && !git_text_values(words).any(|value| value == index + 1)
             && !GIT_READ_FLAGS.contains(&argument)
             && !git_read_value_flag(argument)
-            && !GIT_GLUED_FLAGS.iter().any(|flag| {
+            && !GIT_GLUED_FLAGS.iter().chain(text_flags).any(|flag| {
                 argument
                     .strip_prefix(flag)
                     .is_some_and(|value| !value.is_empty())
@@ -1727,6 +1949,7 @@ pub(crate) fn confined_read(
     globs: &[Option<&str>],
     reads: &[&str],
     incoming: &BashCwdSet,
+    home: Option<&str>,
     roots: &ReadRoots,
 ) -> bool {
     let BashCwdSet::Known(directories) = incoming else {
@@ -1734,7 +1957,10 @@ pub(crate) fn confined_read(
     };
     let admits = |path: &Path| !unfollowed(path) && roots.admits(path);
     !directories.is_empty()
-        && scope_is_read_only(scope, globs)
+        && verdict(scope, globs, |executable, arguments| {
+            only_reads_with_home(executable, arguments, home)
+        })
+        .is_ok()
         && directories.iter().all(|directory| {
             admits(directory)
                 && command_paths(scope, globs, reads, directory).is_ok_and(|opened| {
@@ -1795,7 +2021,22 @@ fn command_paths(
                 .try_fold(workdir.to_path_buf(), |folder, moved| {
                     named_path(moved, &folder)
                 })?;
-            text.extend(0..arguments.len() - rest.len());
+            let globals = arguments.len() - rest.len();
+            text.extend(0..globals);
+            for index in git_text_values(rest) {
+                let file = match (rest[0], rest[index - 1]) {
+                    // Git 2.20 can take the value for a file to compare.
+                    ("diff", _) => Some(rest[index]),
+                    // `LINES:FILE`, but the lines can hold a colon too.
+                    ("log", "-L") => rest[index].split_once(':').map(|(_, file)| file),
+                    _ => None,
+                };
+                paths.extend(argument_paths(file.as_slice(), &[], &folder)?);
+                text.push(globals + index);
+            }
+            if let ["remote", ..] = rest {
+                paths.push(folder.join(GIT_SETTINGS));
+            }
             git_folder = Some(folder);
         }
         _ => {}
@@ -1879,11 +2120,11 @@ fn argument_paths(
 
 /// The arguments a command takes as text rather than as paths: what `echo`,
 /// `printf`, and `tr` print or translate, the variables and options `unset`
-/// and `set` name, the pattern grep or ripgrep looks for, what `find` compares
-/// with, and a value a flag takes from the next word. A value that names a file
-/// is never among them, because no grammar here lists a flag taking one. A
-/// `sed` script needs no place here: the only ones admitted are line numbers.
-/// Where a `cd` leads is for `cd_target` to tell.
+/// and `set` name, the pattern grep or ripgrep looks for, the filter of `jq`,
+/// what `find` compares with, and a value a flag takes from the next word. A
+/// value that names a file is never among them, because no grammar here lists a
+/// flag taking one. A `sed` script needs no place here: the only ones admitted
+/// are line numbers. Where a `cd` leads is for `cd_target` to tell.
 fn text_arguments(executable: &str, arguments: &[&str], globs: &[Option<&str>]) -> Vec<usize> {
     if matches!(executable, CD | ECHO | PRINTF | TR | UNSET | SET) {
         return (0..arguments.len()).collect();
@@ -1902,7 +2143,7 @@ fn text_arguments(executable: &str, arguments: &[&str], globs: &[Option<&str>]) 
     let mut text: Vec<_> = values
         .filter(|&value| executable == RG || parsed.precedes_operands(value))
         .collect();
-    if matches!(executable, GREP | RG) && !parsed.has(PATTERN_SOURCES) {
+    if executable == JQ || (matches!(executable, GREP | RG) && !parsed.has(PATTERN_SOURCES)) {
         text.extend(parsed.operands.first());
     }
     text
@@ -2023,10 +2264,10 @@ mod tests {
     use super::UNFOLLOWED_REFUSAL;
     use super::{
         CODE_TOOL, CONTROL_FLOW_REFUSAL, CommandPaths, DYNAMIC_REFUSAL, FILE_TOOLS, FIND, GIT,
-        LEAVING_REFUSAL, NotRead, NotReadOnly, PS_REFUSAL, REDIRECT_REFUSAL, REFUSAL_LEAD,
-        REPOSITORY_REFUSAL, RG, ReadRoots, SED, SPELL_OUT, UNPARSED_REFUSAL, WEB_TOOL,
-        WRAPPER_REFUSAL, check_commands, command_paths, confined_read, is_read_only, refusal,
-        scope_is_read_only, shell_read_only_verdict, untold,
+        JQ_FILTER_REFUSAL, LEAVING_REFUSAL, NotRead, NotReadOnly, PS_REFUSAL, REDIRECT_REFUSAL,
+        REFUSAL_LEAD, REPOSITORY_REFUSAL, RG, ReadRoots, SED, SPELL_OUT, UNPARSED_REFUSAL,
+        WEB_TOOL, WORD_REFUSAL, WRAPPER_REFUSAL, check_commands, command_paths, confined_read,
+        is_read_only, refusal, scope_is_read_only, shell_read_only_verdict, untold,
     };
     use crate::pattern_analysis::shell_facts;
     use caudra_agent::permissions::PermissionManager;
@@ -2042,6 +2283,7 @@ mod tests {
     };
     use workcell::shell::{ShellCommandAnalysis, ShellCommandScope, ShellWord};
 
+    const HOME: &str = "/home/dev";
     const PROJECT: &str = "/home/dev/project";
     #[cfg(target_os = "linux")]
     const LONGEST_PATH: usize = 4096;
@@ -2151,6 +2393,8 @@ mod tests {
     #[test_case("find . -exec rm {} +", Some(WRAPPER_REFUSAL); "find_exec_on_each_match")]
     #[test_case("rg --pre cat x", Some(WRAPPER_REFUSAL); "rg_pre")]
     #[test_case("timeout 5 cat notes.md", Some(FILE_TOOLS); "a_runner")]
+    #[test_case("jq env a.json", Some(JQ_FILTER_REFUSAL); "a_filter_that_reads_more_than_its_input")]
+    #[test_case("jq .a[] a.json", Some(WORD_REFUSAL); "a_filter_without_quotes")]
     fn a_refusal_says_why(command: &str, reason: Option<&str>) {
         let refusal = refusal_of(command);
         match reason {
@@ -2166,7 +2410,7 @@ mod tests {
     fn refusal_of(command: &str) -> Option<String> {
         let program = parse_bash(command).unwrap();
         let contexts = assumed_contexts(&program, Path::new(PROJECT));
-        refusal(&shell_facts(&program, &contexts))
+        refusal(&shell_facts(&program, &contexts), Some(HOME))
     }
 
     fn parsed_verdict(command: &str) -> Result<(), NotReadOnly> {
@@ -2242,6 +2486,44 @@ mod tests {
         assert_eq!(parsed_verdict(command), expected);
     }
 
+    #[test_case("ps -ef" => true; "every_process")]
+    #[test_case("ps -efww --forest" => true; "every_process_as_a_tree")]
+    #[test_case("ps -ejH" => true; "every_process_with_its_session")]
+    #[test_case("ps -eo pid,etime,args --sort=-%cpu" => true; "some_columns_of_every_process")]
+    #[test_case("ps -e -o pid,etime" => true; "such_columns_behind_a_flag_of_their_own")]
+    #[test_case("ps -p 12 -o etime=" => true; "a_column_of_one_process")]
+    #[test_case("ps -u dev -o pid,etime" => true; "some_columns_of_a_users_processes")]
+    #[test_case("ps --ppid 12 -o pid,etime" => true; "some_columns_of_child_processes")]
+    #[test_case("ps -C flask -o pid,etime" => true; "some_columns_of_a_command")]
+    #[test_case("ps -o pid,etime 12" => true; "some_columns_ahead_of_a_process")]
+    #[test_case("ps axo pid,etime" => true; "columns_behind_bsd_flags")]
+    #[test_case("ps ax -o pid,etime" => true; "columns_beside_bsd_flags")]
+    #[test_case("ps -axo pid,etime" => true; "columns_behind_bsd_flags_with_a_dash")]
+    #[test_case("ps aux --sort -%mem" => true; "a_column_to_sort_by")]
+    #[test_case("ps e" => false; "environments")]
+    #[test_case("ps auxe" => false; "environments_of_every_process")]
+    #[test_case("ps ax e" => false; "environments_behind_bsd_flags")]
+    #[test_case("ps axE" => false; "environments_on_macos")]
+    #[test_case("ps -E" => false; "environments_on_macos_with_a_dash")]
+    #[test_case("ps -ef e" => false; "environments_beside_unix_flags")]
+    #[test_case("ps axo pid,args e" => false; "environments_behind_a_list_of_columns")]
+    #[test_case("ps -C axo axe" => false; "environments_behind_the_name_of_a_command")]
+    #[test_case("ps O -p e" => false; "environments_behind_a_flag_taken_for_columns")]
+    #[test_case("ps k -cls e" => false; "environments_behind_a_flag_taken_for_a_sort_key")]
+    #[test_case("ps O -o -C -u sess" => false; "environments_far_behind_such_a_flag")]
+    #[test_case("ps axo -o sess" => false; "environments_behind_a_flag_taken_for_a_list")]
+    #[test_case("ps -DC -u sess" => false; "environments_behind_a_flag_in_a_date_format")]
+    #[test_case("ps -axe" => false; "bsd_flags_with_a_dash")]
+    #[test_case("ps -ef -o args" => false; "two_sets_of_columns")]
+    #[test_case("ps -efo args" => false; "two_sets_of_columns_in_one_word")]
+    #[test_case("ps -eu" => false; "a_flag_without_its_user")]
+    #[test_case("ps -uxe" => false; "a_flag_with_an_unknown_user")]
+    #[test_case("ps -u -e" => false; "a_flag_that_takes_another_for_a_user")]
+    #[test_case("ps -e --cols 500" => false; "every_process_beside_an_unknown_flag")]
+    fn ps_is_read_only_without_environments(command: &str) -> bool {
+        parsed_verdict(command).is_ok()
+    }
+
     #[test_case(None; "unenumerated_arguments")]
     #[test_case(Some(vec![ShellWord::Undecodable]); "undecodable_argument")]
     fn unavailable_words_have_a_decoding_reason(arguments: Option<Vec<ShellWord>>) {
@@ -2282,7 +2564,9 @@ mod tests {
                     .find(|context| {
                         program.nodes()[context.command.0].span.start == scope.start_byte
                     })
-                    .is_some_and(|context| confined_read(scope, &[], &[], &context.incoming, roots))
+                    .is_some_and(|context| {
+                        confined_read(scope, &[], &[], &context.incoming, Some(HOME), roots)
+                    })
             })
             .collect()
     }
@@ -2619,6 +2903,7 @@ mod tests {
     #[test_case("cd /home/dev/other" => vec!["/home/dev/other"] ; "where_a_move_leads")]
     #[test_case("cut --fields=/etc/hosts" => vec!["/home/dev/project/--fields", "/etc/hosts"] ; "a_value_attached_to_a_flag")]
     #[test_case("grep /api/ src" => vec!["/home/dev/project/src"] ; "no_search_pattern")]
+    #[test_case("jq /api/ a.json" => vec!["/home/dev/project/a.json"] ; "no_filter")]
     #[test_case("echo /etc/hosts" => Vec::<&str>::new() ; "nothing_printed")]
     #[test_case("set -e" => Vec::<&str>::new() ; "no_shell_option")]
     fn a_command_opens_the_paths_it_names(command: &str) -> Vec<String> {
@@ -2939,7 +3224,11 @@ mod tests {
         fn check_in(&self, folder: &str, command: &str) -> Result<(), NotRead> {
             let program = parse_bash(command).expect("program");
             let contexts = assumed_contexts(&program, &self.base.join(folder));
-            check_commands(&shell_facts(&program, &contexts), &self.permissions)
+            check_commands(
+                &shell_facts(&program, &contexts),
+                Some(HOME),
+                &self.permissions,
+            )
         }
     }
 
@@ -3119,6 +3408,7 @@ mod tests {
     #[test_case("ls --recurs"; "ls_with_a_shortened_flag")]
     #[test_case("du"; "du")]
     #[test_case("tree"; "tree")]
+    #[test_case("tree -L 2"; "tree_down_to_a_level")]
     fn a_line_may_not_search_a_folder_that_holds_a_closed_one(command: &str) {
         let neighbors = Neighbors::new();
         assert_eq!(
@@ -3251,7 +3541,6 @@ mod tests {
     }
 
     /// Which commands of a line that starts in `workdir` need no approval.
-    #[cfg(target_os = "linux")]
     fn unasked(command: &str, workdir: &Path, roots: &ReadRoots) -> Vec<bool> {
         let program = parse_bash(command).expect("program");
         let contexts = assumed_contexts(&program, workdir);
@@ -3265,11 +3554,167 @@ mod tests {
                         &command.globs,
                         &command.reads,
                         &context.incoming,
+                        Some(HOME),
                         roots,
                     )
                 })
             })
             .collect()
+    }
+
+    /// Whether `/btw`, the limit, and the approval every agent needs take a line
+    /// for a read, in this order.
+    #[test_case("git log -S needle --oneline" => [true; 3]; "git_log_with_a_text_to_search_for")]
+    #[test_case("git log -G 'fn .*' -- src" => [true; 3]; "git_log_with_a_pattern_to_search_for")]
+    #[test_case("git log -S /etc/passwd" => [true; 3]; "a_text_that_looks_like_a_path")]
+    #[test_case("git -C src log -S ../../closed/notes.md" => [true; 3]; "a_text_that_looks_like_a_closed_file")]
+    #[test_case("git show -S /etc/passwd HEAD && git show -G needle" => [true; 3]; "git_show")]
+    #[test_case("git diff -S needle && git diff -G needle HEAD -- src" => [true; 3]; "git_diff")]
+    #[test_case("git stash list -S /etc/passwd" => [true; 3]; "git_stash")]
+    #[test_case("git reflog show -G /etc/passwd" => [true; 3]; "git_reflog")]
+    #[test_case("git log -L 1,2:src/lib.rs && git log -L1,2:src/lib.rs" => [true; 3]; "git_log_of_some_lines")]
+    #[test_case("git log -L '/needle/,+5:src/lib.rs' && git log -L :needle:src/lib.rs" => [true; 3]; "git_log_of_lines_by_what_they_hold")]
+    #[test_case("git blame -L 1,3 notes.md && git blame -L1,3 notes.md" => [true; 3]; "git_blame_of_some_lines")]
+    #[test_case("git blame -L '/fn main/,+20' src/lib.rs" => [true; 3]; "git_blame_of_lines_by_what_they_hold")]
+    #[test_case("git blame -L '/^default:/,+5' notes.md" => [true; 3]; "git_blame_of_lines_that_hold_a_colon")]
+    #[test_case("git blame -L/MAX_SIZE/,+5 notes.md" => [true; 3]; "git_blame_of_lines_that_hold_the_letter_of_another_flag")]
+    #[test_case("git log -L 1,2:../closed/notes.md" => [true, false, false]; "git_log_of_lines_in_a_closed_file")]
+    #[test_case("git log -L1,2:../closed/notes.md" => [true, false, false]; "git_log_of_such_lines_in_one_word")]
+    #[test_case("git log -L '/a:b/,+5:../closed/notes.md'" => [true, false, false]; "git_log_of_lines_that_hold_a_colon_in_a_closed_file")]
+    #[test_case("git log -L :needle:../closed/notes.md" => [true, false, false]; "git_log_of_a_function_in_a_closed_file")]
+    #[test_case("git blame -L 1,3 ../closed/notes.md" => [true, false, false]; "git_blame_of_a_closed_file")]
+    #[test_case("git log -S needle -- ../closed/notes.md" => [true, false, false]; "git_log_of_a_closed_file")]
+    #[test_case("git diff -S ../closed/notes.md notes.md" => [true, false, false]; "git_diff_that_old_versions_read_as_two_files")]
+    #[test_case("git log -S" => [false; 3]; "a_flag_without_its_text")]
+    #[test_case("git log -S ''" => [false; 3]; "a_flag_with_an_empty_text")]
+    #[test_case("git log -S --stat" => [false; 3]; "a_flag_that_would_take_another")]
+    #[test_case("git log -S -- needle" => [false; 3]; "a_flag_that_would_take_two_dashes")]
+    #[test_case("git log -- -S needle" => [false; 3]; "a_flag_behind_two_dashes")]
+    #[test_case("git stash list -- -S needle" => [false; 3]; "a_flag_that_git_stash_moves_ahead_of_them")]
+    #[test_case(r#"git stash show "x';touch y;'""# => [false; 3]; "a_stash_whose_name_old_versions_run")]
+    #[test_case(r#"git stash show -- "x';touch y;'""# => [false; 3]; "such_a_name_behind_two_dashes")]
+    #[test_case("git stash show 'a*'" => [false; 3]; "a_pattern_that_old_versions_fill_in_with_such_a_name")]
+    #[test_case("git stash show -- ./src/*" => [false; 3]; "a_glob_that_matches_such_a_name")]
+    #[test_case("git stash show '--format=%h --output=y'" => [false; 3]; "a_flag_of_git_stash_that_old_versions_split")]
+    #[test_case("git stash show -p 'stash@{1}' --format=%h" => [true; 3]; "a_stash_by_its_number")]
+    #[test_case("git stash show -S HEAD" => [false; 3]; "a_text_that_old_versions_take_for_the_stash")]
+    #[test_case(r#"git stash list -S "it's" '--format=%h %s'"# => [true; 3]; "a_list_of_stashes_with_such_words")]
+    #[test_case("git blame notes.md -- -L 1,3" => [false; 3]; "a_flag_that_git_blame_moves_ahead_of_them")]
+    #[test_case("git blame -S notes.md src/lib.rs" => [false; 3]; "git_blame_with_a_file_of_revisions")]
+    #[test_case("git rev-parse -S needle" => [false; 3]; "a_subcommand_that_prints_its_flags")]
+    #[test_case("git shortlog -L 1,2:notes.md HEAD" => [false; 3]; "a_subcommand_without_the_flag")]
+    #[test_case("git remote" => [true, true, false]; "the_names_of_the_remotes")]
+    #[test_case("git remote -v" => [true, true, false]; "their_addresses")]
+    #[test_case("git -C src remote --verbose" => [true, true, false]; "their_addresses_from_a_folder_below")]
+    #[test_case("cd src && git remote get-url origin" => [true, true, false]; "the_address_of_a_remote")]
+    #[test_case("git remote get-url --push --all origin" => [true, true, false]; "every_address_of_a_remote")]
+    #[test_case("git -C ../closed remote" => [true, false, false]; "the_names_of_the_remotes_of_a_closed_repository")]
+    #[test_case("git remote get-url" => [false; 3]; "the_address_of_no_remote")]
+    #[test_case("git remote get-url --verbose origin" => [false; 3]; "an_address_with_an_unknown_flag")]
+    #[test_case("git remote show origin" => [false; 3]; "a_remote_that_git_asks")]
+    #[test_case("git remote -v show" => [false; 3]; "a_remote_that_git_may_ask")]
+    #[test_case("git remote update" => [false; 3]; "remotes_that_git_fetches")]
+    #[test_case("git remote prune --dry-run origin" => [false; 3]; "a_remote_that_git_compares_with")]
+    #[test_case("git remote add origin https://example.com" => [false; 3]; "a_new_remote")]
+    #[test_case("git remote set-url origin https://example.com" => [false; 3]; "a_new_address")]
+    #[test_case("tree -L 2 && tree -aL 2 src && tree src -L 2" => [true; 3]; "a_tree_down_to_a_level")]
+    #[test_case("tree -L2 src" => [true; 3]; "a_tree_with_its_level_in_one_word")]
+    #[test_case("tree -a -I 'node_modules|target' -P '*.rs' -L 3" => [true; 3]; "a_tree_of_some_names")]
+    #[test_case("tree -I /etc/passwd src" => [true; 3]; "a_tree_without_a_name_that_looks_like_a_path")]
+    #[test_case("tree -L 2 ../closed" => [true, false, false]; "a_tree_of_a_closed_folder")]
+    #[test_case("tree -Lo 2 found.txt src" => [false; 3]; "a_tree_that_writes_behind_its_level")]
+    #[test_case("tree -L2o found.txt src" => [false; 3]; "a_tree_that_writes_behind_a_level_in_one_word")]
+    #[test_case("tree -Io x found.txt src" => [false; 3]; "a_tree_that_writes_behind_a_pattern")]
+    #[test_case("tree -aPo x found.txt src" => [false; 3]; "a_tree_that_writes_behind_two_flags")]
+    #[test_case("tree -LP 2 x src" => [false; 3]; "a_tree_with_two_values_behind_one_word")]
+    #[test_case("tree -Inode_modules" => [false; 3]; "a_tree_with_a_pattern_in_one_word")]
+    #[test_case("tree -L 2 -o found.txt" => [false; 3]; "a_tree_that_writes")]
+    #[test_case("tree -L 2 -R" => [false; 3]; "a_tree_that_writes_in_each_folder")]
+    #[test_case("tree -L 2 -l" => [false; 3]; "a_tree_through_links")]
+    #[test_case("tree --fromfile notes.md" => [false; 3]; "a_tree_of_names_in_a_file")]
+    #[test_case("tree --gitignore" => [false; 3]; "a_tree_that_reads_what_git_ignores")]
+    #[test_case("tree --gitfile=notes.md" => [false; 3]; "a_tree_that_reads_such_a_file")]
+    #[test_case("tree --infofile=notes.md" => [false; 3]; "a_tree_that_reads_its_comments")]
+    #[test_case("jq .version package.json && jq -r '.scripts | keys[]' package.json" => [true; 3]; "jq")]
+    #[test_case("jq .. package.json && jq '..|.version?' package.json" => [true; 3]; "a_filter_that_looks_like_the_folder_above")]
+    #[test_case(r#"jq 'select(.path|test("^/etc"))' package.json"# => [true; 3]; "a_filter_that_holds_a_path")]
+    #[test_case("cat a.json | jq .a && cat a.json | jq && jq . < a.json && jq -n '1 + 1'" => [true; 3]; "jq_without_a_file")]
+    #[test_case("jq . ./src/*.json a.json" => [true; 3]; "jq_with_a_glob")]
+    #[test_case("jq -rcnsSejaCMR . a.json" => [true; 3]; "jq_with_its_short_flags")]
+    #[test_case("jq --ascii-output --color-output --compact-output --exit-status --join-output --monochrome-output --null-input --raw-input --raw-output --raw-output0 --seq --slurp --sort-keys --stream --tab . a.json" => [true; 3]; "jq_with_its_long_flags")]
+    #[test_case("jq --indent 2 .. a.json && jq . a.json -r" => [true; 3]; "jq_with_flags_around_the_filter")]
+    #[test_case(r#"jq '.env, .scripts.include, "\(.import)"' package.json"# => [true; 3]; "fields_named_like_a_refused_word")]
+    #[test_case("jq '. as $env_file | $env_file, reenv' a.json" => [true; 3]; "names_that_hold_a_refused_word")]
+    #[test_case("jq . a.json ../closed/a.json" => [true, false, false]; "jq_with_a_closed_file")]
+    #[test_case("jq . ./../closed/*" => [true, false, false]; "jq_with_a_glob_of_closed_files")]
+    #[test_case("jq . < ../closed/notes.md" => [true, false, false]; "jq_that_gets_a_closed_file")]
+    #[test_case("jq -n env" => [false; 3]; "a_filter_that_prints_the_environment")]
+    #[test_case("jq --indent 2 env a.json" => [false; 3]; "such_a_filter_behind_a_value")]
+    #[test_case("jq -n -- env" => [false; 3]; "such_a_filter_behind_two_dashes")]
+    #[test_case("jq '.a|env.PATH' a.json" => [false; 3]; "a_filter_that_prints_a_variable")]
+    #[test_case("jq -n '$ENV.PATH'" => [false; 3]; "a_filter_that_prints_a_variable_by_the_other_name")]
+    #[test_case("jq -n '{$ENV}'" => [false; 3]; "a_filter_that_holds_the_environment_in_an_object")]
+    #[test_case(r#"jq '"\(env)"' a.json"# => [false; 3]; "a_filter_that_holds_the_environment_in_a_string")]
+    #[test_case("jq '. # env' a.json" => [false; 3]; "a_refused_word_in_a_comment")]
+    #[test_case(r#"jq 'import "closed" as $c {search: "/other"}; $c' a.json"# => [false; 3]; "a_filter_that_reads_another_file")]
+    #[test_case(r#"jq 'include "closed"; .' a.json"# => [false; 3]; "a_filter_that_runs_another_file")]
+    #[test_case(r#"jq '"closed"|modulemeta' a.json"# => [false; 3]; "a_filter_that_opens_a_module")]
+    #[test_case("jq ./*.json" => [false; 3]; "a_glob_in_the_place_of_a_filter")]
+    #[test_case("jq --indent 2 ./*.json" => [false; 3]; "such_a_glob_behind_a_value")]
+    #[test_case("jq --indent ./*.json . a.json" => [false; 3]; "a_glob_in_the_place_of_a_value_of_jq")]
+    #[test_case("jq -f filter.jq a.json" => [false; 3]; "jq_with_its_filter_in_a_file")]
+    #[test_case("jq -rf filter.jq a.json" => [false; 3]; "jq_with_that_flag_behind_another")]
+    #[test_case("jq --from-file filter.jq a.json" => [false; 3]; "jq_with_that_flag_by_its_long_name")]
+    #[test_case("jq -L lib . a.json" => [false; 3]; "jq_with_a_folder_of_modules")]
+    #[test_case("jq --slurpfile a b.json . a.json" => [false; 3]; "jq_with_a_variable_from_a_file")]
+    #[test_case("jq --rawfile a b.txt . a.json" => [false; 3]; "jq_with_a_variable_from_a_text")]
+    #[test_case("jq --arg a b . a.json" => [false; 3]; "jq_with_a_variable")]
+    #[test_case("jq --argjson a 1 . a.json" => [false; 3]; "jq_with_a_variable_of_json")]
+    #[test_case("jq . --args a" => [false; 3]; "jq_with_arguments")]
+    #[test_case("jq . --jsonargs 1" => [false; 3]; "jq_with_arguments_of_json")]
+    #[test_case("jq -h" => [false; 3]; "the_help_of_jq")]
+    fn every_gate_judges_a_line(command: &str) -> [bool; 3] {
+        let neighbors = Neighbors::new();
+        let open = neighbors.base.join(OPEN);
+        let unasked = unasked(command, &open, &ReadRoots::project(&open));
+        [
+            refusal_of(command).is_none(),
+            neighbors.check(command).is_ok(),
+            unasked.iter().all(|read| *read),
+        ]
+    }
+
+    #[test_case(Some(|_| ()) => [true; 3]; "nothing")]
+    #[test_case(Some(|home| fs::write(home.join(".jq"), "").expect("file")) => [false; 3]; "a_file")]
+    #[test_case(Some(|home| fs::create_dir(home.join(".jq")).expect("folder")) => [true; 3]; "a_folder_with_its_name")]
+    #[test_case(Some(|home| { fs::create_dir(home.join("jq")).expect("folder"); fs::write(home.join("jq/main.jq"), "").expect("file"); }) => [false; 3]; "the_main_file_of_a_folder")]
+    #[cfg_attr(unix, test_case(Some(|home| symlink(NOTES, home.join(".jq")).expect("link")) => [true; 3]; "a_link_to_nothing"))]
+    #[cfg_attr(unix, test_case(Some(|home| symlink("../open/notes.md", home.join(".jq")).expect("link")) => [false; 3]; "a_link_to_a_file"))]
+    #[cfg_attr(unix, test_case(Some(|home| symlink(".jq", home.join(".jq")).expect("link")) => [false; 3]; "a_link_that_nobody_can_follow"))]
+    #[test_case(None => [false; 3]; "what_nobody_knows")]
+    fn jq_runs_where_the_home_folder_holds(prepare: Option<fn(&Path)>) -> [bool; 3] {
+        let neighbors = Neighbors::new();
+        let [open, home] = [OPEN, "beside"].map(|folder| neighbors.base.join(folder));
+        let home = prepare.map(|prepare| {
+            prepare(&home);
+            home.to_str().expect("utf-8")
+        });
+        let program = parse_bash("jq . a.json").expect("program");
+        let contexts = assumed_contexts(&program, &open);
+        let facts = shell_facts(&program, &contexts);
+        let command = &facts.commands[0];
+        [
+            refusal(&facts, home).is_none(),
+            check_commands(&facts, home, &neighbors.permissions).is_ok(),
+            confined_read(
+                &command.scope,
+                &command.globs,
+                &command.reads,
+                &command.context.expect("context").incoming,
+                home,
+                &ReadRoots::project(&open),
+            ),
+        ]
     }
 
     /// Asserts that Bash prints what is closed for `command`, and that neither

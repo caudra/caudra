@@ -1458,6 +1458,7 @@ mod tests {
                         &command.globs,
                         &command.reads,
                         &command.context.unwrap().incoming,
+                        program.home(),
                         &ReadRoots::project(fixture.project()),
                     )
                 })

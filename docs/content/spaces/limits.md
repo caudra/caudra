@@ -100,13 +100,14 @@ These are the main commands that run:
 | --- | --- |
 | Files | `ls`, `cat`, `head`, `tail`, `stat`, `file`, `wc`, `du`, `df`, `tree`, `readlink` |
 | Search | `rg`, `grep`, and `find` without `-exec` and `-delete` |
-| Text | `sort`, `uniq`, `cut`, `tr`, `diff`, `cmp`, and `sed -n` with line numbers |
-| Git | `git status`, `log`, `show`, `diff`, `blame`, `grep`, `ls-files`, and the lists of branches, tags, stashes and worktrees |
+| Text | `sort`, `uniq`, `cut`, `tr`, `diff`, `cmp`, `jq`, and `sed -n` with line numbers |
+| Git | `git status`, `log`, `show`, `diff`, `blame`, `grep`, `ls-files`, and the lists of branches, tags, stashes, worktrees and remotes |
 | Other | `cd`, `pwd`, `echo`, `printf`, `test`, `which`, `date`, `uname`, `realpath`, `md5sum`, `sha1sum`, `sha256sum` |
 
 - Pipes and several commands in a line run when each of them only reads.
-- Caudra refuses flags that write, start a program or follow links, such as `find -L`. It also refuses harmless flags that it does not know, such as `tree -L`.
-- You cannot add commands. `awk`, `jq`, `xargs`, `find -exec` and loops do not run, so agents read with the file tools and compute with [`code`](/docs/code/).
+- Caudra refuses flags that write, start a program or follow links, such as `find -L`. It also refuses harmless flags that it does not know, such as `diff -w`.
+- `jq` runs with a filter that reads only its input. Caudra refuses the words `env`, `ENV`, `import`, `include` and `modulemeta` in it, except as a field such as `.env`. It also refuses `jq` where `~/.jq` or `~/jq/main.jq` exists, because `jq` runs such a file first.
+- You cannot add commands. `awk`, `xargs`, `find -exec` and loops do not run, so agents read with the file tools and compute with [`code`](/docs/code/).
 - To refuse some of the commands that run, write them under [`blocked`](#block-single-commands-and-files).
 - The commands open only what the file tools may open in the space. When Caudra cannot tell which file a command opens, as in `cat "$FILE"`, it refuses the command.
 - A refusal says why, so that the agent can choose another command or a file tool.

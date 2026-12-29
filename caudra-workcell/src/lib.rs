@@ -1616,7 +1616,8 @@ impl ToolInvocation for WorkcellInvocation {
         self.prepared_shell(|shell| {
             let program = shell.bash_program().ok()?;
             let contexts = shell.bash_command_contexts().ok()?;
-            read_only_shell::refusal(&pattern_analysis::shell_facts(program, &contexts))
+            let facts = pattern_analysis::shell_facts(program, &contexts);
+            read_only_shell::refusal(&facts, program.home())
         })?
     }
 
@@ -2556,6 +2557,7 @@ fn shell_prepared(
                             &command.globs,
                             &command.reads,
                             &context.incoming,
+                            program.home(),
                             read_roots,
                         )
                     })
