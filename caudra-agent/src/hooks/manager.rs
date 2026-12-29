@@ -984,8 +984,8 @@ impl Manager {
 
     /// Whether the session may arm `review` now: a new arming never in a mode that may not arm
     /// hooks or against a deny rule, while one authorized before stays armed and its firings are
-    /// refused instead. The tool's gateway settled the registration it reviewed, and an approval
-    /// the registration already holds stands while it was a person's or what settled it still
+    /// refused instead. An approval the tool's gateway gave the registration it reviewed, or one
+    /// the registration already holds, stands while it was a person's or what settled it still
     /// does. Anything else needs the rules to settle it without asking.
     fn authorize(&self, review: ArmReview, grant: Grant) -> Result<ArmAuthorization, HookError> {
         let refused = |reason: String| HookError::Refused {
@@ -1002,7 +1002,7 @@ impl Manager {
         }
         let kept = match grant {
             Grant::Reviewed(Some(approval)) if approval.registration == review.registration => {
-                return Ok(review.authorized(approval.silent));
+                Some(review.clone().authorized(approval.silent))
             }
             Grant::Reviewed(_) => return Err(refused(NOT_REVIEWED.to_owned())),
             Grant::Kept(authorization) => Some(authorization),
@@ -4880,11 +4880,12 @@ state.seen = seen;"#
             fixture.script(COURIER, &[IDLE], &[], &message_body());
             let rules = Arc::new(Rules::default());
             rules.set(ArmStanding::Asks);
-            rules.settles.store(settles, Ordering::SeqCst);
+            rules.settles.store(true, Ordering::SeqCst);
             let live = under(&fixture, &rules).await;
             tool_arm(&live.handle, fixture.arming(COURIER, None), silent)
                 .await
                 .unwrap();
+            rules.settles.store(settles, Ordering::SeqCst);
 
             live.signal(settled());
             if stops {
@@ -4914,6 +4915,34 @@ state.seen = seen;"#
                 assert!(live.claim(fixture.gate()).await.is_some(), "{KEEPS_ACTING}");
                 live.stop().await;
             }
+        });
+    }
+
+    #[test]
+    fn a_silent_approval_that_no_longer_holds_arms_nothing() {
+        smol::block_on(async {
+            let fixture = Fixture::new();
+            fixture.script(COURIER, &[IDLE], &[], &message_body());
+            let rules = Arc::new(Rules::default());
+            rules.set(ArmStanding::Asks);
+            let live = under(&fixture, &rules).await;
+
+            let armed = tool_arm(
+                &live.handle,
+                fixture.arming(COURIER, None),
+                Some(DECISION_SOURCE_YOLO),
+            )
+            .await;
+
+            assert_eq!(
+                armed,
+                Err(HookError::Refused {
+                    name: COURIER.into(),
+                    reason: format!("{ARMED_UNDER}{DECISION_SOURCE_YOLO}"),
+                })
+            );
+            assert!(live.handle.state().find(COURIER).is_none());
+            live.stop().await;
         });
     }
 
