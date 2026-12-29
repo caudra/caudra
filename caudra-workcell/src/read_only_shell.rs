@@ -1785,12 +1785,15 @@ fn git_text_flags(words: &[&str]) -> &'static [&'static str] {
 }
 
 /// Where such a value is a word of its own. One that starts with a dash is
-/// none, so that no version of git can read it another way.
+/// none, so that no version of git can read it another way. Neither is an empty
+/// one, because git 2.43 aborts on it.
 fn git_text_values(words: &[&str]) -> impl Iterator<Item = usize> {
     let flags = git_text_flags(words);
     let ends = words.iter().position(|word| *word == END_OF_FLAGS);
-    (1..ends.unwrap_or(words.len()))
-        .filter(|&index| flags.contains(&words[index - 1]) && !words[index].starts_with('-'))
+    (1..ends.unwrap_or(words.len())).filter(|&index| {
+        let value = words[index];
+        flags.contains(&words[index - 1]) && !value.is_empty() && !value.starts_with('-')
+    })
 }
 
 /// Judges the words from the subcommand on, also those behind `--`, because git
@@ -3488,6 +3491,7 @@ mod tests {
     #[test_case("git log -S needle -- ../closed/notes.md" => [true, false, false]; "git_log_of_a_closed_file")]
     #[test_case("git diff -S ../closed/notes.md notes.md" => [true, false, false]; "git_diff_that_old_versions_read_as_two_files")]
     #[test_case("git log -S" => [false; 3]; "a_flag_without_its_text")]
+    #[test_case("git log -S ''" => [false; 3]; "a_flag_with_an_empty_text")]
     #[test_case("git log -S --stat" => [false; 3]; "a_flag_that_would_take_another")]
     #[test_case("git log -S -- needle" => [false; 3]; "a_flag_that_would_take_two_dashes")]
     #[test_case("git log -- -S needle" => [false; 3]; "a_flag_behind_two_dashes")]
