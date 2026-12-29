@@ -4,7 +4,7 @@ import { act } from "react"
 import { addressOf, changeElsewhere, choose, click, flush, menuOf, openPage, pause, saveButton, shows, testId, testIds, toastsSaid, type, unmount } from "#web/test/spaces"
 import { undoHistory } from "@/lib/undo"
 import type { LinkedNode } from "@/nodes/api"
-import { ALL_SPACES, GENERAL, SPACE_HISTORY_PATH, SPACES_PATH, type Written } from "@/spaces/api"
+import { ALL_SPACES, GENERAL, SPACE_HISTORY_PATH, SPACES_PATH, type SpaceView, type Written } from "@/spaces/api"
 import type { Part } from "@/spaces/model"
 import {
   CHANGE_ON_HUB,
@@ -20,6 +20,7 @@ import {
   NEW_SPACE_INSIDE,
   NO_LIMIT,
   OFFLINE_SPENDING,
+  READ_ONLY_GETS_AROUND,
   RENAME,
   SAME_AS_ABOVE,
   SHELL_GETS_AROUND,
@@ -50,12 +51,15 @@ test("a limit shows what the space sets, and below it what each space around set
   expect(says("tools")).toEqual({ own: "All except browser", around: [] })
 })
 
-test.each([
-  [CAUDRA, SHELL_GETS_AROUND],
-  [CLIENT, undefined],
-])("the tools of %s, where an agent has shell only in Caudra, say %p", async (space, sentence) => {
-  await openPage(spacesHub({ view: withSpace(TEST_SPACES, CLIENT, { shell: false }) }), addressOf("limits", space))
-  expect(testId("space-shell", limitRow("tools"))?.textContent).toBe(sentence)
+test.each<[string, Partial<SpaceView>, string[]]>([
+  ["any command", {}, [SHELL_GETS_AROUND]],
+  ["only commands that read, but can change files", { limits: { read_only_commands: true } }, [READ_ONLY_GETS_AROUND]],
+  ["only commands that read", { limits: { read_only_commands: true }, writes: false }, []],
+  ["no command", { shell: false }, []],
+])("where agents run %s, only the row of the commands says how they get around that", async (_, extra, sentences) => {
+  await openPage(spacesHub({ view: withSpace(TEST_SPACES, CLIENT, extra) }), addressOf("limits", CLIENT))
+  expect(testIds("space-shell").map(({ textContent }) => textContent)).toEqual(sentences)
+  expect(testIds("space-shell", limitRow("commands")).length).toBe(sentences.length)
 })
 
 test("while there is only General, the limits of everything name no space", async () => {

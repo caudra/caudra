@@ -4,7 +4,7 @@ import { AllowDialog } from "#web/spaces/allow-dialog"
 import { buttonNamed, changeElsewhere, click, mount, saveButton, shows, testId, toastsSaid, unmount } from "#web/test/spaces"
 import { SPACES_PATH, type Allowance, type LimitEdit, type Written } from "@/spaces/api"
 import { spaceOf } from "@/spaces/model"
-import { allowWords, BLOCKS_THE_TOOL, blockWords, CANCEL, FOR_EVERY_SESSION, removesEntry, SHELL_GETS_AROUND, SPACE_CHANGED, type ItemWords } from "@/spaces/text"
+import { allowWords, BLOCKS_THE_TOOL, blockWords, CANCEL, FOR_EVERY_SESSION, READ_ONLY_GETS_AROUND, removesEntry, SHELL_GETS_AROUND, SPACE_CHANGED, type ItemWords } from "@/spaces/text"
 import { CAUDRA, CLIENT, NEW_SPACE, refused, RELEASE, SAVED_CHANGE, saves, spacesHub, TEST_SPACES, testMachine, testSpace, withSpace, written, type SpacesHub } from "@/test/spaces"
 
 afterEach(unmount)
@@ -44,6 +44,14 @@ test("allowing the shell warns of it, and what is allowed already leaves nothing
   expect([said(), closed.map((saved) => saved === undefined)]).toEqual([[], [true]])
   await click(saveButton())
   expect([said(), closed.at(-1)?.change]).toEqual([[["Release allows this already.", false]], null])
+})
+
+test("allowing only commands that read warns while agents there can change files", async () => {
+  const hub = spacesHub()
+  const { store } = await ask(hub, { read_only_commands: true })
+  expect([testId("space-allow")?.querySelector("h2")?.textContent, testId("space-allow-warning")?.textContent]).toEqual(["Allow read-only commands in Caudra/Release?", READ_ONLY_GETS_AROUND])
+  await changeElsewhere(hub, store, withSpace(TEST_SPACES, RELEASE, { writes: false }))
+  expect(shows("space-allow-warning")).toBe(false)
 })
 
 test("before a space blocks a tool, the dialog says who loses it", async () => {

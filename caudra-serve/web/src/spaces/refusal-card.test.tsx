@@ -17,7 +17,7 @@ import type { LinkedNode } from "@/nodes/api"
 import { SPACES_PATH, type SpacesView } from "@/spaces/api"
 import { spaceOf, type SpaceRefusal } from "@/spaces/model"
 import type { LimitPart, Refusal } from "@/spaces/refusal"
-import { allowWords, andMore, CANCEL, removesEntry } from "@/spaces/text"
+import { allowWords, andMore, CANCEL, ONLY_READS_HERE, removesEntry } from "@/spaces/text"
 import { CLIENT, OUT_OF_REACH, RELEASE, saves, spacesHub, TEST_SPACES, testMachine, TWO_RELEASES, withSpace, written, type SpacesHub } from "@/test/spaces"
 
 const SESSION = "s1"
@@ -25,6 +25,7 @@ const REASON = "The limits refused this."
 const BY = { space: { id: RELEASE, name: "Launch" } }
 const blocks = (item: string, part: LimitPart = "tool"): SpaceRefusal => ({ refusal: "blocked", part, item, by: BY })
 const SHELL = blocks("shell")
+const LOOK: SpaceRefusal = { refusal: "blocked", part: "tool", item: "shell", by: BY, reads: true }
 const PUSH: SpaceRefusal = { refusal: "blocked_call", call: { tool: "shell", scope: "git push *" }, by: BY }
 const PAUSED: SpaceRefusal = { refusal: "paused", by: BY }
 const GPU = testMachine([], { spaces: { confirmed: 12, blocked: null } })
@@ -74,6 +75,7 @@ test.each<[SpaceRefusal, string, string, string | null]>([
   [SHELL, "shell", "Allow in Release", null],
   [PUSH, "shell git push *", "Allow in Release", null],
   [blocks("github", "connection"), "the connection github", "Allow in Release", null],
+  [{ refusal: "not_read_only", by: BY }, ONLY_READS_HERE, "Open Release", "?edit=commands"],
   [{ refusal: "unnamed", part: "repository", by: BY }, REASON, "Open Release", "?edit=repositories"],
   [{ refusal: "spent", budget: { usd: 5, per: "day" }, next: "2026-12-26", by: BY }, REASON, "Open Release", "?edit=budget"],
   [{ refusal: "unpriced", model: "local/qwen", by: BY }, REASON, "Open Release", "?edit=budget"],
@@ -85,6 +87,20 @@ test.each<[SpaceRefusal, string, string, string | null]>([
   expect([cards(), offered.textContent, offered.getAttribute("title"), offered.getAttribute("href")]).toEqual([[["Blocked by Release", told]], action, action, search === null ? null : `/spaces/${RELEASE}/limits${search}`])
   expect(document.getElementById(offered.getAttribute("aria-describedby")!)?.textContent).toBe(`Blocked by Release${told}`)
   expect(testId("refusal-card")!.closest('[data-testid="tool-card"]') === null).toBe(true)
+})
+
+test.each([
+  [0, "Allow read-only commands in Release", { read_only_commands: true }, "Release allows read-only commands now."],
+  [1, "Allow in Release", { part: "tool", item: "shell" }, "Release allows shell now."],
+])("the card of a refused command that only reads has two buttons, and number %p says %p and allows %j", async (at, name, body, told) => {
+  const hub = releaseHub()
+  await chat(hub, [refusedCall(LOOK)])
+  const buttons = testIds("refusal-allow")
+  expect([buttons.length, buttons[at]!.textContent, buttons[at]!.title]).toEqual([2, name, name])
+  await click(buttons[at]!)
+  await click(saveButton())
+  expect(hub.sent.at(-1)).toMatchObject({ path: `${SPACES_PATH}/${RELEASE}/allow`, preview: false, body })
+  expect([said(), shows("refusal-allow")]).toEqual([[told], false])
 })
 
 test("the card and the toast tell two spaces of one name apart by their path", async () => {

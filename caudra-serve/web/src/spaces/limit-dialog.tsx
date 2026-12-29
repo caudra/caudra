@@ -3,16 +3,15 @@ import { useContext, useEffect, useId, useState } from "react"
 import { Notice } from "#web/components/surfaces/notice"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "#web/components/ui/select"
 import { Field } from "#web/env/env-sections"
-import { BlockedEditor } from "#web/spaces/blocked-editor"
 import { BudgetFields } from "#web/spaces/budget-fields"
+import { CommandsEditor } from "#web/spaces/commands-editor"
 import { Option } from "#web/spaces/parts"
 import { problemAt, ReviewedDialog, useReviewedEdit } from "#web/spaces/reviewed-edit"
 import { useSaidSaved } from "#web/spaces/saved"
 import { SetEditor } from "#web/spaces/set-editor"
 import type { ItemSet, SetPart, SpacesView, SpaceView } from "@/spaces/api"
 import { choicesFor } from "@/spaces/choices"
-import { divided, inherited, mayHoldComputer, partOf, SHELL, withPart, type Part, type PartValues } from "@/spaces/model"
-import type { BlockedCall } from "@/spaces/refusal"
+import { divided, inherited, mayHoldComputer, partOf, SHELL, withPart, type Commands, type Part, type PartChange } from "@/spaces/model"
 import {
   INSIDE_COMPUTERS,
   LIMITS_ONLY_TOOLS,
@@ -83,25 +82,28 @@ export function LimitDialog({ view, space, part, offer, close }: { view: SpacesV
   const several = divided(view)
   const computers = useApp((state) => mayHoldComputer(view, space.id, state))
   const linked = useApp((state) => remoteMachines(state).length > 0)
-  const tools = useNames(part === "blocked" ? part : null)
+  const tools = useNames(part === "commands" ? part : null)
   const own = partOf(space.limits, part)
-  const [{ value, unfinished }, setDraft] = useState<{ value: PartValues[Part] | undefined; unfinished?: boolean }>({ value: offer ? { only: offer } : own })
+  // Of the commands only what is changed here, so that one blocked elsewhere meanwhile stays blocked.
+  const [{ value, unfinished }, setDraft] = useState<{ value: PartChange<Part> | undefined; unfinished?: boolean }>({ value: offer ? { only: offer } : part === "commands" ? {} : own })
+  const limits = withPart(space.limits, part, value)
   const [stopAsking, setStopAsking] = useState(false)
   /** A name still in its field changes nothing about what is picked, while a budget without a number is none to review. */
-  const nothing = JSON.stringify(value) === JSON.stringify(own) || (unfinished && part === "budget")
+  const nothing = JSON.stringify(partOf(limits, part)) === JSON.stringify(own) || (unfinished && part === "budget")
   // What an offer would allow, null once another choice than "Only these" is made.
   const offered = offer && typeof value === "object" && "only" in value ? value.only : null
   const review = useReviewedEdit(
-    nothing ? null : { kind: "change", id: space.id, patch: { limits: withPart(space.limits, part, value), ...(offered && stopAsking && { default_mode: "yolo" }) } },
+    nothing ? null : { kind: "change", id: space.id, patch: { limits, ...(offered && stopAsking && { default_mode: "yolo" }) } },
     ({ change }) => said(several ? limitsSaved(space.name) : SAVED, change),
     close,
     own,
   )
-  const field = `limits.${part}`
+  // Of the limits that decide about commands, the server can refuse only the calls that are blocked one by one.
+  const field = `limits.${part === "commands" ? "blocked" : part}`
   const problem = problemAt(review, field)
   const around = inherited(view, space.id, part)
   const unset = space.parent === null ? { label: NO_LIMIT } : { label: SAME_AS_ABOVE, detail: around.map((outer) => setBy(outer.space, outer.value)).join(" · ") || undefined }
-  const change = (value: PartValues[Part] | undefined, unfinished?: boolean) => setDraft({ value, unfinished })
+  const change = (value: PartChange<Part> | undefined, unfinished?: boolean) => setDraft({ value, unfinished })
 
   const editor = () => {
     if (part === "effort") return <EffortEditor value={value as string | undefined} onChange={change} unset={unset} problem={problem} />
@@ -113,15 +115,17 @@ export function LimitDialog({ view, space, part, offer, close }: { view: SpacesV
         </>
       )
     }
-    if (part === "blocked") {
-      const calls = value as BlockedCall[] | undefined
+    if (part === "commands") {
+      const before = partOf(space.limits, part)
       return (
-        <BlockedEditor
-          space={space.id}
-          tools={[...new Set([SHELL, ...(calls ?? []).map(({ tool }) => tool), ...(tools ?? [])])]}
-          value={calls}
-          onChange={change}
-          above={around.map((outer) => ({ space: outer.space.name, calls: outer.value as BlockedCall[] }))}
+        <CommandsEditor
+          space={space}
+          several={several}
+          tools={[...new Set([SHELL, ...(before?.blocked ?? []).map(({ tool }) => tool), ...(tools ?? [])])]}
+          value={partOf(limits, part)}
+          onChange={(next, unfinished) => change({ ...(value as Partial<Commands>), ...next }, unfinished)}
+          unset={unset}
+          around={inherited(view, space.id, part)}
           problem={problem}
         />
       )

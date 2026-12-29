@@ -147,6 +147,18 @@ test("what was blocked is allowed in the space that refused it, by the name that
   expect([shows("space-allow"), shows("space-blocked"), document.activeElement === testId("space-usage")]).toEqual([false, false, true])
 })
 
+test("of a blocked command that only reads, such commands can be allowed before the whole shell", async () => {
+  const blocked = { ...BLOCKED, refusal: { ...BLOCKED.refusal, item: "shell", reads: true } }
+  const hub = spacesHub({ activity: { ...NOTHING_DONE, blocked: [blocked] }, write: saves(RELEASE) })
+  await openPage(hub, addressOf("activity", RELEASE))
+  expect(testIds("space-allow-start").map(({ textContent }) => textContent)).toEqual(["Allow read-only commands in Release", "Allow in Release"])
+  for (const [at, body] of [{ read_only_commands: true }, { part: "tool", item: "shell" }].entries()) {
+    await click(testIds("space-allow-start")[at]!)
+    await click(saveButton())
+    expect(hub.sent.at(-1)).toMatchObject({ path: `${SPACES_PATH}/${RELEASE}/allow`, preview: false, body })
+  }
+})
+
 test("what was blocked tells how long ago its session was active, which can be after the block", async () => {
   const session = { ...BLOCKED.session, at: Date.now() - HOUR_MS }
   await openPage(spacesHub({ activity: { ...NOTHING_DONE, blocked: [{ ...BLOCKED, session }] } }), addressOf("activity", RELEASE))

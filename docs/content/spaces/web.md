@@ -93,11 +93,26 @@ Nothing is saved until you select `Save`. The preview above it shows which open 
 | Field | Example |
 | --- | --- |
 | `Websites` | Paste a link to `www.example.com`. Caudra fills in `example.com`, which covers that host and all its subdomains. To limit only `www.example.com` and its subdomains, type `www.example.com`. |
-| `Blocked commands` | Choose `git push origin main` from recent commands. `Only this command` keeps those arguments. `Every git push` fills in `git push *`, which also covers `git push` alone. Caudra never blocks a command just because you ran it. |
+| `Commands` | To block one, choose `git push origin main` from the recent commands under `All commands`. `Only this command` keeps those arguments. `Every git push` fills in `git push *`, which also covers `git push` alone. Caudra never blocks a command just because you ran it. |
 | `Chat models`, `Image models` | Search by provider or by the name you see in the model picker. The list also shows the name the limit uses. |
 | `Budget` | Compare what you spent today, this week and this month. Pick a suggested amount or enter your own. For `1,000` dollars, choose `Use 1000` or `Use 1.00`. |
 
 You can also change a limit from a chat, by [allowing what a space blocked](/docs/spaces/limits/#allow-something-from-a-chat) or [blocking the tool of a permission prompt](/docs/spaces/limits/#block-a-tool-from-a-permission-prompt).
+
+### Choose which commands may run
+
+`Commands` in `Limits and budget` sets which commands agents may run on this machine.
+
+| Choice | Effect |
+| --- | --- |
+| `All commands` | Agents can run any command except those you block below the choices. |
+| `Read-only commands` | Agents can run commands that only look, such as `ls`, `cat`, `rg`, `git log` and `git diff`, in the folders the space may open. Caudra refuses everything else, also builds and tests. |
+| `No commands` | Agents cannot use the tool `shell` on this machine, so the row `Tools` shows this limit too. They can still run commands in [computers](/docs/computers/). |
+
+- Commands you blocked one by one stay blocked with every choice.
+- If a space around this one limits its commands, the first choice is `Same as above`. The limit of the outer space holds whatever you choose here.
+- Caudra checks each command before it runs, but does not sandbox it. With `Read-only commands`, agents that can also change files on this machine can still get around the limit. `Limits and budget` warns you until `Tools` allows no tool that changes files here.
+- When a space with `Read-only commands` refuses a command that does more than read, the card `Blocked by Release` in the chat says `Only read-only commands run here.` Select `Open Release` on that card to change the choice.
 
 ### Check access in settings
 
@@ -114,7 +129,7 @@ Choose `Block…` or `Allow…` and review the change. `Blocked by Acme` means y
 
 ### See who a change affects
 
-The preview names sessions that will stop or lose a tool, MCP server or model they used. For example, `Fix the login in Acme loses the tool shell.` Other limits also apply to open sessions, without a list of those affected.
+The preview names sessions that will stop or lose a tool, MCP server or model they used. For example, `Fix the login in Acme loses the tool shell.` With `Read-only commands`, it names the sessions that lose `commands that do more than read`. Other limits also apply to open sessions, without a list of those affected.
 
 The preview omits sessions on linked machines. If someone changes the same limit, review it again before saving.
 
@@ -141,7 +156,7 @@ Choose `Pause…` in the overview row menu to [stop work](/docs/spaces/#pause-a-
 | --- | --- |
 | `Used so far` | The tools, websites, models, provider accounts and connections that sessions used, how many sessions used each one, and a link to the first of them |
 | `Latest shell commands` | Up to ten commands that succeeded in the last five sessions that used a tool |
-| `Blocked lately` | Up to 20 refusals that would happen again now, each with its session. Those of the session that was active last come first. `Allow in Release` [lifts the limit](/docs/spaces/limits/#allow-something-from-a-chat). |
+| `Blocked lately` | Up to 20 refusals that would happen again now, each with its session. Those of the session that was active last come first. `Allow in Release` [lifts the limit](/docs/spaces/limits/#allow-something-from-a-chat). If the space allows no commands, one that only reads also gets `Allow read-only commands in Release`, which leaves all other commands blocked. |
 
 - `Websites` lists the pages that agents opened or fetched. It leaves out what a page loads by itself.
 - [Linked machines](/docs/serve/nodes/) and [sessions in a computer](/docs/computers/sessions/) follow the same limits. The page leaves out what they used.

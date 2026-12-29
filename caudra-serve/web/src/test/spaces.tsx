@@ -68,6 +68,15 @@ export async function press(element: HTMLElement | null, key: string) {
   await flush()
 }
 
+/** Presses Enter where the focus is. As in a browser, that presses a button, and in a field the one that saves the form,
+ * unless the page takes the key. */
+export async function enter() {
+  const focused = document.activeElement as HTMLElement
+  const pressed = focused instanceof HTMLInputElement ? saveButton() : focused
+  await act(async () => { if (focused.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }))) pressed.click() })
+  await flush()
+}
+
 export async function type(element: HTMLElement | null, text: string) {
   await act(async () => {
     const { prototype } = element instanceof HTMLTextAreaElement ? HTMLTextAreaElement : HTMLInputElement

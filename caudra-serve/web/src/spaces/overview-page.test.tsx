@@ -55,7 +55,7 @@ test("General alone shows what all spaces spent of their budget, and the way to 
   await openPage(spacesHub({ view: withSpace(everything, GENERAL, { limits: own, default_mode: "ask", spent: { usd: 1, tokens: 0, per: "day" } }) }), OVERVIEW)
   expect(row(GENERAL).textContent).toContain("1,000 of 1,000 tokens this month")
   expect(row(GENERAL).querySelector('[data-slot="progress-indicator"]')!.classList.contains("bg-destructive")).toBe(true)
-  expect([testId("space-own-limits")?.textContent, testId("space-own-limits")?.getAttribute("href")]).toEqual(["Only in General: starts in Ask · limits tools · $1.00 of $5 today", addressOf("limits", GENERAL)])
+  expect([testId("space-own-limits")?.textContent, testId("space-own-limits")?.getAttribute("href")]).toEqual(["Only in General: starts in Ask · limits tools, commands · $1.00 of $5 today", addressOf("limits", GENERAL)])
 })
 
 test("General alone shows that it is paused and which linked machine has yet to hear of that, and is resumed from its row", async () => {

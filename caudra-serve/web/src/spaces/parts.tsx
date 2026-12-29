@@ -1,4 +1,4 @@
-import { useId, type ComponentProps, type ReactNode } from "react"
+import { useId, type ComponentProps, type KeyboardEvent, type ReactNode } from "react"
 import { cn } from "cn"
 
 import { Notice } from "#web/components/surfaces/notice"
@@ -9,6 +9,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "#
 import { Switch } from "#web/components/ui/switch"
 import { ToggleGroup, ToggleGroupItem } from "#web/components/ui/toggle-group"
 import { Field } from "#web/env/env-sections"
+import { useAutoFocus } from "#web/lib/soft-keyboard"
 import type { SpaceId, SpaceItem, SpacesView, SpaceView } from "@/spaces/api"
 import { itemKey, spaceOf, tickOf } from "@/spaces/model"
 import { CHOOSE_SPACE, TRY_AGAIN } from "@/spaces/text"
@@ -86,6 +87,43 @@ export function Choice<T extends string>({ label, value, choices, off, onChange,
         </ToggleGroupItem>
       ))}
     </ToggleGroup>
+  )
+}
+
+/** One of a few choices below each other, each with what it means. The dialog around them opens on the chosen one. */
+export function ChoiceCards<T extends string>({ label, value, choices, onChange, testId }: {
+  label: string
+  value: T
+  choices: Record<T, { label: string; detail?: string }>
+  onChange: (value: T) => void
+  testId: string
+}) {
+  const id = useId()
+  const focusChosen = useAutoFocus<HTMLInputElement>(undefined, true)
+  /** An Enter that opened the dialog and is still held down would save it unseen. */
+  const saveNothing = (event: KeyboardEvent) => { if (event.key === "Enter") event.preventDefault() }
+  return (
+    <div role="radiogroup" aria-label={label} onKeyDown={saveNothing} className="flex flex-col gap-1.5">
+      {(Object.entries(choices) as [T, (typeof choices)[T]][]).map(([choice, { label, detail }]) => (
+        <label key={choice} className="flex min-h-11 cursor-pointer items-start gap-2 rounded-lg border p-2.5 text-sm has-checked:border-primary has-checked:bg-primary/5 has-focus-visible:ring-2 has-focus-visible:ring-ring">
+          <input
+            ref={choice === value ? focusChosen : undefined}
+            type="radio"
+            name={id}
+            checked={choice === value}
+            onChange={() => onChange(choice)}
+            aria-labelledby={`${id}-${choice}`}
+            aria-describedby={detail && `${id}-${choice}-detail`}
+            className="mt-0.5 size-4 shrink-0 accent-primary"
+            data-testid={`${testId}-${choice}`}
+          />
+          <span className="flex min-w-0 flex-col gap-0.5">
+            <span id={`${id}-${choice}`} className="font-medium">{label}</span>
+            {detail && <span id={`${id}-${choice}-detail`} className="text-xs wrap-anywhere text-muted-foreground">{detail}</span>}
+          </span>
+        </label>
+      ))}
+    </div>
   )
 }
 

@@ -1,9 +1,9 @@
-import { useEffect, useId, useMemo, useState, type KeyboardEvent, type ReactNode } from "react"
+import { useEffect, useMemo, useState, type ReactNode } from "react"
 
 import { useDebounced } from "#web/hooks/use-debounced"
-import { useAutoFocus } from "#web/lib/soft-keyboard"
 import { entriesIn, useActivity, useBlockers, useLists } from "#web/spaces/entries"
 import { EntryField, matching, type Entry, type Said } from "#web/spaces/entry-field"
+import { ChoiceCards } from "#web/spaces/parts"
 import { sayWebsite, siteOfLink } from "#web/spaces/website-entry"
 import type { ItemSet, SetPart, SpaceId } from "@/spaces/api"
 import { covering, heldBy, namesIn, withNames, withoutNames } from "@/spaces/model"
@@ -23,8 +23,7 @@ import {
   TYPE_A_NAME,
 } from "@/spaces/text"
 
-const FORMS = ["unset", "only", "except"] as const
-type Form = (typeof FORMS)[number]
+type Form = "unset" | "only" | "except"
 const NOTHING_OPENED = "No website was opened here yet. Paste a link or type one."
 const NOTHING_KNOWN = "Nothing to choose from yet. Type a name."
 const TICK_NAMES = "Tick a name to add it, or tick it again to leave it out."
@@ -76,8 +75,6 @@ export function SetEditor({ part, space, value, onChange, unset, above, problem,
   /** What else to say of the list. */
   children?: ReactNode
 }) {
-  const id = useId()
-  const focusChosen = useAutoFocus<HTMLInputElement>(undefined, true)
   const [form, setForm] = useState<Form>(value === undefined ? "unset" : "only" in value ? "only" : "except")
   const [names, setNames] = useState(() => (value ? namesIn(value) : []))
   const [first, setFirst] = useState(names)
@@ -126,31 +123,10 @@ export function SetEditor({ part, space, value, onChange, unset, above, problem,
     setNames(withNames(part, names, [name]))
     setText("")
   }
-  /** The dialog opens on the radios, where an Enter that is still held down would save it unseen. */
-  const saveNothing = (event: KeyboardEvent) => { if (event.key === "Enter") event.preventDefault() }
 
   return (
     <div className="flex min-h-0 shrink! flex-col gap-3" data-testid="set-editor">
-      <div role="radiogroup" aria-label={partTitle(part)} onKeyDown={saveNothing} className="flex flex-col gap-1.5">
-        {FORMS.map((known) => (
-          <label key={known} className="flex min-h-11 cursor-pointer items-start gap-2 rounded-lg border p-2.5 text-sm has-checked:border-primary has-checked:bg-primary/5 has-focus-visible:ring-2 has-focus-visible:ring-ring">
-            <input
-              ref={form === known ? focusChosen : undefined}
-              type="radio"
-              name={id}
-              checked={form === known}
-              onChange={() => setForm(known)}
-              aria-describedby={forms[known].detail && `${id}-${known}`}
-              className="mt-0.5 size-4 shrink-0 accent-primary"
-              data-testid={`set-form-${known}`}
-            />
-            <span className="flex min-w-0 flex-col gap-0.5">
-              <span className="font-medium">{forms[known].label}</span>
-              {forms[known].detail && <span id={`${id}-${known}`} className="text-xs wrap-anywhere text-muted-foreground">{forms[known].detail}</span>}
-            </span>
-          </label>
-        ))}
-      </div>
+      <ChoiceCards label={partTitle(part)} value={form} choices={forms} onChange={setForm} testId="set-form" />
       {children}
       {form !== "unset" && (
         <EntryField

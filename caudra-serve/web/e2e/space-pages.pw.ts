@@ -185,7 +185,7 @@ test("a limit takes the website of a pasted link, a command that ran and a whole
   })
 
   await test.step("a command from the list only fills the field, and is blocked once it is added", async () => {
-    await limitRow(page, "blocked").getByTestId("space-limit-change").click()
+    await limitRow(page, "commands").getByTestId("space-limit-change").click()
     await dialog.getByTestId("blocked-command-option").filter({ hasText: NODE_NOTE }).first().click()
     await expect(dialog.getByTestId("blocked-row")).toHaveCount(0)
     await dialog.getByTestId("blocked-reach-choice").last().check()

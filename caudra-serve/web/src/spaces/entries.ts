@@ -27,12 +27,12 @@ export function useActivity(space: SpaceId): Activity {
 }
 
 /** A limit can name anything used here, and has the names `first`. An agent's list only offers choices its machine has. */
-function listsOf(part: SetPart | "blocked", groups: ChoiceGroup[], activity: Activity, forAgent: boolean, first: string[]): EntryList[] {
+function listsOf(part: SetPart | "commands", groups: ChoiceGroup[], activity: Activity, forAgent: boolean, first: string[]): EntryList[] {
   const catalog = new Map(groups.flatMap(({ group, names, labels }) => names.map((id) => [id, { group, label: labels?.[id] }] as const)))
-  const used = new Map(part === "blocked" ? (activity?.commands ?? []).map((id) => [id, undefined] as const)
+  const used = new Map(part === "commands" ? (activity?.commands ?? []).map((id) => [id, undefined] as const)
     : (activity?.used ?? []).filter((thing) => thing.part === part && (!forAgent || catalog.has(thing.item))).map(({ item, sessions }) => [item, sessionsText(sessions)] as const))
   /** The groups that one name stands for, which hold for names the catalog lacks too. */
-  const wide = groups.flatMap(({ group, whole }) => (whole === undefined || part === "blocked" ? [] : [{ group, holds: covering(part, whole) }]))
+  const wide = groups.flatMap(({ group, whole }) => (whole === undefined || part === "commands" ? [] : [{ group, holds: covering(part, whole) }]))
   const titleOf = (group: string) => group || (forAgent && used.size === 0 ? "" : partTitle(part))
   const entry = (id: string): Entry => {
     const { group = wide.find(({ holds }) => holds(id))?.group, label } = catalog.get(id) ?? {}
@@ -55,16 +55,16 @@ function listsOf(part: SetPart | "blocked", groups: ChoiceGroup[], activity: Act
 }
 
 /** Neither a slow catalog nor a slow activity read holds up the other list. */
-export function useLists(part: SetPart | "blocked", activity: Activity, { node, first = NO_NAMES }: { node?: NodeId | null; first?: string[] } = {}) {
+export function useLists(part: SetPart | "commands", activity: Activity, { node, first = NO_NAMES }: { node?: NodeId | null; first?: string[] } = {}) {
   const store = useContext(StoreContext)!
   const [read, setRead] = useState<{ part: SetPart; node?: NodeId; groups: ChoiceGroup[] | null }>()
   useEffect(() => {
-    if (part === "blocked" || node === null) return
+    if (part === "commands" || node === null) return
     let current = true
     void choicesFor(part, store.getState, node ?? SELF_NODE).catch(() => null).then((groups) => { if (current) setRead({ part, node, groups }) })
     return () => { current = false }
   }, [store, part, node])
-  const groups = part === "blocked" ? NO_CHOICES : node === null ? null : read?.part === part && read.node === node ? read.groups : undefined
+  const groups = part === "commands" ? NO_CHOICES : node === null ? null : read?.part === part && read.node === node ? read.groups : undefined
   const lists = useMemo(() => listsOf(part, groups ?? [], activity, node !== undefined, first), [part, groups, activity, node, first])
   const status = groups === null || activity === null ? "failed" : groups === undefined || activity === undefined ? "reading" : undefined
   return { lists, status } as const

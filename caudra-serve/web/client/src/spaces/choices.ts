@@ -104,7 +104,7 @@ export async function choicesFor(part: Part, read: () => AppState, node: NodeId 
   switch (part) {
     case "tools":
       return Promise.all((await state.spacesClient.choices()).tools.map((choices) => withInstalled(choices, read)))
-    case "blocked":
+    case "commands":
       return (await state.spacesClient.choices()).tools
     case "effort":
       return ungrouped((await state.spacesClient.choices()).efforts)

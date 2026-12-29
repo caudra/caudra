@@ -3,7 +3,7 @@ import type { LinkedNode } from "@/nodes/api"
 import { PLACE_SEPARATOR } from "@/projects/api"
 import { UNTITLED } from "@/sessions/send-to"
 import { GENERAL, type Access, type AffectedSession, type Allowance, type ItemKind, type ItemSet, type LimitEdit, type Mode, type SpaceId, type SpacesView, type SpaceView } from "@/spaces/api"
-import { partOf, PARTS, pausedBy, SHELL, spaceOf, type Part, type PartValues } from "@/spaces/model"
+import { partOf, PARTS, pausedBy, SHELL, spaceOf, type Commands, type Part, type PartValues } from "@/spaces/model"
 import type { BlockedCall, Budget, LimitPart, Period } from "@/spaces/refusal"
 
 const LOCALE = "en"
@@ -67,6 +67,21 @@ export const SAME_AS_ABOVE = "Same as above"
 export const NO_LIMIT = "No limit"
 export const CHANGE = "Change"
 export const SHELL_GETS_AROUND = "An agent with shell on this machine runs as you and can get around its limits."
+export const ALL_COMMANDS = "All commands"
+export const ALL_COMMANDS_DETAIL = "Agents here can run any command except those you block below."
+export const READ_ONLY_COMMANDS = "Read-only commands"
+/** `several` is false while General is the only space, where every folder is open. */
+export const readOnlyDetail = (several: boolean) => `Commands that only look, such as ls, cat, rg, git log and git diff${several ? ", in the folders this space may open" : ""}. Everything else is refused, also builds and tests.`
+export const ONLY_READS_HERE = "Only read-only commands run here."
+export const NO_COMMANDS = "No commands"
+export const NO_COMMANDS_DETAIL = "Agents here cannot use shell on this machine. They can still run commands in computers."
+export const READ_ONLY_GETS_AROUND = "Caudra checks each command before it runs, but does not sandbox it. Agents here can also change files on this machine, so they can still get around this limit."
+/** `outer` is a space around that allows no commands, which holds whatever is chosen here. */
+export const stillNoCommands = (outer: string) => `${outer} allows no commands, so none run here either.`
+/** A choice of commands takes the pattern `entry` from the tools, which `allowed` or blocked more of them than the shell. */
+export const removesPattern = (entry: string, allowed: boolean) => `This removes ${entry} from ${partTitle("tools")}. Everything it ${allowed ? "allowed is blocked" : "blocked is allowed again"}.`
+/** `calls` are the ones a space blocks one by one, which hold whatever else its commands may do. */
+export const alsoBlocked = (calls: BlockedCall[]) => `Also blocked: ${listText(calls.map(commandText))}.`
 export const limitsSaved = (space: string) => `Saved the limits of ${space}.`
 
 export const ALLOW = "Allow"
@@ -80,7 +95,8 @@ export function allowedIn(count: number, spaces: number): string {
   return count === 0 ? "Blocked in every space" : `Allowed in ${count} of ${spaces} spaces`
 }
 export const FOR_EVERY_SESSION = "This changes the limits for every session in this space and its inner spaces."
-export const allowIn = (space: string) => `${ALLOW} in ${space}`
+/** The button that allows `thing` again. The one for read-only commands says so, as it stands beside the one for all. */
+export const allowIn = (space: string, thing?: Allowance) => `${ALLOW} ${thing && "read_only_commands" in thing ? `${inSentence(READ_ONLY_COMMANDS)} ` : ""}in ${space}`
 export const blockIn = (space: string) => `${BLOCK} in ${space}`
 export const BLOCKS_THE_TOOL = "This blocks the shell tool, not only this command."
 export const openNamed = (space: string) => `Open ${space}`
@@ -234,7 +250,7 @@ export const UNDID = "Undid the change."
 
 const PART_TITLES: Record<Part, string> = {
   tools: "Tools",
-  blocked: "Blocked commands",
+  commands: "Commands",
   mcp_servers: "MCP servers",
   skills: "Skills",
   profiles: "Prompt profiles",
@@ -289,13 +305,22 @@ function setText(set: ItemSet, most?: number): string {
 }
 
 const callText = ({ tool, scope }: BlockedCall) => `${tool} ${scope}`
+/** A call under the title of the commands, which needs no word for the shell. */
+const commandText = (call: BlockedCall) => (call.tool === SHELL ? call.scope : callText(call))
 /** One thing a space blocks, as its limits write it: "shell", or "shell git push *". */
-const thingText = (thing: Allowance) => ("call" in thing ? callText(thing.call) : thing.item)
+const thingText = (thing: Allowance) => ("read_only_commands" in thing ? inSentence(READ_ONLY_COMMANDS) : "call" in thing ? callText(thing.call) : thing.item)
+
+function commandsText({ runs, blocked }: Commands, most?: number): string {
+  if (runs === "none") return NO_COMMANDS
+  const but = blocked.length > 0 && listText(blocked.map(commandText), most)
+  if (runs === "all") return `All except ${but}`
+  return but ? `${READ_ONLY_COMMANDS}, except ${but}` : READ_ONLY_COMMANDS
+}
 
 /** What one part of the limits says, in words. It names at most `most` entries. */
 export function partWords(value: PartValues[Part], most?: number): string {
   if (typeof value === "string") return value
-  if (Array.isArray(value)) return listText(value.map(callText), most)
+  if ("runs" in value) return commandsText(value, most)
   return "per" in value ? budgetText(value) : setText(value, most)
 }
 
@@ -354,7 +379,7 @@ const NOUNS: Record<Extract<NamedPart, string>, string> = {
 const nounOf = (part: NamedPart) => (typeof part === "string" ? NOUNS[part] : "model")
 
 /** One thing a space blocks, as a sentence names it: "the connection github", but only "shell" for a tool. */
-export const namedThing = (thing: Allowance) => ("call" in thing || thing.part === "tool" ? thingText(thing) : `the ${nounOf(thing.part)} ${thing.item}`)
+export const namedThing = (thing: Allowance) => ("part" in thing && thing.part !== "tool" ? `the ${nounOf(thing.part)} ${thing.item}` : thingText(thing))
 
 /** What the dialog says that allows or blocks one thing in a space. */
 export interface ItemWords {
@@ -373,7 +398,13 @@ export interface ItemWords {
 const ALLOWING = { action: ALLOW, does: "allows", ofShell: SHELL_GETS_AROUND }
 const BLOCKING = { action: BLOCK, does: "blocks", ofShell: BLOCKS_THE_TOOL }
 
-function itemWords({ action, does, ofShell }: typeof ALLOWING, view: SpacesView, { id, name, path }: SpaceView, thing: Allowance): ItemWords {
+/** What to know before `thing` is allowed or blocked. */
+function warningOf(thing: Allowance, ofShell: string, writes: boolean): string | undefined {
+  if ("read_only_commands" in thing) return writes ? READ_ONLY_GETS_AROUND : undefined
+  return "part" in thing && thing.part === "tool" && thing.item === SHELL ? ofShell : undefined
+}
+
+function itemWords({ action, does, ofShell }: typeof ALLOWING, view: SpacesView, { id, name, path, writes }: SpaceView, thing: Allowance): ItemWords {
   const item = thingText(thing)
   const named = namedThing(thing)
   const label = spaceLabel(view, id) ?? name
@@ -382,7 +413,7 @@ function itemWords({ action, does, ofShell }: typeof ALLOWING, view: SpacesView,
     title: `${action} ${named} in ${path}?`,
     action,
     link: openNamed(label),
-    warning: "part" in thing && thing.part === "tool" && item === SHELL ? ofShell : undefined,
+    warning: warningOf(thing, ofShell, writes),
     saved: `${label} ${does} ${named} now.`,
     unchanged: `${label} ${does} this already.`,
   }

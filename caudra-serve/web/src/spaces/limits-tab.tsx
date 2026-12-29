@@ -10,7 +10,7 @@ import { Group } from "#web/spaces/parts"
 import { useSaveNow } from "#web/spaces/saved"
 import { pageAddress, pageNamed } from "#web/spaces/space-pages"
 import { MODES, type SpacesView, type SpaceView } from "@/spaces/api"
-import { divided, inherited, modeCap, PART_GROUPS, partOf, type Part } from "@/spaces/model"
+import { commandsIn, divided, inherited, modeCap, PART_GROUPS, partOf, type Part } from "@/spaces/model"
 import {
   CHANGE,
   changePart,
@@ -23,6 +23,7 @@ import {
   NO_LIMIT,
   partTitle,
   partWords,
+  READ_ONLY_GETS_AROUND,
   SAME_AS_ABOVE,
   SESSIONS_START_IN,
   setBy,
@@ -88,6 +89,8 @@ function LimitRow({ view, space, part, edit }: { view: SpacesView; space: SpaceV
   const own = partOf(space.limits, part)
   const around = inherited(view, space.id, part)
   const most = edit === null ? Infinity : undefined
+  const runs = part === "commands" ? commandsIn(view, space.id) : "none"
+  const getsAround = runs === "all" ? SHELL_GETS_AROUND : runs === "read_only" && space.writes ? READ_ONLY_GETS_AROUND : null
   return (
     <li className={cn(ROW, "grid-cols-[minmax(0,1fr)_auto] sm:grid-cols-[9.5rem_minmax(0,1fr)_auto]")} data-testid="space-limit-row" data-part={part}>
       <h4 className="py-1 text-sm font-medium max-sm:pb-0">{partTitle(part)}</h4>
@@ -101,10 +104,10 @@ function LimitRow({ view, space, part, edit }: { view: SpacesView; space: SpaceV
             {setBy(outer, value, most)}
           </Link>
         ))}
-        {part === "tools" && space.shell && (
+        {getsAround !== null && (
           <p className="flex gap-1.5 text-xs text-muted-foreground" data-testid="space-shell">
             <ShieldAlertIcon aria-hidden className="mt-px size-3.5 shrink-0" />
-            {SHELL_GETS_AROUND}
+            {getsAround}
           </p>
         )}
       </div>
