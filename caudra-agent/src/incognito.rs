@@ -506,7 +506,7 @@ impl Relay<'_> {
                 .last()
                 .filter(|msg| msg.role == Role::Assistant)
                 .and_then(message_text)
-                .ok_or_else(|| EMPTY_ANSWER.into()),
+                .ok_or_else(|| history.refusal().unwrap_or(EMPTY_ANSWER).into()),
             Ok(_) => Err(STOPPED.into()),
             Err(error) => Err(error.to_string()),
         }

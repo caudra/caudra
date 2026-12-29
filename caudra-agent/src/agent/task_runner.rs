@@ -921,7 +921,7 @@ mod tests {
     use test_case::test_case;
 
     use super::*;
-    use crate::agent::history::is_run_failure_marker;
+    use crate::agent::history::{REFUSED, is_run_failure_marker};
     use crate::background::{BackgroundTasks, CLOSED, ShellJobMetadata};
     use crate::cancel::CancelTrigger;
     use crate::structured::MAX_SCHEMA_ERRORS;
@@ -968,6 +968,7 @@ mod tests {
     const STALE_RAN_ON: &str = "the outcome must name the model the task ended on";
     const PLAN_PATH: &str = ".caudra/plans/current.md";
     const BOUND_PLAN: &str = ".caudra/plans/bound.md";
+    const REFUSAL_REASON: &str = "This request was declined because it could enable cyber harm.";
     const FIRST_TURN: TokenUsage = TokenUsage {
         input: 100,
         output: 20,
@@ -1942,6 +1943,36 @@ mod tests {
                 FIRST_TURN.total_input() + FIRST_TURN.output
             );
             assert_retired(&ctx, outcome.task_id.as_deref().unwrap());
+        });
+    }
+
+    #[test_case(false; "prose")]
+    #[test_case(true; "missing_report")]
+    fn a_refused_task_fails_with_the_reason_and_is_not_asked_again(validating: bool) {
+        smol::block_on(async {
+            let provider = ScriptedProvider::new(vec![StreamResponse {
+                refusal: Some(REFUSAL_REASON.into()),
+                ..response(Vec::new(), StopReason::Refusal, FIRST_TURN)
+            }]);
+            let observed = Arc::clone(&provider.requests);
+            let ctx = ctx_with(AgentMode::Build, provider);
+            let outcome = run_task(
+                &ctx,
+                TaskRequest {
+                    output_schema: validating.then(answer_schema),
+                    ..request(TaskIdentity::Derive, None)
+                },
+            )
+            .await;
+            assert!(!outcome.success && !outcome.cancelled);
+            assert_eq!(
+                outcome.error,
+                Some(failure_message(subagent::PromptFailure {
+                    error: format!("{REFUSED}: {REFUSAL_REASON}"),
+                    partial: None,
+                }))
+            );
+            assert_eq!(observed.lock().unwrap().len(), 1);
         });
     }
 

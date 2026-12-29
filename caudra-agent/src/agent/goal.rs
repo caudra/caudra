@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::future::Future;
 use std::mem;
@@ -35,6 +36,7 @@ use super::judging::{
     TOOL_CALL_LINE, ToolBlock, correction, drop_oldest_rounds, json_object, result_line,
     truncate_output,
 };
+use super::provider_projection::collapse_stalls;
 use super::run::estimate_message_tokens;
 use super::streaming::stream_silent_with_retry;
 use crate::EventSender;
@@ -1397,7 +1399,7 @@ fn strip_reasoning(messages: &mut Vec<Message>) {
 }
 
 fn transcript_within_budget(history: &[Message], model: &Model, percent: u32) -> Vec<Message> {
-    let mut messages = history.to_vec();
+    let mut messages = collapse_stalls(Cow::Borrowed(history)).into_owned();
     // Before budgeting, so the estimate measures what is actually sent.
     strip_reasoning(&mut messages);
     flatten_tool_blocks(&mut messages);
@@ -1563,14 +1565,16 @@ pub(crate) fn is_unrecoverable(error: &AgentError) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::AgentEvent;
     use crate::agent::goal_progress::{Judgement, MAX_STALLED_TURNS};
+    use crate::agent::history::refusal_marker;
     use crate::agent::judging::{TOOL_ERROR_LINE, TOOL_RESULT_LINE, UNNAMED_TOOL};
     use crate::hooks::clock::FakeClock;
+    use crate::{AgentEvent, EMPTY_RESPONSE_RULE};
     use caudra_config::ModelRefusal;
     use caudra_providers::provider::BoxFuture;
     use caudra_providers::{
-        CacheKey, ImageMediaType, ImageSource, ModelInfo, ProviderEvent, Role, StreamResponse,
+        CacheKey, ImageMediaType, ImageSource, ModelInfo, ProviderEvent, Role, SteeringKind,
+        StreamResponse,
     };
     use serde_json::Value;
     use test_case::test_case;
@@ -2712,7 +2716,11 @@ mod tests {
                     Some(SIGNATURE.into()),
                 )])
             },
-            Message::user(OTHER_PROMPT.into()),
+            Message::steering(
+                OTHER_PROMPT.into(),
+                EMPTY_RESPONSE_RULE,
+                SteeringKind::Recovery,
+            ),
         ];
 
         let messages = transcript_within_budget(
@@ -2724,6 +2732,24 @@ mod tests {
         assert!(!has_reasoning(&messages), "{NO_REASONING}");
         assert_eq!(messages.len(), history.len());
         assert!(messages[1].is_empty_padding());
+    }
+
+    #[test]
+    fn a_refusal_never_reaches_the_evaluator() {
+        let history = [
+            Message::user(PROMPT.into()),
+            refusal_marker(None),
+            Message::user(OTHER_PROMPT.into()),
+        ];
+
+        let messages = transcript_within_budget(
+            &history,
+            &Model::from_spec(CHAT_SPEC).unwrap(),
+            INITIAL_TRANSCRIPT_PERCENT,
+        );
+
+        let texts: Vec<_> = messages.iter().map(block_text).collect();
+        assert_eq!(texts, [PROMPT, OTHER_PROMPT]);
     }
 
     #[test]

@@ -1301,7 +1301,10 @@ async fn attempt_until_answered(
             Ok(mut r) => {
                 call_ids.rename(&mut r);
                 canonicalize_tool_names(&mut r.message);
-                if let Some(runs) = speculative {
+                let refused =
+                    r.stop_reason == Some(StopReason::Refusal) && !r.message.has_tool_calls();
+                // A refused reply asks for nothing, so what it started early stays unclaimed.
+                if let Some(runs) = speculative.filter(|_| !refused) {
                     runs.reconcile(&mut r.message);
                     runs.finalize(&mut r);
                 }

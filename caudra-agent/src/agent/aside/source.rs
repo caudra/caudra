@@ -43,9 +43,12 @@ pub async fn answer_aside(
     let mut history = History::new(messages);
     let call_id = host.call_ids.fresh();
     let ctx = host.chat_context(cancel, events, &call_id);
-    let done = run_aside(&ctx, call_id, prefix, &mut history, question)
-        .await
-        .map_err(|error| error.to_string());
+    let done = match run_aside(&ctx, call_id, prefix, &mut history, question).await {
+        Ok(DoneReason::Refusal) => history
+            .refusal()
+            .map_or(Ok(DoneReason::Refusal), |told| Err(told.to_owned())),
+        done => done.map_err(|error| error.to_string()),
+    };
     (history.as_slice().to_vec(), done)
 }
 

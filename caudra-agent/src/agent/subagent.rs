@@ -1064,7 +1064,8 @@ impl Subagent {
             Ok(DoneReason::Cancelled) => Some(CANCELLED.to_owned()),
             Ok(DoneReason::MaxTurns) => Some(TURN_LIMIT.to_owned()),
             Ok(DoneReason::MaxTokens) => Some(TRUNCATED.to_owned()),
-            Ok(_) => None,
+            Ok(DoneReason::Refusal) => self.history.refusal().map(str::to_owned),
+            Ok(DoneReason::EndTurn) => None,
         };
         let partial = (!text.is_empty()).then(|| text.clone());
         ending.end = match &cut_short {

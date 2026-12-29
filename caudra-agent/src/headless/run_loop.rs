@@ -3650,8 +3650,9 @@ impl RunLoop {
         result
     }
 
-    /// Ends the run, and stops the session's work when the run did not end its turn. Whether
-    /// the run was cancelled, and the limit that ended a turn that goes on by itself, whose work
+    /// Ends the run, and stops the session's work when the run did not end its turn. Work a
+    /// refused turn left behind goes on, as its reports can still be answered. Whether the run
+    /// was cancelled, and the limit that ended a turn that goes on by itself, whose work
     /// goes on too.
     async fn end_turn<'result>(
         &mut self,
@@ -3680,7 +3681,7 @@ impl RunLoop {
         if let Some(refusal) = held {
             cancels.bump_epoch();
             held_resume.hold_turn(refusal);
-        } else if cancelled || !matches!(result, Ok(DoneReason::EndTurn)) {
+        } else if cancelled || !matches!(result, Ok(DoneReason::EndTurn | DoneReason::Refusal)) {
             cancels.bump_epoch();
             cancel_rx.drain();
             work_stop.stop(background.as_ref()).await;
@@ -6821,6 +6822,7 @@ mod tests {
         });
     }
 
+    const REFUSAL_REASON: &str = "This request was declined because it could enable cyber harm.";
     const HELD_TURN: &str =
         "a turn a limit stopped goes on by itself once, as soon as the limit lets it";
 
@@ -7079,6 +7081,39 @@ mod tests {
             assert!(
                 matches!(running.as_slice(), [(task, _)] if *task == shell),
                 "{HELD_TURN}: {running:?}"
+            );
+        });
+    }
+
+    fn refused_answer() -> StreamResponse {
+        StreamResponse {
+            stop_reason: Some(StopReason::Refusal),
+            refusal: Some(REFUSAL_REASON.into()),
+            ..StreamResponse::default()
+        }
+    }
+
+    #[test]
+    fn a_refused_turn_leaves_background_shells_running() {
+        const REFUSED_TURN: &str = "a refused turn ends alone";
+        smol::block_on(async {
+            let session = TestSession::new(false);
+            let (responses, rx) = flume::unbounded();
+            *session.provider.responses.lock().unwrap() = Some(rx);
+            let handle = session.spawn_session(true).await;
+            let tasks = handle.background.clone().expect(NO_RUNTIME);
+            let shell = background_shell(&tasks).await;
+            responses.send(refused_answer()).unwrap();
+            handle.queue.prompt(prompt(PROMPT)).unwrap();
+            let ended = within(REFUSED_TURN, run_ended(&handle.event_rx)).await;
+            within(REFUSED_TURN, loop_rested(&handle)).await;
+            let running = tasks.running_shells();
+            shutdown_interactive(handle).await;
+
+            assert_eq!(ended, DoneReason::Refusal);
+            assert!(
+                matches!(running.as_slice(), [(task, _)] if *task == shell),
+                "{REFUSED_TURN}: {running:?}"
             );
         });
     }
@@ -12066,6 +12101,27 @@ mod tests {
                 false => assert!(done.is_err_and(|error| error.contains(ASIDE_FAILURE))),
             }
             assert_eq!(mentions(&followed_up, ASIDE_QUESTION) > 0, answers);
+        });
+    }
+
+    /// The history it leaves still ends on an answer, the main conversation's.
+    #[test]
+    fn a_refused_side_question_fails_with_the_reason() {
+        smol::block_on(async {
+            let session = TestSession::new(false);
+            let handle = spawn_after_a_turn(&session).await;
+            let (responses, rx) = flume::unbounded();
+            *session.provider.responses.lock().unwrap() = Some(rx);
+            responses.send(refused_answer()).unwrap();
+
+            let question = AsidePrompt::Question(ASIDE_QUESTION.into());
+            let (_, completion) = aside_started(ask_aside(&handle, None, question, None));
+            let (_, done) = within(ASIDE_NEVER_ENDED, completion.recv_async())
+                .await
+                .unwrap();
+            shutdown_interactive(handle).await;
+
+            assert!(done.is_err_and(|error| error.ends_with(REFUSAL_REASON)));
         });
     }
 

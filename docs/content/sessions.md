@@ -148,6 +148,20 @@ ACP clients get the same task resume when they load a session. The main turn wai
 
 Headless `caudra -p -c` shows the reminder to the model with the prompt and resumes nothing.
 
+## When a model refuses to answer
+
+A provider can decline a request that its safety checks flag, even in the middle of a reply. The turn then ends, and the chat shows `The model refused to answer` with the provider's reason if it gave one. The row is still there after you reopen the session, unless you went on with `/continue`.
+
+- Caudra leaves the refusal and the unfinished reply out of later requests. The web UI and the Android app show the unfinished text until you open the session again.
+- Subagents and background commands keep running, and their results still reach the chat.
+- A subagent that is refused fails, and the agent that started it reads the reason.
+- With a [completion goal](/docs/commands/#completion-goals) set, Caudra keeps working on the goal and stops after five refusals in a row.
+
+The model often refuses the same conversation again. You can continue in one of two ways:
+
+- Switch to another model with `/model` and send `/continue`. The new model goes on where the turn stopped.
+- [Revert the conversation](/docs/sessions/revert/#conversation-revert) to your last prompt and reword it.
+
 ## Titles
 
 Caudra names a new session from its first prompt at once, then asks the Title job for a better name.

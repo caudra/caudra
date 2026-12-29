@@ -3290,23 +3290,17 @@ impl BackgroundTasks {
     }
 
     pub async fn settle_launches(&self, messages: &[Message]) -> Result<(), String> {
-        self.settle_launches_for(messages, &JobOwner::Main, None)
+        self.accept_launches(&answered_calls(messages), &JobOwner::Main, None)
             .await
     }
-    async fn settle_launches_for(
+
+    /// Lets the jobs that `calls` launched report, once the conversation tells of those calls.
+    async fn accept_launches(
         &self,
-        messages: &[Message],
+        calls: &HashSet<&str>,
         owner: &JobOwner,
         generation: Option<u64>,
     ) -> Result<(), String> {
-        let settled: HashSet<&str> = messages
-            .iter()
-            .flat_map(|message| &message.content)
-            .filter_map(|block| match block {
-                ContentBlock::ToolResult { tool_use_id, .. } => Some(tool_use_id.as_str()),
-                _ => None,
-            })
-            .collect();
         let gate = self.0.gate.lock_arc().await;
         let records = self
             .lock()
@@ -3316,7 +3310,7 @@ impl BackgroundTasks {
                 record.owner == *owner
                     && generation.is_none_or(|generation| record.generation == generation)
                     && !record.receipt_accepted
-                    && settled.contains(record.root_call_id.as_str())
+                    && calls.contains(record.root_call_id.as_str())
             })
             .cloned()
             .collect::<Vec<_>>();
@@ -4914,6 +4908,18 @@ fn adopt_receipts(staged: &mut TaskRecord, resident: &TaskRecord) {
             .iter()
             .any(|kept| kept.accepted && kept.event_id == event.event_id);
     }
+}
+
+/// The calls `messages` hold a result of.
+fn answered_calls(messages: &[Message]) -> HashSet<&str> {
+    messages
+        .iter()
+        .flat_map(|message| &message.content)
+        .filter_map(|block| match block {
+            ContentBlock::ToolResult { tool_use_id, .. } => Some(tool_use_id.as_str()),
+            _ => None,
+        })
+        .collect()
 }
 
 /// A wait nudge tells of a job still running, so it lapses with the job, even

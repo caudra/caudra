@@ -29,6 +29,8 @@ pub(crate) const GUIDED_MARKER: &str = "[Interrupted: guidance arrived on the co
 pub(crate) const RUN_FAILED_PREFIX: &str = "[Run failed: ";
 const RUN_FAILED_SUFFIX: &str = "]";
 const MARKER_REASON_CHARS: usize = 200;
+/// Opens the failure a refused run's marker names.
+pub(crate) const REFUSED: &str = "The model refused to answer";
 pub const UNAVAILABLE_RESULT: &str = "[Tool result not available]";
 /// What the harness writes as the result of a call whose own result never reached the
 /// conversation, besides a failed run's marker.
@@ -411,6 +413,15 @@ impl History {
         self.messages.pop();
         self.publish();
         true
+    }
+
+    /// What the refusal the conversation ends on says, if it ends on one.
+    pub(crate) fn refusal(&self) -> Option<&str> {
+        let last = self
+            .messages
+            .last()
+            .filter(|last| is_refusal_marker(last))?;
+        told_refusal(last.first_text_content()?)
     }
 
     /// Loads the bytes of stored images and PDFs into the conversation the
@@ -898,6 +909,28 @@ fn is_run_marker(m: &Message) -> bool {
 /// mid-run from one that never started and offer the resume that picks it back up.
 pub fn is_run_failure_marker(text: &str) -> bool {
     text.starts_with(RUN_FAILED_PREFIX) && text.ends_with(RUN_FAILED_SUFFIX)
+}
+
+/// Stands where the model refused to answer, with the provider's `reason` whole. The transcript
+/// keeps it so a reopened session says why it stopped, and no request carries it.
+pub(crate) fn refusal_marker(reason: Option<&str>) -> Message {
+    let told = reason.map_or_else(|| REFUSED.to_owned(), |why| format!("{REFUSED}: {why}"));
+    Message::synthetic(format!("{RUN_FAILED_PREFIX}{told}{RUN_FAILED_SUFFIX}"))
+}
+
+/// What a [`refusal_marker`] says, `None` for any other text.
+pub(crate) fn told_refusal(text: &str) -> Option<&str> {
+    text.strip_prefix(RUN_FAILED_PREFIX)?
+        .strip_suffix(RUN_FAILED_SUFFIX)
+        .filter(|told| told.starts_with(REFUSED))
+}
+
+pub(super) fn is_refusal_marker(message: &Message) -> bool {
+    is_run_marker(message)
+        && message
+            .first_text_content()
+            .and_then(told_refusal)
+            .is_some()
 }
 
 /// Whether a tool result is one the harness wrote for a call whose own result never reached the
