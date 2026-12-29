@@ -206,6 +206,17 @@ pub fn kept_access(view: &SpaceView, keeper: Option<ProjectId>) -> Option<Access
     }
 }
 
+/// What the agents `view` holds for may do with what all of `projects` hold:
+/// the most that one of these allows, which [`Access`] sorts first.
+pub(crate) fn held_access(
+    view: &SpaceView,
+    projects: impl Iterator<Item = ProjectId>,
+) -> Option<Access> {
+    projects
+        .filter_map(|project| view.access(ItemKind::Project, &project.to_string()))
+        .min()
+}
+
 /// The [`kept_access`] of the agents of `space` as it stands now. The `keeper`
 /// is looked for only once there are other spaces.
 pub(crate) fn current_access(

@@ -43,7 +43,7 @@ use caudra_storage::{StateClass, StateDir};
 use thiserror::Error;
 use tracing::warn;
 
-pub(crate) use holders::{BoundFolder, current_access, holding, keeper_home};
+pub(crate) use holders::{BoundFolder, current_access, held_access, holding, keeper_home};
 pub use holders::{BoundFolders, kept_access};
 pub use manage::{
     FolderStatus, ListedProject, NamedProject, ProjectList, ProjectStatus, bind_named, list,

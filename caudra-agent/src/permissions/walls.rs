@@ -51,7 +51,7 @@ use crate::decisions::PERMISSION_QUESTION_FILE;
 use crate::library::LibraryRoots;
 use crate::projects::{
     BoundFolder, BoundFolders, Folder, GIT_MARKER, MARKER_PATH, ProjectsError, bound_folders,
-    holding, kept_access, session_folders,
+    held_access, holding, kept_access, session_folders,
 };
 use crate::scratch::PREVIEWS_DIRECTORY;
 use crate::tools::{SHELL_TOOL_NAME, resolve_path};
@@ -440,24 +440,15 @@ impl Walls {
     }
 
     /// What the agent may do with `path`. The project folders that hold it
-    /// decide, and those above a folder Caudra keeps for itself say nothing
-    /// about what is in that one. What Caudra offers to every space stays
-    /// readable for all. In General all project folders are open.
+    /// decide. What Caudra offers to every space stays readable for all. In
+    /// General all project folders are open.
     fn access(&self, path: &Path) -> Option<Access> {
         if shows_a_process(path) {
             return None;
         }
         let caudras = self.caudras_holder(path);
-        let offered = caudras
-            .as_ref()
-            .is_some_and(|(root, _)| self.offered.contains(root));
-        let around = self.folders.around(path).take_while(|folder| {
-            offered
-                || caudras
-                    .as_ref()
-                    .is_none_or(|(above, _)| folder.root.starts_with(above))
-        });
-        let mut holders = holding(around)
+        let mut holders = self
+            .projects_around(path, caudras.as_ref())
             .filter(|_| self.view.space() != GENERAL)
             .peekable();
         if holders.peek().is_none() {
@@ -465,10 +456,29 @@ impl Walls {
                 .as_ref()
                 .map_or(Some(Access::Use), |(_, access)| *access);
         }
-        holders
-            .filter_map(|folder| self.project_access(folder.project))
-            .min()
-            .or(offered.then_some(Access::Read))
+        let offered = caudras
+            .as_ref()
+            .is_some_and(|(root, _)| self.offered.contains(root));
+        held_access(&self.view, holders).or(offered.then_some(Access::Read))
+    }
+
+    /// The projects that hold `path`, which `caudras` is the
+    /// [nearest holder](Self::caudras_holder) of.
+    fn projects_around(
+        &self,
+        path: &Path,
+        caudras: Option<&Holder>,
+    ) -> impl Iterator<Item = ProjectId> {
+        let around = self.folders.around(path);
+        holding(around.take_while(move |folder| self.reaches_into(&folder.root, caudras)))
+            .map(|folder| folder.project)
+    }
+
+    /// Whether a project at `root` has a say in what is in `caudras`. One above
+    /// a folder Caudra keeps for itself has none, unless Caudra offers that one
+    /// to every space.
+    fn reaches_into(&self, root: &Path, caudras: Option<&Holder>) -> bool {
+        caudras.is_none_or(|(above, _)| root.starts_with(above) || self.offered.contains(above))
     }
 
     /// The nearest holder of `path` among the folders Caudra keeps for itself.
