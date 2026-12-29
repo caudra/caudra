@@ -90,6 +90,7 @@ const NEVER_ENDED: &str = "the machine kept a chat that the hub had to end";
 const NEVER_HEARD: &str = "the prompt never reached the machine";
 const NEVER_READY: &str = "the machine never got sessions again";
 const NEVER_LOST: &str = "the hub never noticed that the machine's link ended";
+const NEVER_LEFT: &str = "the hub never noticed that the machine's projects channel ended";
 pub(super) const SPACES_FIELD: &str = "spaces";
 const PROJECT_ID_FIELD: &str = "project_id";
 const CONFIRMED_FIELD: &str = "confirmed";
@@ -102,7 +103,7 @@ const LOG: &str = "log";
 const REVISIONS_TABLE: &str = "space_revisions";
 const HIDDEN_TABLE: &str = "hidden_space_revisions";
 const SAID: &[u8] = b"a prompt";
-const WAITING: &str = "studio has not applied your spaces and limits yet. Try again in a moment.";
+const WAITING: &str = "studio has not applied your spaces and limits yet. Try again in a moment. If that does not help, update Caudra on studio.";
 const TOO_OLD: Unfit = Unfit {
     known: false,
     managed: true,
@@ -372,6 +373,13 @@ async fn offering(hub: &Arc<LinkHub>) -> (Process, ProjectsFrame, Channel) {
     project(&database(state.persistent_path()));
     let node = NodeProjects::open(&state, machine.key.clone(), None).unwrap();
     let projects = node.offer(&BTreeSet::new(), false).unwrap();
+    let channel = syncing(&machine).await;
+    (machine, ProjectsFrame::Offer { projects }, channel)
+}
+
+/// The projects channel that `machine` opens, once the hub sent its spaces
+/// there.
+async fn syncing(machine: &Process) -> Channel {
     let header = OpenHeader::new(
         ChannelKind::Projects,
         random_id().unwrap().to_string(),
@@ -383,7 +391,7 @@ async fn offering(hub: &Arc<LinkHub>) -> (Process, ProjectsFrame, Channel) {
     };
     write_frame(&mut channel, &hello).await.unwrap();
     assert_eq!(told(&mut channel, 2).await, ["welcome", "spaces"]);
-    (machine, ProjectsFrame::Offer { projects }, channel)
+    channel
 }
 
 /// Otherwise the machine would hold a project in another space than the hub
@@ -441,6 +449,50 @@ async fn a_machine_that_refuses_the_spaces_gets_the_ones_after_them() {
     tell_changed();
 
     assert_eq!(told(&mut channel, 1).await, ["spaces"]);
+}
+
+/// A version that does not know a limit leaves when it gets the spaces that
+/// have it, and keeps to the ones before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_machine_that_leaves_before_it_applies_new_spaces_gets_no_session() {
+    let directory = private_dir();
+    let hub = Arc::new(link_hub(&directory.path().canonicalize().unwrap()));
+    let database = SessionDatabase::open_state(&hub.store).unwrap();
+    let change = |name| {
+        database.spaces().made(name);
+        assert!(hub.spaces().look());
+    };
+
+    change(NAME);
+    let (machine, _, mut channel) = offering(&hub).await;
+    let applied = SpacesReport {
+        applied: Some(database.spaces().tree().unwrap().revision()),
+        ..SpacesReport::default()
+    };
+    write_frame(&mut channel, &ProjectsFrame::SpacesReport(applied))
+        .await
+        .unwrap();
+    assert_eq!(blocked_after(&hub, &machine, channel).await, None);
+
+    let without_a_word = syncing(&machine).await;
+    assert_eq!(blocked_after(&hub, &machine, without_a_word).await, None);
+
+    change(INNER);
+    let new_spaces = syncing(&machine).await;
+    let blocked = blocked_after(&hub, &machine, new_spaces).await;
+    assert_eq!(blocked.as_deref(), Some(WAITING));
+}
+
+/// Why `machine` gets no session once its projects `channel` ended.
+async fn blocked_after(hub: &LinkHub, machine: &Process, mut channel: Channel) -> Option<String> {
+    channel.close().await.unwrap();
+    let left = async {
+        while hub.syncs_projects(&machine.key) {
+            time::sleep(POLL).await;
+        }
+    };
+    time::timeout(WAIT, left).await.expect(NEVER_LEFT);
+    hub.blocked(&machine.key)
 }
 
 /// Otherwise the hub would hold what a machine made in a space in General

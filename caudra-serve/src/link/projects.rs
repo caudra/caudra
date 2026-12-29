@@ -349,6 +349,7 @@ async fn serve_hub(
     };
     let serving = hub.serve(frames, pushes, &close, &mut writer);
     let served = future::or(reading, serving).await;
+    hub.leave();
     ended(&served, id, &control);
 }
 
@@ -454,6 +455,19 @@ impl HubChannel {
                 off(&self.sync, move |sync| sync.take_spent(&node, &days)).await
             }
             _ => Err(ProjectsSyncError::Protocol(OUT_OF_TURN)),
+        }
+    }
+
+    /// Holds sessions back from a node that left before it applied the spaces it
+    /// was sent last. A version that does not know one of their limits leaves
+    /// like that, and keeps to the ones before.
+    fn leave(&self) {
+        let sent = self.sent.0.values().find_map(|frame| match frame {
+            ProjectsFrame::Spaces(spaces) => Some(spaces.tree.revision()),
+            _ => None,
+        });
+        if let Some(sent) = sent {
+            self.syncing.links.doubt_spaces(&self.syncing.node, sent);
         }
     }
 

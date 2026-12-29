@@ -105,9 +105,9 @@ impl TreeState {
     fn blocked(self, node: &str) -> Option<String> {
         Some(match self {
             Self::Applied => return None,
-            Self::Waiting => {
-                format!("{node} has not applied your spaces and limits yet. Try again in a moment.")
-            }
+            Self::Waiting => format!(
+                "{node} has not applied your spaces and limits yet. Try again in a moment. If that does not help, update Caudra on {node}."
+            ),
             Self::TooOld => format!(
                 "Update Caudra on {node} so that agents can work there. Its version does not know spaces and limits."
             ),
@@ -163,6 +163,15 @@ impl MachineSpaces {
             None => report.applied.map(|_| TreeState::Applied).or(self.reported),
         };
         self.confirmed != before
+    }
+
+    /// Counts the machine no longer as one that applies the spaces, unless the
+    /// last revision of them that it applied is `sent`.
+    fn doubt(&mut self, sent: u64) {
+        if self.confirmed != Some(sent) {
+            self.reported
+                .take_if(|reported| *reported == TreeState::Applied);
+        }
     }
 
     /// Works out where the machine stands, managed by this hub as `management`
@@ -329,6 +338,17 @@ impl LinkHub {
         }
         self.changed.notify_one();
     }
+
+    /// Holds sessions back from machine `id`, which was last sent revision
+    /// `sent` of the hub's spaces and did not apply it, until it says again that
+    /// it applied them.
+    pub(super) fn doubt_spaces(&self, id: &str, sent: u64) {
+        if let Some(machine) = self.linked().get_mut(id) {
+            machine.spaces.doubt(sent);
+            machine.spaces.settle(machine.management);
+        }
+        self.changed.notify_one();
+    }
 }
 
 /// Lets a session reach a machine, and keeps it there, only while the hub's
@@ -411,8 +431,7 @@ mod tests {
     const MACHINE: &str = "studio";
     const FILE: &str = "state";
     const REVISION: u64 = 3;
-    const SILENT: &str =
-        "studio has not applied your spaces and limits yet. Try again in a moment.";
+    const SILENT: &str = "studio has not applied your spaces and limits yet. Try again in a moment. If that does not help, update Caudra on studio.";
 
     fn report(refused: Option<TreeRefusal>) -> SpacesReport {
         SpacesReport {
