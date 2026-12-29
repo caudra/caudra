@@ -114,7 +114,7 @@ pub use paths::{
 };
 use paths::{SUBTREE_SCOPE_SUFFIX, bash_scope_parts, normalize_configured_selector};
 pub use walls::entered_process;
-pub(crate) use walls::{changeable, check_new_folder, readable};
+pub(crate) use walls::{changeable, check_new_folder, check_picked_folder, readable};
 
 #[cfg(test)]
 mod tests;

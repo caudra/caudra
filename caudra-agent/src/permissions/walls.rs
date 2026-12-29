@@ -156,14 +156,7 @@ impl PermissionManager {
                 .into_iter()
                 .try_for_each(|resource| walls.check(resource, &cwd))
         };
-        check().map_err(|error: WallError| {
-            if let WallError::StartsPrograms(refusal, _)
-            | WallError::OutsideProjects { refusal, .. } = &error
-            {
-                space.refuse(Refusal::clone(refusal));
-            }
-            PermissionPolicyError(error.to_string())
-        })
+        check().map_err(|error| told(&space, &error))
     }
 
     /// Whether Caudra keeps what `resources` name beside its notes, as it does the plan of a
@@ -180,6 +173,39 @@ impl PermissionManager {
             .flat_map(|resource| places(&resource.value, &cwd))
             .all(|place| place.starts_with(&notes))
     }
+}
+
+/// What an agent of `space` is told of `error`. A refusal of the space is noted
+/// there, so the chat can show how to lift it.
+fn told(space: &SpaceContext, error: &WallError) -> PermissionPolicyError {
+    if let WallError::StartsPrograms(refusal, _) | WallError::OutsideProjects { refusal, .. } =
+        error
+    {
+        space.refuse(Refusal::clone(refusal));
+    }
+    PermissionPolicyError(error.to_string())
+}
+
+/// Refuses a session that an agent of `space` starts in the canonical `cwd`
+/// where a limit keeps changes in the projects of the space, unless `cwd` is in
+/// one. The repository that the session would make a project has to be in one
+/// too.
+pub(crate) fn check_picked_folder(
+    space: &SpaceContext,
+    cwd: &Path,
+) -> Result<(), PermissionPolicyError> {
+    let check = || {
+        let Some(walls) = Walls::around(space, cwd)? else {
+            return Ok(());
+        };
+        walls.check_in_projects(cwd)?;
+        let folder = Folder::of(cwd);
+        match walls.folders.project_of(&folder.local_id) {
+            Some(_) => Ok(()),
+            None => walls.check_in_projects(&folder.state_root),
+        }
+    };
+    check().map_err(|error| told(space, &error))
 }
 
 /// Refuses a session of `space` in the canonical `cwd` unless its agents may
@@ -773,11 +799,10 @@ mod tests {
     use crate::permissions::tests::{mgr_with, project_read_request};
     use crate::permissions::{filesystem_permission_resource, opened_by_git};
     use crate::projects;
-    use crate::spaces::tests::space;
+    use crate::spaces::tests::{ACTOR, only_in_projects, space};
     use crate::tools::native::plan::PlanAccess;
     use crate::tools::native::skill::SKILLS_SUBDIR;
 
-    const ACTOR: &str = "test";
     const NOTE: &str = "notes.md";
     const COLLECTION: &str = "recipes";
     const REMOTE: &str = "https://example.test/ours.git";
@@ -1615,16 +1640,7 @@ mod tests {
         );
     }
 
-    /// An agent of `space` that changes files only in the projects of its space.
-    fn only_in_projects(space: &SpaceContext) -> SpaceContext {
-        let limits = Limits {
-            changes_only_in_projects: true,
-            ..Limits::default()
-        };
-        space.with_limits(ACTOR, limits).unwrap()
-    }
-
-    /// How a change ends for such an agent.
+    /// How a change ends for an agent with that limit.
     #[derive(Debug, PartialEq)]
     enum Change {
         Made,

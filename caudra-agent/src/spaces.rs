@@ -37,7 +37,9 @@ use crate::code::{MODULE_DOCS, pstack};
 use crate::learning::runner::BACKGROUND_TOOLS;
 use crate::mcp::SEPARATOR;
 use crate::mcp::config::{McpConfigSource, read_config};
-use crate::permissions::{PermissionPolicyError, SpaceBlock, check_new_folder};
+use crate::permissions::{
+    PermissionPolicyError, SpaceBlock, check_new_folder, check_picked_folder,
+};
 use crate::projects::{self, Folder, ProjectsError};
 use crate::tools::native::report_to_parent;
 
@@ -189,14 +191,22 @@ pub fn of_session(
 }
 
 /// Whether the agents of `space` may work in `cwd`, for a session that moves
-/// there or that an app starts there. A folder new to Caudra has to be open to
-/// them already, as working in it would open it. Blocks as [`enter`] does.
+/// there. A folder new to Caudra has to be open to them already, as working in
+/// it would open it. Blocks as [`enter`] does.
 pub fn check_folder(space: &SpaceContext, cwd: &Path) -> Result<(), EnterError> {
     let view = space.current()?;
     if let Some(state) = space.state_dir() {
         space_for(state, &open(state)?, Some(view.space()), cwd, Some(space))?;
     }
     Ok(())
+}
+
+/// [`check_folder`] for a session that an agent starts. Where a limit keeps its
+/// changes in the projects of the space, the folder has to be in one: a session
+/// makes the repository it starts in a project.
+pub fn check_folder_an_agent_picks(space: &SpaceContext, cwd: &Path) -> Result<(), EnterError> {
+    check_picked_folder(space, &canonicalize_clean(cwd))?;
+    check_folder(space, cwd)
 }
 
 /// The space a new session in `cwd` works in. A folder new to Caudra gets its
@@ -519,7 +529,7 @@ pub(crate) mod tests {
     use crate::worktree::git::fixture::git;
     use crate::{AgentEvent, Envelope, StoredSession};
 
-    const ACTOR: &str = "test";
+    pub(crate) const ACTOR: &str = "test";
     pub(crate) const OUTER: &str = "Caudra";
     pub(crate) const OTHER: &str = "Client";
     const GENERAL_NAME: &str = "General";
@@ -617,6 +627,15 @@ pub(crate) mod tests {
             command.unwrap().render("", space, folder).is_ok(),
             servers.mcp.contains_key(FED_NAME),
         ]
+    }
+
+    /// An agent of `space` that changes files only in the projects of its space.
+    pub(crate) fn only_in_projects(space: &SpaceContext) -> SpaceContext {
+        let limits = Limits {
+            changes_only_in_projects: true,
+            ..Limits::default()
+        };
+        space.with_limits(ACTOR, limits).unwrap()
     }
 
     pub(crate) struct Fixture {
@@ -745,6 +764,21 @@ pub(crate) mod tests {
         fn subfolder(&self) -> PathBuf {
             let folder = self.cwd.join(NEW_FOLDER);
             fs::create_dir(&folder).unwrap();
+            folder
+        }
+
+        /// A plain folder beside the working folder.
+        fn beside(&self) -> PathBuf {
+            let folder = self.cwd.with_file_name(NEW_FOLDER);
+            fs::create_dir(&folder).unwrap();
+            folder
+        }
+
+        /// A plain folder of the other space, in the working folder that became a
+        /// repository since.
+        fn others_in_a_repository(&self) -> PathBuf {
+            let folder = self.others_inside();
+            repository(self.cwd.clone());
             folder
         }
 
@@ -993,8 +1027,7 @@ pub(crate) mod tests {
         open_in: fn(&StateDir, SpaceId, &Path) -> Result<(), EnterError>,
     ) {
         let fixture = Fixture::new(DecidedBy::Operator);
-        let folder = fixture.cwd.with_file_name(NEW_FOLDER);
-        fs::create_dir(&folder).unwrap();
+        let folder = fixture.beside();
         projects::write_marker(&folder, ProjectId::generate(), false).unwrap();
 
         open_in(&fixture.state, fixture.other, &folder).unwrap();
@@ -1006,6 +1039,59 @@ pub(crate) mod tests {
                 Err(EnterError::Unconfirmed(guess)) if guess.home == OTHER
             ));
         }
+    }
+
+    /// Whether an agent of `[home, other]` may.
+    #[test_case(|fixture| fixture.cwd.clone() => [true, false]; "a_project")]
+    #[test_case(Fixture::subfolder => [true, false]; "a_folder_in_it")]
+    #[test_case(Fixture::nested => [true, false]; "a_repository_in_it")]
+    #[test_case(Fixture::linked_beside => [false, false]; "a_checkout_beside_it_of_that_repository")]
+    #[test_case(Fixture::linked_inside => [false, false]; "a_checkout_in_it_of_a_repository_beside_it")]
+    #[test_case(Fixture::others_inside => [false, true]; "a_project_of_another_space_in_it")]
+    #[test_case(Fixture::others_in_a_repository => [false, true]; "one_in_a_repository")]
+    #[test_case(Fixture::beside => [false, false]; "a_folder_without_a_project")]
+    fn an_agent_starts_sessions_only_in_the_projects_it_may_change(
+        folder: fn(&Fixture) -> PathBuf,
+    ) -> [bool; 2] {
+        let fixture = Fixture::new(DecidedBy::Operator);
+        let folder = folder(&fixture);
+        [fixture.home, fixture.other].map(|space| {
+            let agent = only_in_projects(&fixture.context(space));
+            check_folder_an_agent_picks(&agent, &folder).is_ok()
+        })
+    }
+
+    #[test]
+    fn a_repository_is_a_project_once_the_user_works_there_and_not_an_agent() {
+        let fixture = Fixture::new(DecidedBy::Operator);
+        let agent = only_in_projects(&fixture.context(fixture.home));
+        let folder = repository(fixture.cwd.with_file_name(LIBRARY));
+
+        let refused = check_folder_an_agent_picks(&agent, &folder).unwrap_err();
+
+        assert!(matches!(
+            agent.refusal_in(&refused.to_string()),
+            Some(Refusal::OutsideProjects { .. })
+        ));
+        assert_eq!(projects::status(&fixture.state, &folder).unwrap(), None);
+        check_folder(&agent, &folder).unwrap();
+        check_folder_an_agent_picks(&agent, &folder).unwrap();
+    }
+
+    #[test]
+    fn an_agent_starts_sessions_only_in_projects_while_general_is_the_only_space() {
+        crate::engine::run_in_process();
+        let directory = tempdir().unwrap();
+        let state = StateDir::from_path(directory.path().join("state"));
+        let folder = repository(directory.path().join(LIBRARY));
+        let general = enter(&state, None, None, &folder).unwrap();
+        let agent = only_in_projects(&general);
+        let started = || check_folder_an_agent_picks(&agent, &folder);
+
+        check_folder_an_agent_picks(&general, &folder).unwrap();
+        assert!(matches!(started(), Err(EnterError::Closed(_))));
+        settle(&state, &folder, GENERAL, DecidedBy::Operator);
+        started().unwrap();
     }
 
     #[test]

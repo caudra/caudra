@@ -58,7 +58,7 @@ use caudra_agent::apps::host::AgentAppHost;
 use caudra_agent::apps::{home_host, refused, shared, trigger_policy};
 use caudra_agent::cancel::CancelToken;
 use caudra_agent::code::apps::trigger_refusal;
-use caudra_agent::spaces::{check_folder, of_session};
+use caudra_agent::spaces::{check_folder_an_agent_picks, of_session};
 use caudra_apps::health::preflight;
 use caudra_apps::host::StopHandle;
 use caudra_apps::meta::AppMeta;
@@ -262,7 +262,7 @@ impl Commissioner {
     ) -> Result<String, CommissionFailure> {
         let cwd = admitted_cwd(&request.cwd, &request.roots)?;
         let closed = || {
-            check_folder(space, &cwd).err().map(|error| {
+            check_folder_an_agent_picks(space, &cwd).err().map(|error| {
                 tracing::info!(%app, %trigger, cwd = %cwd.display(), %error, "the space of an app refused the session it commissioned");
                 HostFailure::new(FailureKind::Refused, NOT_OPENED)
             })
@@ -1784,6 +1784,17 @@ export async function on_commission_finished(event: CommissionFinishedEvent, ctx
         home
     }
 
+    /// Makes `folder` a project of General.
+    fn make_project(state: &StateDir, folder: &Path) {
+        let project = SessionDatabase::open_state(state)
+            .unwrap()
+            .project_registry()
+            .create(PROJECT, ProjectKind::Folder, LOCAL_NODE, false)
+            .unwrap()
+            .id;
+        projects::bind(state, folder, project, DecidedBy::Operator).unwrap();
+    }
+
     /// The next `count` requests the host heard, or a failed test once it hears no more.
     fn requests(hearing: &Receiver<Heard>, count: usize) -> Vec<Value> {
         let mut requests = Vec::with_capacity(count);
@@ -1889,15 +1900,7 @@ export async function on_commission_finished(event: CommissionFinishedEvent, ctx
         let state = fake.state_dir();
         move_out(&state);
         let folder = cwd.clone();
-        let close = move || {
-            let project = SessionDatabase::open_state(&state)
-                .unwrap()
-                .project_registry()
-                .create(PROJECT, ProjectKind::Folder, LOCAL_NODE, false)
-                .unwrap()
-                .id;
-            projects::bind(&state, &folder, project, DecidedBy::Operator).unwrap();
-        };
+        let close = move || make_project(&state, &folder);
         if asks_the_host {
             let connect = mem::replace(&mut fake.commissioner.connect, Box::new(|_, _, _| false));
             fake.commissioner.connect = Box::new(move |input, output, controller| {
@@ -1912,6 +1915,24 @@ export async function on_commission_finished(event: CommissionFinishedEvent, ctx
 
         assert_eq!(refused.failure.kind, FailureKind::Refused);
         assert_eq!(refused.failure.message, NOT_OPENED);
+    }
+
+    #[test]
+    fn a_commission_opens_only_in_a_project_where_agents_change_no_other_files() {
+        let runtime = Runtime::new().unwrap();
+        let (root, cwd) = rooted();
+        let fake = fake(&runtime, Script::default());
+        let state = fake.state_dir();
+        (SessionDatabase::open_state(&state).unwrap().spaces()).changed(GENERAL, |space| {
+            space.limits.changes_only_in_projects = true;
+        });
+        let opened = || commission(&fake, request(&cwd, root.path(), None));
+
+        let refused = opened().unwrap_err();
+        assert_eq!(refused.failure.kind, FailureKind::Refused);
+        assert_eq!(refused.failure.message, NOT_OPENED);
+        make_project(&state, &cwd);
+        opened().unwrap();
     }
 
     /// Where a commission asks a session to open, beside its root.
