@@ -22,7 +22,7 @@ flowchart TD
   E -->|No| F[Create project and bind]
 ```
 
-Caudra checks the folder when its first session starts and once a day afterward.
+Caudra checks the folder when its first session starts, when it becomes a git repository, and once a day.
 
 | Evidence | What counts |
 | --- | --- |

@@ -657,7 +657,7 @@ fn reported(
         .ok_or_else(|| ProjectsError::UnknownFolder(local_id.to_owned()))
 }
 
-fn fingerprint_of(binding: &Binding) -> Option<Fingerprint> {
+pub(super) fn fingerprint_of(binding: &Binding) -> Option<Fingerprint> {
     serde_json::from_str(&binding.fingerprint).ok()
 }
 

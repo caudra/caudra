@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use caudra_files::scm::fingerprint::{Fingerprint, fingerprint};
+use caudra_files::scm::fingerprint::{Fingerprint, FingerprintKind, fingerprint};
 use caudra_storage::auth::now_millis;
 use caudra_storage::id::SpaceId;
 use caudra_storage::project_identity::{ProjectId, ProjectMatch, ProjectResolver};
@@ -22,10 +22,11 @@ use caudra_storage::{StateDir, checkout};
 use tracing::{info, warn};
 
 use super::matching::{Verdict, decide as judge, evidence, roots_agree};
+use super::operator::fingerprint_of;
 use super::sync::tell_changed;
 use super::{
-    ADOPTED_REVISION, BoundFolders, Folder, MARKER_ISSUER, ProjectsError, RECHECK_AFTER_MS,
-    TOUCH_AFTER_MS, bound, marker, open, project_kind,
+    ADOPTED_REVISION, BoundFolders, Folder, GIT_MARKER, MARKER_ISSUER, ProjectsError,
+    RECHECK_AFTER_MS, TOUCH_AFTER_MS, bound, marker, open, project_kind,
 };
 
 pub(super) struct Resolver {
@@ -147,12 +148,20 @@ pub(super) fn resolve(
             refresh(registry, folder, space, binding, project, now)
         }
         (BindingState::Suggested | BindingState::Pending, ..)
-            if now.saturating_sub(binding.fingerprinted_ms) < RECHECK_AFTER_MS =>
+            if now.saturating_sub(binding.fingerprinted_ms) < RECHECK_AFTER_MS
+                && !became_a_repository(folder, &binding) =>
         {
             Ok(None)
         }
         _ => decide(database, state, folder, space, auto_bind, now),
     }
+}
+
+/// Whether the folder is a repository now and was none when it was
+/// fingerprinted.
+fn became_a_repository(folder: &Folder, binding: &Binding) -> bool {
+    folder.tree.join(GIT_MARKER).exists()
+        && fingerprint_of(binding).is_some_and(|before| before.kind == FingerprintKind::Folder)
 }
 
 /// A bound or stale folder's project, fingerprinted again once a day.

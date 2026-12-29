@@ -1411,6 +1411,19 @@ mod tests {
         assert!(fixture.projects().is_empty());
     }
 
+    #[test]
+    fn a_plain_folder_gets_a_project_as_soon_as_it_is_a_repository() {
+        let fixture = Fixture::new();
+        let plain = fixture.folder(PLAIN);
+        let resolver = fixture.resolver(true);
+        let project = || resolver.project_at(&plain, GENERAL, START);
+        assert_eq!(project(), None);
+
+        git(&plain, &["init", "-q"]);
+
+        assert!(project().is_some());
+    }
+
     #[test_case(false ; "matched_with_none")]
     #[test_case(true ; "named_by_a_marker")]
     fn a_project_made_for_a_folder_belongs_to_the_space_that_asks(marked: bool) {
