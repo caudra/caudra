@@ -62,13 +62,13 @@ pub(crate) use goal::{
     JudgeRole, ResolvedEvaluator, StoredGoal, evaluator_request, next_goal_revision,
     resolve_evaluator,
 };
-pub(crate) use history::is_stand_in_result;
 #[cfg(test)]
-pub(crate) use history::{CANCEL_MARKER, SHUTDOWN_MARKER};
+pub(crate) use history::{CANCEL_MARKER, REFUSED, SHUTDOWN_MARKER, refusal_marker};
 pub use history::{
     History, HistorySnapshot, SharedHistory, UNAVAILABLE_RESULT, holds_message,
     is_run_failure_marker, stored_todos,
 };
+pub(crate) use history::{is_stand_in_result, told_refusal};
 pub(crate) use instructions::{
     INSTRUCTION_FILES, LOCAL_INSTRUCTION_FILE, sees_learned_instructions,
 };

@@ -512,6 +512,7 @@ test("a turn holds its prompt, its work in the order it arrived, how it ended, a
 
 test("a turn that fails says so, and a replayed turn reads as finished with no times", () => {
   const failed = reduce(emptySession(SESSION, DIR), [{ type: "prompt-sent", promptId: PROMPT, text: "hi" }, { type: "turn-ended", promptId: PROMPT, stopReason: null, error: "The model refused." }], STARTED_AT)
+  const refused = reduce(emptySession(SESSION, DIR), [{ type: "prompt-sent", promptId: PROMPT, text: "hi" }, { type: "turn-ended", promptId: PROMPT, stopReason: "refusal", error: null }], STARTED_AT)
   const replayed = reduce(emptySession(SESSION, DIR), [
     { type: "reset" },
     { type: "update", update: { sessionUpdate: "user_message_chunk", messageId: "u1", content: { type: "text", text: "hi" } } },
@@ -519,6 +520,7 @@ test("a turn that fails says so, and a replayed turn reads as finished with no t
   ], STARTED_AT)
 
   expect(failed.turns.byId[failed.turns.order[0]].state).toBe("failed")
+  expect(refused.turns.byId[refused.turns.order[0]].state).toBe("failed")
   expect(replayed.turns.byId[replayed.turns.order[0]]).toMatchObject({ prompt: "user:u1", items: ["agent:m1"], state: "finished", startedAt: null, endedAt: null })
 })
 

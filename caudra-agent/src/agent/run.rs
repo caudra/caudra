@@ -41,9 +41,9 @@ use super::goal::{
 };
 use super::goal_progress::{GoalPace, GoalTurn, Judgement, MAX_GOAL_WAITS, turn_fingerprint};
 use super::history::{
-    CANCEL_MARKER, GUIDED_MARKER, History, SHUTDOWN_MARKER, sanitize_cancelled_history,
-    sanitize_failed_history, sanitize_guided_history, sanitize_shutdown_history,
-    settle_failed_attempt, user_request,
+    CANCEL_MARKER, GUIDED_MARKER, History, SHUTDOWN_MARKER, refusal_marker,
+    sanitize_cancelled_history, sanitize_failed_history, sanitize_guided_history,
+    sanitize_shutdown_history, settle_failed_attempt, user_request,
 };
 use super::instructions::LoadedInstructions;
 use super::live_switch::LiveSwitch;
@@ -3237,6 +3237,15 @@ impl<'h> Agent<'h> {
             self.calibrate(measured)?;
             self.measured = Some(measured);
         }
+        let empty = !has_tools && steering::visible_text(&response.message).is_none();
+        // A refusal that says nothing is no turn of the conversation: while one stands there,
+        // the model keeps refusing. What it streamed and started early goes with it.
+        let refused = empty && stop_reason == Some(StopReason::Refusal);
+        if refused {
+            response.message.content.clear();
+            self.report_speculative();
+            self.event_tx.send(AgentEvent::StreamReset)?;
+        }
         let usage = response.usage;
         self.total_usage += usage;
         self.emit_turn_complete(&response, interrupted.is_some())?;
@@ -3259,7 +3268,6 @@ impl<'h> Agent<'h> {
             .recent_tool_window;
         let after_tools = self.history.has_recent_tool_results(recent_tool_window);
         response.message.reasoning_source = Some(self.reasoning_source());
-        let empty = !has_tools && steering::visible_text(&response.message).is_none();
         // Nothing came back at all, not even reasoning. The request that
         // produced it is unchanged, so repeating it asks the same question
         // twice rather than retrying anything.
@@ -3296,14 +3304,19 @@ impl<'h> Agent<'h> {
                 .await?
         } else {
             self.record_response_text(steering::visible_text(&response.message));
-            if empty {
-                response
-                    .message
-                    .content
-                    .retain(|block| !matches!(block, ContentBlock::Text { .. }));
-                response.message.padding = true;
+            if refused {
+                self.push_injected(refusal_marker(response.refusal.as_deref()));
+                self.publish_prepared_context();
+            } else {
+                if empty {
+                    response
+                        .message
+                        .content
+                        .retain(|block| !matches!(block, ContentBlock::Text { .. }));
+                    response.message.padding = true;
+                }
+                self.push_assistant_message(response.message, message_id);
             }
-            self.push_assistant_message(response.message, message_id);
             (Observed::default(), false)
         };
         self.continuing_response = false;
@@ -7182,6 +7195,7 @@ mod tests {
     const RETRY_REASON: &str = "Rate limited: rate_limit_error: input tokens per minute exceeded";
     const EXPECTED_RETRY_BUDGET: u32 = 8;
     const PARTIAL_CALL_PREFIX: &str = "partial-call-";
+    const REFUSAL_REASON: &str = "This request was declined because it could enable cyber harm.";
     const STALLED_ATTEMPT: usize = 1;
     /// The argument a partial stream's call names its request by.
     const ATTEMPT_KEY: &str = "attempt";
@@ -16019,6 +16033,63 @@ mod tests {
                     .iter()
                     .any(|event| matches!(event.event, AgentEvent::Injected { .. }))
             );
+        });
+    }
+
+    #[test_case(true, Vec::new(); "after_a_tool_call_it_dropped")]
+    #[test_case(false, vec![ContentBlock::thinking("stalled".into(), None)]; "after_thinking_alone")]
+    fn a_refused_reply_leaves_its_reason_behind_and_nothing_to_the_next_request(
+        streams_a_call: bool,
+        content: Vec<ContentBlock>,
+    ) {
+        smol::block_on(async {
+            let refused = StreamResponse {
+                stop_reason: Some(StopReason::Refusal),
+                refusal: Some(REFUSAL_REASON.into()),
+                ..assistant_response(content)
+            };
+            let provider = PartialStreamProvider::new(
+                vec![
+                    (streams_a_call, Ok(refused)),
+                    (false, Ok(text_response(StopReason::EndTurn))),
+                ],
+                false,
+            );
+            let requests = Arc::clone(&provider.requests);
+            let marker = refusal_marker(Some(REFUSAL_REASON));
+            let marker = marker.first_text_content().unwrap();
+            let mut history = History::default();
+            let (mut agent, events) = make_agent(provider, &mut history);
+            install_partial_stream_tool(&mut agent);
+
+            let refused = agent.run(default_input()).await.unwrap();
+            let events = drain_events(&events);
+            let told = agent.history.refusal().map(str::to_owned);
+            let answered = agent.run(default_input()).await.unwrap();
+            drop(agent);
+
+            assert_eq!(
+                (refused, answered),
+                (DoneReason::Refusal, DoneReason::EndTurn)
+            );
+            assert!(told.is_some_and(|told| told.ends_with(REFUSAL_REASON)));
+            let position = |wanted: fn(&AgentEvent) -> bool| {
+                events.iter().position(|event| wanted(&event.event))
+            };
+            let reset = position(|event| matches!(event, AgentEvent::StreamReset));
+            let shown = events.iter().position(
+                |event| matches!(&event.event, AgentEvent::Injected { text, .. } if text == marker),
+            );
+            assert!(reset.is_some() && reset < shown, "{reset:?} {shown:?}");
+            assert!(
+                position(|event| matches!(event, AgentEvent::ToolResultsSubmitted { .. }))
+                    .is_none()
+            );
+            let requests = requests.lock().unwrap();
+            assert_eq!(requests.len(), 2);
+            assert!(requests[1].iter().all(|message| {
+                message.role == Role::User && message.first_text_content() != Some(marker)
+            }));
         });
     }
 

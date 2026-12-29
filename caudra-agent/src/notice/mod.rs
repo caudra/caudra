@@ -40,6 +40,7 @@ pub enum NoticeKind {
     ProviderAccountSwitched,
     #[serde(rename = "accounts_exhausted")]
     ProviderAccountsExhausted,
+    Refused,
     Injected,
 }
 
@@ -60,6 +61,7 @@ impl NoticeKind {
             Self::ModelRerouted => "model_rerouted",
             Self::ProviderAccountSwitched => "account_switched",
             Self::ProviderAccountsExhausted => "accounts_exhausted",
+            Self::Refused => "refused",
             Self::Injected => "injected",
         }
     }

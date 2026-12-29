@@ -10,6 +10,7 @@ use caudra_providers::{
 
 use super::autopilot::{autopilot_row, live_autopilot_text};
 use super::{NoticeKind, NoticeTone, SessionNotice};
+use crate::agent::told_refusal;
 use crate::restart::{is_resume_nudge, is_task_nudge};
 use crate::{AgentEvent, COMPACTION_ANCHOR, EMPTY_RESPONSE_RULE};
 
@@ -17,6 +18,7 @@ const INJECTED_FALLBACK_TITLE: &str = "injected message";
 const PEER_TITLE: &str = "From";
 const HOOK_TITLE: &str = "Hook";
 const STALL_SLOT: &str = "stall";
+const REFUSED_ADVICE: &str = "The model is likely to refuse this conversation again. Switch to another model, or go back to your last message and reword it.";
 const TAG_OPEN: char = '<';
 const HEADING_MARK: char = '#';
 
@@ -27,8 +29,20 @@ pub enum InjectedOrigin {
     Hook(HookEventOrigin),
     Autopilot,
     Task(TaskEventOrigin),
+    /// The marker left where the model refused to answer.
+    Refusal,
     /// A reminder, nudge or check-in the harness wrote itself.
     Reminder,
+}
+
+impl InjectedOrigin {
+    /// Who wrote `text`, a message of the harness's own.
+    fn harness(text: &str) -> Self {
+        match told_refusal(text) {
+            Some(_) => Self::Refusal,
+            None => Self::Reminder,
+        }
+    }
 }
 
 /// The row an injected message draws.
@@ -51,6 +65,14 @@ impl InjectedRow {
                     slot: self.slot.clone(),
                     ..autopilot_row(self.text.clone())
                 };
+            }
+            InjectedOrigin::Refusal => {
+                let told = told_refusal(&self.text).unwrap_or(&self.text);
+                return SessionNotice::new(
+                    NoticeKind::Refused,
+                    NoticeTone::Error,
+                    format!("{told}\n{REFUSED_ADVICE}"),
+                );
             }
             InjectedOrigin::Peer(origin) => (
                 NoticeTone::Info,
@@ -135,7 +157,7 @@ fn is_stall_prompt(steering: Option<&SteeringOrigin>) -> bool {
 
 /// Follows a conversation's injected messages, live or restored, to decide which draw a row and
 /// which row a repeated stall prompt replaces. A reminder shows only with `show_reminders`, a
-/// resume nudge always.
+/// resume nudge and a refusal always.
 #[derive(Debug, Default)]
 pub struct InjectedRows {
     /// Stall slots handed out so far.
@@ -197,11 +219,12 @@ impl InjectedRows {
             (None, None, None, Some(origin)) => InjectedOrigin::Task(origin.clone()),
             (None, None, None, None) => {
                 let stall = mem::take(&mut self.stall_pending);
-                if !(show_reminders || is_resume_nudge(text)) {
+                let origin = InjectedOrigin::harness(text);
+                if !(show_reminders || origin == InjectedOrigin::Refusal || is_resume_nudge(text)) {
                     return None;
                 }
                 return Some(InjectedRow {
-                    origin: InjectedOrigin::Reminder,
+                    origin,
                     text: text.clone(),
                     slot: stall.then(|| self.stall_slot()),
                 });
@@ -239,7 +262,10 @@ impl InjectedRows {
             (None, Some(origin), _) => (InjectedOrigin::Hook(origin.clone()), shown()),
             (None, None, Some(_)) => (InjectedOrigin::Autopilot, shown()),
             (None, None, None) if harness_written(origin, text, self.conversation) => {
-                if !(task_event.is_some()
+                let origin = task_event
+                    .clone()
+                    .map_or_else(|| InjectedOrigin::harness(text), InjectedOrigin::Task);
+                if !(matches!(origin, InjectedOrigin::Task(_) | InjectedOrigin::Refusal)
                     || is_resume_nudge(text)
                     || (show_reminders && text != COMPACTION_ANCHOR))
                 {
@@ -252,9 +278,6 @@ impl InjectedRows {
                     self.stall_open = false;
                     None
                 };
-                let origin = task_event
-                    .clone()
-                    .map_or(InjectedOrigin::Reminder, InjectedOrigin::Task);
                 return Some(InjectedRow {
                     origin,
                     text: text.clone(),
@@ -281,6 +304,7 @@ mod tests {
 
     use super::*;
     use crate::History;
+    use crate::agent::{REFUSED, refusal_marker};
     use crate::restart::{self, NUDGE_OPEN, StopCause};
 
     const REMINDER: &str = "<system-reminder>\n# Environment\n2026-09-10\n</system-reminder>";
@@ -290,6 +314,7 @@ mod tests {
     const IMPLEMENT_HEADER: &str = "Implement the plan";
     const PLAN: &str = "1. write it";
     const PASTED_QUESTION: &str = "why did the build stop?";
+    const REFUSAL_REASON: &str = "This request was declined because it could enable cyber harm.";
 
     /// The reminder a task a shutdown cut off restarts with.
     fn task_reminder() -> String {
@@ -359,6 +384,28 @@ mod tests {
             InjectedRows::default()
                 .observe(&injected(&task_reminder()), false)
                 .is_some()
+        );
+    }
+
+    #[test_case(true ; "live")]
+    #[test_case(false ; "restored")]
+    fn a_refusal_is_an_error_row_with_reminders_hidden(live: bool) {
+        let marker = refusal_marker(Some(REFUSAL_REASON));
+        let mut rows = InjectedRows::default();
+
+        let row = if live {
+            rows.observe(&injected(marker.first_text_content().unwrap()), false)
+        } else {
+            rows.restore(&History::new(vec![marker]).into_items()[0], false)
+        };
+
+        assert_eq!(
+            row.map(|row| row.notice()),
+            Some(SessionNotice::new(
+                NoticeKind::Refused,
+                NoticeTone::Error,
+                format!("{REFUSED}: {REFUSAL_REASON}\n{REFUSED_ADVICE}"),
+            ))
         );
     }
 
