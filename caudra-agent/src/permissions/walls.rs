@@ -5,8 +5,8 @@
 //! space sees the rest, which holds something of every space. Everything else
 //! is open to every space. A shell runs as the user, so it passes these walls,
 //! but where only commands that read may run, those open no more than the file
-//! tools do. There no tool changes a file that names or is a program which such
-//! a command or Caudra itself then starts.
+//! tools do. There, and where the shell is blocked, no tool changes a file that
+//! names or is a program which such a command or Caudra itself then starts.
 
 use std::cell::{LazyCell, OnceCell};
 use std::collections::HashMap;
@@ -19,7 +19,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use caudra_config::files::CONFIG_FILES;
-use caudra_config::limits::Refusal;
+use caudra_config::limits::{LimitPart, Refusal};
 use caudra_config::spaces::{SpaceContext, SpaceView};
 use caudra_storage::hub_managed::{SKILLS_DIR, hub_managed_dir};
 use caudra_storage::id::SpaceId;
@@ -54,7 +54,7 @@ use crate::projects::{
     holding, kept_access, session_folders,
 };
 use crate::scratch::PREVIEWS_DIRECTORY;
-use crate::tools::resolve_path;
+use crate::tools::{SHELL_TOOL_NAME, resolve_path};
 use crate::worktree::WORKTREES_DIR;
 
 /// Where Linux shows its processes, each in a folder named by its number.
@@ -374,11 +374,10 @@ impl Walls {
             )
         );
         self.check_access(path, reading)?;
-        if let Some(by) = self.view.limits().read_only_commands()
-            && !reading
+        if !reading
+            && let Some(refusal) = self.limits_programs()
             && let Some(reason) = self.starts_programs(path)
         {
-            let refusal = Refusal::NotReadOnly { by: by.clone() };
             return Err(WallError::StartsPrograms(refusal, reason));
         }
         let alone = resource.kind == PermissionResourceKind::File
@@ -405,8 +404,19 @@ impl Walls {
         }
     }
 
-    /// Why nobody changes `path` where only commands that read may run. A git
-    /// directory with another name ends where a checkout in it begins.
+    /// Why the agent may not have every program started that it likes, `None`
+    /// when it may.
+    fn limits_programs(&self) -> Option<Refusal> {
+        let limits = self.view.limits();
+        if let Err(blocked) = limits.check(LimitPart::Tool, SHELL_TOOL_NAME) {
+            return Some(blocked.into());
+        }
+        let by = limits.read_only_commands()?.clone();
+        Some(Refusal::NotReadOnly { by })
+    }
+
+    /// Why no agent with [such a limit](Self::limits_programs) changes `path`.
+    /// A git directory with another name ends where a checkout in it begins.
     fn starts_programs(&self, path: &Path) -> Option<&'static str> {
         let repository = path
             .ancestors()
@@ -1465,21 +1475,24 @@ mod tests {
         kept(&fixture.limited_and_free(), &file(&fixture))
     }
 
-    #[test]
-    fn a_refused_change_in_a_repository_is_noted_as_one_of_its_space() {
+    #[test_case("read_only_commands = true", |refusal| matches!(refusal, Refusal::NotReadOnly { .. }); "where_commands_only_read")]
+    #[test_case("tools = { except = [\"shell\"] }", |refusal| matches!(refusal, Refusal::Blocked(_)); "where_none_run")]
+    fn a_refused_change_in_a_repository_is_noted_as_one_of_its_space(
+        limits: &str,
+        expected: fn(&Refusal) -> bool,
+    ) {
         let fixture = Fixture::new();
         let theirs = fixture.base.join("theirs");
         let space = SpaceContext::enter(&fixture.state, None, fixture.client).unwrap();
-        let space = only_reading(&space);
+        let space = space
+            .with_limits(ACTOR, toml::from_str(limits).unwrap())
+            .unwrap();
         let manager = mgr_with(PermissionsConfig::default(), theirs.clone());
         manager.enter(&space);
         let config = resource(File, &theirs.join(".git/config"), Write);
         let refused = manager.check_walls(&[config]).unwrap_err().to_string();
         assert!(
-            matches!(
-                space.refusal_in(&refused),
-                Some(Refusal::NotReadOnly { .. })
-            ),
+            space.refusal_in(&refused).is_some_and(|it| expected(&it)),
             "{refused}"
         );
     }
