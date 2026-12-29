@@ -386,6 +386,16 @@ fn a_command_that_only_reads_is_a_program_of_the_machine(folder: &str, before_ot
     assert!(project.trace().exists(), "without the limit it runs");
 }
 
+/// The home folder of the command counts, not that of this process.
+#[test]
+fn jq_does_not_run_behind_a_file_of_the_home_folder() {
+    let project = Project::new();
+    let refused = || project.shell("jq . note.md", true).failure == Some(ToolFailure::Denied);
+    assert!(!refused());
+    fs::write(project.home.path().join(".jq"), "").expect("a file");
+    assert!(refused());
+}
+
 #[test_case(STATUS; "status")]
 #[test_case(DIFF; "diff")]
 #[test_case(LOG; "log")]

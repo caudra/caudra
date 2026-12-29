@@ -60,6 +60,7 @@ pub(super) fn lower(
         reading,
         failure: None,
         deadline: Some(deadline),
+        home: None,
     };
     program.root = program.lower_node(root);
     program.finish_coverage();

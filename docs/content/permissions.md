@@ -359,7 +359,7 @@ Plan mode uses the same classifier. A command that Plan refuses also fails in a 
 
 | Classification | Examples |
 | --- | --- |
-| Read-only | `git diff`, `git log`, `git grep`, `git remote -v`, `git -C <dir> status`, `rg`, `wc -l`, `sort`, `uniq`, `cut`, `diff`, `sha256sum` |
+| Read-only | `git diff`, `git log`, `git grep`, `git remote -v`, `git -C <dir> status`, `rg`, `jq`, `wc -l`, `sort`, `uniq`, `cut`, `diff`, `sha256sum` |
 | Git output options in `=` form | `--format='%h %ci'`, `--date=short`, `--since=2.weeks` |
 | Refused | Loops, redirects that write, `$(...)`, `$VAR`, `xargs`, inline code, unknown commands, and formats containing `%G` because signature placeholders run `gpg` |
 
@@ -382,7 +382,7 @@ For a [shell glob](/docs/permissions/shell/) such as `src/*`, Caudra checks ever
 Expansion follows Bash defaults. `*` skips names starting with a dot and never crosses `/`. A glob qualifies only where the command reads the matching files:
 
 - As an operand of a file reader such as `ls`, `cat`, `head`, `wc`, `du`, `stat`, `tree`, `sort`, or `diff`
-- After the search pattern in `grep` or `rg`
+- After the search pattern in `grep` or `rg`, or the filter of `jq`
 - After `--` in a Git read
 
 For example, `echo src/*` fails this check. Caudra asks if a match resolves outside the [allowed locations](#shell-commands-in-read-only-tasks) or expansion exceeds 4,096 directory entries or 1,024 matches.
