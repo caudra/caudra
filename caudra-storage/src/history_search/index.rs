@@ -715,6 +715,12 @@ mod tests {
         "SELECT count(*) FROM history_search WHERE history_search MATCH 'stale'";
     const INVALIDATED: &str =
         "SELECT count(*) FROM history_search_cursors WHERE last_bytes IS NULL";
+    const INDEX_BYTES: &str = "SELECT sum(length(block)) FROM history_search_data";
+    const SET_PAGE_BYTES: &str =
+        "INSERT INTO history_search (history_search, rank) VALUES ('pgsz', ?1)";
+    const DEFAULT_PAGE_BYTES: i64 = 4050;
+    const SMALLEST_PAGE_BYTES: i64 = 32;
+    const MERGE_ALL: &str = "INSERT INTO history_search (history_search) VALUES ('optimize')";
     const MIN_SQLITE: (u32, u32) = (3, 43);
     const SYNTHETIC_ITEMS: usize = 100_000;
     const SYNTHETIC_SESSIONS: usize = 100;
@@ -1230,6 +1236,35 @@ mod tests {
             count(&database, "SELECT count(*) FROM history_search_cursors"),
             0
         );
+    }
+
+    #[test_case(DEFAULT_PAGE_BYTES, false; "all_of_a_small_index")]
+    #[test_case(SMALLEST_PAGE_BYTES, true; "part_of_an_index_with_many_pages")]
+    fn a_deletion_merges_once_and_later_batches_merge_again(page_bytes: i64, more_to_merge: bool) {
+        let (_temp, mut database) = database();
+        database
+            .connection()
+            .execute(SET_PAGE_BYTES, [page_bytes])
+            .unwrap();
+        let [deleted, mut kept] = ["deleted", "kept"].map(|name| {
+            let items = (0..LONG_STREAM).map(|item| user(&format!("zebra {name}{item}")));
+            session_with(PROJECT, name, items.collect())
+        });
+        database.save(&deleted, None).unwrap();
+        database.save(&kept, None).unwrap();
+        catch_up(&database, &HistoryScope::All);
+
+        database.delete(deleted.id, None).unwrap();
+        assert_eq!(count(&database, TERM_ROWS) as usize, LONG_STREAM);
+        let left = count(&database, INDEX_BYTES);
+        database.connection().execute(MERGE_ALL, []).unwrap();
+        let merged = count(&database, INDEX_BYTES);
+        assert_eq!(merged < left, more_to_merge);
+
+        kept.replace_messages(vec![user("fresh")]);
+        database.save(&kept, None).unwrap();
+        catch_up(&database, &HistoryScope::All);
+        assert!(count(&database, INDEX_BYTES) < merged);
     }
 
     #[test]

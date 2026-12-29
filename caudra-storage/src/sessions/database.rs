@@ -900,6 +900,7 @@ use crate::background::{JobOwner, accept_owned_job_event, copy_background_tasks}
 use crate::backups::{database_migration_backup, permission_review_backup};
 use crate::board::bump_linked_board_clocks;
 use crate::endpoint_usage::ledger_endpoints;
+use crate::history_search::{RESUME_MERGING, STOP_MERGING};
 use crate::hooks::{
     SESSION_HOOK_BYTES, accept_hook_delivery, hook_delivery_of, hook_running, hook_totals,
     relocate_hooks, trim_hooks,
@@ -6124,10 +6125,12 @@ impl SessionDatabase {
             (None, _) => return Err(StorageError::NotFound(id.to_string()).into()),
         };
         bump_linked_board_clocks(&transaction, id)?;
+        transaction.execute(STOP_MERGING, [])?;
         transaction.execute(
             "DELETE FROM sessions WHERE id = ?1",
             params![id.as_bytes().as_slice()],
         )?;
+        transaction.execute(RESUME_MERGING, [])?;
         transaction.execute(
             "INSERT INTO session_tombstones (session_id, deleted_version) \
              VALUES (?1, ?2) \
