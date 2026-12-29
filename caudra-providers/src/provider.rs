@@ -560,7 +560,6 @@ pub(crate) fn refusal(model: &Model, control: &str, reason: &str) -> String {
 /// A refused attempt. Another request may already have moved the conversation.
 pub struct RefusedRequest<'a> {
     pub account: &'a str,
-    pub previously_refused: &'a HashSet<String>,
     pub error: &'a AgentError,
     pub model_id: &'a str,
     pub opts: &'a RequestOptions,

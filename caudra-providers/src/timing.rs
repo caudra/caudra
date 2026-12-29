@@ -538,7 +538,9 @@ mod tests {
     use super::*;
     use crate::ThinkingConfig;
     use crate::model::Billing;
-    use crate::provider_accounts::{ProviderAccountTier, RoutedProviderAccount, SelectionMode};
+    use crate::provider_accounts::{
+        ProviderAccountTier, RefusedProviderAccount, RoutedProviderAccount, SelectionMode,
+    };
 
     const SLUG: &str = "anthropic";
     const SPEC: &str = "anthropic/claude-sonnet-4-5";
@@ -700,6 +702,15 @@ mod tests {
         }
     }
 
+    fn refused() -> ProviderEvent {
+        ProviderEvent::ProviderAccountRefused(Box::new(RefusedProviderAccount {
+            provider: SLUG.into(),
+            name: SLUG.into(),
+            hub_name: None,
+            renewable: false,
+        }))
+    }
+
     fn text(text: &str) -> ProviderEvent {
         ProviderEvent::TextDelta { text: text.into() }
     }
@@ -792,7 +803,7 @@ mod tests {
     #[test_case(resent(), Ending::Answer, Expected { content_events: 2, thinking_bytes: 0, visible_bytes: 2 * ANSWER.len() as u64, heads: 2, prompt_progress: false, ..ANSWERED } ; "a_request_resent_inside_the_provider")]
     #[test_case(metadata_only(), Ending::Answer, Expected { content_events: 0, thinking_bytes: 0, visible_bytes: 0, prompt_progress: false, first_event: false, visible: false, ..ANSWERED } ; "routing_and_the_head_alone")]
     #[test_case(thinking_only(), Ending::Answer, Expected { content_events: 1, visible_bytes: 0, prompt_progress: false, visible: false, ..ANSWERED } ; "reasoning_alone")]
-    #[test_case(Vec::new(), Ending::Fail, Expected { outcome: TimingOutcome::Errored, content_events: 0, thinking_bytes: 0, visible_bytes: 0, heads: 0, prompt_progress: false, first_event: false, visible: false, usage: None } ; "a_request_refused_before_any_event")]
+    #[test_case(vec![refused()], Ending::Fail, Expected { outcome: TimingOutcome::Errored, content_events: 0, thinking_bytes: 0, visible_bytes: 0, heads: 0, prompt_progress: false, first_event: false, visible: false, usage: None } ; "a_request_refused_before_any_answer")]
     fn a_response_is_timed_by_what_it_streamed(
         events: Vec<ProviderEvent>,
         ending: Ending,

@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::mem;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1188,7 +1188,6 @@ async fn attempt_until_answered(
     };
     let unheard = Nudge::default();
     let retry_now = retry_now.unwrap_or(&unheard);
-    let mut previously_refused = HashSet::new();
     loop {
         if let Some(runs) = speculative {
             runs.begin_attempt();
@@ -1362,7 +1361,6 @@ async fn attempt_until_answered(
                         provider
                             .failover(RefusedRequest {
                                 account: &account.name,
-                                previously_refused: &previously_refused,
                                 error: &e,
                                 model_id: &model.id,
                                 opts: &opts,
@@ -1390,11 +1388,6 @@ async fn attempt_until_answered(
                     }
                 };
                 if switched || e.is_retryable() {
-                    if (switched || spent.is_some())
-                        && let Some(account) = refused
-                    {
-                        previously_refused.insert(account.name);
-                    }
                     // The attempt's children outlive their ids: the message they
                     // were dispatched for is gone, so whatever they went on to
                     // report would name a row the retry will never draw. What
@@ -1761,13 +1754,13 @@ mod tests {
 
         fn failover<'a>(&'a self, request: RefusedRequest<'a>) -> BoxFuture<'a, Failover> {
             Box::pin(async move {
-                if request.previously_refused.contains(FIRST_ACCOUNT) {
+                if request.account == FIRST_ACCOUNT {
+                    Failover::Switched
+                } else {
                     assert_eq!(request.account, spent().provider_account);
                     Failover::Stay {
                         exhausted: Some(spent()),
                     }
-                } else {
-                    Failover::Switched
                 }
             })
         }
@@ -2007,7 +2000,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_fresh_account_skips_the_retry_wait() {
+    fn only_a_switch_skips_the_retry_wait() {
         let refused = |name| {
             let account = RefusedProviderAccount {
                 provider: spent().provider,

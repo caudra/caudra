@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 
 use caudra_storage::auth::{OAuthTokens, now_millis};
@@ -28,6 +28,7 @@ const SESSION: &str = "session";
 const CHILD: &str = "session/task";
 const OTHER_SESSION: &str = "other";
 const MODEL_SPEC: &str = "anthropic/claude-opus-4-8";
+const OTHER_MODEL_SPEC: &str = "anthropic/claude-sonnet-4-5";
 const SPENT_PERCENT: f32 = 97.0;
 const HOUR_MS: u64 = 60 * 60 * 1000;
 const LONG_WAIT: Duration = Duration::from_secs(120);
@@ -71,6 +72,8 @@ const EXCEPT: &str = "except";
 struct Script {
     replies: HashMap<String, VecDeque<StreamResponse>>,
     failure: Option<AgentError>,
+    /// Runs while the next request is under way.
+    meanwhile: Option<Box<dyn FnOnce() + Send>>,
     served: Vec<String>,
     warmed: Vec<String>,
     /// Provider accounts whose credential is gone from storage, so reloading it fails.
@@ -114,6 +117,9 @@ impl Provider for FakeProviderAccount {
         Box::pin(async move {
             let mut script = self.script.lock().unwrap();
             script.served.push(self.name.clone());
+            if let Some(meanwhile) = script.meanwhile.take() {
+                meanwhile();
+            }
             if let Some(error) = script.failure.take() {
                 return Err(error);
             }
@@ -299,24 +305,12 @@ impl Harness {
     }
 
     fn failover(&self, key: &str, error: &AgentError) -> Failover {
-        self.recover(
-            Some(&CacheKey::task(None, key)),
-            &self.last_served(),
-            error,
-            &HashSet::new(),
-        )
+        self.recover(Some(&CacheKey::task(None, key)), &self.last_served(), error)
     }
 
-    fn recover(
-        &self,
-        key: Option<&CacheKey>,
-        account: &str,
-        error: &AgentError,
-        previously_refused: &HashSet<String>,
-    ) -> Failover {
+    fn recover(&self, key: Option<&CacheKey>, account: &str, error: &AgentError) -> Failover {
         smol::block_on(self.router.failover(RefusedRequest {
             account,
-            previously_refused,
             error,
             model_id: &self.model.id,
             opts: &self.opts,
@@ -433,6 +427,14 @@ fn refusal(status: u16, retry_after: Option<Duration>) -> AgentError {
     }
 }
 
+/// What `status` stands for, with a wait too long for the same account.
+fn refused_with(status: u16) -> AgentError {
+    match status {
+        STATUS_NOT_FOUND => AgentError::api(status, MODEL_UNAVAILABLE),
+        _ => refusal(status, Some(LONG_WAIT)),
+    }
+}
+
 #[test]
 fn a_conversation_stays_on_its_provider_account() {
     let harness = Harness::new(&[PRIMARY, SECONDARY], ProviderAccountSelection::Auto);
@@ -513,13 +515,13 @@ fn a_late_refusal_does_not_block_the_account_that_took_over(keyed: bool, status:
     let (first, error) = refuse(LONG_WAIT);
     let (late, late_error) = refuse(LONG_WAIT * 2);
     assert_eq!(
-        harness.recover(key.as_ref(), &first.name, &error, &HashSet::new()),
+        harness.recover(key.as_ref(), &first.name, &error),
         Failover::Switched
     );
     let until = harness.state.health.get(PRIMARY).blocked_until;
     harness.request(key.as_ref()).unwrap();
     assert_eq!(
-        harness.recover(key.as_ref(), &late.name, &late_error, &HashSet::new()),
+        harness.recover(key.as_ref(), &late.name, &late_error),
         Failover::Switched
     );
     assert_eq!(harness.state.health.get(PRIMARY).blocked_until, until);
@@ -534,7 +536,7 @@ fn a_refusal_without_a_conversation_blames_an_account_the_space_allows() {
     harness.block(PRIMARY);
     harness.script.lock().unwrap().failure = Some(refusal(STATUS_RATE_LIMITED, Some(LONG_WAIT)));
     let error = harness.request(None).unwrap_err();
-    harness.recover(None, &harness.refused().name, &error, &HashSet::new());
+    harness.recover(None, &harness.refused().name, &error);
     let blamed = |name| harness.state.health.get(name).blocked_until.is_some();
     assert_eq!((blamed(PRIMARY), blamed(SECONDARY)), (false, true));
 }
@@ -594,50 +596,62 @@ fn xai_free_usage_exhaustion_routes_despite_healthy_weekly_quota(
     }
 }
 
-#[test_case(XAI_SLUG, FREE_USAGE_EXHAUSTED, None, false ; "both_stay_blocked")]
-#[test_case(XAI_SLUG, FREE_USAGE_EXHAUSTED, None, true ; "a_success_reopens_the_first_free_account")]
-#[test_case(XAI_SLUG, FREE_USAGE_EXHAUSTED, Some(SHORT_WAIT), true ; "free_account_with_a_reset")]
-#[test_case(SLUG, REFUSED, Some(LONG_WAIT), true ; "ordinary_rate_limit_with_a_reset")]
-fn a_request_does_not_switch_back_to_an_account_that_refused_it(
-    slug: &str,
-    message: &str,
-    retry_after: Option<Duration>,
-    reopened: bool,
-) {
-    let harness = Harness::on(slug, &[PRIMARY, SECONDARY], ProviderAccountSelection::Auto);
-    let refuse = || {
-        harness.script.lock().unwrap().failure = Some(AgentError::Api {
-            status: STATUS_RATE_LIMITED,
-            message: message.into(),
-            retry_after,
-        });
-        harness.send(SESSION).unwrap_err()
-    };
-    let first = refuse();
-    assert_eq!(harness.failover(SESSION, &first), Failover::Switched);
-    let second = refuse();
-    assert_eq!(harness.served(), [PRIMARY, SECONDARY]);
-    if reopened {
-        harness.state.health.served(PRIMARY, now_millis());
+#[test]
+fn an_answer_lifts_only_the_block_its_request_went_out_under() {
+    let harness = Harness::new(&[PRIMARY], ProviderAccountSelection::Auto);
+    let (state, now_ms) = (Arc::clone(&harness.state), now_millis());
+    let until = now_ms + HOUR_MS;
+    let blocked_until = || harness.state.health.get(PRIMARY).blocked_until;
+    harness.script.lock().unwrap().meanwhile = Some(Box::new(move || {
+        state
+            .health
+            .block(PRIMARY, until, BLOCKED_RATE_LIMITED, now_ms);
+    }));
+    harness.send(SESSION).unwrap();
+    assert_eq!(blocked_until(), Some(until));
+    harness.send(SESSION).unwrap();
+    assert_eq!(blocked_until(), None);
+}
+
+/// The first account has a rate limit, which may be over when the second one refuses.
+#[test_case(STATUS_RATE_LIMITED, false => (false, SECONDARY.to_owned()) ; "both_wait_for_a_reset")]
+#[test_case(STATUS_RATE_LIMITED, true => (true, PRIMARY.to_owned()) ; "the_first_is_open_again")]
+#[test_case(STATUS_UNAUTHORIZED, false => (true, PRIMARY.to_owned()) ; "the_second_is_signed_out")]
+#[test_case(STATUS_NOT_FOUND, false => (true, PRIMARY.to_owned()) ; "the_second_lacks_the_model")]
+fn a_request_goes_back_to_an_account_that_can_still_answer(
+    second: u16,
+    over: bool,
+) -> (bool, String) {
+    let harness = Harness::new(&[PRIMARY, SECONDARY], ProviderAccountSelection::Auto);
+    harness.send(SESSION).unwrap();
+    let limit = refusal(STATUS_RATE_LIMITED, Some(LONG_WAIT));
+    assert_eq!(harness.failover(SESSION, &limit), Failover::Switched);
+    harness.send(SESSION).unwrap();
+    if over {
+        let now_ms = now_millis();
+        harness
+            .state
+            .health
+            .block(PRIMARY, now_ms, BLOCKED_RATE_LIMITED, now_ms);
     }
-    let failover = harness.recover(
-        Some(&CacheKey::task(None, SESSION)),
-        SECONDARY,
-        &second,
-        &HashSet::from([PRIMARY.to_owned()]),
-    );
-    let Failover::Stay {
-        exhausted: Some(spent),
-    } = failover
-    else {
-        panic!("expected exhaustion, got {failover:?}");
-    };
-    let health = harness.state.health.get(SECONDARY);
-    assert_eq!(spent.provider_account, SECONDARY);
-    assert_eq!(
-        spent.until_ms,
-        retry_after.map(|wait| health.observed_at + wait.as_millis() as u64)
-    );
+    let failover = harness.failover(SESSION, &refused_with(second));
+    harness.send(SESSION).unwrap();
+    (failover == Failover::Switched, harness.last_served())
+}
+
+#[test]
+fn a_refused_model_is_the_one_its_request_was_for() {
+    let mut harness = Harness::new(&[PRIMARY, SECONDARY], ProviderAccountSelection::Auto);
+    let refused = harness.model.clone();
+    harness.send(SESSION).unwrap();
+    harness.model = Model::from_spec(OTHER_MODEL_SPEC).unwrap();
+    harness.send(SESSION).unwrap();
+    let newer = mem::replace(&mut harness.model, refused);
+    harness.failover(SESSION, &refused_with(STATUS_NOT_FOUND));
+    let account = slot(subscription(PRIMARY), false);
+    let unusable = |model: &Model| harness.state.unusable(&account, &model.id, None);
+    assert_eq!(unusable(&harness.model), Some(Unusable::ModelUnsupported));
+    assert_eq!(unusable(&newer), None);
 }
 
 #[test_case(ProviderAccountSelection::Auto ; "one_account")]
@@ -781,7 +795,8 @@ fn a_subagent_starts_on_its_sessions_provider_account() {
         .health
         .block(PRIMARY, now_ms + HOUR_MS, BLOCKED_RATE_LIMITED, now_ms);
     harness.send(SESSION).unwrap();
-    harness.state.health.served(PRIMARY, now_ms);
+    let until = harness.state.health.get(PRIMARY).blocked_until;
+    harness.state.health.served(PRIMARY, until, now_ms);
     harness.send(CHILD).unwrap();
     harness.send(OTHER_SESSION).unwrap();
     assert_eq!(harness.served(), vec![SECONDARY, SECONDARY, PRIMARY]);
@@ -1181,8 +1196,11 @@ fn a_blocked_account_is_not_warmed(lent: bool) {
     assert!(harness.script.lock().unwrap().warmed.is_empty());
 }
 
-#[test]
-fn a_rename_elsewhere_keeps_the_conversation_on_its_provider_account() {
+#[test_case(STATUS_UNAUTHORIZED ; "authentication")]
+#[test_case(STATUS_PAYMENT_REQUIRED ; "billing")]
+#[test_case(STATUS_NOT_FOUND ; "model")]
+#[test_case(STATUS_RATE_LIMITED ; "rate_limit")]
+fn a_rename_elsewhere_keeps_the_conversation_on_its_provider_account(status: u16) {
     let harness = Harness::new(&[PRIMARY, SECONDARY], ProviderAccountSelection::Auto);
     harness.state.replace_snapshot(snapshot(
         vec![
@@ -1200,7 +1218,7 @@ fn a_rename_elsewhere_keeps_the_conversation_on_its_provider_account() {
         ProviderAccountSelection::Auto,
     ));
 
-    let failover = harness.failover(SESSION, &refusal(STATUS_UNAUTHORIZED, None));
+    let failover = harness.failover(SESSION, &refused_with(status));
     harness.send(SESSION).unwrap();
 
     assert_eq!(

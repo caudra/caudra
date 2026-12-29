@@ -207,14 +207,19 @@ impl HealthBook {
         self.persist_if_moved(provider_account, entry)
     }
 
-    /// A request went through, so whatever blocked the provider account is over.
+    /// A request went through, so the block it went out under is over. One set since
+    /// then stays.
     pub(crate) fn served(
         &self,
         provider_account: &str,
+        blocked_until: Option<u64>,
         now_ms: u64,
     ) -> Option<StoredProviderAccountHealth> {
         let mut book = self.book.lock().unwrap();
         let entry = book.entries.get_mut(provider_account)?;
+        if entry.health.blocked_until != blocked_until {
+            return None;
+        }
         entry.health.blocked_until.take()?;
         entry.health.blocked_reason = None;
         entry.health.observed_at = now_ms;
@@ -550,13 +555,12 @@ mod tests {
     #[test]
     fn a_served_request_lifts_a_block() {
         let book = HealthBook::new(SLUG);
-        book.block(
-            PROVIDER_ACCOUNT,
-            NOW_MS + 60_000,
-            BLOCKED_RATE_LIMITED,
-            NOW_MS,
+        let until = NOW_MS + 60_000;
+        book.block(PROVIDER_ACCOUNT, until, BLOCKED_RATE_LIMITED, NOW_MS);
+        assert!(
+            book.served(PROVIDER_ACCOUNT, Some(until), NOW_MS + 1)
+                .is_some()
         );
-        assert!(book.served(PROVIDER_ACCOUNT, NOW_MS + 1).is_some());
         assert_eq!(book.get(PROVIDER_ACCOUNT).blocked_until, None);
     }
 

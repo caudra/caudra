@@ -933,6 +933,7 @@ impl Provider for RoutedProvider {
                 }
             }
             self.refresh_stale_quota(&snapshot, routed.index, now_ms);
+            let blocked_until = self.state.health.get(&name).blocked_until;
             let mut response = instance
                 .stream_message(model, messages, system, tools, event_tx, opts, cache_key)
                 .await
@@ -950,7 +951,7 @@ impl Provider for RoutedProvider {
                 .health
                 .observe(&name, QuotaSource::Response, quota, now_ms);
             self.state.persist_health(observed);
-            let served = self.state.health.served(&name, now_ms);
+            let served = self.state.health.served(&name, blocked_until, now_ms);
             self.state.persist_health(served);
             if let Some(key) = key
                 && let Some(lineage) = self.state.lineages.lock().unwrap().map.get_mut(key)
@@ -1207,7 +1208,6 @@ impl Provider for RoutedProvider {
         Box::pin(async move {
             let RefusedRequest {
                 account,
-                previously_refused,
                 error,
                 model_id,
                 opts,
@@ -1218,16 +1218,14 @@ impl Provider for RoutedProvider {
             let limits = view.as_deref().map(SpaceView::limits);
             let snapshot = self.state.snapshot();
             let current = snapshot.position(account);
-            let stored = current.is_none_or(|index| {
-                snapshot.provider_accounts[index]
-                    .provider_account
-                    .as_ref()
-                    .is_some_and(|account| account.source == CredentialSource::Stored)
+            let may_be_renamed = current.is_none_or(|index| {
+                matches!(error.status(), Some(STATUS_UNAUTHORIZED | STATUS_FORBIDDEN))
+                    && snapshot.provider_accounts[index]
+                        .provider_account
+                        .as_ref()
+                        .is_some_and(|account| account.source == CredentialSource::Stored)
             });
-            if matches!(error.status(), Some(STATUS_UNAUTHORIZED | STATUS_FORBIDDEN))
-                && stored
-                && self.followed_rename(key).await
-            {
+            if may_be_renamed && self.followed_rename(key).await {
                 return Failover::Switched;
             }
             let Some(current) = current else {
@@ -1316,12 +1314,7 @@ impl Provider for RoutedProvider {
                     index,
                     switch: Some(_),
                     ..
-                } if index != current
-                    && !previously_refused
-                        .contains(snapshot.provider_accounts[index].name.as_str()) =>
-                {
-                    index
-                }
+                } if index != current => index,
                 Decision::Use { .. } | Decision::NoProviderAccount { .. } => {
                     if until_ms.is_none() {
                         self.state.forgive(account, model_id);
