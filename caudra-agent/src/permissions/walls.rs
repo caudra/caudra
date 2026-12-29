@@ -1179,6 +1179,7 @@ mod tests {
     #[test_case(itself, "objects/pack"; "its_packs")]
     #[test_case(itself, "packed-refs"; "its_packed_refs")]
     #[test_case(itself, "refs"; "its_refs")]
+    #[test_case(itself, "shallow"; "where_its_history_starts")]
     #[test_case(itself, "branches"; "its_remotes")]
     #[test_case(itself, "remotes/origin"; "one_of_its_remotes")]
     #[test_case(a_linked_checkout, "packed-refs"; "what_a_linked_checkout_shares")]

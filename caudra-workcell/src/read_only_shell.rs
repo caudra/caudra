@@ -108,8 +108,8 @@ const GIT_FILE_FLAGS: &[(&str, char, &str)] = &[("blame", 'S', "L"), ("grep", 'f
 /// before 2.22 runs it as a shell script that splits its flags at spaces, fills
 /// in the names of files for patterns, and hands the other words to `eval`.
 const GIT_STASH_SHOW_MARKS: &str = "-_./:=%@{}^~";
-/// Where `git remote -v` finds the addresses it prints. One can hold a token,
-/// so reading this file takes an approval.
+/// Where `git remote` finds what it prints. An address can hold a token, also
+/// where it is the name of a remote, so reading this file takes an approval.
 const GIT_SETTINGS: &str = ".git/config";
 const GIT_READ_FLAGS: &[&str] = &[
     "--oneline",
@@ -1835,9 +1835,7 @@ fn git_is_read_only(arguments: &[&str]) -> bool {
 fn git_text_flags(words: &[&str]) -> &'static [&'static str] {
     match words {
         ["log", ..] => &["-S", "-G", "-L"],
-        ["diff" | "show", ..] | ["reflog", "show", ..] | ["stash", "list" | "show", ..] => {
-            &["-S", "-G"]
-        }
+        ["diff" | "show", ..] | ["reflog", "show", ..] | ["stash", "list", ..] => &["-S", "-G"],
         ["blame", ..] => &["-L"],
         _ => &[],
     }
@@ -2036,7 +2034,7 @@ fn command_paths(
                 paths.extend(argument_paths(file.as_slice(), &[], &folder)?);
                 text.push(globals + index);
             }
-            if let ["remote", _, ..] = rest {
+            if let ["remote", ..] = rest {
                 paths.push(folder.join(GIT_SETTINGS));
             }
             git_folder = Some(folder);
@@ -3572,7 +3570,7 @@ mod tests {
     #[test_case("git -C src log -S ../../closed/notes.md" => [true; 3]; "a_text_that_looks_like_a_closed_file")]
     #[test_case("git show -S /etc/passwd HEAD && git show -G needle" => [true; 3]; "git_show")]
     #[test_case("git diff -S needle && git diff -G needle HEAD -- src" => [true; 3]; "git_diff")]
-    #[test_case("git stash list -S /etc/passwd && git stash show -G /etc/passwd" => [true; 3]; "git_stash")]
+    #[test_case("git stash list -S /etc/passwd" => [true; 3]; "git_stash")]
     #[test_case("git reflog show -G /etc/passwd" => [true; 3]; "git_reflog")]
     #[test_case("git log -L 1,2:src/lib.rs && git log -L1,2:src/lib.rs" => [true; 3]; "git_log_of_some_lines")]
     #[test_case("git log -L '/needle/,+5:src/lib.rs' && git log -L :needle:src/lib.rs" => [true; 3]; "git_log_of_lines_by_what_they_hold")]
@@ -3599,12 +3597,13 @@ mod tests {
     #[test_case("git stash show -- ./src/*" => [false; 3]; "a_glob_that_matches_such_a_name")]
     #[test_case("git stash show '--format=%h --output=y'" => [false; 3]; "a_flag_of_git_stash_that_old_versions_split")]
     #[test_case("git stash show -p 'stash@{1}' --format=%h" => [true; 3]; "a_stash_by_its_number")]
+    #[test_case("git stash show -S HEAD" => [false; 3]; "a_text_that_old_versions_take_for_the_stash")]
     #[test_case(r#"git stash list -S "it's" '--format=%h %s'"# => [true; 3]; "a_list_of_stashes_with_such_words")]
     #[test_case("git blame notes.md -- -L 1,3" => [false; 3]; "a_flag_that_git_blame_moves_ahead_of_them")]
     #[test_case("git blame -S notes.md src/lib.rs" => [false; 3]; "git_blame_with_a_file_of_revisions")]
     #[test_case("git rev-parse -S needle" => [false; 3]; "a_subcommand_that_prints_its_flags")]
     #[test_case("git shortlog -L 1,2:notes.md HEAD" => [false; 3]; "a_subcommand_without_the_flag")]
-    #[test_case("git remote" => [true; 3]; "the_names_of_the_remotes")]
+    #[test_case("git remote" => [true, true, false]; "the_names_of_the_remotes")]
     #[test_case("git remote -v" => [true, true, false]; "their_addresses")]
     #[test_case("git -C src remote --verbose" => [true, true, false]; "their_addresses_from_a_folder_below")]
     #[test_case("cd src && git remote get-url origin" => [true, true, false]; "the_address_of_a_remote")]

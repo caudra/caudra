@@ -63,7 +63,7 @@ const NEEDED_SETTINGS: [&str; 4] = [
 ];
 /// What else git reads in a repository, wherever a link leads it. `hooks` is
 /// absent: many people link it to a folder of their own.
-const LINKABLE: [&str; 8] = [
+const LINKABLE: [&str; 9] = [
     "index",
     "info",
     "info/exclude",
@@ -72,6 +72,7 @@ const LINKABLE: [&str; 8] = [
     "objects/pack",
     "packed-refs",
     REFS_DIR,
+    "shallow",
 ];
 /// Where git looks for a remote that its settings do not name, in a file of
 /// that name. It prints the address it finds there.
