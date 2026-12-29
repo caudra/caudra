@@ -12,7 +12,6 @@ use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use caudra_config::providers::{ProvidersConfig, base_url_env_var};
-use caudra_config::spaces::SpaceContext;
 use flume::Sender;
 use futures_lite::future;
 use serde_json::Value;
@@ -20,8 +19,8 @@ use url::Url;
 
 use crate::model::{Model, ModelInfo, TokenUsage};
 use crate::model_data::Current;
-use crate::provider::{BoxFuture, CacheWarm, Provider, ProviderKind, WireRequest};
-use crate::provider_accounts::{Failover, RefusedProviderAccount};
+use crate::provider::{BoxFuture, CacheWarm, Provider, ProviderKind, RefusedRequest, WireRequest};
+use crate::provider_accounts::Failover;
 use crate::providers::aperture;
 use crate::providers::local::{LLAMACPP, OLLAMA};
 use crate::spending::{Bill, Charge, ChargedWarm, as_sent};
@@ -339,7 +338,9 @@ impl Marks {
                 self.heads = self.heads.saturating_add(1);
                 return;
             }
-            ProviderEvent::ProviderAccountRouted { .. } | ProviderEvent::ToolAliases { .. } => {
+            ProviderEvent::ProviderAccountRouted { .. }
+            | ProviderEvent::ProviderAccountRefused(_)
+            | ProviderEvent::ToolAliases { .. } => {
                 return;
             }
             ProviderEvent::PromptProgress { .. } => self.prompt_progress = true,
@@ -511,20 +512,8 @@ impl Provider for Timed {
         self.inner.reload_auth_if_changed()
     }
 
-    fn failover<'a>(
-        &'a self,
-        error: &'a AgentError,
-        space: Option<&'a SpaceContext>,
-        cache_key: Option<&'a CacheKey>,
-    ) -> BoxFuture<'a, Failover> {
-        self.inner.failover(error, space, cache_key)
-    }
-
-    fn refused_provider_account(
-        &self,
-        cache_key: Option<&CacheKey>,
-    ) -> Option<RefusedProviderAccount> {
-        self.inner.refused_provider_account(cache_key)
+    fn failover<'a>(&'a self, request: RefusedRequest<'a>) -> BoxFuture<'a, Failover> {
+        self.inner.failover(request)
     }
 
     fn adjust_model(&self, model: &mut Model) {
@@ -542,6 +531,7 @@ impl Provider for Timed {
 
 #[cfg(test)]
 mod tests {
+    use caudra_config::spaces::SpaceContext;
     use flume::Receiver;
     use test_case::test_case;
 

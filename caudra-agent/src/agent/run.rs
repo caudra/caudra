@@ -18,7 +18,7 @@ use tracing::{Instrument, debug, error, info, info_span, warn};
 use caudra_providers::calibration;
 use caudra_providers::model_registry::{self, Binding};
 use caudra_providers::provider::{self, Provider};
-use caudra_providers::provider_accounts::{self, Reroute};
+use caudra_providers::provider_accounts::{self, RefusedProviderAccount, Reroute};
 use caudra_providers::provider_rename::renamed_provider;
 use caudra_providers::spending::held_back;
 use caudra_providers::{
@@ -3195,8 +3195,12 @@ impl<'h> Agent<'h> {
                 }
                 return Err(AgentError::Cancelled);
             }
-            Err(StreamError::Auth { error, forwarded }) => {
-                return self.wait_for_reauth(error, forwarded).await;
+            Err(StreamError::Auth {
+                error,
+                forwarded,
+                refused,
+            }) => {
+                return self.wait_for_reauth(error, forwarded, refused).await;
             }
             Err(StreamError::Reroute { reroute, forwarded }) => {
                 return self.reroute(*reroute, forwarded).await;
@@ -4758,6 +4762,7 @@ impl<'h> Agent<'h> {
         &mut self,
         err: AgentError,
         reset_stream: bool,
+        refused: Option<Box<RefusedProviderAccount>>,
     ) -> Result<TurnOutcome, AgentError> {
         if reset_stream {
             self.event_tx.send(AgentEvent::StreamReset)?;
@@ -4772,10 +4777,6 @@ impl<'h> Agent<'h> {
         };
         self.reauth_attempts += 1;
         warn!(error = %err, attempt = self.reauth_attempts, "auth error, waiting for re-authentication");
-        let refused = self
-            .provider
-            .refused_provider_account(self.cache_key.as_ref())
-            .map(Box::new);
         let rx = rx
             .request(&self.event_tx, |request_id| AgentEvent::AuthRequired {
                 request_id,
@@ -7096,7 +7097,6 @@ mod tests {
     };
     use crate::types::{TodoPriority, TodoStatus};
     use crate::{Envelope, QueueItemId, StoredSession};
-    use caudra_providers::provider_accounts::RefusedProviderAccount;
     use caudra_storage::id::SessionId;
     use caudra_storage::project_registry::DecidedBy;
     use caudra_storage::spaces::{GENERAL, ItemKind};
@@ -10331,6 +10331,11 @@ mod tests {
                             text: PARTIAL_RESPONSE.into(),
                         })
                         .unwrap();
+                    event_tx
+                        .send(ProviderEvent::ProviderAccountRefused(Box::new(
+                            refused_provider_account(),
+                        )))
+                        .unwrap();
                     return Err(auth_error());
                 }
                 Ok(text_response(StopReason::EndTurn))
@@ -10355,10 +10360,6 @@ mod tests {
                 self.state.reloads.fetch_add(1, Ordering::SeqCst);
                 Ok(true)
             })
-        }
-
-        fn refused_provider_account(&self, _: Option<&CacheKey>) -> Option<RefusedProviderAccount> {
-            Some(refused_provider_account())
         }
 
         fn adjust_model(&self, model: &mut Model) {
@@ -11377,7 +11378,10 @@ mod tests {
             let (agent, event_rx) = make_agent(provider, &mut history);
             let mut agent = agent.with_answers(Arc::default());
 
-            let outcome = agent.wait_for_reauth(auth_error(), true).await.unwrap();
+            let outcome = agent
+                .wait_for_reauth(auth_error(), true, None)
+                .await
+                .unwrap();
 
             assert!(matches!(outcome, TurnOutcome::Continue));
             assert_eq!(state.reloads.load(Ordering::SeqCst), 1);
@@ -11409,8 +11413,10 @@ mod tests {
             let (agent, event_rx) = make_agent(provider, &mut history);
             let broker = Arc::new(AnswerBroker::default());
             let mut agent = agent.with_answers(Arc::clone(&broker));
-            let (outcome, ()) =
-                futures_lite::future::zip(agent.wait_for_reauth(auth_error(), false), async {
+            let refused = Some(Box::new(refused_provider_account()));
+            let (outcome, ()) = futures_lite::future::zip(
+                agent.wait_for_reauth(auth_error(), false, refused),
+                async {
                     let AgentEvent::AuthRequired {
                         request_id,
                         refused,
@@ -11421,8 +11427,9 @@ mod tests {
                     assert_eq!(refused.as_deref(), Some(&refused_provider_account()));
                     assert!(broker.answer(&request_id, String::new()));
                     assert!(!broker.answer(&request_id, String::new()));
-                })
-                .await;
+                },
+            )
+            .await;
             let outcome = outcome.unwrap();
 
             assert!(matches!(outcome, TurnOutcome::Continue));
@@ -11471,13 +11478,13 @@ mod tests {
                     AgentEvent::MessageStarted { .. },
                     AgentEvent::TextDelta { text },
                     AgentEvent::StreamReset,
-                    AgentEvent::AuthRequired { .. },
+                    AgentEvent::AuthRequired { refused, .. },
                     AgentEvent::AuthRestored,
                     AgentEvent::QuestionClosed { .. },
                     AgentEvent::MessageStarted { .. },
                     AgentEvent::TurnComplete(_),
                     AgentEvent::Done { .. }
-                ] if text == PARTIAL_RESPONSE
+                ] if text == PARTIAL_RESPONSE && refused.as_deref() == Some(&refused_provider_account())
             ));
             assert_eq!(state.stream_calls.load(Ordering::SeqCst), 2);
         });
@@ -11492,7 +11499,7 @@ mod tests {
             let (mut agent, event_rx) = make_agent(provider, &mut history);
             agent.reauth_attempts = MAX_REAUTH_ATTEMPTS;
 
-            let Err(error) = agent.wait_for_reauth(auth_error(), true).await else {
+            let Err(error) = agent.wait_for_reauth(auth_error(), true, None).await else {
                 panic!("{EXPECTED_AUTH_ERROR}");
             };
             assert!(matches!(

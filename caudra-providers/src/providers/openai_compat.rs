@@ -1336,6 +1336,7 @@ data: [DONE]\n";
                     ProviderEvent::ToolAliases { .. }
                     | ProviderEvent::ToolInputReady { .. }
                     | ProviderEvent::ProviderAccountRouted { .. }
+                    | ProviderEvent::ProviderAccountRefused(_)
                     | ProviderEvent::ResponseHead => {}
                 }
             }

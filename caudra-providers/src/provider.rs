@@ -16,7 +16,6 @@ use caudra_config::api_key::{ApiKeyError, ApiKeySetting};
 use caudra_config::providers::{
     ProvidersConfig, builtin_provider, custom_api_key_env, global_providers_path,
 };
-use caudra_config::spaces::SpaceContext;
 use caudra_storage::StateDir;
 use caudra_storage::endpoint_usage::{UNGROUPED, endpoint_label};
 use caudra_storage::thinking::{self, StoredThinking};
@@ -25,8 +24,8 @@ use crate::manifest::{ManifestRegistry, ProviderManifest};
 use crate::model::{Model, ModelFamily, ModelInfo, ModelPurpose, TokenUsage};
 use crate::model_data::Current;
 use crate::provider_accounts::{
-    Failover, RefusedProviderAccount, ResolvedProviderAccount, RoutedProvider,
-    RoutedProviderAccount, lend_only_here, require_provider_account,
+    Failover, ResolvedProviderAccount, RoutedProvider, RoutedProviderAccount, lend_only_here,
+    require_provider_account,
 };
 use crate::providers::Timeouts;
 use crate::providers::anthropic::Anthropic;
@@ -558,6 +557,16 @@ pub(crate) fn refusal(model: &Model, control: &str, reason: &str) -> String {
     format!("{} does not take {control}: {reason}", model.spec())
 }
 
+/// A refused attempt. Another request may already have moved the conversation.
+pub struct RefusedRequest<'a> {
+    pub account: &'a str,
+    pub previously_refused: &'a HashSet<String>,
+    pub error: &'a AgentError,
+    pub model_id: &'a str,
+    pub opts: &'a RequestOptions,
+    pub cache_key: Option<&'a CacheKey>,
+}
+
 pub trait Provider: Send + Sync {
     fn same_model_route(&self, _model: &Model, _data: &Current) -> bool {
         true
@@ -674,26 +683,9 @@ pub trait Provider: Send + Sync {
         Box::pin(async { Ok(false) })
     }
 
-    /// Called with the error of a request made in `space`, before the agent
-    /// waits to retry it. A provider with several provider accounts may move the
-    /// conversation `cache_key` names to another one, so the retry should go out
-    /// at once.
-    fn failover<'a>(
-        &'a self,
-        _error: &'a AgentError,
-        _space: Option<&'a SpaceContext>,
-        _cache_key: Option<&'a CacheKey>,
-    ) -> BoxFuture<'a, Failover> {
+    /// Whether another account or provider can take the retry.
+    fn failover<'a>(&'a self, _request: RefusedRequest<'a>) -> BoxFuture<'a, Failover> {
         Box::pin(async { Failover::STAY })
-    }
-
-    /// The provider account the conversation `cache_key` last went out under,
-    /// for a refusal of its sign-in to name.
-    fn refused_provider_account(
-        &self,
-        _cache_key: Option<&CacheKey>,
-    ) -> Option<RefusedProviderAccount> {
-        None
     }
 
     /// An adjustment that replaces the window or the output cap ends with
@@ -1218,6 +1210,7 @@ mod tests {
     use std::future::pending;
 
     use caudra_config::providers::{ModelPurpose, Protocol, ProviderDef};
+    use caudra_config::spaces::SpaceContext;
     use caudra_storage::StateClass;
     use caudra_storage::state::{self, SCOPE_GLOBAL, StateKey};
     use serde_json::json;

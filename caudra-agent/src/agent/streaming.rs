@@ -1,13 +1,14 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::mem;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use caudra_config::spaces::SpaceContext;
-use caudra_providers::provider::Provider;
-use caudra_providers::provider_accounts::{Failover, ProviderAccountExhaustion, Reroute};
+use caudra_providers::provider::{Provider, RefusedRequest};
+use caudra_providers::provider_accounts::{
+    Failover, ProviderAccountExhaustion, RefusedProviderAccount, Reroute,
+};
 use caudra_providers::retry::{Budget, MAX_RETRIES, RetryDecision, RetryState};
 use caudra_providers::{
     Billing, CacheKey, ContentBlock, MAX_TOOL_INPUT_BYTES, Message, Model, ProviderEvent,
@@ -70,6 +71,7 @@ struct ForwardedStream {
     streamed: String,
     reasoning: Vec<ForwardedReasoning>,
     forwarded: bool,
+    refused: Option<Box<RefusedProviderAccount>>,
     call_ids: CallIds,
 }
 
@@ -443,6 +445,7 @@ async fn forward_provider_events(
     let mut streamed = String::new();
     let mut reasoning = Vec::new();
     let mut forwarded = false;
+    let mut refused = None;
     let mut prefilling = false;
     let mut prefill_over = false;
     let mut reasoning_text = String::new();
@@ -490,6 +493,10 @@ async fn forward_provider_events(
                 runs.set_aliases(current.clone());
             }
             aliases = current;
+            continue;
+        }
+        if let ProviderEvent::ProviderAccountRefused(account) = pe {
+            refused = Some(account);
             continue;
         }
         if let ProviderEvent::ProviderAccountRouted {
@@ -564,6 +571,7 @@ async fn forward_provider_events(
         let mut top_ready = None;
         let ae = match pe {
             ProviderEvent::ToolAliases { .. }
+            | ProviderEvent::ProviderAccountRefused(_)
             | ProviderEvent::ProviderAccountRouted { .. }
             | ProviderEvent::ResponseHead => continue,
             ProviderEvent::ToolInputReady {
@@ -741,6 +749,7 @@ async fn forward_provider_events(
         streamed,
         reasoning,
         forwarded,
+        refused,
         call_ids,
     }
 }
@@ -782,6 +791,7 @@ pub(crate) enum StreamError {
     Auth {
         error: AgentError,
         forwarded: bool,
+        refused: Option<Box<RefusedProviderAccount>>,
     },
     /// The conversation moves to another provider's model before the request
     /// goes out again.
@@ -814,43 +824,6 @@ impl From<StreamError> for AgentError {
             StreamError::SettingsChanged { .. } => Self::Cancelled,
             StreamError::Partial { error, .. } => error,
             StreamError::Other(e) => e,
-        }
-    }
-}
-
-/// What a failed request leads to once its provider had its say.
-enum Recovery {
-    /// Another provider account takes the retry at once.
-    Switched,
-    /// Another provider's model takes it, which the agent switches to.
-    Rerouted(Box<Reroute>),
-    /// The same provider account, after the usual wait if the error is retryable. Spent when no
-    /// other could take over.
-    Stay {
-        spent: Option<ProviderAccountExhaustion>,
-    },
-}
-
-/// Lets a provider with several provider accounts move the conversation off one that
-/// refused it. A spent provider account nothing took over from is reported so the
-/// user can choose.
-async fn fail_over(
-    provider: &dyn Provider,
-    error: &AgentError,
-    space: Option<&SpaceContext>,
-    cache_key: Option<&CacheKey>,
-    event_tx: Option<&EventSender>,
-) -> Recovery {
-    match provider.failover(error, space, cache_key).await {
-        Failover::Switched => Recovery::Switched,
-        Failover::Reroute(reroute) => Recovery::Rerouted(reroute),
-        Failover::Stay { exhausted } => {
-            if let (Some(exhaustion), Some(event_tx)) = (&exhausted, event_tx) {
-                let _ = event_tx.send(AgentEvent::ProviderAccountExhausted(Box::new(
-                    exhaustion.clone(),
-                )));
-            }
-            Recovery::Stay { spent: exhausted }
         }
     }
 }
@@ -1215,6 +1188,7 @@ async fn attempt_until_answered(
     };
     let unheard = Nudge::default();
     let retry_now = retry_now.unwrap_or(&unheard);
+    let mut previously_refused = HashSet::new();
     loop {
         if let Some(runs) = speculative {
             runs.begin_attempt();
@@ -1272,6 +1246,7 @@ async fn attempt_until_answered(
             streamed,
             reasoning,
             forwarded,
+            refused,
             call_ids: streamed_ids,
         } = forwarder.await;
         call_ids = streamed_ids;
@@ -1382,19 +1357,44 @@ async fn attempt_until_answered(
             }
             Err(e) => {
                 emit_api_error(model, &e, retry.state.attempts() + 1, started.elapsed());
-                let space = opts.space.as_ref();
-                let failover = fail_over(provider, &e, space, cache_key, event_tx).await;
+                let failover = match &refused {
+                    Some(account) => {
+                        provider
+                            .failover(RefusedRequest {
+                                account: &account.name,
+                                previously_refused: &previously_refused,
+                                error: &e,
+                                model_id: &model.id,
+                                opts: &opts,
+                                cache_key,
+                            })
+                            .await
+                    }
+                    None => Failover::STAY,
+                };
                 let (switched, spent) = match failover {
-                    Recovery::Rerouted(reroute) => {
+                    Failover::Reroute(reroute) => {
                         if let Some(runs) = speculative {
                             runs.abandon_unfinished();
                         }
                         return Err(StreamError::Reroute { reroute, forwarded });
                     }
-                    Recovery::Switched => (true, None),
-                    Recovery::Stay { spent } => (false, spent),
+                    Failover::Switched => (true, None),
+                    Failover::Stay { exhausted } => {
+                        if let (Some(exhaustion), Some(tx)) = (&exhausted, event_tx) {
+                            let _ = tx.send(AgentEvent::ProviderAccountExhausted(Box::new(
+                                exhaustion.clone(),
+                            )));
+                        }
+                        (false, exhausted)
+                    }
                 };
                 if switched || e.is_retryable() {
+                    if (switched || spent.is_some())
+                        && let Some(account) = refused
+                    {
+                        previously_refused.insert(account.name);
+                    }
                     // The attempt's children outlive their ids: the message they
                     // were dispatched for is gone, so whatever they went on to
                     // report would name a row the retry will never draw. What
@@ -1443,6 +1443,7 @@ async fn attempt_until_answered(
                     return Err(StreamError::Auth {
                         error: e,
                         forwarded,
+                        refused,
                     });
                 }
                 return Err(e.into());
@@ -1547,6 +1548,7 @@ mod tests {
     const QUOTA_RESET: Duration = Duration::from_secs(13 * 3_600);
     const WEEKLY_RESET: Duration = Duration::from_secs(7 * 24 * 3_600);
     const RETRY_STATUS: u16 = 500;
+    const FIRST_ACCOUNT: &str = "personal";
     const RETRY_MODEL: &str = "anthropic/claude-sonnet-4-20250514";
     const PREFILLED: u32 = 100;
     const PROMPT: u32 = 1_000;
@@ -1754,6 +1756,19 @@ mod tests {
                     events.send(event).unwrap();
                 }
                 result.map(|()| StreamResponse::default())
+            })
+        }
+
+        fn failover<'a>(&'a self, request: RefusedRequest<'a>) -> BoxFuture<'a, Failover> {
+            Box::pin(async move {
+                if request.previously_refused.contains(FIRST_ACCOUNT) {
+                    assert_eq!(request.account, spent().provider_account);
+                    Failover::Stay {
+                        exhausted: Some(spent()),
+                    }
+                } else {
+                    Failover::Switched
+                }
             })
         }
 
@@ -1989,6 +2004,50 @@ mod tests {
             until_ms: Some(RESETS_AT_MS),
             alternatives: Vec::new(),
         }
+    }
+
+    #[test]
+    fn only_a_fresh_account_skips_the_retry_wait() {
+        let refused = |name| {
+            let account = RefusedProviderAccount {
+                provider: spent().provider,
+                name,
+                hub_name: None,
+                renewable: true,
+            };
+            (
+                vec![ProviderEvent::ProviderAccountRefused(Box::new(account))],
+                overloaded(),
+            )
+        };
+        let script = [
+            refused(FIRST_ACCOUNT.into()),
+            refused(spent().provider_account),
+            (vec![], Ok(())),
+        ];
+        let provider = ScriptedProvider(Mutex::new(script.into()));
+        let (events, rx) = flume::unbounded();
+        smol::block_on(stream_silent_with_retry(
+            &provider,
+            &Model::from_spec(RETRY_MODEL).unwrap(),
+            &[],
+            "",
+            &json!([]),
+            Some(&EventSender::new(events, 0)),
+            &CancelToken::none(),
+            None,
+            RequestOptions::default(),
+            None,
+        ))
+        .unwrap();
+
+        let events: Vec<_> = rx.drain().map(|message| message.event).collect();
+        assert!(matches!(events.as_slice(), [
+            AgentEvent::ProviderAccountExhausted(account),
+            AgentEvent::ProviderStall(Some(stall)),
+            AgentEvent::Retry { attempt: 1, delay_ms: 0, .. },
+            AgentEvent::ProviderStall(None),
+        ] if **account == spent() && stall.cause == StallCause::Spent && stall.until_ms == Some(RESETS_AT_MS)));
     }
 
     #[test_case(Duration::ZERO, STALL_AFTER => vec![false, true, false] ; "after_failing_for_long")]
