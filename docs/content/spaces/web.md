@@ -106,7 +106,7 @@ You can also change a limit from a chat, by [allowing what a space blocked](/doc
 | Choice | Effect |
 | --- | --- |
 | `All commands` | Agents can run any command except those you block below the choices. |
-| `Read-only commands` | Agents can run commands that only look, such as `ls`, `cat`, `rg`, `git log` and `git diff`, in the folders the space may open. Caudra refuses everything else, also builds and tests. |
+| `Read-only commands` | Agents can run [commands that only look](/docs/spaces/limits/#allow-only-commands-that-read), such as `ls`, `cat`, `rg`, `git log` and `git diff`, in the folders the space may open. Caudra refuses everything else, also builds and tests. |
 | `No commands` | Agents cannot use the tool `shell` on this machine, so the row `Tools` shows this limit too. They can still run commands in [computers](/docs/computers/). |
 
 - Commands you blocked one by one stay blocked with every choice.
