@@ -31,6 +31,8 @@ const BLOCKED: &str = "The space \\\"Caudra\\\" blocks the tool file_glob";
 pub(super) const ONLY_READING: &str = "read_only_commands = true\n";
 const NOT_READING: &str = "allows only commands that read";
 const STATUS: &str = "git status --short";
+const READS: &str =
+    "git log -S needle; git remote -v; tree -L 1; wc -c note.md && git status --short";
 const GIT_SETTINGS: &str = "No tool changes git's global settings";
 const SETTINGS: &str = "No tool changes Caudra's settings";
 const WALLED: &str = "is not open to the agents of this space";
@@ -239,10 +241,7 @@ fn a_space_runs_only_commands_that_read() {
         ),
         Step::call("batch", json!({"tool_calls": [batched]})),
         Step::call(CODE_TOOL_NAME, json!({CODE_FIELD: starts_programs})),
-        Step::call(
-            "shell",
-            json!({"command": "wc -c note.md && git status --short"}),
-        ),
+        Step::call("shell", json!({"command": READS})),
         Step::call("task", json!({"description": TASK, "prompt": PROMPT})),
         touch("delegated"),
     ]);
