@@ -238,7 +238,8 @@ test("without a tool list, the keyboard can still pick and then add a command fr
 test.each([["budget", null], ["websites", "set-form-only"], ["commands", "commands-read_only"]])("with only General the %s dialog names no space, nor does it for a session that loses something", async (part, choice) => {
   const said = toastsSaid()
   const affected = [{ session: "s1", name: "Ship it", space: GENERAL, stops: false, loses: ["the tool shell"] }]
-  await mount(spacesHub({ view: ONLY_GENERAL, write: (sent) => (sent.preview ? written({ affected }) : saves(ALL_SPACES)(sent)) }), <LimitsPage />, { at: `/spaces/${ALL_SPACES}/limits?edit=${part}` })
+  const view = withSpace(ONLY_GENERAL, ALL_SPACES, { limits: { changes_only_in_projects: true } })
+  await mount(spacesHub({ view, write: (sent) => (sent.preview ? written({ affected }) : saves(ALL_SPACES)(sent)) }), <LimitsPage />, { at: `/spaces/${ALL_SPACES}/limits?edit=${part}` })
   if (choice === null) await type(field("budget-usd"), "20")
   else await click(testId(choice))
   await pause()

@@ -3,14 +3,14 @@ import { expect, test } from "bun:test"
 import { PERMISSIONS_OPTION } from "@/acp/wire"
 import { EVENTS_PATH, SNAPSHOT_EVENT, SPACES_EVENT, STATUS_EVENT } from "@/events/stream"
 import type { LinkedNode } from "@/nodes/api"
-import { ALL_SPACES, GENERAL, SPACES_PATH, spacesClient, type Allowance, type Limits, type Mode, type SpaceEdit, type SpaceItem, type SetPart, type SpaceItems, type SpacesView } from "@/spaces/api"
+import { ALL_SPACES, GENERAL, SPACES_PATH, spacesClient, type Allowance, type Limits, type Mode, type SpaceEdit, type SpaceId, type SpaceItem, type SetPart, type SpaceItems, type SpacesView } from "@/spaces/api"
 import { choicesFor } from "@/spaces/choices"
 import refusals from "@/spaces/fixtures/refusals.json"
 import { allowancesOf, ancestors, askingSpace, commandsIn, countsBySpace, covering, divided, heldBy, inherited, isBySpace, limitToOpen, mayHoldComputer, modeCap, PARTS, partOf, pausedBy, spaceOf, spentShare, startSpace, within, withNames, withoutNames, withPart, type Commands, type Part } from "@/spaces/model"
 import { limitPartSchema, refusalSchema, type LevelOwner, type LimitPart, type Refusal } from "@/spaces/refusal"
-import { actorName, affectedText, allowWords, blockWords, HOLDS_FOR_OPEN, listText, machineNotes, NOTHING_USED, partWords, placeInSpace, quietText, READ_ONLY_GETS_AROUND, READ_ONLY_PROJECT_WARNING, SHELL_GETS_AROUND, spaceLabel, spaceSummary, spendText } from "@/spaces/text"
+import { actorName, affectedText, allowWords, blockWords, HOLDS_FOR_OPEN, listText, machineNotes, NOTHING_USED, onlyInProjectsDetail, partWords, placeInSpace, quietText, READ_ONLY_GETS_AROUND, readOnlyWarning, SHELL_GETS_AROUND, spaceLabel, spaceSummary, spendText } from "@/spaces/text"
 import { STATUS_RETRY_FIRST_MS, WORKING_GRACE_MS, type AppState, type TokenStorage } from "@/store"
-import { activityPath, CANARY, CAUDRA, CLIENT, NEW_SPACE, NOTHING_DONE, RELEASE, spacesHub, storeOn, TEST_SPACES, testItem, testMachine, testSpace, testStatus, TWO_RELEASES, withSpace, written } from "@/test/spaces"
+import { activityPath, CANARY, CAUDRA, CLIENT, NEW_SPACE, NOTHING_DONE, ONLY_GENERAL, RELEASE, spacesHub, storeOn, TEST_SPACES, testItem, testMachine, testSpace, testStatus, TWO_RELEASES, withSpace, written } from "@/test/spaces"
 
 const storage: TokenStorage = { getItem: () => "device-token", setItem: () => {}, removeItem: () => {} }
 const names = (spaces: { name: string }[]) => spaces.map(({ name }) => name)
@@ -172,7 +172,20 @@ test.each<[Allowance, string]>([
 
 test("offering read-only commands accounts for the outer space's limit on file changes", () => {
   const view = withSpace(TEST_SPACES, CAUDRA, { limits: { changes_only_in_projects: true } })
-  expect(allowWords(view, spaceOf(view, RELEASE)!, { read_only_commands: true }).warning).toBe(READ_ONLY_PROJECT_WARNING)
+  const release = spaceOf(view, RELEASE)!
+  const { warning } = allowWords(view, release, { read_only_commands: true })
+  expect([warning, warning === READ_ONLY_GETS_AROUND]).toEqual([readOnlyWarning(view, release), false])
+})
+
+test.each<[string, SpacesView, SpaceId, string]>([
+  ["General alone", ONLY_GENERAL, ALL_SPACES, "your projects"],
+  ["the baseline of several spaces", TEST_SPACES, ALL_SPACES, "the projects of their space"],
+  ["one of them", TEST_SPACES, CLIENT, "the projects of this space"],
+])("the limit on file changes of %s says which projects it means", (_, spaces, id, projects) => {
+  const view = withSpace(spaces, id, { limits: { changes_only_in_projects: true } })
+  const space = spaceOf(view, id)!
+  expect(onlyInProjectsDetail(view, space)).toContain(` only in ${projects} and `)
+  expect(readOnlyWarning(view, space)).toContain(` change files in ${projects}, `)
 })
 
 test("what a space allows is said of its path where another space has the same name", () => {

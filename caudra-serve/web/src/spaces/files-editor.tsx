@@ -1,6 +1,7 @@
 import { useId } from "react"
 
 import { Notice } from "#web/components/surfaces/notice"
+import { useReadItems } from "#web/spaces/page-scope"
 import { ChoiceCards, LoadFailed } from "#web/spaces/parts"
 import type { SpacesView, SpaceView } from "@/spaces/api"
 import { byName, commandsIn, divided } from "@/spaces/model"
@@ -30,10 +31,11 @@ export function FilesEditor({ view, space, limited, onChange, unset }: {
   // With several spaces the baseline applies to a different list of projects in each one.
   const all = several && space.parent === null
   const listProjects = limited && !all
+  useReadItems()
   const items = useApp((state) => state.spaceItems?.items)
   const failed = useApp((state) => state.spaceItemsError !== null)
   const reread = useApp((state) => state.refreshSpaceItems)
-  const projects = listProjects && !failed ? items?.filter(({ kind, home, shared }) =>
+  const projects = listProjects ? items?.filter(({ kind, home, shared }) =>
     kind === "project" && (!several || home === space.id || shared.some((share) => share.space === space.id && share.access === "use"))
   ) : undefined
   return (
@@ -43,13 +45,13 @@ export function FilesEditor({ view, space, limited, onChange, unset }: {
         value={limited ? "projects" : "anywhere"}
         choices={{
           anywhere: unset,
-          projects: { label: ONLY_IN_PROJECTS, detail: onlyInProjectsDetail(several, all) },
+          projects: { label: ONLY_IN_PROJECTS, detail: onlyInProjectsDetail(view, space) },
         }}
         onChange={(chosen) => onChange(chosen === "projects" ? true : undefined)}
         testId="files"
       />
       <div role="status" className="-mt-3 flex flex-col gap-3 not-empty:mt-0">
-        {projects?.length === 0 && <Notice tone="warning" data-testid="files-no-project">{noProjects(name)}</Notice>}
+        {projects?.length === 0 && !failed && <Notice tone="warning" data-testid="files-no-project">{noProjects(name)}</Notice>}
         {limited && (commandsIn(view, space.id) === "all"
           ? <Notice tone="warning" data-testid="files-warning">{COMMANDS_CHANGE_ELSEWHERE}</Notice>
           : <p className="text-xs text-muted-foreground" data-testid="files-servers">{SERVERS_CHANGE_ELSEWHERE}</p>)}
@@ -57,7 +59,7 @@ export function FilesEditor({ view, space, limited, onChange, unset }: {
       {listProjects && failed && <LoadFailed retry={() => void reread()} data-testid="files-projects-failed">{LIST_FAILED}</LoadFailed>}
       {projects && projects.length > 0 && (
         <section aria-labelledby={id} className="flex flex-col gap-1.5">
-          <h3 id={id} className="text-sm font-medium">{projectsOf(name)}</h3>
+          <h3 id={id} className="text-sm font-medium wrap-anywhere">{projectsOf(name)}</h3>
           <ul className="flex max-h-52 flex-col divide-y overflow-y-auto rounded-lg border" data-testid="files-project-list">
             {byName(projects).map(({ item, name, detail }) => (
               <li key={item} className="flex min-w-0 flex-col px-2.5 py-1.5 wrap-anywhere">

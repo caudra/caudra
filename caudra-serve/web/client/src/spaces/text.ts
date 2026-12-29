@@ -3,7 +3,7 @@ import type { LinkedNode } from "@/nodes/api"
 import { PLACE_SEPARATOR } from "@/projects/api"
 import { UNTITLED } from "@/sessions/send-to"
 import { GENERAL, type Access, type AffectedSession, type Allowance, type ItemKind, type ItemSet, type LimitEdit, type Mode, type SpaceId, type SpacesView, type SpaceView } from "@/spaces/api"
-import { inherited, partOf, PARTS, pausedBy, SHELL, spaceOf, type Commands, type Part, type PartValues } from "@/spaces/model"
+import { divided, inherited, partOf, PARTS, pausedBy, SHELL, spaceOf, type Commands, type Part, type PartValues } from "@/spaces/model"
 import type { BlockedCall, Budget, LimitPart, Period } from "@/spaces/refusal"
 
 const LOCALE = "en"
@@ -77,11 +77,15 @@ export const NO_COMMANDS = "No commands"
 export const NO_COMMANDS_DETAIL = "Agents here cannot use shell on this machine. They can still run commands in computers."
 const CHECKS_COMMANDS = "Caudra checks each command before it runs, but does not sandbox it."
 export const READ_ONLY_GETS_AROUND = `${CHECKS_COMMANDS} Agents here can also change files on this machine, so they can still get around this limit.`
-export const READ_ONLY_PROJECT_WARNING = `${CHECKS_COMMANDS} Agents here can also change files in the projects of this space, such as a script that you run later.`
+/** The projects that a limit of `space` on file changes means. The baseline means other ones in each space. */
+function projectsHeldTo(view: SpacesView, space: SpaceView): string {
+  if (!divided(view)) return "your projects"
+  return space.parent === null ? "the projects of their space" : "the projects of this space"
+}
 export function readOnlyWarning(view: SpacesView, space: SpaceView): string | undefined {
   if (!space.writes) return undefined
   const limited = space.limits.changes_only_in_projects || inherited(view, space.id, "changes_only_in_projects").length > 0
-  return limited ? READ_ONLY_PROJECT_WARNING : READ_ONLY_GETS_AROUND
+  return limited ? `${CHECKS_COMMANDS} Agents here can also change files in ${projectsHeldTo(view, space)}, such as a script that you run later.` : READ_ONLY_GETS_AROUND
 }
 
 /** `outer` is a space around that allows no commands, which holds whatever is chosen here. */
@@ -94,10 +98,8 @@ export const alsoBlocked = (calls: BlockedCall[]) => `Also blocked: ${listText(c
 export const ONLY_IN_PROJECTS = "Only in projects"
 export const ONLY_IN_PROJECTS_HERE = "Agents here change files only in the projects of their space."
 export const everywhereDetail = (several: boolean) => several ? "Agents here can change files in every folder this space may open." : "Agents can change files everywhere on this machine."
-export function onlyInProjectsDetail(several: boolean, all: boolean): string {
-  const where = !several ? "your projects" : all ? "the projects of their space" : "the projects of this space"
-  return `Agents${several && !all ? " here" : ""} can change files only in ${where} and in the scratch directory. They can still read elsewhere.`
-}
+export const onlyInProjectsDetail = (view: SpacesView, space: SpaceView) =>
+  `Agents${divided(view) && space.parent !== null ? " here" : ""} can change files only in ${projectsHeldTo(view, space)} and in the scratch directory. They can still read elsewhere.`
 export const projectsOf = (space: string | null) => space === null ? "Your projects" : `Projects of ${space}`
 const HOW_A_PROJECT_STARTS = "A repository becomes a project when you start a session in it. You can make any other folder one on the Projects page."
 export const WHAT_IS_A_PROJECT = `Their worktrees count too. ${HOW_A_PROJECT_STARTS}`

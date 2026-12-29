@@ -94,11 +94,11 @@ Nothing is saved until you select `Save`. The preview above it shows which open 
 | --- | --- |
 | `Websites` | Paste a link to `www.example.com`. Caudra fills in `example.com`, which covers that host and all its subdomains. To limit only `www.example.com` and its subdomains, type `www.example.com`. |
 | `Commands` | To block one, choose `git push origin main` from the recent commands under `All commands`. `Only this command` keeps those arguments. `Every git push` fills in `git push *`, which also covers `git push` alone. Caudra never blocks a command just because you ran it. |
-| `File changes` | Choose `Only in projects` to limit changes to the listed projects, their worktrees and the scratch directory. If the space has no projects, the dialog warns that agents can change files only in the scratch directory. Choose `No limit` to remove the limit here, or `Same as above` if an outer space sets it. |
+| `File changes` | Choose `Only in projects` to limit changes to the projects of the space, their worktrees and the scratch directory. The dialog lists the projects, or warns you if there are none. For `All spaces` it lists none, because each space has its own. Choose `No limit` to remove the limit here, or `Same as above` if an outer space sets it. |
 | `Chat models`, `Image models` | Search by provider or by the name you see in the model picker. The list also shows the name the limit uses. |
 | `Budget` | Compare what you spent today, this week and this month. Pick a suggested amount or enter your own. For `1,000` dollars, choose `Use 1000` or `Use 1.00`. |
 
-You can also change a limit from a chat, by [allowing what a space blocked](/docs/spaces/limits/#allow-something-from-a-chat) or [blocking the tool of a permission prompt](/docs/spaces/limits/#block-a-tool-from-a-permission-prompt).
+You can also change a limit from a chat, by [allowing what a space blocked](/docs/spaces/limits/#allow-something-from-a-chat) or [blocking the tool of a permission prompt](/docs/spaces/limits/#block-a-tool-from-a-permission-prompt). When a space refuses a file change outside its projects, the card `Blocked by Release` says `Agents here change files only in the projects of their space.` Select `Open Release` on that card to change `File changes`.
 
 ### Choose which commands may run
 
@@ -131,7 +131,7 @@ Choose `Block…` or `Allow…` and review the change. `Blocked by Acme` means y
 
 ### See who a change affects
 
-The preview names sessions that will stop or lose a tool, MCP server or model they used. For example, `Fix the login in Acme loses the tool shell.` With `Read-only commands`, it names the sessions that lose `commands that do more than read`. Other limits also apply to open sessions, without a list of those affected.
+The preview names sessions that will stop or lose a tool, MCP server or model they used. For example, `Fix the login in Acme loses the tool shell.` With `Read-only commands`, it names the sessions that lose `commands that do more than read`. With `Only in projects`, it names the sessions whose folder is in no project of the space, because each loses `write access to its folder`. Other limits also apply to open sessions, without a list of those affected.
 
 The preview omits sessions on linked machines. If someone changes the same limit, review it again before saving.
 
