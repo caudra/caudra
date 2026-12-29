@@ -24,6 +24,7 @@ use caudra_storage::learning::{
 };
 use caudra_storage::paths::canonicalize_clean;
 use caudra_storage::projects::local_project_id;
+use caudra_storage::sessions::SessionDatabase;
 use caudra_storage::spaces::{Access, GENERAL};
 use caudra_storage::usage_ledger::LedgerPurpose;
 use flume::{Receiver, Sender};
@@ -42,7 +43,7 @@ use super::{LearnedNotice, LearnerActivity, LearnerStep};
 use crate::agent::sees_learned_instructions;
 use crate::agent::task_runner::TaskHostContext;
 use crate::decisions::{DecisionContext, DecisionFeature, Decisions};
-use crate::history::{HistoryProject, HistoryStore};
+use crate::history::{HistoryProject, HistoryStore, QUERY_CATCH_UP_BUDGET};
 use crate::memory::collections::{Collections, SharedStore};
 use crate::memory::store::{MemoryError, MemoryStore, local_id_of_scope, now_ms};
 use crate::memory::visibility::{local_access, session_resolver};
@@ -93,6 +94,8 @@ pub const CONFLICT: &str = "conflict";
 pub const DEFERRED: &str = "deferred";
 pub const FAILED: &str = "failed";
 pub const NOTHING_SALIENT: &str = "the pre-screen judged every item routine";
+pub const INDEX_BEHIND: &str = "the history index is not up to date";
+pub const HISTORY_UNREADABLE: &str = "the history could not be read";
 pub const PAUSED: &str = "paused";
 pub const DAILY_CAP: &str = "daily cap reached";
 pub const TOO_SOON: &str = "too soon after the last run";
@@ -124,7 +127,7 @@ pub fn min_user_messages(empty_memory: bool, runs_today: usize) -> usize {
 
 /// Why a project's learner waits rather than runs, `None` when it may run.
 /// A forced run skips the spacing between runs but never a pause or the
-/// daily cap.
+/// daily cap. A run that read no history spaces nothing out.
 pub fn waiting(
     project: Option<&LearningProject>,
     last: Option<&LearningRun>,
@@ -144,7 +147,9 @@ pub fn waiting(
         _ if early(empty_memory, runs_today) => BACKLOG_INTERVAL,
         _ => MIN_INTERVAL,
     };
-    let recent = last.is_some_and(|run| now_ms - run.started_ms < millis(spacing));
+    let recent = last
+        .filter(|run| run.outcome != SKIPPED || run.through_ms > run.from_ms)
+        .is_some_and(|run| now_ms - run.started_ms < millis(spacing));
     (recent && !forced).then_some(TOO_SOON)
 }
 
@@ -468,10 +473,6 @@ impl Shared {
             return Ok(false);
         }
         let scope = self.history_scope();
-        let history = HistoryStore::new(self.deps.state.clone());
-        if let Err(error) = history.catch_up(scope.clone()).await {
-            warn!(%project, %error, "history index could not catch up before learning");
-        }
         let first_from = now - millis(BOOTSTRAP_WINDOW);
         let from = state
             .as_ref()
@@ -479,20 +480,39 @@ impl Shared {
             .filter(|through| *through > 0)
             .unwrap_or(first_from);
         let until = now - millis(SETTLE);
-        let items = {
-            let scope = scope.clone();
-            history
-                .read(move |database| {
-                    database.history_timeline(
-                        &scope,
-                        &digest::KINDS,
-                        unsigned(from),
-                        unsigned(until),
-                        TIMELINE_LIMIT,
-                    )
-                })
-                .await?
+        let timeline = {
+            let (state, scope) = (self.deps.state.clone(), scope.clone());
+            smol::unblock(move || {
+                SessionDatabase::open_state(&state)?.read_caught_up(
+                    &scope,
+                    Instant::now() + QUERY_CATCH_UP_BUDGET,
+                    |database| {
+                        database.history_timeline(
+                            &scope,
+                            &digest::KINDS,
+                            unsigned(from),
+                            unsigned(until),
+                            TIMELINE_LIMIT,
+                        )
+                    },
+                )
+            })
+            .await
         };
+        let (items, unread) = match timeline {
+            Ok(Some(items)) => (items, None),
+            Ok(None) => (Vec::new(), Some(INDEX_BEHIND.to_owned())),
+            Err(error) => {
+                warn!(%project, %error, "history could not be read before learning");
+                (Vec::new(), Some(format!("{HISTORY_UNREADABLE}: {error}")))
+            }
+        };
+        if let Some(reason) = &unread
+            && !forced
+        {
+            debug!(%project, reason, "continual learning waits");
+            return Ok(false);
+        }
         let typed = digest::authored_messages(&items);
         if typed < min_user_messages(empty_memory, runs_today) && !forced {
             debug!(%project, typed, "continual learning waits for more messages");
@@ -528,9 +548,13 @@ impl Shared {
         digest.truncated |= window_end < unsigned(until);
         let skipped = screened.skipped;
         info!(%project, run = begun.id, typed, empty_memory, items = digest.items, skipped, truncated = digest.truncated, "continual learning run started");
-        let finished = match (digest.items, skipped) {
-            (0, 0) => idle(LEARNED, String::new(), &digest, RunCounts::default()),
-            (0, _) => idle(
+        let finished = match (unread, digest.items, skipped) {
+            (Some(reason), ..) => FinishedRun {
+                through_ms: None,
+                ..idle(SKIPPED, reason, &digest, RunCounts::default())
+            },
+            (None, 0, 0) => idle(LEARNED, String::new(), &digest, RunCounts::default()),
+            (None, 0, _) => idle(
                 SKIPPED,
                 NOTHING_SALIENT.to_owned(),
                 &digest,
@@ -1191,7 +1215,8 @@ mod tests {
     use crate::agent::LOCAL_INSTRUCTION_FILE;
     use crate::agent::task_runner::ModelResolver;
     use crate::cancel::CancelMap;
-    use crate::decisions::learning_salience::tests::enforced;
+    use crate::decisions::learning_salience::tests::{enforced, routine_decisions};
+    use crate::history::tests::{INDEXER_LOCK_FILE, seed, seeded_text, stamped};
     use crate::hold::tests::{change, pause};
     use crate::learning::apply::CollectionItem;
     use crate::learning::digest::Signal;
@@ -1344,6 +1369,16 @@ mod tests {
         )
     }
 
+    #[test_case(0 => None ; "it_read_no_history")]
+    #[test_case(1 => Some(TOO_SOON) ; "it_judged_its_history_routine")]
+    fn when_a_learner_runs_after_a_skipped_run(through_ms: i64) -> Option<&'static str> {
+        let skipped = LearningRun {
+            through_ms,
+            ..last(SKIPPED, BACKLOG_INTERVAL)
+        };
+        waiting(None, Some(&skipped), 0, NOW_MS, false, false)
+    }
+
     #[test_case(false, 0 => MIN_USER_MESSAGES ; "notes_exist")]
     #[test_case(true, 0 => EMPTY_MEMORY_USER_MESSAGES ; "no_notes")]
     #[test_case(true, EMPTY_MEMORY_RUNS_PER_DAY => MIN_USER_MESSAGES ; "no_notes_after_the_early_runs")]
@@ -1401,6 +1436,81 @@ mod tests {
         assert_eq!(runs_after_asking(&learner), 0);
         pause(&fixture.state, fixture.home, false);
         assert_eq!(runs_after_asking(&learner), 1);
+    }
+
+    #[test]
+    fn a_due_run_waits_for_the_history_index() {
+        let fixture = Fixture::new(DecidedBy::Operator);
+        let learner = learner(&fixture, GENERAL);
+        let routine = routine_decisions(&fixture.state);
+        learner.host.permissions.set_decisions(Some(routine));
+        let state = fixture.state.path();
+        let base = unsigned(now_ms() - millis(MIN_INTERVAL));
+        let typed: Vec<_> = (0..MIN_USER_MESSAGES)
+            .map(|index| (stamped(base, index), seeded_text(ACTOR, index)))
+            .collect();
+        seed(state, &fixture.cwd.to_string_lossy(), &typed);
+        let runs_after_a_wake = || {
+            smol::block_on(learner.attempt(false)).unwrap();
+            let store = LearningStore::open(&fixture.state).unwrap();
+            store.runs(&learner.project.label, ITEMS).unwrap().len()
+        };
+
+        let lock = state.join(INDEXER_LOCK_FILE);
+        fs::remove_file(&lock).unwrap();
+        fs::create_dir(&lock).unwrap();
+        assert_eq!(runs_after_a_wake(), 0);
+        fs::remove_dir(&lock).unwrap();
+        assert_eq!(runs_after_a_wake(), 1);
+    }
+
+    #[test_case(false; "due")]
+    #[test_case(true; "asked_for")]
+    fn a_damaged_session_holds_no_run_back(forced: bool) {
+        let fixture = Fixture::new(DecidedBy::Operator);
+        let learner = learner(&fixture, GENERAL);
+        let routine = routine_decisions(&fixture.state);
+        learner.host.permissions.set_decisions(Some(routine));
+        let base = unsigned(now_ms() - millis(MIN_INTERVAL));
+        let typed: Vec<_> = (0..MIN_USER_MESSAGES)
+            .map(|index| (stamped(base, index), seeded_text(ACTOR, index)))
+            .collect();
+        let folder = fixture.cwd.to_string_lossy();
+        let [damaged, _] = [(); 2].map(|()| seed(fixture.state.path(), &folder, &typed));
+        let database = SessionDatabase::open_state(&fixture.state).unwrap();
+        database.spoil_history(damaged).unwrap();
+
+        smol::block_on(learner.attempt(forced)).unwrap();
+
+        let store = LearningStore::open(&fixture.state).unwrap();
+        let run = store.last_run(&learner.project.label, LEARN).unwrap();
+        let run = run.unwrap();
+        assert_eq!(run.summary, NOTHING_SALIENT);
+        assert!(run.through_ms > run.from_ms);
+    }
+
+    #[test]
+    fn a_run_asked_for_is_on_record_when_the_history_cannot_be_read() {
+        let fixture = Fixture::new(DecidedBy::Operator);
+        let learner = learner(&fixture, GENERAL);
+        let at = unsigned(now_ms() - millis(MIN_INTERVAL));
+        let folder = fixture.cwd.to_string_lossy();
+        let session = seed(fixture.state.path(), &folder, &[(at, ACTOR.to_owned())]);
+        let database = SessionDatabase::open_state(&fixture.state).unwrap();
+        database.spoil_history_index(session).unwrap();
+
+        smol::block_on(learner.attempt(true)).unwrap();
+
+        let store = LearningStore::open(&fixture.state).unwrap();
+        let run = store.last_run(&learner.project.label, LEARN).unwrap();
+        let run = run.unwrap();
+        assert_eq!(run.outcome, SKIPPED);
+        assert!(
+            run.summary.starts_with(HISTORY_UNREADABLE),
+            "{}",
+            run.summary
+        );
+        assert_eq!(run.through_ms, run.from_ms);
     }
 
     #[test]

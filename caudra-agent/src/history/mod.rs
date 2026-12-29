@@ -113,6 +113,8 @@ pub(crate) mod tests {
     const MILLIS_BYTES: usize = 8;
     /// Seeding indexes everything up front, so no search in a test races the query's own budget.
     const SEED_INDEX_BUDGET: Duration = Duration::from_secs(60);
+    /// The file an indexer locks in the state directory.
+    pub(crate) const INDEXER_LOCK_FILE: &str = "caudra.db.history-index.lock";
 
     /// The `index`th of a run of seeded items, each a minute after the last.
     pub(crate) fn stamped(base_ms: u64, index: usize) -> u64 {
@@ -124,9 +126,19 @@ pub(crate) mod tests {
         format!("{query} {index}")
     }
 
+    /// [`save`]s one session and indexes it.
+    pub(crate) fn seed(root: &Path, cwd: &str, items: &[(u64, String)]) -> SessionId {
+        let session = save(root, cwd, items);
+        SessionDatabase::open_state(&StateDir::from_path(root.into()))
+            .unwrap()
+            .catch_up_history(&HistoryScope::All, Instant::now() + SEED_INDEX_BUDGET)
+            .unwrap();
+        session
+    }
+
     /// Saves one session in `cwd` under the state directory `root`, holding a user message per
     /// `(at_ms, text)`, and returns its id.
-    pub(crate) fn seed(root: &Path, cwd: &str, items: &[(u64, String)]) -> SessionId {
+    pub(crate) fn save(root: &Path, cwd: &str, items: &[(u64, String)]) -> SessionId {
         let mut session = StoredSession::new(MODEL, cwd);
         session.set_title(TITLE.to_owned());
         session.set_space(Some(GENERAL));
@@ -147,9 +159,6 @@ pub(crate) mod tests {
         );
         let mut database = SessionDatabase::open_state(&StateDir::from_path(root.into())).unwrap();
         database.save(&session, None).unwrap();
-        database
-            .catch_up_history(&HistoryScope::All, Instant::now() + SEED_INDEX_BUDGET)
-            .unwrap();
         session.id
     }
 

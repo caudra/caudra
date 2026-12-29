@@ -41,6 +41,9 @@ const LAST_ITEMS: &str =
     "SELECT payload FROM main_history_items WHERE session_id = ?1 ORDER BY ordinal DESC";
 #[cfg(debug_assertions)]
 const SPOIL_HISTORY: &str = "UPDATE main_history_items SET payload = X'00' WHERE session_id = ?1";
+#[cfg(debug_assertions)]
+const SPOIL_HISTORY_INDEX: &str =
+    "UPDATE history_search_docs SET ordinal = -1 WHERE session_id = ?1";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct SessionPreview {
@@ -124,6 +127,15 @@ impl SessionDatabase {
     pub fn spoil_history(&self, id: SessionId) -> Result<(), SessionError> {
         self.connection()
             .execute(SPOIL_HISTORY, params![id.as_bytes().as_slice()])?;
+        Ok(())
+    }
+
+    /// Spoils what the search index holds of `id`, so reading a timeline
+    /// with it fails.
+    #[cfg(debug_assertions)]
+    pub fn spoil_history_index(&self, id: SessionId) -> Result<(), SessionError> {
+        self.connection()
+            .execute(SPOIL_HISTORY_INDEX, params![id.as_bytes().as_slice()])?;
         Ok(())
     }
 

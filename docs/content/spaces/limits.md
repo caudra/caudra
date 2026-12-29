@@ -115,7 +115,7 @@ These are the main commands that run:
 - Of your global and system Git settings, only `safe.directory`, `core.autocrlf`, `core.eol` and `core.longpaths` count. `git status` then also lists files that you ignore through `core.excludesFile`.
 - A command that already runs when you set the limit goes on until it ends. Every later one is checked, also when it waited for your permission.
 - The modules `host` and `pstack` of [`code`](/docs/code/) are refused too, because they start programs on this machine.
-- Agents that have to build or test can do so in a [computer](/docs/spaces/computers/#sessions-in-a-computer-of-a-space), where the limit does not hold. It does not hold for the tools of MCP servers either.
+- Agents that have to build or test can do so in a [computer](/docs/spaces/computers/#sessions-in-a-computer-of-a-space), where the limit does not hold. It does not hold for the tools of MCP servers and plugins either.
 - On Windows, every command is refused.
 - `false` in an inner space does not lift the limit of the space around it.
 
