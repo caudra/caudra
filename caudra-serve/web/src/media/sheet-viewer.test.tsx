@@ -10,6 +10,7 @@ import { UNTITLED_SESSION } from "#web/chat/chat-pane"
 import { setTheme } from "#web/components/theme"
 import { maxWidthQuery, PHONE_LAYOUT_PX } from "#web/lib/breakpoints"
 import { appRouter } from "#web/router"
+import { takeCrashes } from "#web/test/react-crashes"
 import { shownEngine, STAND_IN_SHEETS, StandInModel } from "#web/test/ironcalc"
 import type { HostedWorkbench } from "#web/workbench/editors"
 import { notesName } from "#web/workbench/image-notes"
@@ -983,6 +984,7 @@ test("an engine that traps while IronCalc draws stops its view, and the page goe
   await act(async () => setTheme("dark"))
 
   expect([status(), stoppedText()?.endsWith(STOPPED_RELOAD)]).toEqual([STOPPED, true])
+  expect(takeCrashes()).toHaveLength(1)
 })
 
 /** Opens the worktree's workbook, has its engine trap, and closes the view, as a page reload does. */

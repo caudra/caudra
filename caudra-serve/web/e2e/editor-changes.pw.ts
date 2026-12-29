@@ -1,4 +1,4 @@
-import { test, expect, type Page } from "@playwright/test"
+import { test, expect, type Page } from "./test"
 import { execFile } from "node:child_process"
 import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
@@ -42,8 +42,6 @@ test("tracked edits peek, revert, undo and stage without CSP violations", async 
     Object.assign(window, { cspViolations: violations })
     document.addEventListener("securitypolicyviolation", event => violations.push(`${event.violatedDirective}: ${event.blockedURI}`))
   })
-  const errors: string[] = []
-  page.on("pageerror", error => errors.push(error.message))
   const session = await signIn(page, runtime, root)
   await page.goto(`${session}?file=${FILE}`)
   const editor = page.getByRole("textbox", { name: `Editor for ${FILE}`, exact: true })
@@ -85,5 +83,4 @@ test("tracked edits peek, revert, undo and stage without CSP violations", async 
   await expect.poll(() => readFile(join(root, UNTRACKED), "utf8")).toContain(" + 1")
   await expect(page.locator(".cm-change-marker")).toHaveCount(0)
   expect(await page.evaluate(() => (window as unknown as { cspViolations: string[] }).cspViolations)).toEqual([])
-  expect(errors).toEqual([])
 })

@@ -1,4 +1,4 @@
-import { test, expect, type Page } from "@playwright/test"
+import { test, expect, type Page } from "./test"
 import { execFile } from "node:child_process"
 import { readFile } from "node:fs/promises"
 import { promisify } from "node:util"
@@ -39,8 +39,6 @@ async function typeEchoed(page: Page, text: string, enter = false) {
 
 test("typing shows before the echo on a slow link, and never at a prompt that hides it", async ({ page }, info) => {
   test.skip(info.project.name !== "desktop", "one viewport covers prediction")
-  const errors: string[] = []
-  page.on("pageerror", (error) => errors.push(error.message))
   await page.addInitScript((delay) => {
     const state: Wire = { output: "", echoAcks: 0, pongs: 0, predictions: [] }
     ;(window as unknown as WireWindow).wire = state
@@ -115,5 +113,4 @@ test("typing shows before the echo on a slow link, and never at a prompt that hi
 
   await page.getByTestId("close-terminal").click()
   await expect(page.getByTestId("terminal-tab")).toHaveCount(0)
-  expect(errors).toEqual([])
 })

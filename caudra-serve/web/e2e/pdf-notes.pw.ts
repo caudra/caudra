@@ -1,4 +1,4 @@
-import { test, expect, type Locator, type Page } from "@playwright/test"
+import { test, expect, type Locator, type Page } from "./test"
 import { execFile } from "node:child_process"
 import { createHash } from "node:crypto"
 import { mkdir, readFile, writeFile } from "node:fs/promises"
@@ -61,7 +61,7 @@ const PDF_ROW = /^report\.pdf( |$)/
 const NOTES_ROW = /\.caudra\.json/
 /** pdf.js's worker cancels every range reader of a document it closes and drops the promise, which
  * rejects again for a range the server refused. */
-const PDF_WORKER_REFUSAL = "ResponseException"
+const PDF_WORKER_REFUSAL = /^ResponseException\b/
 
 type Box = { left: number; top: number; right: number; bottom: number }
 
@@ -140,8 +140,6 @@ async function serve(page: Page, name: string) {
 
 test("a PDF's notes keep their place on a turned, cropped page, show from the list, and reach the chat", async ({ page }, info) => {
   test.setTimeout(120_000)
-  const errors: string[] = []
-  page.on("pageerror", (error) => errors.push(error.message))
   const prompts = recordPrompts(page)
   const phone = info.project.name === "phone"
   const { root, git } = await serve(page, `pdf-notes-${info.project.name}`)
@@ -237,32 +235,32 @@ test("a PDF's notes keep their place on a turned, cropped page, show from the li
   await writeFile(join(root, PDF), pdfFile([{ lines: [REWRITTEN_HEADING] }, PAGES[1]]))
   await expect(stale).toBeVisible()
   await expect(shown.locator(".textLayer")).toContainText(REWRITTEN_HEADING)
-  expect(errors).toEqual([])
 })
 
-test("notes on a PDF too large to read whole keep the hash of the version the tab streams", async ({ page }, info) => {
-  test.setTimeout(180_000)
-  const errors: string[] = []
-  page.on("pageerror", (error) => errors.push(error.message))
-  const { root, git } = await serve(page, `pdf-notes-stream-${info.project.name}`)
-  await git("init", "-q", "-b", "main")
-  const large = pdfFile([{ lines: [STREAMED_HEADING] }], { bytes: LARGE_BYTES })
-  await writeFile(join(root, LARGE_PDF), large)
-  await startSession(page, root)
-  const session = new URL(page.url()).pathname
-  const shown = page.getByTestId("pdf-page").filter({ visible: true })
-  const stale = page.getByRole("status").filter({ hasText: PDF_CHANGED })
+test.describe(() => {
+  test.use({ expectedCrashes: PDF_WORKER_REFUSAL })
 
-  await page.goto(`${session}?file=${LARGE_PDF}`)
-  await expect(shown.locator(".textLayer")).toContainText(STREAMED_HEADING)
-  await annotate(page, STREAMED_DRAWN.from, STREAMED_DRAWN.to)
-  await expect.poll(async () => (await savedNotes(root, LARGE_PDF))?.notes.length).toBe(1)
-  expect((await savedNotes(root, LARGE_PDF)).source).toMatchObject({ name: LARGE_PDF, media: "pdf", pages: 1, sha256: sha256(large) })
-  await expect(page.getByTestId("pdf-marks")).toHaveCount(1)
-  await expect(stale).toHaveCount(0)
+  test("notes on a PDF too large to read whole keep the hash of the version the tab streams", async ({ page }, info) => {
+    test.setTimeout(180_000)
+    const { root, git } = await serve(page, `pdf-notes-stream-${info.project.name}`)
+    await git("init", "-q", "-b", "main")
+    const large = pdfFile([{ lines: [STREAMED_HEADING] }], { bytes: LARGE_BYTES })
+    await writeFile(join(root, LARGE_PDF), large)
+    await startSession(page, root)
+    const session = new URL(page.url()).pathname
+    const shown = page.getByTestId("pdf-page").filter({ visible: true })
+    const stale = page.getByRole("status").filter({ hasText: PDF_CHANGED })
 
-  await writeFile(join(root, LARGE_PDF), pdfFile([{ lines: [REWRITTEN_HEADING] }], { bytes: LARGE_BYTES }))
-  await expect(shown.locator(".textLayer")).toContainText(REWRITTEN_HEADING)
-  await expect(stale).toBeVisible()
-  expect(errors.filter((error) => error !== PDF_WORKER_REFUSAL)).toEqual([])
+    await page.goto(`${session}?file=${LARGE_PDF}`)
+    await expect(shown.locator(".textLayer")).toContainText(STREAMED_HEADING)
+    await annotate(page, STREAMED_DRAWN.from, STREAMED_DRAWN.to)
+    await expect.poll(async () => (await savedNotes(root, LARGE_PDF))?.notes.length).toBe(1)
+    expect((await savedNotes(root, LARGE_PDF)).source).toMatchObject({ name: LARGE_PDF, media: "pdf", pages: 1, sha256: sha256(large) })
+    await expect(page.getByTestId("pdf-marks")).toHaveCount(1)
+    await expect(stale).toHaveCount(0)
+
+    await writeFile(join(root, LARGE_PDF), pdfFile([{ lines: [REWRITTEN_HEADING] }], { bytes: LARGE_BYTES }))
+    await expect(shown.locator(".textLayer")).toContainText(REWRITTEN_HEADING)
+    await expect(stale).toBeVisible()
+  })
 })

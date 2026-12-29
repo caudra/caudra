@@ -4,6 +4,7 @@ import { App } from "#web/App"
 import { appSearch } from "#web/apps/manage/address"
 import { computersSearch } from "#web/computers/address"
 import { AppError } from "#web/components/app-error"
+import { PageError } from "#web/components/region"
 import { NODE_SECTIONS, type NodeSection } from "@/nodes/fleet"
 import { fleetSearch, panelSearch, readLayout, saveLayout, type PanelSearch, type PanelSelection } from "#web/lib/layout"
 import { memorySearch } from "#web/memory/links"
@@ -171,7 +172,7 @@ const routeTree = rootRoute.addChildren([
 const workspaceLocations = new WeakMap<AppRouter, ParsedLocation>()
 
 export function appRouter(history?: RouterHistory) {
-  const router = createRouter({ routeTree, history, defaultPreload: false })
+  const router = createRouter({ routeTree, history, defaultPreload: false, defaultErrorComponent: PageError })
   const remember = () => {
     if (!onFleetPage(router, router.latestLocation.pathname)) workspaceLocations.set(router, router.latestLocation)
   }
@@ -390,6 +391,11 @@ export function useShowPanel() {
  * `RouterProvider`, as in tests, from loading what it navigates to. */
 export function useHistoryEntry(): number {
   return useRouterState({ select: (state) => state.location.state.__TSR_index })
+}
+
+/** The page's whole address, which every navigation to somewhere else changes. */
+export function useAddress(): string {
+  return useRouterState({ select: (state) => state.location.href })
 }
 
 /** Changes `details` in the workspace's address in place, from a component that may render outside

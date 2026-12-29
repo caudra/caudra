@@ -1,4 +1,4 @@
-import { test, expect } from "@playwright/test"
+import { test, expect } from "./test"
 import { execFile } from "node:child_process"
 import { access, mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
@@ -15,8 +15,6 @@ test("pick several rows of the Files tree with Ctrl and Shift, then delete them 
   const root = join(runtime.project, `workbench-selection-${info.project.name}`)
   await mkdir(root, { recursive: true })
   for (const name of FILES) await writeFile(join(root, name), `${name}\n`)
-  const errors: string[] = []
-  page.on("pageerror", error => errors.push(error.message))
   const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
   await startSession(page, root)
@@ -53,5 +51,4 @@ test("pick several rows of the Files tree with Ctrl and Shift, then delete them 
   }
   await expect(row("a.txt")).toBeVisible()
   await expect(row("c.txt")).toBeVisible()
-  expect(errors).toEqual([])
 })

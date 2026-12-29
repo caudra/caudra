@@ -1,4 +1,4 @@
-import { expect, test, type Locator } from "@playwright/test"
+import { expect, test, type Locator } from "./test"
 import { execFile } from "node:child_process"
 import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
@@ -92,7 +92,6 @@ test("shared previews in Files and chat, with themed auto-sized HTML", async ({
   const errors: string[] = []
   const external: string[] = []
   const playbackRanges: string[] = []
-  page.on("pageerror", (error) => errors.push(error.message))
   page.on("console", (message) => {
     if (/Content Security Policy|violates.*directive/i.test(message.text()))
       errors.push(message.text())

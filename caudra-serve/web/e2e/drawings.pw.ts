@@ -1,4 +1,4 @@
-import { expect, test, type BrowserContext, type Locator, type Page, type TestInfo } from "@playwright/test"
+import { expect, test, type BrowserContext, type Locator, type Page, type TestInfo } from "./test"
 import { execFile } from "node:child_process"
 import { createHash } from "node:crypto"
 import { mkdir, readFile, stat, writeFile } from "node:fs/promises"
@@ -219,7 +219,6 @@ async function drawFlow(page: Page, context: BrowserContext, info: TestInfo, nam
   const external: string[] = []
   const fonts: { path: string; status: number }[] = []
   const prompts = recordPrompts(page)
-  page.on("pageerror", (error) => errors.push(error.message))
   page.on("console", (message) => {
     if (message.text().startsWith(CSP_VIOLATION) || /Content Security Policy|violates.*directive/i.test(message.text())) errors.push(message.text())
   })

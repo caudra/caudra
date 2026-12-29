@@ -1,4 +1,4 @@
-import { test, expect, type Locator, type Page } from "@playwright/test"
+import { test, expect, type Locator, type Page } from "./test"
 import { execFile } from "node:child_process"
 import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
@@ -280,7 +280,6 @@ test("a diff scrolls by exactly the wheel, with its split sides level, wherever 
   test.skip(info.project.name !== "desktop", "Split and the pointer cases need a desktop pane")
   test.setTimeout(CASES.length * 60_000)
   const errors: string[] = []
-  page.on("pageerror", error => errors.push(error.message))
   page.on("console", message => { if (message.type() === "error" && !message.text().startsWith(RESOURCE_ERROR)) errors.push(message.text()) })
   const session = await openSession(page, `diff-scroll-${info.project.name}`)
   const failures: string[] = []
@@ -330,7 +329,6 @@ test("a diff follows its thumb, with its split sides level, through changes and 
   test.skip(info.project.name !== "desktop", "Split and the thumb need a desktop pane")
   test.setTimeout(DRAGS.length * 75_000)
   const errors: string[] = []
-  page.on("pageerror", error => errors.push(error.message))
   page.on("console", message => { if (message.type() === "error" && !message.text().startsWith(RESOURCE_ERROR)) errors.push(message.text()) })
   const session = await openSession(page, `diff-drag-${info.project.name}`)
   const failures: string[] = []

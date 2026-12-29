@@ -1,4 +1,4 @@
-import { expect, test, type Page } from "@playwright/test"
+import { expect, test, type Page } from "./test"
 import { execFile, spawn, type ChildProcess } from "node:child_process"
 import { once } from "node:events"
 import { appendFile, mkdir, readFile, realpath, writeFile } from "node:fs/promises"
@@ -135,7 +135,6 @@ test("pair a node, work on it from the browser, and revoke it", async ({ page },
   const label = `Build box ${info.project.name} in the third rack of the east data hall`
   const hubName = `Studio ${info.project.name}`
   const errors: string[] = []
-  page.on("pageerror", (error) => errors.push(error.message))
   page.on("console", (message) => { if (message.type() === "error" && message.text().includes("Content Security Policy")) errors.push(message.text()) })
   const sidebar = page.getByRole("dialog", { name: "Sidebar", exact: true })
   const showSidebar = async () => {

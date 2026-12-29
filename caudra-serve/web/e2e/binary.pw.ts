@@ -1,4 +1,4 @@
-import { test, expect, type Page } from "@playwright/test"
+import { test, expect, type Page } from "./test"
 import { execFile } from "node:child_process"
 import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
@@ -63,8 +63,6 @@ test("binary diffs compare images and bytes, and binary files open in hex or as 
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
   const root = join(runtime.project, `binary-${info.project.name}`)
   const git = async (...args: string[]) => (await exec("git", args, { cwd: root, env: runtime.env })).stdout.trim()
-  const errors: string[] = []
-  page.on("pageerror", error => errors.push(error.message))
   const phone = info.project.name === "phone"
   const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
@@ -143,5 +141,4 @@ test("binary diffs compare images and bytes, and binary files open in hex or as 
   await expect(page.getByRole("textbox", { name: `Editor for ${LATIN}`, exact: true })).toContainText("caf\uFFFD")
   await page.screenshot({ path: join(process.env.E2E_ARTIFACTS!, `${info.project.name}-binary-text.png`), animations: "disabled" })
 
-  expect(errors).toEqual([])
 })

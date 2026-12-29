@@ -1,4 +1,4 @@
-import { expect, test, type Locator, type Page } from "@playwright/test"
+import { expect, test, type Locator, type Page } from "./test"
 import { execFile } from "node:child_process"
 import { mkdir, readFile } from "node:fs/promises"
 import { join } from "node:path"
@@ -53,8 +53,6 @@ async function newChat(page: Page) {
 test("chats open as tabs side by side, stream at once, and outlive their tabs and a reload", async ({ page }, info) => {
   test.skip(info.project.name !== "desktop", "panes side by side need a wide screen and a fine pointer")
   test.setTimeout(120_000)
-  const errors: string[] = []
-  page.on("pageerror", (error) => errors.push(error.message))
   const root = await projectRoot(`chat-tabs-${info.project.name}`)
   await signIn(page, root)
   const first = routed(page)
@@ -120,7 +118,6 @@ test("chats open as tabs side by side, stream at once, and outlive their tabs an
   await expect(panes).toHaveCount(2)
   await expect(chatOf(page, first).getByText(SMOKE_REPLY, { exact: true })).toBeVisible()
   await expect(chatOf(page, second).getByText(IMAGE_REPLY, { exact: true })).toBeVisible()
-  expect(errors).toEqual([])
 })
 
 test("a phone switches between chat tabs, and closing one leaves its session listed", async ({ page }, info) => {

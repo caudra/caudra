@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test"
+import { expect, test } from "./test"
 
 import { SIGN_IN } from "../client/src/sign-in/text"
 import { runtime, signIn } from "./linked-machine"

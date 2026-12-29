@@ -5,7 +5,7 @@ import { createServer } from "node:http"
 import type { AddressInfo } from "node:net"
 import { join } from "node:path"
 import { promisify } from "node:util"
-import { chromium, expect, test, type Page, type Worker } from "@playwright/test"
+import { chromium, expect, test, type Page, type Worker } from "./test"
 import { NOTIFICATIONS_BLOCKED, NOTIFICATIONS_ON, TURN_OFF as OFF, TURN_ON as ON } from "../src/push/notification-text"
 import { openServerPage } from "./settings"
 

@@ -1,4 +1,4 @@
-import { test, expect, type Page } from "@playwright/test"
+import { test, expect, type Page } from "./test"
 import { execFile } from "node:child_process"
 import { readFile } from "node:fs/promises"
 import { join } from "node:path"
@@ -21,9 +21,7 @@ async function newSession(page: Page) {
 }
 
 test("review reply and tool result passages, then insert one paste without sending", async ({ page }, info) => {
-  const errors: string[] = []
   const sent: string[] = []
-  page.on("pageerror", (error) => errors.push(error.message))
   page.on("websocket", (socket) => socket.on("framesent", ({ payload }) => {
     const frame = JSON.parse(payload.toString())
     if (frame.method === "session/prompt") sent.push(frame.params.prompt.filter((block: { type: string }) => block.type === "text").map((block: { text: string }) => block.text).join("\n"))
@@ -96,5 +94,4 @@ test("review reply and tool result passages, then insert one paste without sendi
   await expect(card).toContainText(REPLY_NOTE)
   await expect(card).toContainText(TOOL_NOTE)
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
-  expect(errors).toEqual([])
 })

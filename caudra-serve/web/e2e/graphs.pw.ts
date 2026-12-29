@@ -1,4 +1,4 @@
-import { expect, test, type Locator, type Page, type TestInfo } from "@playwright/test"
+import { expect, test, type Locator, type Page, type TestInfo } from "./test"
 import { execFile } from "node:child_process"
 import { copyFile, mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
@@ -51,8 +51,6 @@ async function graphFlow(page: Page, info: TestInfo, name: string) {
   await git("add", GRAPH_FILE)
   await git("commit", "-m", "test: people graph")
   await writeFile(join(root, GRAPH_FILE), (await readFile(FIXTURE, "utf8")).replace(RENAMED.before, RENAMED.after))
-  const errors: string[] = []
-  page.on("pageerror", (error) => errors.push(error.message))
   const prompts = recordPrompts(page)
   const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
   await page.goto(`/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
@@ -61,7 +59,7 @@ async function graphFlow(page: Page, info: TestInfo, name: string) {
   await page.getByTestId("send").click()
   await expect(page.getByText(GRAPH_REPLY, { exact: true })).toBeVisible()
   await expect(page.getByTestId("chat")).toHaveAttribute("data-busy", "false")
-  return { errors, prompts, root }
+  return { prompts, root }
 }
 
 /** Presses Tab until `target` has the keyboard, failing when it takes more than `MOST_TABS`. */
@@ -74,7 +72,7 @@ async function tabTo(page: Page, target: Locator) {
 }
 
 test("a graph the agent read opens from its card, and the keyboard alone searches, focuses, reads the evidence, keeps it across a reload, and adds the selection to chat", async ({ page }, info) => {
-  const { errors, prompts } = await graphFlow(page, info, "graph-chat")
+  const { prompts } = await graphFlow(page, info, "graph-chat")
   const card = page.getByTestId("tool-card").filter({ visible: true, hasText: `schema ${GRAPH_FILE}` }).last()
   await card.getByRole("button", { name: `Done Graph schema ${GRAPH_FILE}`, exact: true }).click()
   await card.getByRole("link", { name: new RegExp(`${GRAPH_FILE.replace(".", "\\.")}$`) }).click()
@@ -132,11 +130,10 @@ test("a graph the agent read opens from its card, and the keyboard alone searche
   const [resource] = prompt()!.filter((block) => block.type === "resource")
   expect(resource?.resource?.uri).toMatch(/^cgraph:.*people\.cgraph\?sha256=[0-9a-f]{64}$/)
   expect(shown, "the dialog shows the heading and the text the model reads").toBe(`--- ${resource!.resource!.uri} ---\n${resource!.resource!.text}`)
-  expect(errors).toEqual([])
 })
 
 test("the changes pane lists what the working tree changed since the last commit, field by field", async ({ page }, info) => {
-  const { errors } = await graphFlow(page, info, "graph-changes")
+  await graphFlow(page, info, "graph-changes")
   await page.goto(`${new URL(page.url()).pathname}?file=${GRAPH_FILE}`)
   const view = page.getByTestId("graph-view").filter({ visible: true })
   await view.getByRole("tablist", { name: GRAPH_PANES_LABEL, exact: true }).getByRole("tab", { name: PANE_NAMES.changes, exact: true }).click()
@@ -144,11 +141,10 @@ test("the changes pane lists what the working tree changed since the last commit
   await expect(change).toContainText("Bo → Bob")
   await expect(change.getByRole("definition")).toHaveText("Bo → Bob")
   await shoot(page, info, SHOTS, "changes")
-  expect(errors).toEqual([])
 })
 
 test("facts name a prop by the label the schema gives it", async ({ page }, info) => {
-  const { errors } = await graphFlow(page, info, "graph-props")
+  await graphFlow(page, info, "graph-props")
   await page.goto(`${new URL(page.url()).pathname}?file=${GRAPH_FILE}`)
   const view = page.getByTestId("graph-view").filter({ visible: true })
   const ada = view.getByRole("listbox", { name: ROWS_LABEL, exact: true }).getByRole("option", { name: /Ada/ })
@@ -157,11 +153,10 @@ test("facts name a prop by the label the schema gives it", async ({ page }, info
   const evidence = view.getByRole("complementary", { name: EVIDENCE, exact: true })
   await expect(evidence.getByRole("term").filter({ hasText: ROLE_FACT.label })).toHaveText(ROLE_FACT.label)
   await expect(evidence).not.toContainText(ROLE_FACT.id)
-  expect(errors).toEqual([])
 })
 
 test("a phone folds the time controls behind one button that names the view, and the address keeps the view", async ({ page }, info) => {
-  const { errors } = await graphFlow(page, info, "graph-time")
+  await graphFlow(page, info, "graph-time")
   await page.goto(`${new URL(page.url()).pathname}?file=${GRAPH_FILE}`)
   const view = page.getByTestId("graph-view").filter({ visible: true })
   await expect(view.getByRole("listbox", { name: ROWS_LABEL, exact: true }).getByRole("option")).toHaveText([/Acme/, /Ada/, /Bob/])
@@ -196,11 +191,10 @@ test("a phone folds the time controls behind one button that names the view, and
   await page.reload()
   await expect(valid).toHaveValue(VALID_DATE)
   if (phone) await expect(summary).toBeVisible()
-  expect(errors).toEqual([])
 })
 
 test("the review pane accepts a proposed record only when asked, and writes the review to the working tree's file", async ({ page }, info) => {
-  const { errors, root } = await graphFlow(page, info, "graph-review")
+  const { root } = await graphFlow(page, info, "graph-review")
   const file = join(root, GRAPH_FILE)
   await writeFile(file, `${await readFile(file, "utf8")}${PROPOSED_LINE}`)
   await page.goto(`${new URL(page.url()).pathname}?file=${GRAPH_FILE}`)
@@ -217,5 +211,4 @@ test("the review pane accepts a proposed record only when asked, and writes the 
   const reviews = (await readFile(file, "utf8")).split("\n").filter((line) => line.includes('"kind":"review"'))
   expect(reviews).toHaveLength(1)
   expect(JSON.parse(reviews[0]!)).toMatchObject({ target: PROPOSED.id, status: "accepted", recorded_by: "user" })
-  expect(errors).toEqual([])
 })

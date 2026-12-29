@@ -1,4 +1,4 @@
-import { test, expect, type Page } from "@playwright/test"
+import { test, expect, type Page } from "./test"
 import { execFile } from "node:child_process"
 import { readFile } from "node:fs/promises"
 import { promisify } from "node:util"
@@ -88,8 +88,6 @@ async function run(page: Page, command: string) {
 test("a program names its tab, reports progress, copies, and rings a hidden tab", async ({ page, context }, info) => {
   test.skip(info.project.name !== "desktop", "one viewport covers what the page does with OSC")
   await context.grantPermissions(["clipboard-read", "clipboard-write"])
-  const errors: string[] = []
-  page.on("pageerror", (error) => errors.push(error.message))
   await signIn(page)
   await openTerminal(page)
   const tab = page.getByTestId("terminal-tab")
@@ -111,7 +109,6 @@ test("a program names its tab, reports progress, copies, and rings a hidden tab"
   await expect(page.getByTestId("terminal-attention")).toHaveCount(0)
   await page.getByTestId("close-terminal").click()
   await expect(tab).toHaveCount(0)
-  expect(errors).toEqual([])
 })
 
 test("Ctrl+D in a shell closes its tab on every page", async ({ page, context }, info) => {
@@ -178,8 +175,6 @@ test("an open terminal answers with the page theme after a system change", async
 test("Ctrl+V pastes, a selection copies, and the right-click menu copies and pastes", async ({ page, context }, info) => {
   test.skip(info.project.name !== "desktop", "one viewport covers the clipboard")
   await context.grantPermissions(["clipboard-read", "clipboard-write"])
-  const errors: string[] = []
-  page.on("pageerror", (error) => errors.push(error.message))
   await signIn(page)
   await openTerminal(page)
   const tab = page.getByTestId("terminal-tab")
@@ -223,7 +218,6 @@ test("Ctrl+V pastes, a selection copies, and the right-click menu copies and pas
 
   await page.getByTestId("close-terminal").click()
   await expect(tab).toHaveCount(0)
-  expect(errors).toEqual([])
 })
 
 test("the DOM renderer draws 24-bit colours within the page's policy", async ({ page }, info) => {
@@ -260,8 +254,6 @@ test("the DOM renderer draws 24-bit colours within the page's policy", async ({ 
 
 test("a finger scrolls the scrollback or turns a program's wheel, and a pinch sizes the text", async ({ page }, info) => {
   test.skip(info.project.name !== "phone", "the phone covers touch")
-  const errors: string[] = []
-  page.on("pageerror", (error) => errors.push(error.message))
   const columns: number[] = []
   page.on("request", (request) => {
     if (request.method() === "PUT" && /\/api\/n\/self\/terminals\/\d+$/.test(request.url())) columns.push(request.postDataJSON().cols)
@@ -303,7 +295,6 @@ test("a finger scrolls the scrollback or turns a program's wheel, and a pinch si
 
   await page.getByTestId("close-terminal").filter({ visible: true }).click()
   await expectTabCount(page, (scope) => scope.getByTestId("terminal-tab"), 0)
-  expect(errors).toEqual([])
 })
 
 /** Has the page draw its terminals with WebGL, as on a phone. Headless Chromium draws WebGL with SwiftShader, which
@@ -369,8 +360,6 @@ function selectionBar(page: Page, label: string) {
 test("a long press on a WebGL screen selects a word, whose bar copies it and pastes", async ({ page, context }, info) => {
   test.skip(info.project.name !== "phone", "the phone covers touch")
   await context.grantPermissions(["clipboard-read", "clipboard-write"])
-  const errors: string[] = []
-  page.on("pageerror", (error) => errors.push(error.message))
   await drawWithWebGl(page)
   await signIn(page)
   const longPress = await showWord(page)
@@ -394,15 +383,12 @@ test("a long press on a WebGL screen selects a word, whose bar copies it and pas
 
   await page.getByTestId("close-terminal").filter({ visible: true }).click()
   await expectTabCount(page, (scope) => scope.getByTestId("terminal-tab"), 0)
-  expect(errors).toEqual([])
 })
 
 test("over plain HTTP, the bar copies a word and its Paste opens a field the browser pastes into", async ({ page }, info) => {
   test.skip(info.project.name !== "phone", "the phone covers touch")
   const runtime = await e2eRuntime()
   test.skip(!runtime.insecureOrigin, "This machine has no IPv4 address other than loopback to serve the page on.")
-  const errors: string[] = []
-  page.on("pageerror", (error) => errors.push(error.message))
   await signIn(page, runtime.insecureOrigin)
   expect(await page.evaluate(() => [isSecureContext, typeof navigator.clipboard])).toEqual([false, "undefined"])
   const longPress = await showWord(page)
@@ -425,13 +411,10 @@ test("over plain HTTP, the bar copies a word and its Paste opens a field the bro
 
   await page.getByTestId("close-terminal").filter({ visible: true }).click()
   await expectTabCount(page, (scope) => scope.getByTestId("terminal-tab"), 0)
-  expect(errors).toEqual([])
 })
 
 test("a long press and drag in a program that takes the mouse press, drag and release its button, with no bar", async ({ page }, info) => {
   test.skip(info.project.name !== "phone", "the phone covers touch")
-  const errors: string[] = []
-  page.on("pageerror", (error) => errors.push(error.message))
   await signIn(page)
   await openNewTab(page, "new-terminal")
   const screen = (await page.getByTestId("terminal-screen").locator(".xterm-screen").boundingBox())!
@@ -454,5 +437,4 @@ test("a long press and drag in a program that takes the mouse press, drag and re
 
   await page.getByTestId("close-terminal").filter({ visible: true }).click()
   await expectTabCount(page, (scope) => scope.getByTestId("terminal-tab"), 0)
-  expect(errors).toEqual([])
 })

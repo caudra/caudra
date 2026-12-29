@@ -1,4 +1,4 @@
-import { test, expect, type Page, type TestInfo } from "@playwright/test"
+import { test, expect, type Page, type TestInfo } from "./test"
 import { execFile } from "node:child_process"
 import { access, mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
@@ -41,8 +41,6 @@ async function openDocument(page: Page, info: TestInfo, name: string, files: Rec
 
 test("a .typ file previews its PDF, marks errors after a save, and keeps the last PDF that compiled", async ({ page }, info) => {
   test.setTimeout(180_000)
-  const errors: string[] = []
-  page.on("pageerror", error => errors.push(error.message))
   const { root, editor, preview } = await openDocument(page, info, "typst-preview", { [FILE]: COMPILES })
   const firstPage = preview.locator('canvas[aria-label="Page 1"]')
   await expect(editor).toContainText("The first version.")
@@ -58,13 +56,10 @@ test("a .typ file previews its PDF, marks errors after a save, and keeps the las
   await expect(preview.getByRole("status")).toHaveText(KEPT_PDF)
   await expect(firstPage).toHaveAttribute("data-ready", "true")
   await expect(access(join(root, PDF))).rejects.toThrow()
-  expect(errors).toEqual([])
 })
 
 test("a change to a file the document includes compiles the preview again", async ({ page }, info) => {
   test.setTimeout(180_000)
-  const errors: string[] = []
-  page.on("pageerror", error => errors.push(error.message))
   const { root, preview } = await openDocument(page, info, "typst-include", { [FILE]: INCLUDES_A_CHAPTER, [CHAPTER]: ONE_PAGE_CHAPTER })
   const pageNumber = preview.getByRole("spinbutton", { name: "Page number", exact: true })
   await expect(preview.locator('canvas[aria-label="Page 1"]')).toHaveAttribute("data-ready", "true", { timeout: COMPILE_TIMEOUT })
@@ -73,13 +68,10 @@ test("a change to a file the document includes compiles the preview again", asyn
   await writeFile(join(root, CHAPTER), TWO_PAGE_CHAPTER)
 
   await expect(pageNumber).toHaveAttribute("max", "2", { timeout: COMPILE_TIMEOUT })
-  expect(errors).toEqual([])
 })
 
 test("a recompile keeps the place read in the preview and never shows it loading", async ({ page }, info) => {
   test.setTimeout(180_000)
-  const errors: string[] = []
-  page.on("pageerror", error => errors.push(error.message))
   const { root, preview } = await openDocument(page, info, "typst-keep-place", { [FILE]: THREE_PAGES(SECOND_PAGE) })
   const stage = preview.locator(".pdf-stage")
   const secondPage = preview.locator('[data-testid="pdf-page"][data-page="2"]')
@@ -103,5 +95,4 @@ test("a recompile keeps the place read in the preview and never shows it loading
   expect(Math.abs(await stage.evaluate(view => view.scrollTop) - place)).toBeLessThanOrEqual(1)
   expect(await page.evaluate(() => (window as unknown as { previewSeen: { loading: boolean } }).previewSeen.loading)).toBe(false)
   await expect(preview.getByText(LOADING)).toHaveCount(0)
-  expect(errors).toEqual([])
 })

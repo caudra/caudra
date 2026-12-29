@@ -21,7 +21,7 @@ const KEY_DELAY_MS = 150
 const OUTSIDE_MEMORY = 0x7fff_fff0
 
 /** Signs in, runs the sheet scenario in a new repository named for `name`, and answers the
- * repository, the workbook's file, and the page errors, policy violations and requests to other
+ * repository, the workbook's file, and the policy violations and requests to other
  * origins seen from then on. */
 export async function editBudget(page: Page, context: BrowserContext, info: TestInfo, name: string) {
   const runtime = JSON.parse(await readFile(process.env.E2E_RUNTIME!, "utf8"))
@@ -30,7 +30,6 @@ export async function editBudget(page: Page, context: BrowserContext, info: Test
   await exec("git", ["init", "-b", name], { cwd: root, env: runtime.env })
   const errors: string[] = []
   const external: string[] = []
-  page.on("pageerror", (error) => errors.push(error.message))
   page.on("console", (message) => {
     if (/Content Security Policy|violates.*directive/i.test(message.text())) errors.push(message.text())
   })

@@ -1,4 +1,4 @@
-import { expect, test, type Page } from "@playwright/test"
+import { expect, test, type Page } from "./test"
 import type { ChildProcess } from "node:child_process"
 import { execFile } from "node:child_process"
 import { readFile, writeFile } from "node:fs/promises"

@@ -14,6 +14,7 @@ import { useTurnEndRefresh } from "@/changes/turn-end-refresh"
 import { ChatPane, UNTITLED_SESSION } from "#web/chat/chat-pane"
 import { lastPrompt } from "@/chat/turns"
 import { MainPane, NewChat } from "#web/components/main-pane"
+import { Region } from "#web/components/region"
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "#web/components/ui/resizable"
 import { useIncognito } from "@/incognito"
 import { useIntelKeys } from "#web/intel/keys"
@@ -279,6 +280,12 @@ function TabContent({ id }: { id: TabId }) {
   }
 }
 
+/** A tab whose content fails alone, and tries again once the tab shows again. */
+function TabRegion({ id }: { id: TabId }) {
+  const { shown } = useTabShown(id)
+  return <Region part="This tab" resetKey={shown}><TabContent id={id} /></Region>
+}
+
 /** Keeps the address on the session of the chat focused last, once no fleet page shows. The address
  * a page loads with wins over the chat this browser last focused. */
 function useChatRoute() {
@@ -372,7 +379,7 @@ export function CenterArea({ flat = false, edges }: { flat?: boolean; edges?: Ta
         </ResizablePanelGroup>}
       </div>
       {flat && intelPanel && <Suspense fallback={null}><IntelSurfaces panel={intelPanel} phone /></Suspense>}
-      {ids.map((id) => createPortal(<TabContent id={id} />, host(id), id))}
+      {ids.map((id) => createPortal(<TabRegion id={id} />, host(id), id))}
       <CloseTabsDialog />
       {choosingLanguage !== null && (
         <Suspense fallback={null}>

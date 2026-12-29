@@ -1,4 +1,4 @@
-import { test, expect, type Page, type TestInfo } from "@playwright/test"
+import { test, expect, type Page, type TestInfo } from "./test"
 import { execFile } from "node:child_process"
 import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { dirname, join } from "node:path"
@@ -42,7 +42,6 @@ async function start(page: Page, info: TestInfo, name: string, files: Record<str
   const origin = new URL(process.env.E2E_ORIGIN!).origin
   const errors: string[] = []
   const watch = (target: Page) => {
-    target.on("pageerror", (error) => errors.push(error.message))
     target.on("console", (message) => { if (message.type() === "error" && message.text().includes("Content Security Policy")) errors.push(message.text()) })
     target.on("request", (request) => { if (!/^(data|blob):/.test(request.url()) && new URL(request.url()).origin !== origin) errors.push(`external request ${request.url()}`) })
   }

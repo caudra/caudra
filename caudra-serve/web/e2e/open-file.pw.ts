@@ -1,4 +1,4 @@
-import { test, expect, type Locator, type Page } from "@playwright/test"
+import { test, expect, type Locator, type Page } from "./test"
 import { execFile } from "node:child_process"
 import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
@@ -77,8 +77,6 @@ function activeLine(page: Page, path: string): Locator {
 
 test("caudra open and a ctrl-clicked path open the file beside the terminal at its line", async ({ page }, info) => {
   test.skip(info.project.name !== "desktop", "dragging tabs and ctrl-clicking need a fine pointer")
-  const errors: string[] = []
-  page.on("pageerror", (error) => errors.push(error.message))
   const { binary } = await runtime()
   const root = await repository(`open-file-${info.project.name}`, ["a.ts"])
   const loose = join(process.env.E2E_ARTIFACTS!, `open-file-loose-${info.project.name}`)
@@ -122,7 +120,6 @@ test("caudra open and a ctrl-clicked path open the file beside the terminal at i
   await page.getByTestId("close-terminal").click()
   await expect(terminalTab).toHaveCount(0)
   await expect(panes).toHaveCount(1)
-  expect(errors).toEqual([])
 })
 
 /** The root of the scratch folder of the project at `root`, as the workbench lists Caudra's folders. */
@@ -138,8 +135,6 @@ async function scratchRoot(page: Page, root: string): Promise<string> {
 }
 
 test("a link to an absolute path opens it from the project or Caudra's scratch folder, and says why not elsewhere", async ({ page }, info) => {
-  const errors: string[] = []
-  page.on("pageerror", (error) => errors.push(error.message))
   const root = await repository(`open-file-absolute-${info.project.name}`, ["a.ts"])
   await signIn(page, root)
   const session = new URL(page.url()).pathname
@@ -158,7 +153,6 @@ test("a link to an absolute path opens it from the project or Caudra's scratch f
   const outside = join(process.env.E2E_ARTIFACTS!, "outside.ts")
   await page.goto(`${session}?file=${encodeURIComponent(outside)}`)
   await expect(page.getByText(`${outside} is outside the session's project and Caudra's folders`)).toBeVisible()
-  expect(errors).toEqual([])
 })
 
 test("an open goes only to the page that typed into the terminal last", async ({ page, context }, info) => {

@@ -1,4 +1,4 @@
-import { test, expect, type Page } from "@playwright/test"
+import { test, expect, type Page } from "./test"
 import { execFile } from "node:child_process"
 import { mkdir, readFile } from "node:fs/promises"
 import { join } from "node:path"
@@ -41,8 +41,6 @@ const isRed = (rgb: number[]) => rgb.every((channel, index) => Math.abs(channel 
 test("a screenshot opens in the editor, and its marks reach the model on the image and as text", async ({ page }, info) => {
   test.setTimeout(120_000)
   const app = await grabFixture()
-  const errors: string[] = []
-  page.on("pageerror", (error) => errors.push(error.message))
   const prompts = recordPrompts(page)
   const scales: number[] = []
   page.on("websocket", (socket) => socket.on("framereceived", ({ payload }) => {
@@ -88,7 +86,6 @@ test("a screenshot opens in the editor, and its marks reach the model on the ima
     const [, width, , x, y] = marks.match(/rectangle (\d+)×(\d+) at \((\d+), (\d+)\)/)!.map(Number)
     expect(isRed(await pixel(page, image, { x: x + width / 2, y }))).toBe(true)
     expect(isRed(await pixel(page, image, { x: SAVE_BUTTON.x * scale, y: SAVE_BUTTON.y * scale }))).toBe(false)
-    expect(errors).toEqual([])
   } finally {
     await app.close()
   }
@@ -113,8 +110,6 @@ function pasteImage(page: Page) {
 
 test("an image in the composer takes marks, and deleting them all restores it", async ({ page }, info) => {
   test.setTimeout(120_000)
-  const errors: string[] = []
-  page.on("pageerror", (error) => errors.push(error.message))
   const prompts = recordPrompts(page)
   await startNamed(page, `annotate-composer-${info.project.name}`)
   const original = await pasteImage(page)
@@ -145,13 +140,10 @@ test("an image in the composer takes marks, and deleting them all restores it", 
   const prompt = await send(page, prompts, "Describe the plain image.")
   expect(prompt.filter((block) => block.type === "image").map((block) => block.data)).toEqual([original])
   expect(prompt.some((block) => block.resource?.text?.startsWith(MARKS))).toBe(false)
-  expect(errors).toEqual([])
 })
 
 test("Excalidraw's keys pick the tool and style, zoom, duplicate, and list themselves", async ({ page }, info) => {
   test.setTimeout(120_000)
-  const errors: string[] = []
-  page.on("pageerror", (error) => errors.push(error.message))
   const prompts = recordPrompts(page)
   await startNamed(page, `annotate-keys-${info.project.name}`)
   await pasteImage(page)
@@ -184,5 +176,4 @@ test("Excalidraw's keys pick the tool and style, zoom, duplicate, and list thems
   const marks = prompt.find((block) => block.resource?.text?.startsWith(MARKS))!.resource!.text!
   expect(marks).toContain("- green highlighted rectangle 40×40 at (20, 20)")
   expect(marks).toContain("- green highlighted rectangle 40×40 at (28, 28)")
-  expect(errors).toEqual([])
 })

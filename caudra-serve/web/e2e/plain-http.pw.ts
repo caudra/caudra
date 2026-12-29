@@ -1,4 +1,4 @@
-import { test, expect } from "@playwright/test"
+import { test, expect } from "./test"
 import { execFile } from "node:child_process"
 import { access, mkdir, readFile } from "node:fs/promises"
 import { join } from "node:path"
@@ -25,8 +25,6 @@ test("cite, grab and screenshot add to the composer on a page served over plain 
   await mkdir(project, { recursive: true })
   await exec("git", ["init", "-b", "plain-http"], { cwd: project, env: runtime.env })
   const app = await grabFixture()
-  const errors: string[] = []
-  page.on("pageerror", (error) => errors.push(error.message))
   try {
     const { stdout } = await exec(runtime.binary, ["serve"], { env: runtime.env, cwd: runtime.project })
     await page.goto(`${runtime.insecureOrigin}/${stdout.match(/#code=[A-Za-z0-9_-]+/)![0]}`)
@@ -79,7 +77,6 @@ test("cite, grab and screenshot add to the composer on a page served over plain 
     await input.focus()
     await page.keyboard.press("ControlOrMeta+V")
     await expect(input).toHaveValue("hi")
-    expect(errors).toEqual([])
   } finally {
     await app.close()
   }

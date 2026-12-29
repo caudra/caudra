@@ -1,4 +1,4 @@
-import { expect, test, type Locator, type Page, type Response } from "@playwright/test"
+import { expect, test, type Locator, type Page, type Response } from "./test"
 import { execFile, spawn, type ChildProcess } from "node:child_process"
 import { once } from "node:events"
 import { appendFile, mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises"

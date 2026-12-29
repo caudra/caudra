@@ -1,4 +1,4 @@
-import { test, expect, type Locator, type Page } from "@playwright/test"
+import { test, expect, type Locator, type Page } from "./test"
 import { execFile } from "node:child_process"
 import { readFileSync } from "node:fs"
 import { readFile } from "node:fs/promises"
@@ -128,8 +128,6 @@ function card(page: Page, id: string): Locator {
 
 test("recorded child sessions: an ask, a stream reset, a failure, and a dropped transcript", async ({ page }, info) => {
   test.setTimeout(120_000)
-  const errors: string[] = []
-  page.on("pageerror", (error) => errors.push(error.message))
   const parent = await start(page)
   await heard(page, parent, recorded(...STARTED))
   for (const child of [FIRST, SECOND]) await expect(card(page, child)).toHaveAttribute("data-state", "working")
@@ -191,5 +189,4 @@ test("recorded child sessions: an ask, a stream reset, a failure, and a dropped 
   expect(await textsInOrder(page.getByTestId("message-list").locator('[data-testid="delegation-card"], [data-testid="user-message"]'))).toEqual([expect.stringContaining(HOLD_PROMPT), expect.stringContaining(THIRD_LABEL)])
   await expect(dropped.getByTestId("notice")).toHaveText(NOT_SAVED_TEXT)
   await shoot(page, info, CHILD_SHOTS, "12-dropped-transcript")
-  expect(errors).toEqual([])
 })

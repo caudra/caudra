@@ -121,10 +121,3 @@ export async function save(page: Page, dialog: string, said: string) {
   await expect(page.getByTestId(dialog)).toHaveCount(0)
   await expect(toast(page, said)).toBeVisible()
 }
-
-/** Keeps what the page throws. */
-export function pageErrors(page: Page): string[] {
-  const errors: string[] = []
-  page.on("pageerror", (error) => errors.push(error.message))
-  return errors
-}

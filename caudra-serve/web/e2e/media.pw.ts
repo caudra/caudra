@@ -1,4 +1,4 @@
-import { test, expect, type Locator, type Page } from "@playwright/test"
+import { test, expect, type Locator, type Page } from "./test"
 import { execFile } from "node:child_process"
 import { createHash } from "node:crypto"
 import { readFile, writeFile } from "node:fs/promises"
@@ -106,7 +106,6 @@ test("images, range PDFs, and real sandboxed HTML survive replay", async ({
   const ranges: string[] = []
   const tickets: string[] = []
   const playbackRanges: string[] = []
-  page.on("pageerror", (error) => errors.push(error.message))
   page.on("console", (message) => {
     if (
       message.type() === "error" &&
