@@ -236,7 +236,7 @@ mod tests {
 
     use test_case::test_case;
 
-    use crate::{Engine, diff};
+    use crate::{Engine, diff_untimed};
 
     const SCOPE: &str = "a hunk names the innermost definition whose header it does not show";
     const FALLBACK: &str = "an error-heavy file must reach the line engine after parsing";
@@ -249,7 +249,7 @@ mod tests {
 
     fn scopes(path: &str, before: &str) -> Vec<Option<String>> {
         let after = before.replace("old", "new");
-        diff(Some(Path::new(path)), before, &after)
+        diff_untimed(Some(Path::new(path)), before, &after)
             .hunks
             .into_iter()
             .map(|hunk| hunk.scope)
@@ -285,7 +285,7 @@ mod tests {
             "%".repeat(ERROR_BYTES)
         );
         let after = before.replace("old", "new");
-        let found = diff(Some(Path::new("a.rs")), &before, &after);
+        let found = diff_untimed(Some(Path::new("a.rs")), &before, &after);
         assert!(matches!(found.engine, Engine::Line(_)), "{FALLBACK}");
         assert_eq!(
             found.hunks[0].scope.as_deref(),
