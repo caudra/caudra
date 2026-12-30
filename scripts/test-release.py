@@ -1599,7 +1599,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
             self.assertIn(command, nix["build"])
         swap_commands = (
             'swapfile="$RUNNER_TEMP/caudra-nix.swap"',
-            'sudo fallocate -l 8G "$swapfile"',
+            'sudo dd if=/dev/zero of="$swapfile" bs=1M count=8192 oflag=direct status=none',
             'sudo chmod 600 "$swapfile"',
             'sudo mkswap "$swapfile"',
             'sudo swapon "$swapfile"',
@@ -1608,6 +1608,10 @@ class ReleaseWorkflowTests(unittest.TestCase):
         )
         positions = [nix["build"].index(command) for command in swap_commands]
         self.assertEqual(positions, sorted(positions))
+
+    def test_swap_files_are_written_out_before_use(self):
+        for path in WORKFLOWS.glob("*.yml"):
+            self.assertNotIn("fallocate -l", path.read_text(), path.name)
 
     def test_release_fetches_and_attributes_every_graph_before_the_long_build(self):
         _, jobs = self.workflow("release")

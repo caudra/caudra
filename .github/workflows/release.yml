@@ -238,10 +238,12 @@ jobs:
       # The release-profile workspace crates outgrow the hosted runner's 16 GB at four jobs, and a
       # runner out of memory stops without an error. Two jobs keep the build in RAM, and extra swap
       # turns any remaining spike into a slower build.
+      # Written out, not reserved with fallocate: AWS-hosted runners freeze when they first swap to a
+      # reserved block, and are lost without a log (actions/runner-images#15576).
       - name: Add swap for the release-profile build
         continue-on-error: true
         run: |
-          sudo fallocate -l 8G /caudra-build.swap
+          sudo dd if=/dev/zero of=/caudra-build.swap bs=1M count=8192 oflag=direct status=none
           sudo chmod 600 /caudra-build.swap
           sudo mkswap /caudra-build.swap
           sudo swapon /caudra-build.swap

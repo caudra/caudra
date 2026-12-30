@@ -281,9 +281,11 @@ jobs:
       # workspace rustc wrapper build each heavy unit alone (scripts/dev-dylib/rustc), while light
       # units still build in parallel. Swap only absorbs a spike: the watchdog judges by RAM and
       # stops the run with a report before the runner stalls.
+      # Written out, not reserved with fallocate: AWS-hosted runners freeze when they first swap to a
+      # reserved block, and are lost without a log (actions/runner-images#15576).
       - name: Add swap for the test build
         run: |
-          sudo fallocate -l 8G "$RUNNER_TEMP/caudra-test.swap"
+          sudo dd if=/dev/zero of="$RUNNER_TEMP/caudra-test.swap" bs=1M count=8192 oflag=direct status=none
           sudo chmod 600 "$RUNNER_TEMP/caudra-test.swap"
           sudo mkswap "$RUNNER_TEMP/caudra-test.swap"
           sudo swapon "$RUNNER_TEMP/caudra-test.swap"

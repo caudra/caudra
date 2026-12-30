@@ -98,10 +98,12 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+      # Written out, not reserved with fallocate: AWS-hosted runners freeze when they first swap to a
+      # reserved block, and are lost without a log (actions/runner-images#15576).
       - name: Add build swap
         run: |
           swapfile="$RUNNER_TEMP/caudra-nix.swap"
-          sudo fallocate -l 8G "$swapfile"
+          sudo dd if=/dev/zero of="$swapfile" bs=1M count=8192 oflag=direct status=none
           sudo chmod 600 "$swapfile"
           sudo mkswap "$swapfile"
           sudo swapon "$swapfile"
