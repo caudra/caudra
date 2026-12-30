@@ -568,13 +568,15 @@ export function openTerminalSession(element: HTMLElement, options: SessionOption
      * replays the terminal. Its clipboard writes, bells and notifications stay quiet until a
      * `live` mark. */
     reset: () => {
-      generation++
+      const generationReset = ++generation
       live = false
       answering = false
       predictor = startPredictor(predictor.setting)
       overlay.draw([])
       releaseAll()
       xterm.write(NOTHING, () => {
+        // A newer reset clears the screen itself, and a closed terminal has no renderer left to draw with.
+        if (generationReset !== generation) return
         prompts.dispose()
         reportsChanges = false
         xterm.reset()

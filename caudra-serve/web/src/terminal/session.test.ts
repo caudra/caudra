@@ -71,6 +71,20 @@ test("a hidden terminal draws no rows when its selection changes, and draws them
   }
 })
 
+test("a terminal closed before its reset ran draws nothing more", async () => {
+  const session = open({})
+  await draw(session, HIDDEN_OUTPUT)
+  session.reset()
+  session.dispose()
+  const frames = spyOn(window, "requestAnimationFrame")
+  try {
+    await draw(session, "")
+    expect(frames).not.toHaveBeenCalled()
+  } finally {
+    frames.mockRestore()
+  }
+})
+
 test("the element gets a stacking context, so what the page draws after it covers xterm's layers", () => {
   expect(open({}).xterm.element?.parentElement?.style.isolation).toBe("isolate")
 })
