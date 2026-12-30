@@ -90,11 +90,11 @@ test.each([
   )
 })
 
-test.each([
-  ["a turn another tab starts", turnStarted],
-  ["a run that starts unprompted", interruptionEnded],
+test.each<[string, ChatStep[]]>([
+  ["a turn another tab starts", [message(turnStarted)]],
+  ["a run that starts unprompted", [message(interruptionEnded), effects.expectExact([{ type: "ScheduleFlush" }]), message({ type: "FlushDue" })]],
 ])("%s ends the notice of what a restart cut off", (_, ended) => {
-  chatStory(given(), ...loaded(TOLD), message(ended), effects.expectExact([{ type: "ScheduleFlush" }]), message({ type: "FlushDue" }), shows(null))
+  chatStory(given(), ...loaded(TOLD), ...ended, shows(null))
 })
 
 test("the told tab shows no notice of what a restart cut off once another process holds the session", () => {

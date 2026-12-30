@@ -209,6 +209,28 @@ test("held prompts go out in order, each once the turn before it ends", () => {
   )
 })
 
+test("a held prompt that a run of the server's own came before keeps the next one back until its own turn ends", () => {
+  const own = { key: SELF, channel: 2, sessionId: SESSION, promptId: "resumed" }
+  const first = { ...own, promptId: "p1" }
+  chatStory(
+    given(),
+    ...selfReady(),
+    ...lost(),
+    sent("p1", FIRST),
+    sent("p2", SECOND),
+    ...reloads(),
+    effects.expectExact([sendOf("p1", FIRST, 2)]),
+    message({ type: "TurnStarted", ...own }),
+    message({ type: "TurnEnded", ...own, stopReason: END_TURN, error: null }),
+    message({ type: "TurnStarted", ...first }),
+    effects.expectNo("Send"),
+    waiting("m-p2"),
+    message({ type: "PromptAnswered", ...first, steer: false, queued: false, stopReason: END_TURN }),
+    effects.expect("Send", { promptId: "p2" }),
+    effects.ignore("EndRun", "ScheduleFlush")
+  )
+})
+
 test("a prompt the server refuses over a live socket is not kept", () => {
   chatStory(
     given(),

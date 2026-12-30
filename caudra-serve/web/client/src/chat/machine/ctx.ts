@@ -22,9 +22,9 @@ export interface Ctx {
   urgent: boolean
 }
 
-/** What does not wait for the next frame: a request for an answer, the end
- * of a turn, and what a press of stop did. */
-const URGENT: ReadonlySet<ChatEvent["type"]> = new Set(["ask", "turn-ended", "stop-requested", "stop-refused"])
+/** What does not wait for the next frame: a request for an answer, the start
+ * and the end of a turn, and what a press of stop did. */
+const URGENT: ReadonlySet<ChatEvent["type"]> = new Set(["ask", "turn-started", "turn-ended", "stop-requested", "stop-refused"])
 
 export function emit(ctx: Ctx, effect: Effect) {
   ctx.fx.push(effect)
