@@ -236,7 +236,11 @@ mod tests {
     fn git_still_learns_which_folders_the_user_trusts(settings: &str) -> bool {
         let home = TempDir::new().unwrap();
         fs::write(home.path().join(".gitconfig"), settings).unwrap();
-        let mut overlay = vec![("HOME".to_owned(), home.path().into())];
+        let mut overlay = vec![
+            ("HOME".to_owned(), home.path().into()),
+            // A machine's own settings may trust every folder, as those of GitHub's runners do.
+            ("GIT_CONFIG_NOSYSTEM".to_owned(), "1".into()),
+        ];
         keep_to_reading(&mut overlay);
         let git = |command: &str, owner_differs: &str| {
             Command::new("git")
