@@ -23,6 +23,7 @@ use tokio::sync::{
     Mutex as AsyncMutex, OnceCell, RwLock as AsyncRwLock, broadcast, mpsc, oneshot, watch,
 };
 use tokio::time::{self, Instant};
+use url::Url;
 
 use crate::BrowserError;
 use crate::approval::{APPROVAL_ASKED, Approval, Decision, MAX_ENDED_APPROVALS, NOT_ASKING};
@@ -239,9 +240,9 @@ pub(crate) struct Tab {
     /// What the agent that last used it may load in it, besides what the profile's filters block.
     policy: Option<Arc<dyn RequestPolicy>>,
     /// Requests its policies blocked since the main frame last navigated.
-    blocked: u64,
-    /// The latest [`MAX_BLOCKED_KEPT`] of them, oldest first.
-    blocked_requests: VecDeque<BlockedRequest>,
+    blocked: Blocked,
+    /// The document its main frame asked for and does not show yet.
+    arriving: Option<Arriving>,
     /// Why a policy stopped the navigation [`Browser::navigate`] has under way.
     stopped: Option<String>,
     enforced: Enforced,
@@ -282,7 +283,68 @@ pub(crate) struct Tab {
     handbacks: u64,
 }
 
+/// Requests that policies blocked.
+#[derive(Default)]
+struct Blocked {
+    count: u64,
+    /// The latest [`MAX_BLOCKED_KEPT`] of them, oldest first.
+    latest: VecDeque<BlockedRequest>,
+}
+
+impl Blocked {
+    fn push(&mut self, request: BlockedRequest) {
+        self.append(Self {
+            count: 1,
+            latest: VecDeque::from([request]),
+        });
+    }
+
+    fn append(&mut self, later: Self) {
+        self.count += later.count;
+        self.latest.extend(later.latest);
+        let over = self.latest.len().saturating_sub(MAX_BLOCKED_KEPT);
+        self.latest.drain(..over);
+    }
+}
+
+/// The document a tab's main frame loads. Chromium may pause what it asks for before it tells that
+/// the frame shows it.
+struct Arriving {
+    url: String,
+    blocked: Blocked,
+}
+
+impl Arriving {
+    fn at(url: &str) -> Self {
+        Self {
+            url: url.to_owned(),
+            blocked: Blocked::default(),
+        }
+    }
+
+    /// Whether paused request `params` names this document as its referrer, in full or, to another
+    /// site, by its origin.
+    fn asks(&self, params: &Value) -> bool {
+        params["request"]["headers"]["Referer"]
+            .as_str()
+            .is_some_and(|referrer| {
+                referrer == self.url
+                    || Url::parse(&self.url).is_ok_and(|url| {
+                        referrer.strip_suffix('/') == Some(&url.origin().ascii_serialization())
+                    })
+            })
+    }
+}
+
 impl Tab {
+    /// The main document that paused request `params` is first- or third-party to.
+    fn page_of(&self, params: &Value) -> &str {
+        self.arriving
+            .as_ref()
+            .filter(|arriving| arriving.asks(params))
+            .map_or(&self.url, |arriving| &arriving.url)
+    }
+
     fn new(
         id: String,
         target: &str,
@@ -318,8 +380,8 @@ impl Tab {
             frames: HashSet::new(),
             codrive: CoDrive::default(),
             policy: None,
-            blocked: 0,
-            blocked_requests: VecDeque::new(),
+            blocked: Blocked::default(),
+            arriving: None,
             stopped: None,
             enforced: Enforced::default(),
             routes: Routes::default(),
@@ -606,7 +668,7 @@ impl Tab {
             dialog: self.dialog.clone(),
             file_chooser: self.file_chooser.clone(),
             driving: self.codrive.view(),
-            blocked: self.blocked,
+            blocked: self.blocked.count,
             hold: self.pending_hold().map(Hold::summary),
             approval: self
                 .approvals
@@ -1240,7 +1302,7 @@ impl Browser {
 
     /// The latest requests `id`'s policies blocked since its page loaded, oldest first.
     pub fn blocked_requests(&self, id: &str) -> Vec<BlockedRequest> {
-        self.with_tab(id, |tab| tab.blocked_requests.iter().cloned().collect())
+        self.with_tab(id, |tab| tab.blocked.latest.iter().cloned().collect())
             .unwrap_or_default()
     }
 
@@ -2458,6 +2520,11 @@ impl Browser {
                 {
                     tab.loading = method == "Page.frameStartedLoading";
                     tab.navigations += u64::from(tab.loading);
+                    if !tab.loading
+                        && let Some(abandoned) = tab.arriving.take()
+                    {
+                        tab.blocked.append(abandoned.blocked);
+                    }
                     fetch_favicon = (!tab.loading).then_some(tab.navigations);
                     tabs_changed = true;
                 }
@@ -2480,9 +2547,13 @@ impl Browser {
                     if let Some(url) = params["frame"]["url"].as_str() {
                         url.clone_into(&mut tab.url);
                     }
-                    tabs_changed = tab.blocked > 0;
-                    tab.blocked = 0;
-                    tab.blocked_requests.clear();
+                    let blocked = tab
+                        .arriving
+                        .take_if(|arriving| arriving.url == tab.url)
+                        .map(|arrived| arrived.blocked)
+                        .unwrap_or_default();
+                    tabs_changed = tab.blocked.count > 0 || blocked.count > 0;
+                    tab.blocked = blocked;
                     tab.read_frames.clear();
                 }
                 "Runtime.consoleAPICalled" => {
@@ -2740,7 +2811,8 @@ impl Browser {
     fn verdict(&self, id: &str, params: &Value) -> Option<Verdict> {
         let filters = self.filters.borrow().clone();
         let (own, target, page) = self.with_tab(id, |tab| {
-            (tab.policy().cloned(), tab.target.clone(), tab.url.clone())
+            let page = tab.page_of(params).to_owned();
+            (tab.policy().cloned(), tab.target.clone(), page)
         })?;
         let policies = own.as_deref().into_iter().chain(
             filters
@@ -2762,7 +2834,7 @@ impl Browser {
         params: &Value,
         reason: Cow<'static, str>,
     ) {
-        let request = Paused::of(params, &tab.target, &tab.url);
+        let request = Paused::of(params, &tab.target, tab.page_of(params));
         tracing::debug!(tab = tab.id, url = request.url, %reason, "blocked a request");
         let navigation = request.navigation;
         let blocked = BlockedRequest {
@@ -2782,11 +2854,14 @@ impl Browser {
             tab.network
                 .mark(network_id, Mark::Blocked(blocked.reason.clone()));
         }
-        tab.blocked += 1;
-        if tab.blocked_requests.len() == MAX_BLOCKED_KEPT {
-            tab.blocked_requests.pop_front();
+        match tab
+            .arriving
+            .as_mut()
+            .filter(|arriving| arriving.asks(params))
+        {
+            Some(arriving) => arriving.blocked.push(blocked),
+            None => tab.blocked.push(blocked),
         }
-        tab.blocked_requests.push_back(blocked);
         self.tell_blocked_soon();
     }
 
@@ -2826,6 +2901,10 @@ impl Browser {
         };
         if let Some(Verdict::Block(reason)) = verdict {
             return self.block(tab, from, params, reason);
+        }
+        let request = Paused::of(params, &tab.target, &tab.url);
+        if request.navigation {
+            tab.arriving = Some(Arriving::at(request.url));
         }
         let network_id = params["networkId"].as_str();
         let request_id = &params["requestId"];
@@ -3977,7 +4056,7 @@ mod tests {
     use crate::names::TabNames;
     use crate::observe::Op;
     use crate::perform::Action;
-    use crate::policy::{Paused, Verdict};
+    use crate::policy::{DOCUMENT, Paused, Verdict};
     use crate::routes::{CONTINUE_REQUEST, Effect, FAIL_REQUEST, Route};
 
     const PROJECT: &str = "p1";
@@ -3988,6 +4067,12 @@ mod tests {
     const OTHER_SESSION: &str = "s2";
     const REASON: &str = "solve the check";
     const PAGE: &str = "https://example.com/";
+    const NEXT_PAGE: &str = "https://next.example/news";
+    const NEXT_ORIGIN: &str = "https://next.example/";
+    const OLD_AD: &str = "https://ads.example/old.js";
+    const NEXT_AD: &str = "https://ads.example/next.js";
+    const SCRIPT: &str = "Script";
+    const BLOCKED: &str = "blocked by a filter";
     const PAUSE_REQUESTS: &str = "Fetch.enable";
     const CLOSE_PAGE: &str = "Target.closeTarget";
     const POPUP: &str = "popup";
@@ -4142,6 +4227,84 @@ mod tests {
         let held = time::timeout(A_WHILE, browser.hold_to(TAB, None)).await;
 
         assert_eq!(held.unwrap(), Ok(()));
+    }
+
+    /// The session of tab [`TAB`] tells of `method`.
+    fn tells(browser: &Arc<Browser>, method: &str, params: Value) {
+        let (children, _) = mpsc::unbounded_channel();
+        let event = json!({ "method": method, "params": params });
+        browser.on_tab_event(&target(TAB), &event, &children.downgrade());
+    }
+
+    fn asks_for(browser: &Arc<Browser>, url: &str, resource: &str, referrer: &str) {
+        let params = json!({
+            "requestId": url,
+            "frameId": target(TAB),
+            "resourceType": resource,
+            "request": { "url": url, "method": "GET", "headers": { "Referer": referrer } },
+        });
+        tells(browser, REQUEST_PAUSED, params);
+    }
+
+    fn shows(browser: &Arc<Browser>, url: &str) {
+        tells(
+            browser,
+            "Page.frameNavigated",
+            json!({ "frame": { "url": url } }),
+        );
+    }
+
+    /// A browser whose tab [`TAB`] blocks every script, and the pages it asked about them for.
+    fn blocking_scripts() -> (Arc<Browser>, Arc<Mutex<Vec<String>>>) {
+        let mut blocking = tab(TAB, PROJECT, TabContext::Default);
+        let pages = Arc::new(Mutex::new(Vec::new()));
+        let noted = Arc::clone(&pages);
+        blocking.policy = Some(Arc::new(move |request: &Paused<'_>| {
+            if request.resource != SCRIPT {
+                return Verdict::Allow;
+            }
+            locked(&noted).push(request.page.to_owned());
+            Verdict::Block(BLOCKED.into())
+        }));
+        (browser(vec![blocking]).0, pages)
+    }
+
+    fn blocked(browser: &Browser) -> Vec<String> {
+        let requests = browser.blocked_requests(TAB);
+        requests.into_iter().map(|request| request.url).collect()
+    }
+
+    #[test_case(NEXT_PAGE ; "to_its_own_site")]
+    #[test_case(NEXT_ORIGIN ; "to_another_site")]
+    #[tokio::test]
+    async fn what_a_page_asks_for_before_the_tab_shows_it_counts_for_that_page(referrer: &str) {
+        let (browser, pages) = blocking_scripts();
+        asks_for(&browser, OLD_AD, SCRIPT, PAGE);
+        asks_for(&browser, NEXT_PAGE, DOCUMENT, PAGE);
+        asks_for(&browser, NEXT_AD, SCRIPT, referrer);
+        assert_eq!(blocked(&browser), [OLD_AD]);
+
+        shows(&browser, NEXT_PAGE);
+
+        assert_eq!(blocked(&browser), [NEXT_AD]);
+        assert_eq!(*locked(&pages), [PAGE, NEXT_PAGE]);
+        assert_eq!(browser.with_tab(TAB, |tab| tab.blocked.count), Some(1));
+    }
+
+    #[tokio::test]
+    async fn a_navigation_that_shows_no_page_keeps_what_the_tab_blocked() {
+        let (browser, _) = blocking_scripts();
+        asks_for(&browser, OLD_AD, SCRIPT, PAGE);
+        asks_for(&browser, NEXT_PAGE, DOCUMENT, PAGE);
+        asks_for(&browser, NEXT_AD, SCRIPT, NEXT_ORIGIN);
+
+        tells(
+            &browser,
+            "Page.frameStoppedLoading",
+            json!({ "frameId": target(TAB) }),
+        );
+
+        assert_eq!(blocked(&browser), [OLD_AD, NEXT_AD]);
     }
 
     /// It may read the session database, which every tab would wait for.
