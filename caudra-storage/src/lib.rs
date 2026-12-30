@@ -1070,7 +1070,7 @@ mod tests {
         let persistent_root = tempfile::tempdir().unwrap();
         let persistent = StateDir::from_path(persistent_root.path().to_path_buf());
         let (state_dir, _guard) = StateDir::ephemeral_beside(&persistent).unwrap();
-        let root = fs::canonicalize(state_dir.path()).unwrap();
+        let root = paths::canonicalize_clean(state_dir.path());
 
         assert_eq!(
             ephemeral_root_of(&root.join(TOOL_OUTPUT)),

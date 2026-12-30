@@ -573,11 +573,11 @@ mod tests {
     fn notes_and_graphs_are_kept_for_a_project(entry: &str) -> bool {
         let (_temp, base) = canonical_tempdir();
         let state_dir = StateDir::from_path(base.join("state"));
-        let entry = own_state(&state_dir, &base).join(entry);
-        fs::create_dir_all(entry.parent().unwrap()).unwrap();
-        match entry.to_string_lossy().ends_with('/') {
-            true => fs::create_dir_all(&entry).unwrap(),
-            false => fs::write(&entry, NEW_CONTENT).unwrap(),
+        let path = own_state(&state_dir, &base).join(entry);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        match entry.ends_with('/') {
+            true => fs::create_dir_all(&path).unwrap(),
+            false => fs::write(&path, NEW_CONTENT).unwrap(),
         }
         keeps_documents(&state_dir, &base)
     }
