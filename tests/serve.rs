@@ -662,7 +662,10 @@ impl Browser {
     /// before, which the state directory still knows.
     fn signed_in(login: &str, token: Option<&str>) -> Self {
         let (origin, code) = login.split_once(LOGIN_FRAGMENT).expect(login);
-        let builder = client::builder(&ProxyRoute::direct()).expect("http client builder");
+        // The server ends each connection a fixed time after it opened, also one kept for reuse.
+        let builder = client::builder(&ProxyRoute::direct())
+            .expect("http client builder")
+            .pool_max_idle_per_host(0);
         let http = HttpClient::build(builder).expect("http client");
         let mut browser = Self {
             origin: origin.to_owned(),
