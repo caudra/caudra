@@ -41,6 +41,8 @@ const NO_ROWS: &str = "holds no rows";
 const EMPTY_ID: &str = "id is empty";
 const LAST_MESSAGE: &str = "messages must end with a user message";
 const NOT_AN_ANSWER: &str = "is not an answer of caudra batch, so nothing was changed";
+/// How every line of an output file starts.
+const ANSWER_START: &[u8] = br#"{"id":""#;
 const IN_USE: &str = "another caudra batch is writing";
 const STOPPING: &str =
     "Finishing the requests already sent. Press Ctrl+C again to quit without their answers.";
@@ -323,7 +325,7 @@ impl Output {
                     kept.push(b'\n');
                     written.insert(row.id, row.outcome);
                 }
-                Err(_) if !line.ends_with(b"\n") => {}
+                Err(error) if error.is_eof() && starts_an_answer(line) => {}
                 Err(_) => bail!("{shown} line {number} {NOT_AN_ANSWER}"),
             }
         }
@@ -347,6 +349,11 @@ impl Output {
         line.push(b'\n');
         self.file.write_all(&line).context("write the output file")
     }
+}
+
+/// Whether `line`, which a killed run may have cut short, is the start of an answer.
+fn starts_an_answer(line: &[u8]) -> bool {
+    !line.ends_with(b"\n") && (line.starts_with(ANSWER_START) || ANSWER_START.starts_with(line))
 }
 
 /// Swaps `path` for a locked file that holds `kept`, so a crash leaves the old one or the new
@@ -1037,6 +1044,7 @@ mod tests {
 
     #[test_case(written("a", "ok"), &["a"] ; "nothing_to_repair")]
     #[test_case(written("a", "ok") + r#"{"id":"b","outc"#, &["a"] ; "torn_last_line")]
+    #[test_case(written("a", "ok") + r#"{"i"#, &["a"] ; "torn_in_its_first_key")]
     #[test_case(written("a", "ok") + written("b", "refusal").trim_end(), &["a", "b"] ; "no_last_newline")]
     #[test_case(written("a", "error") + &written("b", "schema_failure"), &["b"] ; "errors_go")]
     #[test_case(written("a", "ok") + &written("a", "ok"), &["a"] ; "each_id_once")]
@@ -1067,13 +1075,15 @@ mod tests {
         assert_eq!(ids, [kept, &["z"]].concat());
     }
 
-    #[test]
-    fn a_file_batch_did_not_write_is_left_alone() {
+    #[test_case(format!("{}{}\n{}", written("a", "ok"), row(1), written("b", "ok")), 2 ; "a_row_of_the_input_between_answers")]
+    #[test_case(row(1).to_string(), 1 ; "an_input_of_one_row_without_a_last_newline")]
+    #[test_case("notes".to_owned(), 1 ; "text_without_a_last_newline")]
+    #[test_case(r#"{"name": "#.to_owned(), 1 ; "other_json_cut_short")]
+    fn a_file_batch_did_not_write_is_left_alone(before: String, line: usize) {
         let fixture = Fixture::new();
-        let before = format!("{}{}\n{}", written("a", "ok"), row(1), written("b", "ok"));
         fs::write(fixture.path(), &before).unwrap();
         let error = Output::open(&fixture.path()).err().unwrap().to_string();
-        assert!(error.contains("line 2"), "{error}");
+        assert!(error.contains(&format!("line {line} ")), "{error}");
         assert_eq!(fs::read_to_string(fixture.path()).unwrap(), before);
     }
 
