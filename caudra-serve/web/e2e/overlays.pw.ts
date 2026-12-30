@@ -134,7 +134,7 @@ test("the devices page keeps its way back and the server pages' navigation on sc
   await shorten(page)
   await pad(body)
   await expectPinned(body, [
-    page.getByRole("button", { name: "Workspace", exact: true }),
+    page.getByTestId("leave-fleet"),
     page.getByRole("navigation", { name: "Server", exact: true }),
   ])
 })
