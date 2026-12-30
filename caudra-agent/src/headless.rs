@@ -113,6 +113,7 @@ use crate::session::queue::{QueueReceiver, queue};
 use crate::session::restore_guard::{RestoreGuard, SiblingHold};
 use crate::session::scheduler::{DeliveryReport, DeliveryRetry, StopLatch};
 use crate::session::session_queue::{SessionQueue, drafted_input};
+use crate::session::shown_media::subagents_hold;
 use crate::session::transition::{BoundarySwap, Swap};
 use crate::session::turn::{
     ModelSlot, PromptSlotSource, ToolSurface, TurnAssembler, TurnSession, TurnWiring, tool_names,
@@ -1151,10 +1152,10 @@ impl SessionStore {
     }
 
     /// Merges what the run left in `history` and the subagents' histories,
-    /// and covers it with a barrier. The run's results are its turns' from
-    /// here, so their live grants go. Saves submitted during the run carry
-    /// no transcript: storage holds a run only once this barrier answers,
-    /// which is what an ACP replay's [`SavedRun`] fence promises.
+    /// and covers it with a barrier. The results those transcripts hold are
+    /// their turns' from here, so their live grants go. Saves submitted during
+    /// the run carry no transcript: storage holds a run only once this barrier
+    /// answers, which is what an ACP replay's [`SavedRun`] fence promises.
     fn stage_turn(
         &mut self,
         history: &History,
@@ -1163,7 +1164,8 @@ impl SessionStore {
     ) -> Result<Barrier, SessionError> {
         self.stage(history, None, model_spec, permissions)?;
         let barrier = self.barrier();
-        self.live_media.stored();
+        self.live_media
+            .stored(|call| subagents_hold(&self.session, call));
         Ok(barrier)
     }
 
@@ -7303,6 +7305,49 @@ mod tests {
         .is_empty()
     }
 
+    const STORED_TURN_SHOWS: &str = "the stored turn shows the page";
+
+    fn saved_page_shown(tmp: &TempDir, store: &SessionStore) -> bool {
+        saved_session_shows(
+            &SessionDatabase::open(&StateDir::from_path(tmp.path().to_path_buf())).unwrap(),
+            store.session.id,
+            &LIVE_PAGE.parse().unwrap(),
+            Served::Page,
+        )
+        .unwrap()
+    }
+
+    fn live_call_done() -> AgentEvent {
+        let mut done = ToolDoneEvent::success(LIVE_CALL.into(), Arc::from("code"), "");
+        done.output = ToolOutput::Code(CodeOutput {
+            calls: vec![live_page_call()],
+            ..CodeOutput::default()
+        });
+        AgentEvent::ToolDone(Box::new(done))
+    }
+
+    /// A transcript whose turn made `call` of `tool`.
+    fn call_messages(call: &str, tool: &str) -> Vec<Message> {
+        vec![
+            Message::user(PROMPT.into()),
+            Message {
+                role: Role::Assistant,
+                content: vec![ContentBlock::tool_use(call, tool, serde_json::json!({}))],
+                ..Default::default()
+            },
+            Message {
+                role: Role::User,
+                content: vec![ContentBlock::ToolResult {
+                    tool_use_id: call.into(),
+                    content: String::new(),
+                    is_error: false,
+                    output_ref: None,
+                }],
+                ..Default::default()
+            },
+        ]
+    }
+
     /// A settled call's result stays granted past the end of its run, until the save of the
     /// transcript whose turn owns it is queued, which then shows it.
     #[test]
@@ -7314,13 +7359,8 @@ mod tests {
             page_granted(&tmp),
             "a page a running call rendered is granted"
         );
-        let mut done = ToolDoneEvent::success(LIVE_CALL.into(), Arc::from("code"), "");
-        done.output = ToolOutput::Code(CodeOutput {
-            calls: vec![live_page_call()],
-            ..CodeOutput::default()
-        });
         for event in [
-            AgentEvent::ToolDone(Box::new(done)),
+            live_call_done(),
             AgentEvent::Error {
                 message: String::new(),
             },
@@ -7339,43 +7379,49 @@ mod tests {
             "a settled call's result is granted until its turn is stored"
         );
 
-        let history = History::new(vec![
-            Message::user(PROMPT.into()),
-            Message {
-                role: Role::Assistant,
-                content: vec![ContentBlock::tool_use(
-                    LIVE_CALL,
-                    "code",
-                    serde_json::json!({}),
-                )],
-                ..Default::default()
-            },
-            Message {
-                role: Role::User,
-                content: vec![ContentBlock::ToolResult {
-                    tool_use_id: LIVE_CALL.into(),
-                    content: String::new(),
-                    is_error: false,
-                    output_ref: None,
-                }],
-                ..Default::default()
-            },
-        ]);
         store
-            .record_turn(&history, MODEL_SPEC.into(), &permission_manager())
+            .record_turn(
+                &History::new(call_messages(LIVE_CALL, "code")),
+                MODEL_SPEC.into(),
+                &permission_manager(),
+            )
             .unwrap();
 
         assert!(!page_granted(&tmp));
+        assert!(saved_page_shown(&tmp, &store), "{STORED_TURN_SHOWS}");
+    }
+
+    /// A main turn that ends while a subagent runs in the background stores nothing of that
+    /// subagent, so what it rendered stays granted until its own transcript is stored.
+    #[test]
+    fn a_background_subagents_page_outlives_the_main_turns_that_end_before_it() {
+        let tmp = TempDir::new().unwrap();
+        let mut store = store_in(&tmp);
+        let main = History::new(call_messages(CHILD_TASK, "task"));
+        let running = store.subagent_history.reserve(CHILD_TASK).unwrap();
+        store
+            .record_event(&Envelope {
+                event: live_call_done(),
+                subagent: Some(child()),
+                run_id: FIRST_RUN,
+                task: None,
+            })
+            .unwrap();
+
+        store
+            .record_turn(&main, MODEL_SPEC.into(), &permission_manager())
+            .unwrap();
         assert!(
-            saved_session_shows(
-                &SessionDatabase::open(&StateDir::from_path(tmp.path().to_path_buf())).unwrap(),
-                store.session.id,
-                &LIVE_PAGE.parse().unwrap(),
-                Served::Page,
-            )
-            .unwrap(),
-            "the stored turn shows the page"
+            page_granted(&tmp),
+            "a subagent's page is granted while no stored transcript shows it"
         );
+
+        running.complete(call_messages(LIVE_CALL, "code"));
+        store
+            .record_turn(&main, MODEL_SPEC.into(), &permission_manager())
+            .unwrap();
+        assert!(!page_granted(&tmp));
+        assert!(saved_page_shown(&tmp, &store), "{STORED_TURN_SHOWS}");
     }
 
     #[test]

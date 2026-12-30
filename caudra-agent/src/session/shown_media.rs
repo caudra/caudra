@@ -284,6 +284,14 @@ pub fn saved_sessions_show(
     Ok(false)
 }
 
+/// Whether a subagent's stream in `session` holds `call`, or the call that ran it.
+pub(crate) fn subagents_hold(session: &StoredSession, call: &str) -> bool {
+    session
+        .subagent_messages()
+        .values()
+        .any(|items| ran_within(call, &history_tool_call_ids(items)))
+}
+
 /// Whether `call` is one of `calls` or a call one of them ran, at any depth.
 fn ran_within(call: &str, calls: &HashSet<String>) -> bool {
     iter::successors(Some(call), |call| child_parent(call)).any(|call| calls.contains(call))
