@@ -1495,7 +1495,7 @@ dependencies = [
 
 [[package]]
 name = "caudra"
-version = "0.3.0-preview.3"
+version = "0.3.0-preview.4"
 dependencies = [
  "async-lock",
  "base64 0.23.1",
@@ -1562,7 +1562,7 @@ dependencies = [
 
 [[package]]
 name = "caudra-acp"
-version = "0.3.0-preview.3"
+version = "0.3.0-preview.4"
 dependencies = [
  "agent-client-protocol-schema",
  "arc-swap",
@@ -1601,7 +1601,7 @@ dependencies = [
 
 [[package]]
 name = "caudra-agent"
-version = "0.3.0-preview.3"
+version = "0.3.0-preview.4"
 dependencies = [
  "arc-swap",
  "async-io",
@@ -1696,7 +1696,7 @@ dependencies = [
 
 [[package]]
 name = "caudra-apps"
-version = "0.3.0-preview.3"
+version = "0.3.0-preview.4"
 dependencies = [
  "caudra-integrations",
  "caudra-storage",
@@ -1721,7 +1721,7 @@ dependencies = [
 
 [[package]]
 name = "caudra-browser"
-version = "0.3.0-preview.3"
+version = "0.3.0-preview.4"
 dependencies = [
  "adblock",
  "aes 0.9.4",
@@ -1762,7 +1762,7 @@ dependencies = [
 
 [[package]]
 name = "caudra-code-intel"
-version = "0.3.0-preview.3"
+version = "0.3.0-preview.4"
 dependencies = [
  "arc-swap",
  "caudra-files",
@@ -1784,7 +1784,7 @@ dependencies = [
 
 [[package]]
 name = "caudra-computer"
-version = "0.3.0-preview.3"
+version = "0.3.0-preview.4"
 dependencies = [
  "async-trait",
  "bytes",
@@ -1828,7 +1828,7 @@ dependencies = [
 
 [[package]]
 name = "caudra-config"
-version = "0.3.0-preview.3"
+version = "0.3.0-preview.4"
 dependencies = [
  "caudra-config-macro",
  "caudra-connect",
@@ -1856,7 +1856,7 @@ dependencies = [
 
 [[package]]
 name = "caudra-config-macro"
-version = "0.3.0-preview.3"
+version = "0.3.0-preview.4"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -1866,7 +1866,7 @@ dependencies = [
 
 [[package]]
 name = "caudra-connect"
-version = "0.3.0-preview.3"
+version = "0.3.0-preview.4"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -1896,7 +1896,7 @@ dependencies = [
 
 [[package]]
 name = "caudra-decision"
-version = "0.3.0-preview.3"
+version = "0.3.0-preview.4"
 dependencies = [
  "async-io",
  "async-trait",
@@ -1917,7 +1917,7 @@ dependencies = [
 
 [[package]]
 name = "caudra-diff"
-version = "0.3.0-preview.3"
+version = "0.3.0-preview.4"
 dependencies = [
  "criterion",
  "proptest",
@@ -1936,7 +1936,7 @@ dependencies = [
 
 [[package]]
 name = "caudra-docgen"
-version = "0.3.0-preview.3"
+version = "0.3.0-preview.4"
 dependencies = [
  "caudra-agent",
  "caudra-config",
@@ -1958,7 +1958,7 @@ dependencies = [
 
 [[package]]
 name = "caudra-docs"
-version = "0.3.0-preview.3"
+version = "0.3.0-preview.4"
 dependencies = [
  "memchr",
  "semver",
@@ -1973,7 +1973,7 @@ dependencies = [
 
 [[package]]
 name = "caudra-emil"
-version = "0.3.0-preview.3"
+version = "0.3.0-preview.4"
 dependencies = [
  "caudra-skillpack",
  "include_dir",
@@ -1983,7 +1983,7 @@ dependencies = [
 
 [[package]]
 name = "caudra-engine"
-version = "0.3.0-preview.3"
+version = "0.3.0-preview.4"
 dependencies = [
  "caudra-proxy",
  "caudra-terminal-host",
@@ -1999,7 +1999,7 @@ dependencies = [
 
 [[package]]
 name = "caudra-files"
-version = "0.3.0-preview.3"
+version = "0.3.0-preview.4"
 dependencies = [
  "caudra-diff",
  "caudra-engine",
@@ -2029,7 +2029,7 @@ dependencies = [
 
 [[package]]
 name = "caudra-format"
-version = "0.3.0-preview.3"
+version = "0.3.0-preview.4"
 dependencies = [
  "oxc_allocator",
  "oxc_formatter",
@@ -2041,7 +2041,7 @@ dependencies = [
 
 [[package]]
 name = "caudra-grab"
-version = "0.3.0-preview.3"
+version = "0.3.0-preview.4"
 dependencies = [
  "ratatui",
  "test-case",
@@ -2050,7 +2050,7 @@ dependencies = [
 
 [[package]]
 name = "caudra-graph"
-version = "0.3.0-preview.3"
+version = "0.3.0-preview.4"
 dependencies = [
  "jiff 1.1.1",
  "ryu",
@@ -2061,7 +2061,7 @@ dependencies = [
 
 [[package]]
 name = "caudra-graph-index"
-version = "0.3.0-preview.3"
+version = "0.3.0-preview.4"
 dependencies = [
  "caudra-graph",
  "grafeo",
@@ -2073,7 +2073,7 @@ dependencies = [
 
 [[package]]
 name = "caudra-h3"
-version = "0.3.0-preview.3"
+version = "0.3.0-preview.4"
 dependencies = [
  "bytes",
  "futures-util",
@@ -2092,7 +2092,7 @@ dependencies = [
 
 [[package]]
 name = "caudra-highlight"
-version = "0.3.0-preview.3"
+version = "0.3.0-preview.4"
 dependencies = [
  "serde_json",
  "syntect",
@@ -2105,7 +2105,7 @@ dependencies = [
 
 [[package]]
 name = "caudra-hooks"
-version = "0.3.0-preview.3"
+version = "0.3.0-preview.4"
 dependencies = [
  "caudra-apps",
  "jiff 1.1.1",
@@ -2121,7 +2121,7 @@ dependencies = [
 
 [[package]]
 name = "caudra-integrations"
-version = "0.3.0-preview.3"
+version = "0.3.0-preview.4"
 dependencies = [
  "base64 0.23.1",
  "caudra-config",
@@ -2145,7 +2145,7 @@ dependencies = [
 
 [[package]]
 name = "caudra-knowledge-work"
-version = "0.3.0-preview.3"
+version = "0.3.0-preview.4"
 dependencies = [
  "caudra-skillpack",
  "include_dir",
@@ -2155,7 +2155,7 @@ dependencies = [
 
 [[package]]
 name = "caudra-language"
-version = "0.3.0-preview.3"
+version = "0.3.0-preview.4"
 dependencies = [
  "regex",
  "serde_json",
@@ -2165,7 +2165,7 @@ dependencies = [
 
 [[package]]
 name = "caudra-link"
-version = "0.3.0-preview.3"
+version = "0.3.0-preview.4"
 dependencies = [
  "async-io",
  "aws-lc-rs",
@@ -2197,7 +2197,7 @@ dependencies = [
 
 [[package]]
 name = "caudra-lua"
-version = "0.3.0-preview.3"
+version = "0.3.0-preview.4"
 dependencies = [
  "arc-swap",
  "async-lock",
@@ -2243,7 +2243,7 @@ dependencies = [
 
 [[package]]
 name = "caudra-lua-macro"
-version = "0.3.0-preview.3"
+version = "0.3.0-preview.4"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -2253,7 +2253,7 @@ dependencies = [
 
 [[package]]
 name = "caudra-markdown"
-version = "0.3.0-preview.3"
+version = "0.3.0-preview.4"
 dependencies = [
  "caudra-highlight",
  "fastrand",
@@ -2265,7 +2265,7 @@ dependencies = [
 
 [[package]]
 name = "caudra-mattpocock"
-version = "0.3.0-preview.3"
+version = "0.3.0-preview.4"
 dependencies = [
  "caudra-skillpack",
  "include_dir",
@@ -2275,7 +2275,7 @@ dependencies = [
 
 [[package]]
 name = "caudra-mobile-transport"
-version = "0.3.0-preview.3"
+version = "0.3.0-preview.4"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -2302,7 +2302,7 @@ dependencies = [
 
 [[package]]
 name = "caudra-models"
-version = "0.3.0-preview.3"
+version = "0.3.0-preview.4"
 dependencies = [
  "base64 0.23.1",
  "clap",
@@ -2323,7 +2323,7 @@ dependencies = [
 
 [[package]]
 name = "caudra-office"
-version = "0.3.0-preview.3"
+version = "0.3.0-preview.4"
 dependencies = [
  "memchr",
  "office_oxide",
@@ -2337,7 +2337,7 @@ dependencies = [
 
 [[package]]
 name = "caudra-otel"
-version = "0.3.0-preview.3"
+version = "0.3.0-preview.4"
 dependencies = [
  "caudra-config",
  "fastrand",
@@ -2362,7 +2362,7 @@ dependencies = [
 
 [[package]]
 name = "caudra-pdf"
-version = "0.3.0-preview.3"
+version = "0.3.0-preview.4"
 dependencies = [
  "caudra-typst",
  "hayro 0.10.0",
@@ -2381,7 +2381,7 @@ dependencies = [
 
 [[package]]
 name = "caudra-providers"
-version = "0.3.0-preview.3"
+version = "0.3.0-preview.4"
 dependencies = [
  "async-lock",
  "base64 0.23.1",
@@ -2423,7 +2423,7 @@ dependencies = [
 
 [[package]]
 name = "caudra-proxy"
-version = "0.3.0-preview.3"
+version = "0.3.0-preview.4"
 dependencies = [
  "bytes",
  "futures-lite",
@@ -2443,7 +2443,7 @@ dependencies = [
 
 [[package]]
 name = "caudra-pstack"
-version = "0.3.0-preview.3"
+version = "0.3.0-preview.4"
 dependencies = [
  "caudra-apps",
  "caudra-skillpack",
@@ -2465,7 +2465,7 @@ dependencies = [
 
 [[package]]
 name = "caudra-relay"
-version = "0.3.0-preview.3"
+version = "0.3.0-preview.4"
 dependencies = [
  "async-trait",
  "axum",
@@ -2506,7 +2506,7 @@ dependencies = [
 
 [[package]]
 name = "caudra-serve"
-version = "0.3.0-preview.3"
+version = "0.3.0-preview.4"
 dependencies = [
  "alacritty_terminal",
  "async-io",
@@ -2596,7 +2596,7 @@ dependencies = [
 
 [[package]]
 name = "caudra-skillpack"
-version = "0.3.0-preview.3"
+version = "0.3.0-preview.4"
 dependencies = [
  "caudra-docs",
  "include_dir",
@@ -2611,7 +2611,7 @@ dependencies = [
 
 [[package]]
 name = "caudra-storage"
-version = "0.3.0-preview.3"
+version = "0.3.0-preview.4"
 dependencies = [
  "base64 0.23.1",
  "bs58",
@@ -2647,7 +2647,7 @@ dependencies = [
 
 [[package]]
 name = "caudra-terminal-holder"
-version = "0.3.0-preview.3"
+version = "0.3.0-preview.4"
 dependencies = [
  "jiff 1.1.1",
  "libc",
@@ -2660,7 +2660,7 @@ dependencies = [
 
 [[package]]
 name = "caudra-terminal-host"
-version = "0.3.0-preview.3"
+version = "0.3.0-preview.4"
 dependencies = [
  "base64 0.23.1",
  "caudra-storage",
@@ -2680,7 +2680,7 @@ dependencies = [
 
 [[package]]
 name = "caudra-typst"
-version = "0.3.0-preview.3"
+version = "0.3.0-preview.4"
 dependencies = [
  "caudra-config",
  "caudra-files",
@@ -2710,7 +2710,7 @@ dependencies = [
 
 [[package]]
 name = "caudra-ui"
-version = "0.3.0-preview.3"
+version = "0.3.0-preview.4"
 dependencies = [
  "arboard",
  "arc-swap",
@@ -2779,7 +2779,7 @@ dependencies = [
 
 [[package]]
 name = "caudra-workbench"
-version = "0.3.0-preview.3"
+version = "0.3.0-preview.4"
 dependencies = [
  "caudra-diff",
  "caudra-engine",
@@ -2803,7 +2803,7 @@ dependencies = [
 
 [[package]]
 name = "caudra-workcell"
-version = "0.3.0-preview.3"
+version = "0.3.0-preview.4"
 dependencies = [
  "async-trait",
  "caudra-agent",
@@ -2848,7 +2848,7 @@ dependencies = [
 
 [[package]]
 name = "caudra-workspace"
-version = "0.3.0-preview.3"
+version = "0.3.0-preview.4"
 dependencies = [
  "async-trait",
  "serde",
@@ -4107,7 +4107,7 @@ dependencies = [
 
 [[package]]
 name = "dev-dylib"
-version = "0.3.0-preview.3"
+version = "0.3.0-preview.4"
 dependencies = [
  "caudra-agent",
  "caudra-computer",
@@ -15865,7 +15865,7 @@ dependencies = [
 
 [[package]]
 name = "workcell"
-version = "0.3.0-preview.3"
+version = "0.3.0-preview.4"
 dependencies = [
  "workcell-environment",
  "workcell-files",
@@ -15882,7 +15882,7 @@ dependencies = [
 
 [[package]]
 name = "workcell-code-intel"
-version = "0.3.0-preview.3"
+version = "0.3.0-preview.4"
 dependencies = [
  "futures-lite",
  "futures-util",
@@ -15898,7 +15898,7 @@ dependencies = [
 
 [[package]]
 name = "workcell-environment"
-version = "0.3.0-preview.3"
+version = "0.3.0-preview.4"
 dependencies = [
  "rustix",
  "serde",
@@ -15913,7 +15913,7 @@ dependencies = [
 
 [[package]]
 name = "workcell-files"
-version = "0.3.0-preview.3"
+version = "0.3.0-preview.4"
 dependencies = [
  "dunce",
  "file-format",
@@ -15941,7 +15941,7 @@ dependencies = [
 
 [[package]]
 name = "workcell-git"
-version = "0.3.0-preview.3"
+version = "0.3.0-preview.4"
 dependencies = [
  "gix",
  "tempfile",
@@ -15952,7 +15952,7 @@ dependencies = [
 
 [[package]]
 name = "workcell-host-contract"
-version = "0.3.0-preview.3"
+version = "0.3.0-preview.4"
 dependencies = [
  "serde",
  "serde_json",
@@ -15962,7 +15962,7 @@ dependencies = [
 
 [[package]]
 name = "workcell-js-runtime"
-version = "0.3.0-preview.3"
+version = "0.3.0-preview.4"
 dependencies = [
  "async-lock",
  "flate2",
@@ -15982,7 +15982,7 @@ dependencies = [
 
 [[package]]
 name = "workcell-net"
-version = "0.3.0-preview.3"
+version = "0.3.0-preview.4"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -16005,7 +16005,7 @@ dependencies = [
 
 [[package]]
 name = "workcell-output-filter"
-version = "0.3.0-preview.3"
+version = "0.3.0-preview.4"
 dependencies = [
  "regex",
  "serde",
@@ -16016,7 +16016,7 @@ dependencies = [
 
 [[package]]
 name = "workcell-pdf-text"
-version = "0.3.0-preview.3"
+version = "0.3.0-preview.4"
 dependencies = [
  "hayro-interpret 0.10.0",
  "kurbo",
@@ -16030,7 +16030,7 @@ dependencies = [
 
 [[package]]
 name = "workcell-shell"
-version = "0.3.0-preview.3"
+version = "0.3.0-preview.4"
 dependencies = [
  "async-trait",
  "dunce",
@@ -16053,7 +16053,7 @@ dependencies = [
 
 [[package]]
 name = "workcell-snapshot-store"
-version = "0.3.0-preview.3"
+version = "0.3.0-preview.4"
 dependencies = [
  "gix",
  "serde",
@@ -16066,7 +16066,7 @@ dependencies = [
 
 [[package]]
 name = "workcell-source-code-graph"
-version = "0.3.0-preview.3"
+version = "0.3.0-preview.4"
 dependencies = [
  "lru 0.19.2",
  "proptest",
@@ -16079,7 +16079,7 @@ dependencies = [
 
 [[package]]
 name = "workcell-source-code-tools"
-version = "0.3.0-preview.3"
+version = "0.3.0-preview.4"
 dependencies = [
  "async-trait",
  "schemars 1.2.3",
@@ -16098,7 +16098,7 @@ dependencies = [
 
 [[package]]
 name = "workcell-source-icons"
-version = "0.3.0-preview.3"
+version = "0.3.0-preview.4"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -16121,7 +16121,7 @@ dependencies = [
 
 [[package]]
 name = "workcell-source-languages"
-version = "0.3.0-preview.3"
+version = "0.3.0-preview.4"
 dependencies = [
  "test-case",
  "workcell-syntax-runtime",
@@ -16129,7 +16129,7 @@ dependencies = [
 
 [[package]]
 name = "workcell-syntax-runtime"
-version = "0.3.0-preview.3"
+version = "0.3.0-preview.4"
 dependencies = [
  "proptest",
  "test-case",
@@ -16143,7 +16143,7 @@ dependencies = [
 
 [[package]]
 name = "workcell-tool-contract"
-version = "0.3.0-preview.3"
+version = "0.3.0-preview.4"
 dependencies = [
  "serde",
  "serde_json",
@@ -16154,7 +16154,7 @@ dependencies = [
 
 [[package]]
 name = "workcell-wasm-host"
-version = "0.3.0-preview.3"
+version = "0.3.0-preview.4"
 dependencies = [
  "sha2 0.11.3",
  "tracing",
@@ -16164,7 +16164,7 @@ dependencies = [
 
 [[package]]
 name = "workcell-web"
-version = "0.3.0-preview.3"
+version = "0.3.0-preview.4"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -16196,7 +16196,7 @@ dependencies = [
 
 [[package]]
 name = "workcell-workspace-snapshot"
-version = "0.3.0-preview.3"
+version = "0.3.0-preview.4"
 dependencies = [
  "rustix",
  "serde",
